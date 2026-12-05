@@ -140,7 +140,7 @@ fn every_colour_mode_roundtrips() {
         let coded = codec::encode(&img, EncodeOptions { color: mode }, "png").unwrap();
         let (back, header) = codec::decode(&coded).unwrap();
         assert_eq!(back, img);
-        assert_eq!(header.color, mode.resolved(img.channels));
+        assert_eq!(header.color, mode.resolved(img.channels, img.bits));
     }
 }
 

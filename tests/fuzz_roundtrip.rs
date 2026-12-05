@@ -74,7 +74,7 @@ fn randomised_roundtrips() {
                 header.color
             );
         } else {
-            assert_eq!(header.color, color.resolved(channels), "case {case}");
+            assert_eq!(header.color, color.resolved(channels, bits), "case {case}");
         }
         assert_eq!(header.tuning.model_mask, tuning.model_mask);
     }

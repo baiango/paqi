@@ -177,7 +177,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         tuning.lr_shift,
         tuning.limit,
         color_name(if a.opts.color == ColorMode::Auto {
-            a.opts.color.resolved(img.channels)
+            a.opts.color.resolved(img.channels, img.bits)
         } else {
             a.opts.color
         })
@@ -465,6 +465,9 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
         h.bits
     );
     println!("colour    {}", color_name(h.color));
+    if h.planar {
+        println!("layout    16-bit planar (independent high/low byte planes)");
+    }
     println!(
         "model     {} contexts, lr 2^-{}, count limit {}, tables {:+}",
         h.tuning.model_mask.count_ones(),

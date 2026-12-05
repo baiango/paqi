@@ -173,7 +173,7 @@ fn header_is_readable_without_full_decode() {
     assert_eq!((h.width, h.height), (5, 6));
     assert_eq!((h.channels, h.bits), (3, 8));
     assert_eq!(h.suggest_ext, "bmp");
-    assert_eq!(h.color, ColorMode::Diff);
+    assert_eq!(h.color, ColorMode::YCoCg);
 }
 
 #[test]

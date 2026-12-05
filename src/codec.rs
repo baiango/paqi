@@ -5,7 +5,7 @@ use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
@@ -21,6 +21,10 @@ pub struct Header {
     pub crc: u32,
     pub suggest_ext: String,
     pub tuning: Tuning,
+    /// 16-bit images are stored as separate high/low 8-bit planes.
+    pub planar: bool,
+    /// Length of the high-byte plane payload (planar containers only).
+    pub split_len: u32,
 }
 
 impl Header {
@@ -84,16 +88,19 @@ fn validate(img: &ImageData) -> Result<(), String> {
 fn write_header(h: &Header) -> Vec<u8> {
     let ext = h.suggest_ext.as_bytes();
     let ext = &ext[..ext.len().min(15)];
-    let mut out = Vec::with_capacity(HEADER_FIXED + ext.len());
+    let mut out = Vec::with_capacity(HEADER_FIXED + 4 + ext.len());
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
-    out.push(h.color.to_u8());
+    out.push(h.color.to_u8() | if h.planar { 0x80 } else { 0 });
     out.push(h.channels);
     out.push(h.bits);
     out.extend_from_slice(&h.width.to_le_bytes());
     out.extend_from_slice(&h.height.to_le_bytes());
     out.extend_from_slice(&h.crc.to_le_bytes());
     out.extend_from_slice(&h.tuning.to_bytes());
+    if h.planar {
+        out.extend_from_slice(&h.split_len.to_le_bytes());
+    }
     out.push(ext.len() as u8);
     out.extend_from_slice(ext);
     out
@@ -109,7 +116,9 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data[5] != VERSION {
         return Err(format!("unsupported format version {}", data[5]));
     }
-    let color = ColorMode::from_u8(data[6])?;
+    let flags = data[6];
+    let planar = flags & 0x80 != 0;
+    let color = ColorMode::from_u8(flags & 0x7f)?;
     let channels = data[7];
     let bits = data[8];
     let width = u32::from_le_bytes(data[9..13].try_into().unwrap());
@@ -117,12 +126,27 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
     let tuning = Tuning::from_bytes(&tuning)?;
-    let ext_len = data[30] as usize;
-    let end = HEADER_FIXED + ext_len;
+    let mut pos = 30usize; // length of the extension string
+    let split_len = if planar {
+        if data.len() < pos + 4 {
+            return Err("truncated planar header".into());
+        }
+        let v = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        v
+    } else {
+        0
+    };
+    if data.len() <= pos {
+        return Err("truncated PAQ2D header".into());
+    }
+    let ext_len = data[pos] as usize;
+    pos += 1;
+    let end = pos + ext_len;
     if data.len() < end {
         return Err("truncated PAQ2D header".into());
     }
-    let suggest_ext = String::from_utf8_lossy(&data[HEADER_FIXED..end]).to_string();
+    let suggest_ext = String::from_utf8_lossy(&data[pos..end]).to_string();
     Ok((
         Header {
             width,
@@ -133,6 +157,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             crc,
             suggest_ext,
             tuning,
+            planar,
+            split_len,
         },
         end,
     ))
@@ -140,8 +166,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EncodeOptions {
-    /// Reversible colour transform. `Auto` uses G / R-G / B-G for images with
-    /// 3 or more channels.
+    /// Reversible colour transform. `Auto` uses YCoCg-R for 8-bit colour and
+    /// G / R-G / B-G for 16-bit colour.
     pub color: ColorMode,
 }
 
@@ -166,7 +192,7 @@ pub fn encode_with(
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
-    let color = opts.color.resolved(img.channels);
+    let color = opts.color.resolved(img.channels, img.bits);
     if opts.color == ColorMode::Best && img.channels >= 3 {
         let a = encode_one(img, ColorMode::Diff, suggest_ext, tuning)?;
         let b = encode_one(img, ColorMode::YCoCg, suggest_ext, tuning)?;
@@ -185,49 +211,20 @@ fn encode_one(
     let crc = crc32_image(img);
     color_forward(&mut work, color);
 
-    let nb = (work.bits / 8) as usize;
-    let total_bytes = work.samples.len() * nb;
-    let mut model = Model::new_with(total_bytes, tuning);
-    let mut enc = Encoder::new();
-
-    let (w, h, ch) = (
-        work.width as usize,
-        work.height as usize,
-        work.channels as usize,
-    );
-    let mut idx = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                let sample = work.samples[idx];
-                idx += 1;
-                let mut hi = 0u32;
-                for bi in 0..nb {
-                    let aux = if nb == 2 {
-                        if bi == 0 {
-                            0
-                        } else {
-                            hi * 2 + 1
-                        }
-                    } else {
-                        0
-                    };
-                    model.start_byte(&work, x, y, c, aux);
-                    let byte = ((sample >> (8 * (nb - 1 - bi))) & 0xff) as u8;
-                    for k in 0..8 {
-                        let bit = ((byte >> (7 - k)) & 1) as u32;
-                        let p = model.predict() as u32;
-                        enc.encode(bit, p);
-                        model.update(bit);
-                    }
-                    model.end_byte(byte);
-                    if bi == 0 && nb == 2 {
-                        hi = byte as u32;
-                    }
-                }
-            }
-        }
-    }
+    let (planar, split_len, payload) = if work.bits == 8 {
+        (false, 0u32, encode_payload(&work, tuning)?)
+    } else {
+        // Static 16-bit layout: code the high-byte and low-byte planes as two
+        // ordinary 8-bit images. No adaptive cross-plane modelling.
+        let hi = byte_plane(&work, 8);
+        let lo = byte_plane(&work, 0);
+        let hi_payload = encode_payload(&hi, tuning)?;
+        let lo_payload = encode_payload(&lo, tuning)?;
+        let split = hi_payload.len() as u32;
+        let mut payload = hi_payload;
+        payload.extend_from_slice(&lo_payload);
+        (true, split, payload)
+    };
 
     let header = Header {
         width: img.width,
@@ -238,10 +235,53 @@ fn encode_one(
         crc,
         suggest_ext: suggest_ext.to_string(),
         tuning,
+        planar,
+        split_len,
     };
     let mut out = write_header(&header);
-    out.extend_from_slice(&enc.finish());
+    out.extend_from_slice(&payload);
     Ok(out)
+}
+
+fn byte_plane(img: &ImageData, shift: u32) -> ImageData {
+    ImageData {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        bits: 8,
+        samples: img.samples.iter().map(|&s| (s >> shift) & 0xff).collect(),
+    }
+}
+
+fn encode_payload(img: &ImageData, tuning: Tuning) -> Result<Vec<u8>, String> {
+    if img.bits != 8 || img.samples.len() != img.expected_samples() {
+        return Err("internal error: expected an 8-bit plane".into());
+    }
+    let mut model = Model::new_with(img.samples.len(), tuning);
+    let mut enc = Encoder::new();
+    let (w, h, ch) = (
+        img.width as usize,
+        img.height as usize,
+        img.channels as usize,
+    );
+    let mut idx = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                let byte = img.samples[idx] as u8;
+                idx += 1;
+                model.start_byte(img, x, y, c, 0);
+                for k in 0..8 {
+                    let bit = ((byte >> (7 - k)) & 1) as u32;
+                    let p = model.predict() as u32;
+                    enc.encode(bit, p);
+                    model.update(bit);
+                }
+                model.end_byte(byte);
+            }
+        }
+    }
+    Ok(enc.finish())
 }
 
 /// Decode a `.paq` container back to raw pixels. The model configuration is
@@ -258,7 +298,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         return Err(format!("invalid bit depth {}", header.bits));
     }
     let payload = &data[off..];
-    let nb = (header.bits / 8) as usize;
     let (w, h, ch) = (
         header.width as usize,
         header.height as usize,
@@ -271,48 +310,48 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     if total_samples > MAX_SAMPLES {
         return Err("image is too large to decode".into());
     }
+    let samples: Vec<u16> = if header.planar {
+        if header.bits != 16 {
+            return Err("planar container must be 16-bit".into());
+        }
+        let split = header.split_len as usize;
+        if split == 0 || split > payload.len() {
+            return Err("invalid planar split in header".into());
+        }
+        let hi = decode_payload(
+            header.width,
+            header.height,
+            header.channels,
+            header.tuning,
+            &payload[..split],
+        )?;
+        let lo = decode_payload(
+            header.width,
+            header.height,
+            header.channels,
+            header.tuning,
+            &payload[split..],
+        )?;
+        hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
+    } else {
+        if header.bits != 8 {
+            return Err("16-bit container must use the planar layout".into());
+        }
+        decode_payload(
+            header.width,
+            header.height,
+            header.channels,
+            header.tuning,
+            payload,
+        )?
+    };
     let mut img = ImageData {
         width: header.width,
         height: header.height,
         channels: header.channels,
         bits: header.bits,
-        samples: vec![0u16; total_samples],
+        samples,
     };
-    let total_bytes = total_samples.checked_mul(nb).ok_or("image is too large")?;
-    let mut model = Model::new_with(total_bytes, header.tuning);
-    let mut dec = Decoder::new(payload);
-
-    let mut idx = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                let mut sample = 0u16;
-                for bi in 0..nb {
-                    let aux = if nb == 2 {
-                        if bi == 0 {
-                            0
-                        } else {
-                            ((sample >> 8) as u32) * 2 + 1
-                        }
-                    } else {
-                        0
-                    };
-                    model.start_byte(&img, x, y, c, aux);
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
-                    model.end_byte(byte);
-                    sample |= (byte as u16) << (8 * (nb - 1 - bi));
-                }
-                img.samples[idx] = sample;
-                idx += 1;
-            }
-        }
-    }
 
     if header.color != ColorMode::None {
         color_inverse(&mut img, header.color);
@@ -325,6 +364,50 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         ));
     }
     Ok((img, header))
+}
+
+fn decode_payload(
+    width: u32,
+    height: u32,
+    channels: u8,
+    tuning: Tuning,
+    payload: &[u8],
+) -> Result<Vec<u16>, String> {
+    let w = width as usize;
+    let h = height as usize;
+    let ch = channels as usize;
+    let total = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(ch))
+        .ok_or("image dimensions overflow")?;
+    let mut img = ImageData {
+        width,
+        height,
+        channels,
+        bits: 8,
+        samples: vec![0u16; total],
+    };
+    let mut model = Model::new_with(total, tuning);
+    let mut dec = Decoder::new(payload);
+    let mut idx = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                model.start_byte(&img, x, y, c, 0);
+                let mut byte = 0u8;
+                for _ in 0..8 {
+                    let p = model.predict() as u32;
+                    let bit = dec.decode(p);
+                    model.update(bit);
+                    byte = (byte << 1) | bit as u8;
+                }
+                model.end_byte(byte);
+                img.samples[idx] = byte as u16;
+                idx += 1;
+            }
+        }
+    }
+    Ok(img.samples)
 }
 
 /// Read just the container header (for `paqi info`).

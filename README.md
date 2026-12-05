@@ -5,11 +5,12 @@ from scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
 neighbourhood, mixes the predictions with a logistic network, and codes the
 result with a binary arithmetic coder.
 
-* Strong ratios: typically **30–40 % smaller than PNG** on photographs, and
+* Strong ratios: typically **35–42 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
 * Lossless and verifiable: pixel containers carry a CRC32 of the image data;
   JPEG transcodes reconstruct the original file byte-for-byte.
 * Reads PNG, BMP, TIFF, PNM and TGA, 8 or 16 bit, grey / LA / RGB / RGBA.
+  16-bit samples are stored as separate high/low 8-bit planes.
 * **Baseline JPEG inputs are transcoded in the DCT-coefficient domain**:
   the quantised coefficients and 4:2:0/4:2:2/4:4:4 chroma are entropy-coded
   and the exact original `.jpg` is rebuilt on decompression.
@@ -41,9 +42,9 @@ Example output:
 
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
-model   level 3, 20 contexts, lr 2^-12, count limit 15, colour G / R-G / B-G
-output  photo.paq  561798 bytes  (7.62 bpp, 31.7% of raw)
-png     855236 bytes  (11.60 bpp, 65.7% of PNG, input file)
+model   level 3, 20 contexts, lr 2^-12, count limit 15, colour YCoCg-R (Y / Co / Cg)
+output  photo.paq  558050 bytes  (7.57 bpp, 31.5% of raw)
+png     855236 bytes  (11.60 bpp, 65.2% of PNG, input file)
 time    load 0.01s, encode 6.8s (0.09 Mpx/s)
 verify  ok, bit exact (6.8s)
 ```
@@ -61,7 +62,10 @@ Options:
 | `--compare-png` | also report a PNG baseline and the ratio |
 
 `--color best` encodes with both `diff` and `ycocg` and keeps the smaller file
-(it doubles encode time; the chosen transform is stored in the header).
+(it doubles encode time; the chosen transform is stored in the header). On the
+full Kodak set it saves only 0.24 % over the static `auto` choice, so the
+default is one-pass and static: YCoCg-R for 8-bit colour, `diff` for 16-bit
+colour.
 
 The compressor is also a library:
 
@@ -77,21 +81,25 @@ Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
 
 | image | paqi | PNG | xz -9 on raw | vs PNG |
 | --- | ---: | ---: | ---: | ---: |
-| kodim05 | 487,381 | 785,610 | 769,772 | 62.0 % |
-| kodim15 | 347,494 | 612,582 | 569,012 | 56.7 % |
-| kodim19 | 386,412 | 671,476 | 614,820 | 57.5 % |
-| kodim23 | 373,051 | 557,596 | 631,680 | 66.9 % |
-| **total** | **1,594,338** | **2,627,264** | **2,585,284** | **60.7 %** |
+| kodim05 | 475,018 | 785,610 | 769,772 | 60.5 % |
+| kodim15 | 352,714 | 612,582 | 569,012 | 57.6 % |
+| kodim19 | 377,113 | 671,476 | 614,820 | 56.2 % |
+| kodim23 | 366,035 | 557,596 | 631,680 | 65.6 % |
+| **total** | **1,570,880** | **2,627,264** | **2,585,284** | **59.8 %** |
 
 Other content:
 
 | image | paqi | PNG | ratio |
 | --- | ---: | ---: | ---: |
-| 1024×576 photo (macOS wallpaper) | 561,798 | 855,236 | 65.7 % |
-| 2560×1440 desktop screenshot, RGBA | 112,301 | 382,973 | 29.3 % |
-| 1024×768 screenshot crop, RGBA | 20,664 | 128,756 | 16.0 % |
-| 800×600 synthetic UI graphics | 19,287 | 219,788 | 8.8 % |
-| 512×512 16-bit grey gradient | 138,632 | 380,595 | 36.4 % |
+| 1024×576 photo (macOS wallpaper) | 558,050 | 855,236 | 65.2 % |
+| 2560×1440 desktop screenshot, RGBA | 111,784 | 382,973 | 29.2 % |
+| 1024×768 screenshot crop, RGBA | 20,158 | 128,756 | 15.7 % |
+| 800×600 synthetic UI graphics | 19,797 | 219,788 | 9.0 % |
+| 512×512 16-bit grey gradient | 68,099 | 380,595 | 17.9 % |
+| 1024×576 16-bit RGB photo | 1,114,119 | — | — |
+
+The 16-bit grey image is now 68,099 bytes vs 71,939 for JXL `-e9`; the 16-bit
+RGB photo is 1,114,119 vs 1,332,722 for JXL `-e9`.
 
 The PNG baseline is the smaller of the source file and a re-encode with the
 Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
@@ -108,11 +116,16 @@ the context tables scale with the image size.
 
 ### Coding
 
-Every sample is coded **MSB-first, bit by bit**. For RGB(A) the reversible
-transform `G, R−G, B−G` (mod 2^bits) is applied first by default; residuals are
-much smaller than the raw channels and model substantially better (about 25 %
-on photographs). Probabilities are 12 bit and fed to a carryless binary
-arithmetic coder (the lpaq/paq8 style coder).
+Every sample is coded **MSB-first, bit by bit**. For 8-bit RGB(A) the reversible
+**YCoCg-R** transform is applied first by default (16-bit colour uses
+`G, R−G, B−G`); it gives true luma/chroma planes, which model substantially
+better than raw RGB (about 25 % on photographs). Probabilities are 12 bit and
+fed to a carryless binary arithmetic coder (the lpaq/paq8 style coder).
+
+16-bit images are coded as two independent 8-bit planes (all high bytes, then
+all low bytes). This is a fixed layout chosen to match the model's 8-bit 2D
+contexts; it avoids an adaptive cross-plane model and is much smaller than
+interleaving `hi, lo` in the raster stream.
 
 ### Context models (20)
 
@@ -221,8 +234,9 @@ than compressed; that is a small overhead for typical files.
 ```
 offset  size  field
 0       5     magic "PAQ2D"
-5       1     format version (4)
-6       1     colour transform: 1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R
+5       1     format version (5)
+6       1     flags: bit 7 = 16-bit planar layout, low bits = colour transform
+              (1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R)
 7       1     channels (1..4)
 8       1     bits per sample (8 or 16)
 9       4     width, little endian u32
@@ -230,10 +244,18 @@ offset  size  field
 17      4     CRC32 of the pixel samples
 21      9     model parameters (count limit, mixer rate, APM rate,
               table delta, flags, 32-bit model mask)
-30      1     length of the suggested output extension
-31      n     suggested output extension (e.g. "png")
-31+n    ...   arithmetic-coded payload
+30      1     extension length (non-planar)
+30      4     high-plane payload length (planar only)
+34      1     extension length (planar only)
+31/35   n     suggested output extension (e.g. "png")
+...           arithmetic-coded payload, or high-plane then low-plane payload
 ```
+
+16-bit pixel images use the planar layout: the high and low bytes of every
+sample are coded as two independent 8-bit images with the same fixed model.
+This is a static model choice (no adaptive cross-plane model) and is much
+smaller than coding `hi, lo` interleaved: on the 512×512 16-bit test image it
+reduces 138,632 bytes to 68,099 bytes.
 
 The model parameters are stored so that future tuning does not break old
 files: the decoder reproduces exactly the model that encoded the data.
@@ -279,7 +301,8 @@ cargo run --release --example jpeg_test -- tests/data/photo_420.jpg
 
 ## Limitations
 
-* 8/16-bit integer images only; 16-bit samples are modelled bytewise.
+* 8/16-bit integer images only. 16-bit samples are split into high/low 8-bit
+  planes and coded independently with the same fixed model.
 * Single-threaded. Context mixing is inherently serial bit-by-bit work.
 * In pixel mode colour profiles are not interpreted; decoded pixel values are
   preserved exactly. The JPEG transcoder preserves the original metadata bytes.

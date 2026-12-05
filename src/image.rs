@@ -24,7 +24,7 @@ impl ImageData {
 /// Reversible colour transforms for multi-channel images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Pick automatically (zig-zag residuals for 3+ channels).
+    /// Pick automatically: YCoCg-R for 8-bit colour, Diff for 16-bit colour.
     Auto,
     /// No transform.
     None,
@@ -60,12 +60,16 @@ impl ColorMode {
         })
     }
 
-    /// Resolve `Auto` for the given channel count.
-    pub fn resolved(self, channels: u8) -> ColorMode {
+    /// Resolve `Auto`/`Best` for the given pixel format.
+    pub fn resolved(self, channels: u8, bits: u8) -> ColorMode {
         match self {
             ColorMode::Auto => {
                 if channels >= 3 {
-                    ColorMode::Diff
+                    if bits == 16 {
+                        ColorMode::Diff
+                    } else {
+                        ColorMode::YCoCg
+                    }
                 } else {
                     ColorMode::None
                 }
