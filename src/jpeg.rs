@@ -12,7 +12,7 @@ use crate::counter::CounterTable;
 
 const MAGIC: &[u8; 4] = b"PAQJ";
 const VERSION: u8 = 1;
-const MODEL_VERSION: u8 = 2;
+const MODEL_VERSION: u8 = 3;
 const HEADER_LEN: usize = 36;
 const MAX_E: u32 = 12;
 /// Safety limit for coefficient-plane allocation (4.2 M blocks ≈ 536 MB).
@@ -814,7 +814,7 @@ impl CoeffModel {
             eob: CounterTable::with_limit(19, 15),
             cat: CounterTable::with_limit(21, 15),
             mant: CounterTable::with_limit(18, 15),
-            sign: CounterTable::with_limit(14, 15),
+            sign: CounterTable::with_limit(16, 15),
             dc_cat: CounterTable::with_limit(18, 15),
             dc_mant: CounterTable::with_limit(14, 15),
             dc_sign: CounterTable::with_limit(12, 15),
@@ -871,6 +871,17 @@ fn decode_mantissa(t: &mut CounterTable, base: u32, e: u32, dec: &mut Decoder) -
         mag |= bit << j;
     }
     mag
+}
+
+#[inline]
+fn coeff_sign(v: i16) -> u32 {
+    if v == 0 {
+        0
+    } else if v < 0 {
+        2
+    } else {
+        1
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,7 +992,8 @@ fn encode_coeff_block(
             0xCAFE,
         );
         code_unary(&mut model.cat, cbase, e2, enc);
-        let sidx = h2(h2(comp * 64 + k as u32, e2), qc[k] as u32) as usize;
+        let sg = left.map_or(0, |b| coeff_sign(b[k])) | (up.map_or(0, |b| coeff_sign(b[k])) << 2);
+        let sidx = h3(h2(comp * 64 + k as u32, e2), qc[k] as u32, sg) as usize;
         code_bit(&mut model.sign, sidx, (v < 0) as u32, enc);
         let mbase = h3(h2(comp * 64 + k as u32, e2), qc[k] as u32, 0xBEEF);
         code_mantissa(&mut model.mant, mbase, mag, e2, enc);
@@ -1114,7 +1126,8 @@ fn decode_coeff_block(
         if e2 == 0 || e2 > MAX_E {
             return Err("invalid AC coefficient exponent".into());
         }
-        let sidx = h2(h2(comp * 64 + k as u32, e2), qc[k] as u32) as usize;
+        let sg = left.map_or(0, |b| coeff_sign(b[k])) | (up.map_or(0, |b| coeff_sign(b[k])) << 2);
+        let sidx = h3(h2(comp * 64 + k as u32, e2), qc[k] as u32, sg) as usize;
         let sign = decode_bit(&mut model.sign, sidx, dec);
         let mbase = h3(h2(comp * 64 + k as u32, e2), qc[k] as u32, 0xBEEF);
         let mag = decode_mantissa(&mut model.mant, mbase, e2, dec);
