@@ -18,57 +18,27 @@ fn variants() -> Vec<(String, Tuning)> {
             ..base
         },
     ));
-    v.push(("full+apm3".into(), Tuning { apm3: true, ..base }));
-    v.push(("full+limit15".into(), Tuning { limit: 15, ..base }));
-    v.push((
-        "full+lr11".into(),
-        Tuning {
-            lr_shift: 11,
-            ..base
-        },
-    ));
-    v.push((
-        "full+lr13".into(),
-        Tuning {
-            lr_shift: 13,
-            ..base
-        },
-    ));
-    v.push((
-        "full+apm6".into(),
-        Tuning {
-            apm_rate: 6,
-            ..base
-        },
-    ));
-    v.push((
-        "full+apm8".into(),
-        Tuning {
-            apm_rate: 8,
-            ..base
-        },
-    ));
-    v.push((
-        "full+apm-pair".into(),
-        Tuning {
-            apm_pair: true,
-            ..base
-        },
-    ));
-    v.push((
-        "full+two-mix".into(),
-        Tuning {
-            two_mix: true,
-            ..base
-        },
-    ));
-    v.push((
-        "full+tables-1".into(),
-        Tuning {
-            table_delta: -1,
-            ..base
-        },
-    ));
+    for limit in [7u32, 31, 63] {
+        v.push((format!("limit{limit}"), Tuning { limit, ..base }));
+    }
+    for lr in [11u32, 13] {
+        v.push((
+            format!("lr{lr}"),
+            Tuning {
+                lr_shift: lr,
+                ..base
+            },
+        ));
+    }
+    for delta in [-2i32, -1, 1] {
+        v.push((
+            format!("tables{delta:+}"),
+            Tuning {
+                table_delta: delta,
+                ..base
+            },
+        ));
+    }
     let no_run = base.model_mask & !(1 << 16);
     v.push((
         "full-run-off".into(),
@@ -77,11 +47,11 @@ fn variants() -> Vec<(String, Tuning)> {
             ..base
         },
     ));
-    let no_ind = base.model_mask & !(1 << 8);
+    let no_quad = base.model_mask & !(1 << 8);
     v.push((
         "full-no-quad".into(),
         Tuning {
-            model_mask: no_ind,
+            model_mask: no_quad,
             ..base
         },
     ));

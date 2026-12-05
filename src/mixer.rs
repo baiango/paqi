@@ -1,6 +1,6 @@
-//! Logistic mixing and secondary symbol estimation (SSE / APM).
+//! Logistic mixing.
 
-use crate::tables::{squash, stretch};
+use crate::tables::squash;
 
 /// A gated linear mixer in the logistic domain.
 ///
@@ -61,62 +61,6 @@ impl Mixer {
     }
 }
 
-/// Adaptive probability map: refines `pr` using a context, interpolating
-/// between 33 knots spread evenly over the stretch domain.
-pub struct Apm {
-    n: usize,
-    t: Vec<u16>,
-    idx: usize,
-    rate: u32,
-}
-
-impl Apm {
-    pub fn new(n: usize) -> Self {
-        Self::with_rate(n, 6)
-    }
-
-    pub fn with_rate(n: usize, rate: u32) -> Self {
-        let mut t = vec![0u16; n * 33];
-        for c in 0..n {
-            for i in 0..33 {
-                let p = squash((i as i32 - 16) * 128);
-                t[c * 33 + i] = (p as u16) << 4;
-            }
-        }
-        Self {
-            n,
-            t,
-            idx: 0,
-            rate: rate.clamp(2, 12),
-        }
-    }
-
-    /// Returns a refined 12 bit probability. Must be followed by [`Apm::update`]
-    /// with the actual bit after coding.
-    #[inline]
-    pub fn pp(&mut self, pr: i32, cx: usize) -> i32 {
-        let s = stretch(pr) + 2048; // 0..4095
-        let w = (s & 127) as u32;
-        let i = (s >> 7) as usize; // 0..31
-        debug_assert!(cx < self.n);
-        let base = cx * 33 + i;
-        self.idx = base;
-        let a = self.t[base] as i32;
-        let b = self.t[base + 1] as i32;
-        ((a * (128 - w as i32) + b * w as i32) >> 11).clamp(1, 4095)
-    }
-
-    #[inline]
-    pub fn update(&mut self, bit: u32) {
-        let target = (bit as i32) * 65535;
-        let base = self.idx;
-        let a = self.t[base] as i32;
-        let b = self.t[base + 1] as i32;
-        self.t[base] = (a + ((target - a) >> self.rate)).clamp(1, 65535) as u16;
-        self.t[base + 1] = (b + ((target - b) >> self.rate)).clamp(1, 65535) as u16;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,25 +75,5 @@ mod tests {
         }
         m.set_inputs(&[512, -512]);
         assert!(m.predict() > 3000);
-    }
-
-    #[test]
-    fn apm_preserves_identity_initially() {
-        let mut a = Apm::new(4);
-        for pr in [10, 100, 1000, 2048, 3000, 4000, 4090] {
-            let q = a.pp(pr, 0);
-            assert!((q - pr).abs() < 60, "pr={pr} q={q}");
-        }
-    }
-
-    #[test]
-    fn apm_learns() {
-        let mut a = Apm::new(1);
-        for _ in 0..3000 {
-            a.pp(2048, 0);
-            a.update(1);
-        }
-        let q = a.pp(2048, 0);
-        assert!(q > 3000, "q={q}");
     }
 }

@@ -43,9 +43,9 @@ Example output:
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
 model   level 3, 20 contexts, lr 2^-12, count limit 15, colour YCoCg-R (Y / Co / Cg)
-output  photo.paq  558050 bytes  (7.57 bpp, 31.5% of raw)
-png     855236 bytes  (11.60 bpp, 65.2% of PNG, input file)
-time    load 0.01s, encode 6.8s (0.09 Mpx/s)
+output  photo.paq  561126 bytes  (7.61 bpp, 31.7% of raw)
+png     855236 bytes  (11.60 bpp, 65.6% of PNG, input file)
+time    load 0.01s, encode 5.7s (0.10 Mpx/s)
 verify  ok, bit exact (6.8s)
 ```
 
@@ -81,25 +81,27 @@ Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
 
 | image | paqi | PNG | xz -9 on raw | vs PNG |
 | --- | ---: | ---: | ---: | ---: |
-| kodim05 | 474,590 | 785,610 | 769,772 | 60.4 % |
-| kodim15 | 351,822 | 612,582 | 569,012 | 57.4 % |
-| kodim19 | 377,078 | 671,476 | 614,820 | 56.2 % |
-| kodim23 | 365,567 | 557,596 | 631,680 | 65.6 % |
-| **total** | **1,569,057** | **2,627,264** | **2,585,284** | **59.7 %** |
+| kodim05 | 479,141 | 785,610 | 769,772 | 61.0 % |
+| kodim15 | 358,027 | 612,582 | 569,012 | 58.4 % |
+| kodim19 | 380,988 | 671,476 | 614,820 | 56.7 % |
+| kodim23 | 371,284 | 557,596 | 631,680 | 66.6 % |
+| **total** | **1,589,440** | **2,627,264** | **2,585,284** | **60.5 %** |
 
 Other content:
 
 | image | paqi | PNG | ratio |
 | --- | ---: | ---: | ---: |
-| 1024×576 photo (macOS wallpaper) | 556,832 | 855,236 | 65.1 % |
-| 2560×1440 desktop screenshot, RGBA | 111,721 | 382,973 | 29.2 % |
-| 1024×768 screenshot crop, RGBA | 20,164 | 128,756 | 15.7 % |
-| 800×600 synthetic UI graphics | 19,781 | 219,788 | 9.0 % |
-| 512×512 16-bit grey gradient | 68,072 | 380,595 | 17.9 % |
-| 1024×576 16-bit RGB photo | 1,111,066 | — | — |
+| 1024×576 photo (macOS wallpaper) | 561,126 | 855,236 | 65.6 % |
+| 2560×1440 desktop screenshot, RGBA | 111,967 | 382,973 | 29.2 % |
+| 1024×768 screenshot crop, RGBA | 19,755 | 128,756 | 15.3 % |
+| 800×600 synthetic UI graphics | 20,113 | 219,788 | 9.2 % |
+| 512×512 16-bit grey gradient | 68,901 | 380,595 | 18.1 % |
+| 1024×576 16-bit RGB photo | 1,115,426 | — | — |
 
-The 16-bit grey image is 68,072 bytes vs 71,939 for JXL `-e9`; the 16-bit
-RGB photo is 1,111,066 vs 1,332,722 for JXL `-e9`.
+Full 24-image Kodak set: **9,091,111 bytes** (59.1% of PNG, 7.71 bpp).
+
+The 16-bit grey image is 68,901 bytes vs 71,939 for JXL `-e9`; the 16-bit
+RGB photo is 1,115,426 vs 1,332,722 for JXL `-e9`.
 
 The PNG baseline is the smaller of the source file and a re-encode with the
 Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
@@ -108,9 +110,9 @@ and xz on the photos and graphics used here.
 
 Speed is the usual context-mixing trade-off: roughly **0.1–0.2 megapixels per
 second** for the full model on an Apple M4, single-threaded (a 768×512 RGB
-image takes a few seconds). Effort level 1 runs about 1.5× faster and is
-around 10 % larger. Memory use is roughly 60–150 MB for typical images, since
-the context tables scale with the image size.
+image takes a few seconds). Effort level 2 is ~1.4× faster at +1.3 % size;
+level 1 is ~2× faster at +6.8 % size. Memory use is roughly 60–150 MB for
+typical images, since the context tables scale with the image size.
 
 ## How it works
 
@@ -153,12 +155,12 @@ neighbours and looks each one up in an adaptive counter table:
 
 Ablation on four images (two Kodak photos, one wallpaper photo, one synthetic
 UI graphic): the three inter-channel contexts contribute the most (removing
-them costs about 2.98 %, 2.10 % and 0.2 %); the rest are a long tail of
-0.02–0.43 % each, and none is harmful in this sample. Collectively they
-matter: a 14-context preset costs +1.36 % and is ~30 % faster, while the
-7-context preset costs +6.44 % and is ~50 % faster. The match model is worth
-0.21 %; the indirect model is near-neutral (0.07 % with the pair context) and
-is a candidate for removal if memory/speed matters.
+them costs about 2.74 %, 1.97 % and 0.20 %); the rest are a long tail of
+0.02–0.60 % each, and none is harmful in this sample. Collectively they
+matter: a 14-context preset costs +1.28 % and is ~1.4× faster, while the
+7-context preset costs +6.82 % and is ~2× faster. The match model is worth
+0.22 %; the indirect model is near-neutral (0.01 %) and is a candidate for
+removal if memory/speed matters.
 
 ### JPEG / DCT-II structure
 
@@ -194,12 +196,11 @@ stay adaptive.
 ### Mixing
 
 The stretched (logit-domain) predictions of all models are combined by a
-**logistic mixer** with 16,384 gated weight sets selected by channel, bit
-position, local activity, and match/indirect state. A second mixer with gates
-keyed by channel, quantised MED prediction and bit position is averaged with
-it in the logistic domain. The result is refined by two adaptive probability
-maps (SSE/APM), then coded. Mixer weights and APM tables are trained online,
-so the model adapts within a single image.
+single **logistic mixer** with gated weight sets selected by channel, bit
+position, local activity and match/indirect state. The mixer output goes
+straight to the arithmetic coder; there is no second mixer and no SSE/APM
+stage. Mixer weights are trained online, so the model adapts within a single
+image.
 
 Table sizes are derived from the image size (capped), so small images stay
 fast and large images get more context capacity. Everything is integer
@@ -250,7 +251,7 @@ than compressed; that is a small overhead for typical files.
 ```
 offset  size  field
 0       5     magic "PAQ2D"
-5       1     format version (6)
+5       1     format version (7)
 6       1     flags: bit 7 = 16-bit planar layout, low bits = colour transform
               (1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R)
 7       1     channels (1..4)
@@ -258,8 +259,8 @@ offset  size  field
 9       4     width, little endian u32
 13      4     height
 17      4     CRC32 of the pixel samples
-21      9     model parameters (count limit, mixer rate, APM rate,
-              table delta, flags, 32-bit model mask)
+21      9     model parameters (count limit, mixer rate, table delta,
+              flags, 32-bit model mask; one byte reserved)
 30      1     extension length (non-planar)
 30      4     high-plane payload length (planar only)
 34      1     extension length (planar only)

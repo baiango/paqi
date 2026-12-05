@@ -12,8 +12,8 @@ use crate::counter::CounterTable;
 use crate::image::ImageData;
 use crate::indirect::IndirectModel;
 use crate::match_model::MatchModel;
-use crate::mixer::{Apm, Mixer};
-use crate::tables::{grad, q8, squash, stretch};
+use crate::mixer::Mixer;
+use crate::tables::{grad, q8, stretch};
 
 pub const N_MODELS: usize = 20;
 const N_INPUTS: usize = N_MODELS + 3; // + match model + indirect model + bias
@@ -23,21 +23,14 @@ const N_INPUTS: usize = N_MODELS + 3; // + match model + indirect model + bias
 pub struct Tuning {
     pub limit: u32,
     pub lr_shift: u32,
-    pub apm_rate: u32,
     /// Added to the log2 table size derived from the image size.
     pub table_delta: i32,
     pub use_match: bool,
     pub use_indirect: bool,
     /// Include the MED prediction in the mixer gate selection.
     pub mix_med: bool,
-    /// Add a third SSE stage keyed by the quantised left/up pair.
-    pub apm3: bool,
     /// Bitmask of enabled context models.
     pub model_mask: u32,
-    /// Key the first SSE stage on the (left, up) quantised pair.
-    pub apm_pair: bool,
-    /// Average two mixers with different gate contexts.
-    pub two_mix: bool,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -47,15 +40,11 @@ impl Default for Tuning {
         Self {
             limit: 15,
             lr_shift: 12,
-            apm_rate: 7,
             table_delta: 0,
             use_match: true,
             use_indirect: true,
             mix_med: false,
-            apm3: false,
             model_mask: ALL_MODELS,
-            apm_pair: false,
-            two_mix: true,
         }
     }
 }
@@ -101,20 +90,11 @@ impl Tuning {
         if self.mix_med {
             flags |= 4;
         }
-        if self.apm3 {
-            flags |= 8;
-        }
-        if self.apm_pair {
-            flags |= 16;
-        }
-        if self.two_mix {
-            flags |= 32;
-        }
         let mask = (self.model_mask & ALL_MODELS).max(1).to_le_bytes();
         [
             self.limit.clamp(4, 255) as u8,
             self.lr_shift.clamp(8, 24) as u8,
-            self.apm_rate.clamp(2, 12) as u8,
+            0, // reserved (formerly APM rate)
             self.table_delta.clamp(-8, 8) as i8 as u8,
             flags,
             mask[0],
@@ -127,13 +107,11 @@ impl Tuning {
     pub fn from_bytes(b: &[u8; 9]) -> Result<Self, String> {
         let limit = b[0] as u32;
         let lr_shift = b[1] as u32;
-        let apm_rate = b[2] as u32;
         let table_delta = b[3] as i8 as i32;
         let flags = b[4];
         let mask = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
         if !(4..=255).contains(&limit)
             || !(8..=24).contains(&lr_shift)
-            || !(2..=12).contains(&apm_rate)
             || !(-8..=8).contains(&table_delta)
             || mask == 0
             || mask & !ALL_MODELS != 0
@@ -143,15 +121,11 @@ impl Tuning {
         Ok(Self {
             limit,
             lr_shift,
-            apm_rate,
             table_delta,
             use_match: flags & 1 != 0,
             use_indirect: flags & 2 != 0,
             mix_med: flags & 4 != 0,
-            apm3: flags & 8 != 0,
             model_mask: mask,
-            apm_pair: flags & 16 != 0,
-            two_mix: flags & 32 != 0,
         })
     }
 }
@@ -259,10 +233,6 @@ fn build_prefix_salts() -> [u32; 256] {
 pub struct Model {
     counters: Vec<CounterTable>,
     mixer: Mixer,
-    mixer2: Mixer,
-    apm1: Apm,
-    apm2: Apm,
-    apm3: Apm,
     matchm: MatchModel,
     indirect: IndirectModel,
     tuning: Tuning,
@@ -274,9 +244,6 @@ pub struct Model {
     bitpos: u32,
     sel_base: usize,
     ch: usize,
-    act: usize,
-    ql: u32,
-    qu: u32,
     med_q: u32,
     pred_state: usize,
 }
@@ -297,10 +264,6 @@ impl Model {
         Self {
             counters,
             mixer: Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
-            mixer2: Mixer::with_lr(N_INPUTS, 4 * 16 * 8, tuning.lr_shift + 1),
-            apm1: Apm::with_rate(16 * 16 * 8, tuning.apm_rate),
-            apm2: Apm::with_rate(16 * 4 * 8, tuning.apm_rate),
-            apm3: Apm::with_rate(16 * 16 * 8, tuning.apm_rate),
             matchm: MatchModel::new(total_bytes),
             indirect: IndirectModel::new(total_bytes),
             tuning,
@@ -312,9 +275,6 @@ impl Model {
             bitpos: 0,
             sel_base: 0,
             ch: 0,
-            act: 0,
-            ql: 0,
-            qu: 0,
             med_q: 0,
             pred_state: 0,
         }
@@ -462,9 +422,6 @@ impl Model {
             _ => 3,
         };
         self.ch = c.min(3);
-        self.act = act;
-        self.ql = ql;
-        self.qu = qu;
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + act) * 4 + self.pred_state;
@@ -513,32 +470,7 @@ impl Model {
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
         self.mixer.set_inputs(&self.inputs);
-        let pr = self.mixer.predict();
-        let pr = if self.tuning.two_mix {
-            self.mixer2.sel = (self.ch * 16 + self.med_q as usize) * 8 + self.bitpos as usize;
-            self.mixer2.set_inputs(&self.inputs);
-            let p2 = self.mixer2.predict();
-            // Average in the logistic domain.
-            squash((stretch(pr) + stretch(p2)) >> 1)
-        } else {
-            pr
-        };
-
-        let cx1 = if self.tuning.apm_pair {
-            ((self.ql * 16 + self.qu) as usize) * 8 + self.bitpos as usize
-        } else {
-            (self.ch * 8 + self.bitpos as usize) * 16 + self.ql as usize
-        };
-        let a1 = self.apm1.pp(pr, cx1);
-        let cx2 = (self.med_q as usize * 4 + self.pred_state) * 8 + self.bitpos as usize;
-        let a2 = self.apm2.pp(a1, cx2);
-        if self.tuning.apm3 {
-            let cx3 = ((self.ql * 16 + self.qu) as usize * 8) + self.bitpos as usize;
-            let a3 = self.apm3.pp(a2, cx3);
-            ((a2 + 3 * a3) >> 2).clamp(1, 4095)
-        } else {
-            ((pr + 3 * a2) >> 2).clamp(1, 4095)
-        }
+        self.mixer.predict().clamp(1, 4095)
     }
 
     #[inline]
@@ -551,14 +483,6 @@ impl Model {
         self.matchm.update_bit(bit);
         self.indirect.update_bit(bit);
         self.mixer.update(bit);
-        if self.tuning.two_mix {
-            self.mixer2.update(bit);
-        }
-        self.apm1.update(bit);
-        self.apm2.update(bit);
-        if self.tuning.apm3 {
-            self.apm3.update(bit);
-        }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
     }
