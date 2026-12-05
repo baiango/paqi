@@ -12,7 +12,7 @@ const NAMES: [&str; 20] = [
     "order-3 left",
     "left+up",
     "up+upleft",
-    "left+upleft",
+    "cross pair (2ch)",
     "MED+gradients",
     "quant 2x2",
     "quant 3x2",

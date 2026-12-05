@@ -165,7 +165,7 @@ const TABLE_BITS: [u32; N_MODELS] = [
     20, // order 3 (left 3)
     18, // left, up
     18, // up, up-left
-    18, // left, up-left
+    18, // cross-channel pair: two previous channels + left neighbours
     22, // MED prediction + gradients
     22, // 2x2 quantised neighbourhood
     22, // 3x2 quantised neighbourhood
@@ -371,7 +371,20 @@ impl Model {
         self.hashes[3] = mix2(mix2(mix2(salt, lll), mix2(ll, l)), 0x04);
         self.hashes[4] = mix2(mix2(salt, l), mix2(u, 0x05));
         self.hashes[5] = mix2(mix2(salt, u), mix2(ul, 0x06));
-        self.hashes[6] = mix2(mix2(salt, l), mix2(ul, 0x07));
+        // Two previous channels at once (their current and left values).
+        self.hashes[6] = if c > 1 {
+            let p1 = f.get(xi, yi, c - 1);
+            let p2 = f.get(xi, yi, c - 2);
+            let l1 = f.get(xi - 1, yi, c - 1);
+            let l2 = f.get(xi - 1, yi, c - 2);
+            mix2(mix2(salt, mix2(q8(p1), q8(p2))), mix2(q8(l1), q8(l2)))
+        } else if c == 1 {
+            let pc = f.get(xi, yi, 0);
+            let pl = f.get(xi - 1, yi, 0);
+            mix2(mix2(salt, mix2(q8(pc), q8(pl))), mix2(q8(l), q8(u)))
+        } else {
+            mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
+        };
         self.hashes[7] = mix2(mix2(mix2(salt, med >> 3), g1), mix2(g2, 0x08));
         self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
         self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);

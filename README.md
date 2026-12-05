@@ -63,7 +63,7 @@ Options:
 
 `--color best` encodes with both `diff` and `ycocg` and keeps the smaller file
 (it doubles encode time; the chosen transform is stored in the header). On the
-full Kodak set it saves only 0.24 % over the static `auto` choice, so the
+full Kodak set it saves only about 0.2 % over the static `auto` choice, so the
 default is one-pass and static: YCoCg-R for 8-bit colour, `diff` for 16-bit
 colour.
 
@@ -81,25 +81,25 @@ Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
 
 | image | paqi | PNG | xz -9 on raw | vs PNG |
 | --- | ---: | ---: | ---: | ---: |
-| kodim05 | 475,018 | 785,610 | 769,772 | 60.5 % |
-| kodim15 | 352,714 | 612,582 | 569,012 | 57.6 % |
-| kodim19 | 377,113 | 671,476 | 614,820 | 56.2 % |
-| kodim23 | 366,035 | 557,596 | 631,680 | 65.6 % |
-| **total** | **1,570,880** | **2,627,264** | **2,585,284** | **59.8 %** |
+| kodim05 | 474,590 | 785,610 | 769,772 | 60.4 % |
+| kodim15 | 351,822 | 612,582 | 569,012 | 57.4 % |
+| kodim19 | 377,078 | 671,476 | 614,820 | 56.2 % |
+| kodim23 | 365,567 | 557,596 | 631,680 | 65.6 % |
+| **total** | **1,569,057** | **2,627,264** | **2,585,284** | **59.7 %** |
 
 Other content:
 
 | image | paqi | PNG | ratio |
 | --- | ---: | ---: | ---: |
-| 1024×576 photo (macOS wallpaper) | 558,050 | 855,236 | 65.2 % |
-| 2560×1440 desktop screenshot, RGBA | 111,784 | 382,973 | 29.2 % |
-| 1024×768 screenshot crop, RGBA | 20,158 | 128,756 | 15.7 % |
-| 800×600 synthetic UI graphics | 19,797 | 219,788 | 9.0 % |
-| 512×512 16-bit grey gradient | 68,099 | 380,595 | 17.9 % |
-| 1024×576 16-bit RGB photo | 1,114,119 | — | — |
+| 1024×576 photo (macOS wallpaper) | 556,832 | 855,236 | 65.1 % |
+| 2560×1440 desktop screenshot, RGBA | 111,721 | 382,973 | 29.2 % |
+| 1024×768 screenshot crop, RGBA | 20,164 | 128,756 | 15.7 % |
+| 800×600 synthetic UI graphics | 19,781 | 219,788 | 9.0 % |
+| 512×512 16-bit grey gradient | 68,072 | 380,595 | 17.9 % |
+| 1024×576 16-bit RGB photo | 1,111,066 | — | — |
 
-The 16-bit grey image is now 68,099 bytes vs 71,939 for JXL `-e9`; the 16-bit
-RGB photo is 1,114,119 vs 1,332,722 for JXL `-e9`.
+The 16-bit grey image is 68,072 bytes vs 71,939 for JXL `-e9`; the 16-bit
+RGB photo is 1,111,066 vs 1,332,722 for JXL `-e9`.
 
 The PNG baseline is the smaller of the source file and a re-encode with the
 Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
@@ -152,12 +152,13 @@ neighbours and looks each one up in an adaptive counter table:
   same `(L,U,UL)` neighbourhood.
 
 Ablation on four images (two Kodak photos, one wallpaper photo, one synthetic
-UI graphic): the two inter-channel contexts contribute the most (removing them
-costs 2.98 % and 2.10 %); the rest are a long tail of 0.02–0.43 % each, and
-none is harmful in this sample. Collectively they matter: a 14-context preset
-costs +1.36 % and is ~30 % faster, while the 7-context preset costs +6.44 %
-and is ~50 % faster. The match model is worth 0.21 %; the indirect model is
-near-neutral (0.02 %) and is a candidate for removal if memory/speed matters.
+UI graphic): the three inter-channel contexts contribute the most (removing
+them costs about 2.98 %, 2.10 % and 0.2 %); the rest are a long tail of
+0.02–0.43 % each, and none is harmful in this sample. Collectively they
+matter: a 14-context preset costs +1.36 % and is ~30 % faster, while the
+7-context preset costs +6.44 % and is ~50 % faster. The match model is worth
+0.21 %; the indirect model is near-neutral (0.07 % with the pair context) and
+is a candidate for removal if memory/speed matters.
 
 ### JPEG / DCT-II structure
 
@@ -247,7 +248,7 @@ than compressed; that is a small overhead for typical files.
 ```
 offset  size  field
 0       5     magic "PAQ2D"
-5       1     format version (5)
+5       1     format version (6)
 6       1     flags: bit 7 = 16-bit planar layout, low bits = colour transform
               (1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R)
 7       1     channels (1..4)

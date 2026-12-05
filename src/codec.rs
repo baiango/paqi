@@ -5,7 +5,7 @@ use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
