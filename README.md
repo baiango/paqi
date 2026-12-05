@@ -216,9 +216,10 @@ pixels:
   Huffman tables and restart intervals are supported;
 * DQT/DHT/SOF/SOS/DRI markers are parsed, the MCUs are Huffman-decoded to the
   quantised DCT coefficients, and those coefficients are entropy-coded with a
-  dedicated adaptive context model (DC DPCM, per-zigzag-position
-  zero/nonzero + EOB flags conditioned on the left/above blocks, and
-  exponent/mantissa bits conditioned on the quantisation step);
+  dedicated adaptive context model (DC predicted from the 2D left/above/up-left
+  MED neighbours, per-zigzag-position zero/nonzero + EOB flags conditioned on
+  the left/above blocks, and exponent/mantissa bits conditioned on the
+  quantisation step);
 * decompression rebuilds the scan with the original Huffman tables,
   concatenates the stored header/suffix bytes, and verifies a CRC32 — the
   original JPEG file is reproduced **bit-for-bit**.
@@ -232,13 +233,13 @@ Results on baseline 4:2:0 JPEGs (bytes; “JXL” is `cjxl --lossless_jpeg=1 -e 
 
 | image | original | paqi | JXL | paqi/original | paqi/JXL |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kodak 15 | 62,648 | 56,823 | 54,444 | 90.7 % | 104.4 % |
-| 1024×576 photo | 88,299 | 75,993 | 72,356 | 86.1 % | 105.0 % |
-| 1024×768 screenshot crop | 99,430 | 82,008 | 79,752 | 82.5 % | 102.8 % |
-| synthetic UI graphics | 188,850 | 170,358 | 162,790 | 90.2 % | 104.6 % |
-| **total** | **439,227** | **385,182** | **369,342** | **87.7 %** | **104.3 %** |
+| Kodak 15 | 62,648 | 55,826 | 54,444 | 89.1 % | 102.5 % |
+| 1024×576 photo | 88,299 | 75,252 | 72,356 | 85.2 % | 104.0 % |
+| 1024×768 screenshot crop | 99,430 | 81,720 | 79,752 | 82.2 % | 102.5 % |
+| synthetic UI graphics | 188,850 | 168,998 | 162,790 | 89.5 % | 103.8 % |
+| **total** | **439,227** | **381,796** | **369,342** | **86.9 %** | **103.4 %** |
 
-JXL’s dedicated lossless-JPEG mode is still 3–5 % smaller, but the paqi
+JXL’s dedicated lossless-JPEG mode is still 2.5–4 % smaller, but the paqi
 transcoder is fast (about 40 ms for a 768×512 JPEG on an M4) and restores the
 file byte-for-byte. JPEG headers (EXIF/ICC etc.) are stored verbatim rather
 than compressed; that is a small overhead for typical files.
@@ -286,7 +287,7 @@ offset  size  field
 8       4     width, little endian u32
 12      4     height
 16      2     restart interval
-18      1     coefficient-model version
+18      1     coefficient-model version (2)
 19      1     reserved
 20      4     original JPEG size
 24      4     CRC32 of the original JPEG bytes

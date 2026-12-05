@@ -12,7 +12,7 @@ use crate::counter::CounterTable;
 
 const MAGIC: &[u8; 4] = b"PAQJ";
 const VERSION: u8 = 1;
-const MODEL_VERSION: u8 = 1;
+const MODEL_VERSION: u8 = 2;
 const HEADER_LEN: usize = 36;
 const MAX_E: u32 = 12;
 /// Safety limit for coefficient-plane allocation (4.2 M blocks ≈ 536 MB).
@@ -897,7 +897,28 @@ fn encode_coeff_block(
         None
     };
 
-    let diff = c[0] as i32 - *prev_dc;
+    let ulb = if bx > 0 && by > 0 {
+        Some(plane.block(bx - 1, by - 1))
+    } else {
+        None
+    };
+    let pred = match (left, up, ulb) {
+        (Some(l), Some(u), Some(ul)) => {
+            let (a, b, c) = (l[0] as i32, u[0] as i32, ul[0] as i32);
+            if c >= a.max(b) {
+                a.min(b)
+            } else if c <= a.min(b) {
+                a.max(b)
+            } else {
+                a + b - c
+            }
+        }
+        (Some(l), Some(u), None) => (l[0] as i32 + u[0] as i32) >> 1,
+        (Some(l), None, _) => l[0] as i32,
+        (None, Some(u), _) => u[0] as i32,
+        (None, None, _) => *prev_dc,
+    };
+    let diff = c[0] as i32 - pred;
     *prev_dc = c[0] as i32;
     let mag = diff.unsigned_abs();
     let e = bit_length(mag);
@@ -1015,6 +1036,27 @@ fn decode_coeff_block(
         h2(le.min(MAX_E), ue.min(MAX_E)),
         0xDC_0001,
     );
+    let ulb = if bx > 0 && by > 0 {
+        Some(plane.block(bx - 1, by - 1))
+    } else {
+        None
+    };
+    let pred = match (left, up, ulb) {
+        (Some(l), Some(u), Some(ul)) => {
+            let (a, b, c) = (l[0] as i32, u[0] as i32, ul[0] as i32);
+            if c >= a.max(b) {
+                a.min(b)
+            } else if c <= a.min(b) {
+                a.max(b)
+            } else {
+                a + b - c
+            }
+        }
+        (Some(l), Some(u), None) => (l[0] as i32 + u[0] as i32) >> 1,
+        (Some(l), None, _) => l[0] as i32,
+        (None, Some(u), _) => u[0] as i32,
+        (None, None, _) => *prev_dc,
+    };
     let e = decode_unary(&mut model.dc_cat, base, dec)?;
     let diff = if e == 0 {
         0
@@ -1029,7 +1071,7 @@ fn decode_coeff_block(
             mag as i32
         }
     };
-    let dc = *prev_dc + diff;
+    let dc = pred + diff;
     if dc < i16::MIN as i32 || dc > i16::MAX as i32 {
         return Err("DC coefficient out of range".into());
     }
@@ -1233,6 +1275,12 @@ fn parse_container(data: &[u8]) -> Result<ContainerHeader, String> {
         return Err(format!("unsupported JPEG container version {}", data[4]));
     }
     let mode = JpegMode::from_u8(data[5])?;
+    if data[18] != MODEL_VERSION {
+        return Err(format!(
+            "unsupported JPEG coefficient-model version {}",
+            data[18]
+        ));
+    }
     let components = data[6];
     let precision = data[7];
     let width = u32::from_le_bytes(data[8..12].try_into().unwrap());
