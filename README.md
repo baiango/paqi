@@ -151,6 +151,14 @@ neighbours and looks each one up in an adaptive counter table:
   match, and an **indirect model** that remembers the last value seen for the
   same `(L,U,UL)` neighbourhood.
 
+Ablation on four images (two Kodak photos, one wallpaper photo, one synthetic
+UI graphic): the two inter-channel contexts contribute the most (removing them
+costs 2.98 % and 2.10 %); the rest are a long tail of 0.02–0.43 % each, and
+none is harmful in this sample. Collectively they matter: a 14-context preset
+costs +1.36 % and is ~30 % faster, while the 7-context preset costs +6.44 %
+and is ~50 % faster. The match model is worth 0.21 %; the indirect model is
+near-neutral (0.02 %) and is a candidate for removal if memory/speed matters.
+
 ### JPEG / DCT-II structure
 
 Most photographs have been through JPEG at some point, so the model has
