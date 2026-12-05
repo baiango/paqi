@@ -5,6 +5,7 @@ pub mod codec;
 pub mod counter;
 pub mod image;
 pub mod indirect;
+pub mod jpeg;
 pub mod match_model;
 pub mod mixer;
 pub mod model;

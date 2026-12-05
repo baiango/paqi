@@ -7,10 +7,13 @@ result with a binary arithmetic coder.
 
 * Strong ratios: typically **30–40 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
-* Lossless and verifiable: every file carries a CRC32 of the pixel data.
-* Reads PNG, BMP, TIFF, PNM and TGA (plus JPEG for re-compressing decoded
-  pixels), 8 or 16 bit, grey / LA / RGB / RGBA.
-* Self-describing container: decompression needs no options.
+* Lossless and verifiable: pixel containers carry a CRC32 of the image data;
+  JPEG transcodes reconstruct the original file byte-for-byte.
+* Reads PNG, BMP, TIFF, PNM and TGA, 8 or 16 bit, grey / LA / RGB / RGBA.
+* **Baseline JPEG inputs are transcoded in the DCT-coefficient domain**:
+  the quantised coefficients and 4:2:0/4:2:2/4:4:4 chroma are entropy-coded
+  and the exact original `.jpg` is rebuilt on decompression.
+* Self-describing containers: decompression needs no options.
 * Integer-only model, so encoding/decoding is deterministic on every platform.
 * No `unsafe` code.
 
@@ -19,11 +22,16 @@ result with a binary arithmetic coder.
 ```sh
 cargo build --release
 
-# compress (the .paq file is self-describing)
+# images: compress (the .paq file is self-describing)
 ./target/release/paqi compress photo.png -o photo.paq --compare-png --verify
-
-# decompress (format is chosen from the stored hint / output extension)
 ./target/release/paqi decompress photo.paq -o photo.out.png
+
+# JPEG: lossless DCT-coefficient transcode by default
+./target/release/paqi compress photo.jpg -o photo.paq
+./target/release/paqi decompress photo.paq -o photo.out.jpg   # byte-identical
+
+# force the 2D pixel model for a JPEG instead
+./target/release/paqi compress photo.jpg -o photo.paq --pixels
 
 # inspect a file
 ./target/release/paqi info photo.paq
@@ -46,6 +54,7 @@ Options:
 | --- | --- |
 | `-o`, `--output <path>` | output file |
 | `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced, 3 full model (default) |
+| `--pixels` | force pixel-model coding for JPEG input |
 | `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag`, `ycocg`, `best` |
 | `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
 | `--verify` | decode in memory and compare bit-for-bit |
@@ -147,11 +156,9 @@ content-dependent: it gains about **0.7%** on a normal photo and up to
 graphics — hence `--color best`, which runs both transforms and keeps the
 smaller result.
 
-This is still a pixel-domain coder. A true lossless-JPEG mode would parse the
-JPEG, store the quantised DCT coefficients and 4:2:0 chroma planes directly,
-and reconstruct the original file exactly (the approach `cjxl
---lossless_jpeg` takes); that is a much larger feature and the way to beat
-pixel-domain coding on JPEG inputs.
+Those are pixel-domain heuristics. For actual JPEG files paqi also has a
+coefficient-domain transcoder (see “JPEG coefficient transcoder” below),
+which is the right tool for archiving JPEG sources.
 
 Each context slot stores a 16-bit probability and an 8-bit observation count;
 the learning rate starts fast and slows with the count (capped so local
@@ -171,6 +178,43 @@ Table sizes are derived from the image size (capped), so small images stay
 fast and large images get more context capacity. Everything is integer
 arithmetic; there are no platform-dependent floating-point operations in the
 codec.
+
+## JPEG coefficient transcoder
+
+For `.jpg`/`.jpeg` inputs paqi parses the JPEG instead of decoding it to
+pixels:
+
+* baseline sequential Huffman JPEG (SOF0/SOF1), 8 bit, 1–4 components,
+  arbitrary sampling factors (4:4:4, 4:2:2, 4:2:0, …), custom/optimised
+  Huffman tables and restart intervals are supported;
+* DQT/DHT/SOF/SOS/DRI markers are parsed, the MCUs are Huffman-decoded to the
+  quantised DCT coefficients, and those coefficients are entropy-coded with a
+  dedicated adaptive context model (DC DPCM, per-zigzag-position
+  zero/nonzero + EOB flags conditioned on the left/above blocks, and
+  exponent/mantissa bits conditioned on the quantisation step);
+* decompression rebuilds the scan with the original Huffman tables,
+  concatenates the stored header/suffix bytes, and verifies a CRC32 — the
+  original JPEG file is reproduced **bit-for-bit**.
+
+Progressive JPEG (SOF2), arithmetic-coded JPEG and 12-bit JPEG are stored
+as-is (byte-exact passthrough, no size change). If coefficient coding does not
+make a file smaller, the original JPEG bytes are stored unchanged rather than
+expanding them.
+
+Results on baseline 4:2:0 JPEGs (bytes; “JXL” is `cjxl --lossless_jpeg=1 -e 9`):
+
+| image | original | paqi | JXL | paqi/original | paqi/JXL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kodak 15 | 62,648 | 56,823 | 54,444 | 90.7 % | 104.4 % |
+| 1024×576 photo | 88,299 | 75,993 | 72,356 | 86.1 % | 105.0 % |
+| 1024×768 screenshot crop | 99,430 | 82,008 | 79,752 | 82.5 % | 102.8 % |
+| synthetic UI graphics | 188,850 | 170,358 | 162,790 | 90.2 % | 104.6 % |
+| **total** | **439,227** | **385,182** | **369,342** | **87.7 %** | **104.3 %** |
+
+JXL’s dedicated lossless-JPEG mode is still 3–5 % smaller, but the paqi
+transcoder is fast (about 40 ms for a 768×512 JPEG on an M4) and restores the
+file byte-for-byte. JPEG headers (EXIF/ICC etc.) are stored verbatim rather
+than compressed; that is a small overhead for typical files.
 
 ## File format
 
@@ -194,6 +238,33 @@ offset  size  field
 The model parameters are stored so that future tuning does not break old
 files: the decoder reproduces exactly the model that encoded the data.
 
+JPEG coefficient containers use a separate 36-byte header:
+
+```
+offset  size  field
+0       4     magic "PAQJ"
+4       1     container version (1)
+5       1     mode: 0 coefficients, 1 raw passthrough
+6       1     components (1..4)
+7       1     sample precision (8)
+8       4     width, little endian u32
+12      4     height
+16      2     restart interval
+18      1     coefficient-model version
+19      1     reserved
+20      4     original JPEG size
+24      4     CRC32 of the original JPEG bytes
+28      4     prefix length (JPEG bytes before the entropy-coded scan)
+32      4     suffix length (bytes from the scan terminator to EOF)
+36      n     prefix bytes
+36+n    m     suffix bytes
+36+n+m  ...   arithmetic-coded DCT-coefficient payload
+```
+
+If the JPEG cannot be coefficient-coded (progressive, arithmetic-coded, or no
+size gain) the file is simply the original `.jpg` bytes, which decompression
+recognises by the `FF D8` SOI marker and copies out unchanged.
+
 ## Development
 
 ```sh
@@ -203,14 +274,22 @@ cargo clippy --release --all-targets
 ./scripts/bench.sh          # download/keep sample images and benchmark
 cargo run --release --example gen_samples   # generate synthetic samples
 cargo run --release --example tune          # explore model tunings
+cargo run --release --example jpeg_test -- tests/data/photo_420.jpg
 ```
 
 ## Limitations
 
 * 8/16-bit integer images only; 16-bit samples are modelled bytewise.
 * Single-threaded. Context mixing is inherently serial bit-by-bit work.
-* Colour profiles are not interpreted; decoded pixel values are preserved
-  exactly, which is what "lossless" means here.
+* In pixel mode colour profiles are not interpreted; decoded pixel values are
+  preserved exactly. The JPEG transcoder preserves the original metadata bytes.
+* JPEG transcoding covers baseline sequential Huffman JPEG. Progressive,
+  arithmetic-coded and 12-bit JPEGs are stored as-is; JPEG headers (EXIF/ICC)
+  are stored verbatim rather than compressed; in multi-scan sequential JPEGs
+  only the first scan is coefficient-coded (the rest are stored raw, still
+  exact).
+* The JPEG coefficient coder is currently about 3–5 % behind JXL’s dedicated
+  lossless-JPEG mode, though it is much faster and reconstructs byte-exact.
 * Very small images are dominated by the ~35-byte header and table
   initialisation.
 * Like every compressor it cannot beat PNG on absolutely every input, but it

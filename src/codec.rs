@@ -30,22 +30,31 @@ impl Header {
 }
 
 fn crc32_image(img: &ImageData) -> u32 {
-    #[inline]
-    fn step(mut crc: u32, b: u8) -> u32 {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let m = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & m);
-        }
-        crc
-    }
     let two = img.bits == 16;
     let mut crc = 0xffff_ffffu32;
     for &s in &img.samples {
         if two {
-            crc = step(crc, (s >> 8) as u8);
+            crc = crc32_step(crc, (s >> 8) as u8);
         }
-        crc = step(crc, s as u8);
+        crc = crc32_step(crc, s as u8);
+    }
+    !crc
+}
+
+#[inline]
+pub(crate) fn crc32_step(mut crc: u32, b: u8) -> u32 {
+    crc ^= b as u32;
+    for _ in 0..8 {
+        let m = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0xEDB8_8320 & m);
+    }
+    crc
+}
+
+pub(crate) fn crc32_bytes(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc = crc32_step(crc, b);
     }
     !crc
 }

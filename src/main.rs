@@ -1,21 +1,24 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use paqi::codec::{self, EncodeOptions};
 use paqi::image::{self, ColorMode};
+use paqi::jpeg;
 use paqi::model::Tuning;
 
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
 
 USAGE:
-  paqi compress <image> [-o <out.paq>] [--level 1|2|3] [--no-rct] [--verify] [--compare-png]
-  paqi decompress <file.paq> [-o <out.png>]
+  paqi compress <image> [-o <out.paq>] [--level 1|2|3] [--pixels] [--verify] [--compare-png]
+  paqi decompress <file.paq> [-o <out>]
   paqi info <file.paq>
 
 OPTIONS:
   -o, --output <path>   output file
   -l, --level <1..3>    effort: 1 fast, 2 balanced, 3 full model (default)
+      --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --rct             force the G / R-G / B-G residual transform
       --no-rct          disable the colour transform
       --color <mode>    auto (default), none, diff, zigzag, ycocg, best
@@ -23,9 +26,14 @@ OPTIONS:
       --compare-png     also encode a PNG and report the size ratio
   -h, --help            show this help
 
-The compressor models image pixels in 2D with a PAQ-style context mixer:
-neighbourhood, gradient/MED and inter-channel contexts plus a match model are
-mixed by a logistic network and coded with a binary arithmetic coder.
+JPEG inputs are transcoded losslessly: the quantised DCT coefficients are
+entropy-coded and the original JPEG file is rebuilt bit-for-bit on
+decompression. Progressive JPEGs are stored as-is. Use --pixels to force the
+2D pixel model instead.
+
+The pixel model uses a PAQ-style context mixer: neighbourhood, gradient/MED
+and inter-channel contexts plus a match model are mixed by a logistic network
+and coded with a binary arithmetic coder.
 ";
 
 fn main() {
@@ -58,6 +66,7 @@ struct CompressArgs {
     output: PathBuf,
     opts: EncodeOptions,
     level: u8,
+    pixels: bool,
     verify: bool,
     compare_png: bool,
 }
@@ -67,6 +76,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut output: Option<PathBuf> = None;
     let mut color = ColorMode::Auto;
     let mut level = 3u8;
+    let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
     let mut i = 0;
@@ -91,6 +101,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
             }
             "--rct" => color = ColorMode::Diff,
             "--no-rct" => color = ColorMode::None,
+            "--pixels" => pixels = true,
             "--color" => {
                 i += 1;
                 let v = args.get(i).ok_or("--color needs a value")?;
@@ -127,6 +138,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         output,
         opts: EncodeOptions { color },
         level,
+        pixels,
         verify,
         compare_png,
     })
@@ -136,6 +148,12 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let a = parse_compress_args(args)?;
     if same_file(&a.input, &a.output) {
         return Err("input and output refer to the same file".into());
+    }
+    if !a.pixels && is_jpeg_file(&a.input) {
+        let raw = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
+        if jpeg::is_jpeg(&raw) {
+            return compress_jpeg(&a, raw);
+        }
     }
     let t0 = Instant::now();
     let img = image::load(&a.input)?;
@@ -228,6 +246,58 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn compress_jpeg(a: &CompressArgs, raw: Vec<u8>) -> Result<(), String> {
+    let info = jpeg::info(&raw)?;
+    let t0 = Instant::now();
+    let outcome = jpeg::transcode(&raw)?;
+    let elapsed = t0.elapsed();
+    std::fs::write(&a.output, &outcome.bytes)
+        .map_err(|e| format!("{}: {e}", a.output.display()))?;
+    let ratio = 100.0 * outcome.bytes.len() as f64 / raw.len() as f64;
+    println!(
+        "input   {}  ({}x{}, {} component{}, {} bit JPEG, {:.2} MiB)",
+        a.input.display(),
+        info.width,
+        info.height,
+        info.components,
+        if info.components == 1 { "" } else { "s" },
+        info.precision,
+        raw.len() as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "output  {}  {} bytes  ({:.1}% of JPEG)",
+        a.output.display(),
+        outcome.bytes.len(),
+        ratio
+    );
+    println!(
+        "mode    {}",
+        match outcome.mode {
+            jpeg::JpegMode::Coefficients => "lossless DCT coefficient transcode",
+            jpeg::JpegMode::Raw => "stored as-is",
+        }
+    );
+    if !outcome.note.is_empty() {
+        println!("note    {}", outcome.note);
+    }
+    if a.compare_png {
+        println!("png     n/a for JPEG transcode");
+    }
+    if a.verify {
+        let back = if jpeg::is_container(&outcome.bytes) {
+            jpeg::restore(&outcome.bytes)?
+        } else {
+            outcome.bytes.clone()
+        };
+        if back != raw {
+            return Err("JPEG verification failed: reconstruction differs".into());
+        }
+        println!("verify  ok, original JPEG reconstructed bit-for-bit");
+    }
+    println!("time    transcode {:.2}s", elapsed.as_secs_f64());
+    Ok(())
+}
+
 fn decompress_cmd(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -252,6 +322,41 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
     }
     let input = input.ok_or("no input file given")?;
     let data = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    if jpeg::is_container(&data) || jpeg::is_jpeg(&data) {
+        let t0 = Instant::now();
+        let is_coeffs = jpeg::is_container(&data);
+        let back = if is_coeffs {
+            jpeg::restore(&data)?
+        } else {
+            data.clone()
+        };
+        let output = output.unwrap_or_else(|| default_jpeg_output(&input));
+        if same_file(&input, &output) {
+            return Err("input and output refer to the same file".into());
+        }
+        std::fs::write(&output, &back).map_err(|e| format!("{}: {e}", output.display()))?;
+        let info = jpeg::info(&back)?;
+        println!(
+            "decoded {} bytes -> {} ({}x{}, {} component{}, {} bit JPEG)",
+            data.len(),
+            output.display(),
+            info.width,
+            info.height,
+            info.components,
+            if info.components == 1 { "" } else { "s" },
+            info.precision
+        );
+        println!(
+            "mode    {}",
+            if is_coeffs {
+                "lossless DCT coefficient reconstruction"
+            } else {
+                "stored as-is"
+            }
+        );
+        println!("time    {:.2}s", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let t0 = Instant::now();
     let (img, header) = codec::decode(&data)?;
     let dec_time = t0.elapsed();
@@ -281,6 +386,24 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn default_jpeg_output(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let parent = input.parent().unwrap_or(Path::new("."));
+    parent.join(format!("{stem}.out.jpg"))
+}
+
+fn is_jpeg_file(path: &Path) -> bool {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == [0xFF, 0xD8]
+}
+
 fn default_output(input: &Path, header: &codec::Header) -> PathBuf {
     let ext = match header.suggest_ext.to_ascii_lowercase().as_str() {
         "png" | "bmp" | "tif" | "tiff" | "ppm" | "pgm" | "pnm" | "tga" => {
@@ -299,6 +422,37 @@ fn default_output(input: &Path, header: &codec::Header) -> PathBuf {
 fn info_cmd(args: &[String]) -> Result<(), String> {
     let input = args.first().ok_or("no input file given")?;
     let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    if jpeg::is_container(&data) || jpeg::is_jpeg(&data) {
+        let info = jpeg::info(&data)?;
+        println!("file      {input}");
+        println!("size      {} bytes", data.len());
+        println!(
+            "image     {}x{}, {} component{}, {} bit JPEG",
+            info.width,
+            info.height,
+            info.components,
+            if info.components == 1 { "" } else { "s" },
+            info.precision
+        );
+        println!(
+            "mode      {}",
+            match info.mode {
+                jpeg::JpegMode::Coefficients => "lossless DCT coefficient transcode",
+                jpeg::JpegMode::Raw => "stored as-is (original JPEG bytes)",
+            }
+        );
+        if info.restart_interval > 0 {
+            println!("restart   {}", info.restart_interval);
+        }
+        println!("original  {} bytes", info.original_size);
+        if info.original_size > 0 {
+            println!(
+                "rate      {:.1}% of the original JPEG",
+                100.0 * data.len() as f64 / info.original_size as f64
+            );
+        }
+        return Ok(());
+    }
     let h = codec::read_header(&data)?;
     println!("file      {input}");
     println!("size      {} bytes", data.len());
