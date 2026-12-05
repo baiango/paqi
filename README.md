@@ -1,0 +1,190 @@
+# paq-image
+
+A 2D context-mixing (PAQ-style) **lossless image compressor** written from
+scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
+neighbourhood, mixes the predictions with a logistic network, and codes the
+result with a binary arithmetic coder.
+
+* Strong ratios: typically **30–40 % smaller than PNG** on photographs, and
+  several times smaller on screenshots / UI graphics.
+* Lossless and verifiable: every file carries a CRC32 of the pixel data.
+* Reads PNG, BMP, TIFF, PNM and TGA (plus JPEG for re-compressing decoded
+  pixels), 8 or 16 bit, grey / LA / RGB / RGBA.
+* Self-describing container: decompression needs no options.
+* Integer-only model, so encoding/decoding is deterministic on every platform.
+* No `unsafe` code.
+
+## Build and use
+
+```sh
+cargo build --release
+
+# compress (the .paq file is self-describing)
+./target/release/paq2d compress photo.png -o photo.paq --compare-png --verify
+
+# decompress (format is chosen from the stored hint / output extension)
+./target/release/paq2d decompress photo.paq -o photo.out.png
+
+# inspect a file
+./target/release/paq2d info photo.paq
+```
+
+Example output:
+
+```
+input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
+model   level 3, 17 contexts, lr 2^-12, count limit 15, colour G / R-G / B-G
+output  photo.paq  562763 bytes  (7.63 bpp, 31.8% of raw)
+png     855236 bytes  (11.60 bpp, 65.8% of PNG, input file)
+time    load 0.01s, encode 6.8s (0.09 Mpx/s)
+verify  ok, bit exact (6.8s)
+```
+
+Options:
+
+| option | meaning |
+| --- | --- |
+| `-o`, `--output <path>` | output file |
+| `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced, 3 full model (default) |
+| `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag` |
+| `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
+| `--verify` | decode in memory and compare bit-for-bit |
+| `--compare-png` | also report a PNG baseline and the ratio |
+
+The compressor is also a library:
+
+```rust
+use paq2d::{decode, encode, EncodeOptions, ImageData};
+
+let coded: Vec<u8> = encode(&img, EncodeOptions::default(), "png")?;
+let (pixels, header): (ImageData, paq2d::Header) = decode(&coded)?;
+```
+
+## Results
+Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
+
+| image | paq2d | PNG | xz -9 on raw | vs PNG |
+| --- | ---: | ---: | ---: | ---: |
+| kodim05 | 491,692 | 785,610 | 769,772 | 62.6 % |
+| kodim15 | 348,650 | 612,582 | 569,012 | 56.9 % |
+| kodim19 | 390,380 | 671,476 | 614,820 | 58.1 % |
+| kodim23 | 374,915 | 557,596 | 631,680 | 67.2 % |
+| **total** | **1,605,637** | **2,627,264** | **2,585,284** | **61.1 %** |
+
+Other content:
+
+| image | paq2d | PNG | ratio |
+| --- | ---: | ---: | ---: |
+| 1024×576 photo (macOS wallpaper) | 562,763 | 855,236 | 65.8 % |
+| 2560×1440 desktop screenshot, RGBA | 112,938 | 382,973 | 29.5 % |
+| 1024×768 screenshot crop, RGBA | 20,690 | 128,756 | 16.1 % |
+| 800×600 synthetic UI graphics | 19,394 | 219,788 | 8.8 % |
+| 512×512 16-bit grey gradient | 138,628 | 380,595 | 36.4 % |
+
+The PNG baseline is the smaller of the source file and a re-encode with the
+Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
+Ratios are content dependent, but the full model has consistently beaten PNG
+and xz on the photos and graphics used here.
+
+Speed is the usual context-mixing trade-off: roughly **0.1–0.2 megapixels per
+second** for the full model on an Apple M4, single-threaded (a 768×512 RGB
+image takes a few seconds). Effort level 1 runs about 1.5× faster and is
+around 10 % larger. Memory use is roughly 60–150 MB for typical images, since
+the context tables scale with the image size.
+
+## How it works
+
+### Coding
+
+Every sample is coded **MSB-first, bit by bit**. For RGB(A) the reversible
+transform `G, R−G, B−G` (mod 2^bits) is applied first by default; residuals are
+much smaller than the raw channels and model substantially better (about 25 %
+on photographs). Probabilities are 12 bit and fed to a carryless binary
+arithmetic coder (the lpaq/paq8 style coder).
+
+### Context models (17)
+
+For each sample byte the model hashes contexts built from already decoded
+neighbours and looks each one up in an adaptive counter table:
+
+* order-0…3 of the left-neighbour bytes,
+* 2D pairs and triples: `(L,U)`, `(U,UL)`, `(L,UL)`,
+* quantised 2×2 and 3×2 neighbourhoods `(L,U,UL,UR)` / `(L,LL,U,UU)`,
+* the MED/JPEG-LS predictor plus quantised gradients,
+* gradient signs combined with quantised `L`/`U`,
+* a vertical order-3 context `(U,UU,UUU)`,
+* a low-resolution 2×2 context,
+* the MED prediction errors of the left and upper pixels (CALIC-style),
+* the current run length of equal samples on the row,
+* inter-channel contexts: channel 1 conditions on `G`, channel 2 on `R` and
+  `G`, plus left-neighbour counterparts,
+* a **match model** (LZP-like) that finds the longest recent byte-stream
+  match, and an **indirect model** that remembers the last value seen for the
+  same `(L,U,UL)` neighbourhood.
+
+Each context slot stores a 16-bit probability and an 8-bit observation count;
+the learning rate starts fast and slows with the count (capped so local
+statistics can still move).
+
+### Mixing
+
+The stretched (logit-domain) predictions of all models are combined by a
+**logistic mixer** with 16,384 gated weight sets selected by channel, bit
+position, local activity, and match/indirect state. A second mixer with gates
+keyed by channel, quantised MED prediction and bit position is averaged with
+it in the logistic domain. The result is refined by two adaptive probability
+maps (SSE/APM), then coded. Mixer weights and APM tables are trained online,
+so the model adapts within a single image.
+
+Table sizes are derived from the image size (capped), so small images stay
+fast and large images get more context capacity. Everything is integer
+arithmetic; there are no platform-dependent floating-point operations in the
+codec.
+
+## File format
+
+```
+offset  size  field
+0       5     magic "PAQ2D"
+5       1     format version (3)
+6       1     colour transform: 0 auto, 1 none, 2 G/R-G/B-G, 3 zig-zag
+7       1     channels (1..4)
+8       1     bits per sample (8 or 16)
+9       4     width, little endian u32
+13      4     height
+17      4     CRC32 of the pixel samples
+21      9     model parameters (count limit, mixer rate, APM rate,
+              table delta, flags, 32-bit model mask)
+30      1     length of the suggested output extension
+31      n     suggested output extension (e.g. "png")
+31+n    ...   arithmetic-coded payload
+```
+
+The model parameters are stored so that future tuning does not break old
+files: the decoder reproduces exactly the model that encoded the data.
+
+## Development
+
+```sh
+cargo test --release        # unit + round-trip + file I/O tests
+cargo clippy --release --all-targets
+
+./scripts/bench.sh          # download/keep sample images and benchmark
+cargo run --release --example gen_samples   # generate synthetic samples
+cargo run --release --example tune          # explore model tunings
+```
+
+## Limitations
+
+* 8/16-bit integer images only; 16-bit samples are modelled bytewise.
+* Single-threaded. Context mixing is inherently serial bit-by-bit work.
+* Colour profiles are not interpreted; decoded pixel values are preserved
+  exactly, which is what "lossless" means here.
+* Very small images are dominated by the ~35-byte header and table
+  initialisation.
+* Like every compressor it cannot beat PNG on absolutely every input, but it
+  is consistently far ahead on photographs and graphics.
+
+## Licence
+
+MIT.

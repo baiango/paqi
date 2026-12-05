@@ -1,0 +1,208 @@
+use paq2d::codec::{self, EncodeOptions};
+use paq2d::image::{color_forward, color_inverse, ColorMode};
+use paq2d::model::Tuning;
+use paq2d::ImageData;
+
+fn make_image(
+    w: u32,
+    h: u32,
+    channels: u8,
+    bits: u8,
+    mut f: impl FnMut(usize, usize, usize) -> u16,
+) -> ImageData {
+    let mut samples = Vec::with_capacity(w as usize * h as usize * channels as usize);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            for c in 0..channels as usize {
+                samples.push(f(x, y, c));
+            }
+        }
+    }
+    ImageData {
+        width: w,
+        height: h,
+        channels,
+        bits,
+        samples,
+    }
+}
+
+fn pseudo(seed: &mut u64) -> u32 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*seed >> 33) as u32
+}
+
+fn roundtrip(img: &ImageData, color: ColorMode) -> Vec<u8> {
+    let coded = codec::encode(img, EncodeOptions { color }, "png").expect("encode");
+    let (back, header) = codec::decode(&coded).expect("decode");
+    assert_eq!(header.width, img.width);
+    assert_eq!(header.height, img.height);
+    assert_eq!(header.channels, img.channels);
+    assert_eq!(header.bits, img.bits);
+    assert_eq!(&back, img, "decoded image differs");
+    coded
+}
+
+#[test]
+fn single_pixel_all_formats() {
+    for &channels in &[1u8, 2, 3, 4] {
+        for &bits in &[8u8, 16] {
+            let modulus = if bits == 8 { 256u32 } else { 65536 };
+            let img = make_image(1, 1, channels, bits, |_, _, c| {
+                ((c as u32 * 1234 + 7) % modulus) as u16
+            });
+            roundtrip(&img, ColorMode::Auto);
+        }
+    }
+}
+
+#[test]
+fn random_noise_roundtrip() {
+    let mut seed = 7u64;
+    for &(w, h) in &[(1u32, 17u32), (17, 1), (3, 5), (33, 21), (64, 64)] {
+        for &channels in &[1u8, 3, 4] {
+            for &bits in &[8u8, 16] {
+                let modulus = if bits == 8 { 256u32 } else { 65536 };
+                let img = make_image(w, h, channels, bits, |_, _, _| {
+                    (pseudo(&mut seed) % modulus) as u16
+                });
+                roundtrip(&img, ColorMode::Auto);
+            }
+        }
+    }
+}
+
+#[test]
+fn smooth_gradient_roundtrip() {
+    let img = make_image(100, 80, 3, 8, |x, y, c| {
+        (((x * 2 + y + c * 30) * 3) % 256) as u16
+    });
+    let coded = roundtrip(&img, ColorMode::Auto);
+    assert!(
+        coded.len() < img.samples.len(),
+        "gradient should compress ({})",
+        coded.len()
+    );
+}
+
+#[test]
+fn colour_transforms_are_reversible() {
+    let mut seed = 99u64;
+    for &bits in &[8u8, 16] {
+        let modulus = if bits == 8 { 256u32 } else { 65536 };
+        let img = make_image(31, 17, 3, bits, |_, _, _| {
+            (pseudo(&mut seed) % modulus) as u16
+        });
+        for mode in [ColorMode::Diff, ColorMode::Zigzag] {
+            let mut t = img.clone();
+            color_forward(&mut t, mode);
+            let mut back = t.clone();
+            color_inverse(&mut back, mode);
+            assert_eq!(back, img, "mode {mode:?} bits {bits}");
+        }
+    }
+}
+
+#[test]
+fn all_colour_modes_roundtrip() {
+    let mut seed = 3u64;
+    let img = make_image(19, 23, 3, 8, |_, _, _| (pseudo(&mut seed) & 0xff) as u16);
+    for mode in [
+        ColorMode::Auto,
+        ColorMode::None,
+        ColorMode::Diff,
+        ColorMode::Zigzag,
+    ] {
+        let coded = roundtrip(&img, mode);
+        assert!(!coded.is_empty());
+    }
+}
+
+#[test]
+fn zigzag_helps_smooth_colour() {
+    let img = make_image(96, 96, 3, 8, |x, y, c| {
+        let base = (x + y) as u16;
+        match c {
+            0 => base,
+            1 => (base + 3).min(255),
+            _ => (base + 7).min(255),
+        }
+    });
+    let zz = roundtrip(&img, ColorMode::Zigzag);
+    let plain = roundtrip(&img, ColorMode::None);
+    assert!(
+        zz.len() < plain.len(),
+        "zigzag {} vs plain {}",
+        zz.len(),
+        plain.len()
+    );
+}
+
+#[test]
+fn transparent_alpha_roundtrip() {
+    let img = make_image(40, 40, 4, 8, |x, y, c| {
+        if c == 3 {
+            ((x * y) % 256) as u16
+        } else {
+            ((x + y * 7) % 256) as u16
+        }
+    });
+    roundtrip(&img, ColorMode::Auto);
+}
+
+#[test]
+fn uniform_image_is_tiny() {
+    let img = make_image(200, 200, 3, 8, |_, _, _| 42);
+    let coded = roundtrip(&img, ColorMode::Auto);
+    assert!(
+        coded.len() < 2000,
+        "flat image should be tiny, got {}",
+        coded.len()
+    );
+}
+
+#[test]
+fn header_is_readable_without_full_decode() {
+    let img = make_image(5, 6, 3, 8, |x, y, c| (x + y + c) as u16);
+    let coded = codec::encode(&img, EncodeOptions::default(), "bmp").unwrap();
+    let h = codec::read_header(&coded).unwrap();
+    assert_eq!((h.width, h.height), (5, 6));
+    assert_eq!((h.channels, h.bits), (3, 8));
+    assert_eq!(h.suggest_ext, "bmp");
+    assert_eq!(h.color, ColorMode::Diff);
+}
+
+#[test]
+fn corrupt_data_is_rejected() {
+    let img = make_image(20, 20, 1, 8, |x, y, _| ((x * 3 + y) % 256) as u16);
+    let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    let mid = coded.len() / 2;
+    coded[mid] ^= 0x5a;
+    let err = codec::decode(&coded).unwrap_err();
+    assert!(err.contains("checksum"), "unexpected error: {err}");
+}
+
+#[test]
+fn effort_levels_roundtrip() {
+    let img = make_image(41, 33, 3, 8, |x, y, c| {
+        ((x * 5 + y * 11 + c * 70) % 256) as u16
+    });
+    for level in 1..=3u8 {
+        let tuning = Tuning::level(level);
+        let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+        let (back, header) = codec::decode(&coded).unwrap();
+        assert_eq!(back, img, "level {level}");
+        assert_eq!(header.tuning.model_mask, tuning.model_mask, "level {level}");
+    }
+}
+
+#[test]
+fn invalid_model_header_is_rejected() {
+    let img = make_image(8, 8, 1, 8, |x, y, _| (x + y) as u16);
+    let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    coded[21] = 0; // invalid count limit
+    let err = codec::decode(&coded).unwrap_err();
+    assert!(err.contains("invalid model"), "unexpected error: {err}");
+}
