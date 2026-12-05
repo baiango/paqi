@@ -9,7 +9,6 @@
 
 use crate::counter::CounterTable;
 
-#[derive(Clone)]
 pub struct IndirectModel {
     table: Vec<u32>,
     mask: usize,

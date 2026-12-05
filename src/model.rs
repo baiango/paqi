@@ -256,7 +256,6 @@ fn build_prefix_salts() -> [u32; 256] {
     t
 }
 
-#[derive(Clone)]
 pub struct Model {
     counters: Vec<CounterTable>,
     mixer: Mixer,
@@ -280,7 +279,6 @@ pub struct Model {
     qu: u32,
     med_q: u32,
     pred_state: usize,
-    learning: bool,
 }
 
 impl Model {
@@ -319,7 +317,6 @@ impl Model {
             qu: 0,
             med_q: 0,
             pred_state: 0,
-            learning: true,
         }
     }
 
@@ -533,31 +530,24 @@ impl Model {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
-        if self.learning {
-            for i in 0..N_MODELS {
-                if self.tuning.is_enabled(i) {
-                    self.counters[i].update(self.idx[i], bit);
-                }
+        for i in 0..N_MODELS {
+            if self.tuning.is_enabled(i) {
+                self.counters[i].update(self.idx[i], bit);
             }
-            self.matchm.update_bit(bit);
-            self.indirect.update_bit(bit);
-            self.mixer.update(bit);
-            if self.tuning.two_mix {
-                self.mixer2.update(bit);
-            }
-            self.apm1.update(bit);
-            self.apm2.update(bit);
-            if self.tuning.apm3 {
-                self.apm3.update(bit);
-            }
+        }
+        self.matchm.update_bit(bit);
+        self.indirect.update_bit(bit);
+        self.mixer.update(bit);
+        if self.tuning.two_mix {
+            self.mixer2.update(bit);
+        }
+        self.apm1.update(bit);
+        self.apm2.update(bit);
+        if self.tuning.apm3 {
+            self.apm3.update(bit);
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
-    }
-
-    /// Freeze all probability and mixer learning. Used to evaluate static models.
-    pub fn freeze(&mut self) {
-        self.learning = false;
     }
 
     #[inline]

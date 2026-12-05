@@ -11,7 +11,6 @@ use crate::counter::CounterTable;
 const MIN_MATCH: usize = 6;
 const HASH_LEN: usize = 8;
 
-#[derive(Clone)]
 pub struct MatchModel {
     buf: Vec<u8>,
     table: Vec<u32>,

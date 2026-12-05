@@ -6,7 +6,6 @@ use crate::tables::{squash, stretch};
 ///
 /// Several weight sets ("gates") are kept; the caller selects the one best
 /// matching the local context. Weights are 16.16 fixed point.
-#[derive(Clone)]
 pub struct Mixer {
     pub n: usize,
     pub n_sets: usize,
@@ -64,7 +63,6 @@ impl Mixer {
 
 /// Adaptive probability map: refines `pr` using a context, interpolating
 /// between 33 knots spread evenly over the stretch domain.
-#[derive(Clone)]
 pub struct Apm {
     n: usize,
     t: Vec<u16>,

@@ -17,7 +17,6 @@ fn shift_for(n: u32) -> u32 {
     (1 + (n + 1).ilog2()).min(7)
 }
 
-#[derive(Clone)]
 pub struct CounterTable {
     slots: Vec<u32>,
     mask: usize,

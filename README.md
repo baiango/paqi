@@ -177,6 +177,11 @@ Each context slot stores a 16-bit probability and an 8-bit observation count;
 the learning rate starts fast and slows with the count (capped so local
 statistics can still move).
 
+The probabilities are updated online; the model **structure** and the default
+colour/layout choices are static. A fully fixed-probability variant measured
+**+34.6%** on unseen Kodak images for only ~20% faster coding, so the tables
+stay adaptive.
+
 ### Mixing
 
 The stretched (logit-domain) predictions of all models are combined by a
