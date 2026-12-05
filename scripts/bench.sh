@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build, generate/download sample images and compare paq2d against PNG.
+# Build, generate/download sample images and compare paqi against PNG.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=./target/release/paq2d
+BIN=./target/release/paqi
 if [ ! -x "$BIN" ]; then
   cargo build --release
 fi
@@ -20,7 +20,7 @@ for i in 05 15 19 23; do
   fi
 done
 
-printf '%-28s %12s %12s %8s\n' "image" "paq2d" "png" "vs png"
+printf '%-28s %12s %12s %8s\n' "image" "paqi" "png" "vs png"
 for f in bench/*.png; do
   case "$f" in
     *.out.png) continue ;;

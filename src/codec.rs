@@ -5,7 +5,7 @@ use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
@@ -158,6 +158,20 @@ pub fn encode_with(
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
     let color = opts.color.resolved(img.channels);
+    if opts.color == ColorMode::Best && img.channels >= 3 {
+        let a = encode_one(img, ColorMode::Diff, suggest_ext, tuning)?;
+        let b = encode_one(img, ColorMode::YCoCg, suggest_ext, tuning)?;
+        return Ok(if b.len() < a.len() { b } else { a });
+    }
+    encode_one(img, color, suggest_ext, tuning)
+}
+
+fn encode_one(
+    img: &ImageData,
+    color: ColorMode,
+    suggest_ext: &str,
+    tuning: Tuning,
+) -> Result<Vec<u8>, String> {
     let mut work = img.clone();
     let crc = crc32_image(img);
     color_forward(&mut work, color);
@@ -304,7 +318,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     Ok((img, header))
 }
 
-/// Read just the container header (for `paq2d info`).
+/// Read just the container header (for `paqi info`).
 pub fn read_header(data: &[u8]) -> Result<Header, String> {
     parse_header(data).map(|(h, _)| h)
 }

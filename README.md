@@ -1,7 +1,7 @@
-# paq-image
+# paqi
 
-A 2D context-mixing (PAQ-style) **lossless image compressor** written from
-scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
+`paqi` is a 2D context-mixing (PAQ-style) **lossless image compressor** written
+from scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
 neighbourhood, mixes the predictions with a logistic network, and codes the
 result with a binary arithmetic coder.
 
@@ -20,22 +20,22 @@ result with a binary arithmetic coder.
 cargo build --release
 
 # compress (the .paq file is self-describing)
-./target/release/paq2d compress photo.png -o photo.paq --compare-png --verify
+./target/release/paqi compress photo.png -o photo.paq --compare-png --verify
 
 # decompress (format is chosen from the stored hint / output extension)
-./target/release/paq2d decompress photo.paq -o photo.out.png
+./target/release/paqi decompress photo.paq -o photo.out.png
 
 # inspect a file
-./target/release/paq2d info photo.paq
+./target/release/paqi info photo.paq
 ```
 
 Example output:
 
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
-model   level 3, 17 contexts, lr 2^-12, count limit 15, colour G / R-G / B-G
-output  photo.paq  562763 bytes  (7.63 bpp, 31.8% of raw)
-png     855236 bytes  (11.60 bpp, 65.8% of PNG, input file)
+model   level 3, 20 contexts, lr 2^-12, count limit 15, colour G / R-G / B-G
+output  photo.paq  561798 bytes  (7.62 bpp, 31.7% of raw)
+png     855236 bytes  (11.60 bpp, 65.7% of PNG, input file)
 time    load 0.01s, encode 6.8s (0.09 Mpx/s)
 verify  ok, bit exact (6.8s)
 ```
@@ -46,40 +46,43 @@ Options:
 | --- | --- |
 | `-o`, `--output <path>` | output file |
 | `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced, 3 full model (default) |
-| `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag` |
+| `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag`, `ycocg`, `best` |
 | `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
 | `--verify` | decode in memory and compare bit-for-bit |
 | `--compare-png` | also report a PNG baseline and the ratio |
 
+`--color best` encodes with both `diff` and `ycocg` and keeps the smaller file
+(it doubles encode time; the chosen transform is stored in the header).
+
 The compressor is also a library:
 
 ```rust
-use paq2d::{decode, encode, EncodeOptions, ImageData};
+use paqi::{decode, encode, EncodeOptions, ImageData};
 
 let coded: Vec<u8> = encode(&img, EncodeOptions::default(), "png")?;
-let (pixels, header): (ImageData, paq2d::Header) = decode(&coded)?;
+let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 ```
 
 ## Results
 Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
 
-| image | paq2d | PNG | xz -9 on raw | vs PNG |
+| image | paqi | PNG | xz -9 on raw | vs PNG |
 | --- | ---: | ---: | ---: | ---: |
-| kodim05 | 491,692 | 785,610 | 769,772 | 62.6 % |
-| kodim15 | 348,650 | 612,582 | 569,012 | 56.9 % |
-| kodim19 | 390,380 | 671,476 | 614,820 | 58.1 % |
-| kodim23 | 374,915 | 557,596 | 631,680 | 67.2 % |
-| **total** | **1,605,637** | **2,627,264** | **2,585,284** | **61.1 %** |
+| kodim05 | 487,381 | 785,610 | 769,772 | 62.0 % |
+| kodim15 | 347,494 | 612,582 | 569,012 | 56.7 % |
+| kodim19 | 386,412 | 671,476 | 614,820 | 57.5 % |
+| kodim23 | 373,051 | 557,596 | 631,680 | 66.9 % |
+| **total** | **1,594,338** | **2,627,264** | **2,585,284** | **60.7 %** |
 
 Other content:
 
-| image | paq2d | PNG | ratio |
+| image | paqi | PNG | ratio |
 | --- | ---: | ---: | ---: |
-| 1024×576 photo (macOS wallpaper) | 562,763 | 855,236 | 65.8 % |
-| 2560×1440 desktop screenshot, RGBA | 112,938 | 382,973 | 29.5 % |
-| 1024×768 screenshot crop, RGBA | 20,690 | 128,756 | 16.1 % |
-| 800×600 synthetic UI graphics | 19,394 | 219,788 | 8.8 % |
-| 512×512 16-bit grey gradient | 138,628 | 380,595 | 36.4 % |
+| 1024×576 photo (macOS wallpaper) | 561,798 | 855,236 | 65.7 % |
+| 2560×1440 desktop screenshot, RGBA | 112,301 | 382,973 | 29.3 % |
+| 1024×768 screenshot crop, RGBA | 20,664 | 128,756 | 16.0 % |
+| 800×600 synthetic UI graphics | 19,287 | 219,788 | 8.8 % |
+| 512×512 16-bit grey gradient | 138,632 | 380,595 | 36.4 % |
 
 The PNG baseline is the smaller of the source file and a re-encode with the
 Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
@@ -102,7 +105,7 @@ much smaller than the raw channels and model substantially better (about 25 %
 on photographs). Probabilities are 12 bit and fed to a carryless binary
 arithmetic coder (the lpaq/paq8 style coder).
 
-### Context models (17)
+### Context models (20)
 
 For each sample byte the model hashes contexts built from already decoded
 neighbours and looks each one up in an adaptive counter table:
@@ -116,11 +119,39 @@ neighbours and looks each one up in an adaptive counter table:
 * a low-resolution 2×2 context,
 * the MED prediction errors of the left and upper pixels (CALIC-style),
 * the current run length of equal samples on the row,
+* the pixel's **phase in the 8×8 JPEG/DCT-II block**, which captures
+  blocking and ringing statistics,
+* **4:2:0 chroma contexts**: the co-sited 2×2 luma block, and chroma samples
+  on the half-resolution grid (`x−2`, `y−2`) with the 2×2 sub-pixel phase,
 * inter-channel contexts: channel 1 conditions on `G`, channel 2 on `R` and
   `G`, plus left-neighbour counterparts,
 * a **match model** (LZP-like) that finds the longest recent byte-stream
   match, and an **indirect model** that remembers the last value seen for the
   same `(L,U,UL)` neighbourhood.
+
+### JPEG / DCT-II structure
+
+Most photographs have been through JPEG at some point, so the model has
+specialised knowledge for that structure:
+
+* the 8×8 DCT-II grid phase context above,
+* 4:2:0 chroma contexts using the co-sited 2×2 luma block and the
+  half-resolution chroma grid,
+* the reversible **YCoCg-R** transform, which gives true luma and chroma
+  planes (`Y, Co, Cg`) instead of luma-contaminated `R−G` / `B−G` differences.
+
+Measured effect over the previous model: the two contexts add about
+**0.2–1.1%** (largest on JPEG-artifacted graphics). YCoCg is more
+content-dependent: it gains about **0.7%** on a normal photo and up to
+**2.8%** on 4:2:0 JPEG-sourced photos, but loses on some sharp-edged
+graphics — hence `--color best`, which runs both transforms and keeps the
+smaller result.
+
+This is still a pixel-domain coder. A true lossless-JPEG mode would parse the
+JPEG, store the quantised DCT coefficients and 4:2:0 chroma planes directly,
+and reconstruct the original file exactly (the approach `cjxl
+--lossless_jpeg` takes); that is a much larger feature and the way to beat
+pixel-domain coding on JPEG inputs.
 
 Each context slot stores a 16-bit probability and an 8-bit observation count;
 the learning rate starts fast and slows with the count (capped so local
@@ -146,8 +177,8 @@ codec.
 ```
 offset  size  field
 0       5     magic "PAQ2D"
-5       1     format version (3)
-6       1     colour transform: 0 auto, 1 none, 2 G/R-G/B-G, 3 zig-zag
+5       1     format version (4)
+6       1     colour transform: 1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R
 7       1     channels (1..4)
 8       1     bits per sample (8 or 16)
 9       4     width, little endian u32
@@ -187,4 +218,4 @@ cargo run --release --example tune          # explore model tunings
 
 ## Licence
 
-MIT.
+MIT-0 (MIT No Attribution).

@@ -152,7 +152,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "paq2d"
+name = "paqi"
 version = "0.1.0"
 dependencies = [
  "image",

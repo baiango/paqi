@@ -1,24 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use paq2d::codec::{self, EncodeOptions};
-use paq2d::image::{self, ColorMode};
-use paq2d::model::Tuning;
+use paqi::codec::{self, EncodeOptions};
+use paqi::image::{self, ColorMode};
+use paqi::model::Tuning;
 
 const USAGE: &str = "\
-paq2d - a 2D context-mixing lossless image compressor
+paqi - a 2D context-mixing lossless image compressor
 
 USAGE:
-  paq2d compress <image> [-o <out.paq>] [--level 1|2|3] [--no-rct] [--verify] [--compare-png]
-  paq2d decompress <file.paq> [-o <out.png>]
-  paq2d info <file.paq>
+  paqi compress <image> [-o <out.paq>] [--level 1|2|3] [--no-rct] [--verify] [--compare-png]
+  paqi decompress <file.paq> [-o <out.png>]
+  paqi info <file.paq>
 
 OPTIONS:
   -o, --output <path>   output file
   -l, --level <1..3>    effort: 1 fast, 2 balanced, 3 full model (default)
       --rct             force the G / R-G / B-G residual transform
       --no-rct          disable the colour transform
-      --color <mode>    auto (default), none, diff or zigzag
+      --color <mode>    auto (default), none, diff, zigzag, ycocg, best
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
   -h, --help            show this help
@@ -99,9 +99,11 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                     "none" => ColorMode::None,
                     "diff" | "rct" => ColorMode::Diff,
                     "zigzag" | "zz" => ColorMode::Zigzag,
+                    "ycocg" | "ycocg-r" => ColorMode::YCoCg,
+                    "best" => ColorMode::Best,
                     other => {
                         return Err(format!(
-                            "invalid colour mode '{other}' (auto, none, diff, zigzag)"
+                            "invalid colour mode '{other}' (auto, none, diff, zigzag, ycocg, best)"
                         ))
                     }
                 };
@@ -156,7 +158,11 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         tuning.model_mask.count_ones(),
         tuning.lr_shift,
         tuning.limit,
-        color_name(a.opts.color.resolved(img.channels))
+        color_name(if a.opts.color == ColorMode::Auto {
+            a.opts.color.resolved(img.channels)
+        } else {
+            a.opts.color
+        })
     );
 
     let t1 = Instant::now();
@@ -199,6 +205,10 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
                 100.0 * coded.len() as f64 / n as f64
             );
         }
+    }
+    if a.opts.color == ColorMode::Best {
+        let chosen = codec::read_header(&coded)?.color;
+        println!("chosen  {}", color_name(chosen));
     }
     println!(
         "time    load {:.2}s, encode {:.2}s ({:.2} Mpx/s)",
@@ -328,6 +338,8 @@ fn color_name(mode: ColorMode) -> &'static str {
         ColorMode::None => "none",
         ColorMode::Diff => "G / R-G / B-G",
         ColorMode::Zigzag => "G / zig-zag(R-G) / zig-zag(B-G)",
+        ColorMode::YCoCg => "YCoCg-R (Y / Co / Cg)",
+        ColorMode::Best => "best of diff / YCoCg-R",
     }
 }
 

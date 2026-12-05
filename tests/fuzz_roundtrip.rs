@@ -1,7 +1,7 @@
-use paq2d::codec::{self, EncodeOptions};
-use paq2d::image::ColorMode;
-use paq2d::model::Tuning;
-use paq2d::ImageData;
+use paqi::codec::{self, EncodeOptions};
+use paqi::image::ColorMode;
+use paqi::model::Tuning;
+use paqi::ImageData;
 
 struct Rng(u64);
 
@@ -25,6 +25,8 @@ fn randomised_roundtrips() {
         ColorMode::None,
         ColorMode::Diff,
         ColorMode::Zigzag,
+        ColorMode::YCoCg,
+        ColorMode::Best,
     ];
     for case in 0..80 {
         let w = 1 + rng.below(36) as u32;
@@ -65,7 +67,15 @@ fn randomised_roundtrips() {
             back, img,
             "case {case}: {w}x{h} ch={channels} bits={bits} {color:?} level={level}"
         );
-        assert_eq!(header.color, color.resolved(channels));
+        if color == ColorMode::Best && channels >= 3 {
+            assert!(
+                matches!(header.color, ColorMode::Diff | ColorMode::YCoCg),
+                "case {case}: best mode stored {:?}",
+                header.color
+            );
+        } else {
+            assert_eq!(header.color, color.resolved(channels), "case {case}");
+        }
         assert_eq!(header.tuning.model_mask, tuning.model_mask);
     }
 }

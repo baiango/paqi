@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use paq2d::codec::{self, EncodeOptions};
-use paq2d::image::{self, ColorMode};
-use paq2d::ImageData;
+use paqi::codec::{self, EncodeOptions};
+use paqi::image::{self, ColorMode};
+use paqi::ImageData;
 
 fn tmp(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("paq2d_io_{}_{}", std::process::id(), name))
+    std::env::temp_dir().join(format!("paqi_io_{}_{}", std::process::id(), name))
 }
 
 fn make(
@@ -135,6 +135,7 @@ fn every_colour_mode_roundtrips() {
         ColorMode::None,
         ColorMode::Diff,
         ColorMode::Zigzag,
+        ColorMode::YCoCg,
     ] {
         let coded = codec::encode(&img, EncodeOptions { color: mode }, "png").unwrap();
         let (back, header) = codec::decode(&coded).unwrap();

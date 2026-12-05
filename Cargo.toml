@@ -1,5 +1,5 @@
 [package]
-name = "paq-image"
+name = "paqi"
 version = "0.1.0"
 edition = "2021"
 description = "A 2D context-mixing (PAQ-style) lossless image compressor"
@@ -19,4 +19,3 @@ codegen-units = 1
 opt-level = 2
 lto = true
 codegen-units = 1
-panic = "abort"

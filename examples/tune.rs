@@ -1,8 +1,8 @@
 use std::time::Instant;
 
-use paq2d::codec::{self, EncodeOptions};
-use paq2d::image;
-use paq2d::model::{Tuning, N_MODELS};
+use paqi::codec::{self, EncodeOptions};
+use paqi::image;
+use paqi::model::{Tuning, N_MODELS};
 
 fn variants() -> Vec<(String, Tuning)> {
     let base = Tuning::default();

@@ -32,6 +32,10 @@ pub enum ColorMode {
     Diff,
     /// Store G and the zig-zag encoded signed R-G / B-G differences.
     Zigzag,
+    /// Reversible YCoCg-R: true luma plus two chroma planes.
+    YCoCg,
+    /// Encoder-only: try Diff and YCoCg and keep the smaller (not stored).
+    Best,
 }
 
 impl ColorMode {
@@ -41,6 +45,8 @@ impl ColorMode {
             ColorMode::None => 1,
             ColorMode::Diff => 2,
             ColorMode::Zigzag => 3,
+            ColorMode::YCoCg => 4,
+            ColorMode::Best => 2,
         }
     }
 
@@ -49,6 +55,7 @@ impl ColorMode {
             1 => ColorMode::None,
             2 => ColorMode::Diff,
             3 => ColorMode::Zigzag,
+            4 => ColorMode::YCoCg,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -57,6 +64,13 @@ impl ColorMode {
     pub fn resolved(self, channels: u8) -> ColorMode {
         match self {
             ColorMode::Auto => {
+                if channels >= 3 {
+                    ColorMode::Diff
+                } else {
+                    ColorMode::None
+                }
+            }
+            ColorMode::Best => {
                 if channels >= 3 {
                     ColorMode::Diff
                 } else {
@@ -78,6 +92,15 @@ fn unzigzag(z: u32) -> i32 {
     ((z >> 1) as i32) ^ -((z & 1) as i32)
 }
 
+#[inline]
+fn sign_extend(v: i32, bits: u32) -> i32 {
+    if v >= (1 << (bits - 1)) {
+        v - (1 << bits)
+    } else {
+        v
+    }
+}
+
 /// Apply a reversible colour transform in place.
 pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
     if img.channels < 3 || mode == ColorMode::None {
@@ -85,16 +108,32 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
     }
     let bits = img.bits as u32;
     let mask = if bits == 16 { 0xffffu32 } else { 0xffu32 };
+    let mask_i = mask as i32;
     let half = 1i32 << (bits - 1);
     let ch = img.channels as usize;
+
+    if mode == ColorMode::YCoCg {
+        for px in img.samples.chunks_exact_mut(ch) {
+            let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+            let co = (r - b) & mask_i;
+            let t = (b + (sign_extend(co, bits) >> 1)) & mask_i;
+            let cg = (g - t) & mask_i;
+            let y = (t + (sign_extend(cg, bits) >> 1)) & mask_i;
+            px[0] = y as u16;
+            px[1] = co as u16;
+            px[2] = cg as u16;
+        }
+        return;
+    }
+
     for px in img.samples.chunks_exact_mut(ch) {
         let g = px[1] as i32;
         for i in [0usize, 2] {
             let d = px[i] as i32 - g;
-            let s = ((d + half) & mask as i32) - half; // wrap into signed range
+            let s = ((d + half) & mask_i) - half; // wrap into signed range
             px[i] = match mode {
                 ColorMode::Zigzag => zigzag(s, mask) as u16,
-                _ => (d & mask as i32) as u16,
+                _ => (d & mask_i) as u16,
             };
         }
     }
@@ -106,18 +145,34 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
     }
     let bits = img.bits as u32;
     let mask = if bits == 16 { 0xffffu32 } else { 0xffu32 };
+    let mask_i = mask as i32;
     let ch = img.channels as usize;
+
+    if mode == ColorMode::YCoCg {
+        for px in img.samples.chunks_exact_mut(ch) {
+            let (y, co, cg) = (px[0] as i32, px[1] as i32, px[2] as i32);
+            let t = (y - (sign_extend(cg, bits) >> 1)) & mask_i;
+            let g = (cg + t) & mask_i;
+            let b = (t - (sign_extend(co, bits) >> 1)) & mask_i;
+            let r = (co + b) & mask_i;
+            px[0] = r as u16;
+            px[1] = g as u16;
+            px[2] = b as u16;
+        }
+        return;
+    }
+
     for px in img.samples.chunks_exact_mut(ch) {
         let g = px[1] as i32;
         for i in [0usize, 2] {
             let s = match mode {
                 ColorMode::Zigzag => unzigzag(px[i] as u32),
                 _ => {
-                    let m = px[i] as i32 & mask as i32;
+                    let m = px[i] as i32 & mask_i;
                     m - (if m >= (1 << (bits - 1)) { 1 << bits } else { 0 })
                 }
             };
-            px[i] = ((g + s) & mask as i32) as u16;
+            px[i] = ((g + s) & mask_i) as u16;
         }
     }
 }

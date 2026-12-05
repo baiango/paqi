@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use paq2d::image::{save, ImageData};
+use paqi::image::{save, ImageData};
 
 fn plasma(w: u32, h: u32) -> ImageData {
     let mut samples = Vec::with_capacity((w * h * 3) as usize);

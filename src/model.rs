@@ -15,7 +15,7 @@ use crate::match_model::MatchModel;
 use crate::mixer::{Apm, Mixer};
 use crate::tables::{grad, q8, squash, stretch};
 
-pub const N_MODELS: usize = 17;
+pub const N_MODELS: usize = 20;
 const N_INPUTS: usize = N_MODELS + 3; // + match model + indirect model + bias
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
@@ -176,6 +176,9 @@ const TABLE_BITS: [u32; N_MODELS] = [
     20, // low resolution neighbours
     22, // neighbouring MED prediction errors
     18, // run length + left value
+    21, // JPEG 8x8 block phase (DCT-II grid)
+    21, // 4:2:0 chroma: half-resolution chroma neighbours
+    21, // 4:2:0 chroma: co-sited luma 2x2
 ];
 
 #[inline]
@@ -401,6 +404,39 @@ impl Model {
         // Run length of identical samples on the current row.
         let run = (l == ll) as u32 + (l == lll) as u32 + (l == llll) as u32;
         self.hashes[16] = mix2(mix2(salt, l), run);
+
+        // Position inside the JPEG 8x8 block (the DCT-II grid). Blocking and
+        // ringing artefacts are strongly phase dependent.
+        let phase = ((x & 7) as u32) | (((y & 7) as u32) << 3);
+        self.hashes[17] = mix2(salt, phase);
+
+        let cphase = ((x & 1) as u32) | (((y & 1) as u32) << 1);
+
+        // 4:2:0 chroma: chroma was coded on a half-resolution grid, so the
+        // chroma samples two pixels away are the relevant neighbourhood.
+        self.hashes[18] = if c > 0 {
+            let pc0 = f.get(xi, yi, c - 1);
+            let pcl = f.get(xi - 2, yi, c - 1);
+            let pcu = f.get(xi, yi - 2, c - 1);
+            mix2(mix2(salt, cphase), mix2(q8(pc0), mix2(q8(pcl), q8(pcu))))
+        } else {
+            mix2(mix2(salt, phase), q8(u))
+        };
+
+        // The co-sited 2x2 luma block: in 4:2:0 this is the block the chroma
+        // sample was derived from, and (x&1, y&1) is the position inside it.
+        self.hashes[19] = if c > 0 {
+            let g0 = f.get(xi, yi, 0);
+            let g1 = f.get(xi - 1, yi, 0);
+            let g2 = f.get(xi, yi - 1, 0);
+            let g3 = f.get(xi - 1, yi - 1, 0);
+            mix2(
+                mix2(salt, cphase),
+                mix2(mix2(q8(g0), q8(g1)), mix2(q8(g2), q8(g3))),
+            )
+        } else {
+            mix2(mix2(salt, phase), mix2(ql, qu))
+        };
 
         let ind_hash = mix2(mix2(salt, l), mix2(u, ul));
         self.indirect.begin_byte(ind_hash);

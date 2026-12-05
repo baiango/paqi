@@ -1,7 +1,7 @@
-use paq2d::codec::{self, EncodeOptions};
-use paq2d::image::{color_forward, color_inverse, ColorMode};
-use paq2d::model::Tuning;
-use paq2d::ImageData;
+use paqi::codec::{self, EncodeOptions};
+use paqi::image::{color_forward, color_inverse, ColorMode};
+use paqi::model::Tuning;
+use paqi::ImageData;
 
 fn make_image(
     w: u32,
@@ -95,7 +95,7 @@ fn colour_transforms_are_reversible() {
         let img = make_image(31, 17, 3, bits, |_, _, _| {
             (pseudo(&mut seed) % modulus) as u16
         });
-        for mode in [ColorMode::Diff, ColorMode::Zigzag] {
+        for mode in [ColorMode::Diff, ColorMode::Zigzag, ColorMode::YCoCg] {
             let mut t = img.clone();
             color_forward(&mut t, mode);
             let mut back = t.clone();
@@ -114,6 +114,8 @@ fn all_colour_modes_roundtrip() {
         ColorMode::None,
         ColorMode::Diff,
         ColorMode::Zigzag,
+        ColorMode::YCoCg,
+        ColorMode::Best,
     ] {
         let coded = roundtrip(&img, mode);
         assert!(!coded.is_empty());
