@@ -16,7 +16,18 @@ use crate::mixer::Mixer;
 use crate::tables::{grad, q8, stretch};
 
 pub const N_MODELS: usize = 20;
-const N_INPUTS: usize = N_MODELS + 3; // + match model + indirect model + bias
+
+/// Predictor-byte experts fed to the mixer alongside the context models.
+///
+/// Each expert proposes the byte that a simple spatial predictor expects. Its
+/// own adaptive table learns how reliable the proposed bit is, conditioned on
+/// the bit position and the proposed byte itself. Unlike a residual coder, the
+/// pixel stream remains raw; the experts only steer the mixer.
+pub const N_PRED_EXPERTS: usize = 17;
+const PRED_CONF_BITS: u32 = 11;
+const PRED_CONF_LIMIT: u32 = 63;
+
+const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +42,8 @@ pub struct Tuning {
     pub mix_med: bool,
     /// Bitmask of enabled context models.
     pub model_mask: u32,
+    /// Feed the spatial/channel predictor experts to the mixer.
+    pub pred_experts: bool,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -45,6 +58,7 @@ impl Default for Tuning {
             use_indirect: true,
             mix_med: false,
             model_mask: ALL_MODELS,
+            pred_experts: true,
         }
     }
 }
@@ -90,6 +104,9 @@ impl Tuning {
         if self.mix_med {
             flags |= 4;
         }
+        if self.pred_experts {
+            flags |= 8;
+        }
         let mask = (self.model_mask & ALL_MODELS).max(1).to_le_bytes();
         [
             self.limit.clamp(4, 255) as u8,
@@ -126,6 +143,7 @@ impl Tuning {
             use_indirect: flags & 2 != 0,
             mix_med: flags & 4 != 0,
             model_mask: mask,
+            pred_experts: flags & 8 != 0,
         })
     }
 }
@@ -230,6 +248,66 @@ fn build_prefix_salts() -> [u32; 256] {
     t
 }
 
+struct PredExpert {
+    pred: u8,
+    valid: bool,
+    conf: CounterTable,
+    idx: usize,
+    pbit: u8,
+    bit_valid: bool,
+}
+
+impl PredExpert {
+    fn new() -> Self {
+        Self {
+            pred: 0,
+            valid: false,
+            conf: CounterTable::with_limit(PRED_CONF_BITS, PRED_CONF_LIMIT),
+            idx: 0,
+            pbit: 0,
+            bit_valid: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.valid = false;
+    }
+
+    #[inline]
+    fn set(&mut self, pred: u32) {
+        debug_assert!(pred <= 255);
+        self.pred = pred as u8;
+        self.valid = true;
+    }
+
+    #[inline]
+    fn predict(&mut self, bitpos: u32, prefix: u32) -> Option<i32> {
+        self.bit_valid = false;
+        if !self.valid {
+            return None;
+        }
+        let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
+        if prefix != expected {
+            return None;
+        }
+        let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
+        let idx = (bitpos as usize * 256) + self.pred as usize;
+        let pc = self.conf.p(idx);
+        self.idx = idx;
+        self.pbit = pbit as u8;
+        self.bit_valid = true;
+        Some(if pbit == 1 { pc } else { 4096 - pc })
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32) {
+        if self.bit_valid {
+            self.conf.update(self.idx, (bit == self.pbit as u32) as u32);
+        }
+    }
+}
+
 pub struct Model {
     counters: Vec<CounterTable>,
     mixer: Mixer,
@@ -246,6 +324,7 @@ pub struct Model {
     ch: usize,
     med_q: u32,
     pred_state: usize,
+    preds: [PredExpert; N_PRED_EXPERTS],
 }
 
 impl Model {
@@ -277,6 +356,7 @@ impl Model {
             ch: 0,
             med_q: 0,
             pred_state: 0,
+            preds: std::array::from_fn(|_| PredExpert::new()),
         }
     }
 
@@ -425,6 +505,50 @@ impl Model {
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + act) * 4 + self.pred_state;
+        // Spatial predictors, cheapest first: MED, average, planar, GAP.
+        self.preds[0].set(med);
+        self.preds[1].set((l + u) >> 1);
+        self.preds[2].set((l + u).saturating_sub(ul).min(255));
+        let nne = f.get(xi + 1, yi - 2, c);
+        let dh = (l as i32 - ll as i32).abs()
+            + (u as i32 - ul as i32).abs()
+            + (ur as i32 - u as i32).abs();
+        let dv = (l as i32 - ul as i32).abs()
+            + (u as i32 - uu as i32).abs()
+            + (ur as i32 - nne as i32).abs();
+        let gap = if dv - dh > 32 {
+            l
+        } else if dv - dh < -32 {
+            u
+        } else {
+            ((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4).clamp(0, 255) as u32
+        };
+        self.preds[3].set(gap);
+        // Raw neighbours: the 2D neighbourhood, diagonals and two-back samples.
+        self.preds[4].set(l);
+        self.preds[5].set(u);
+        self.preds[6].set(ll);
+        self.preds[7].set(uu);
+        self.preds[8].set(ul);
+        self.preds[9].set(ur);
+        self.preds[12].set(lll);
+        self.preds[13].set(uuu);
+        // Linear continuation along the row/column (2L-LL, 2U-UU).
+        self.preds[10].set((2 * l as i32 - ll as i32).clamp(0, 255) as u32);
+        self.preds[11].set((2 * u as i32 - uu as i32).clamp(0, 255) as u32);
+        // The co-located/left values of the previous channel predict chroma.
+        if c > 0 {
+            self.preds[14].set(f.get(xi, yi, c - 1));
+            self.preds[15].set(f.get(xi - 1, yi, c - 1));
+        } else {
+            self.preds[14].reset();
+            self.preds[15].reset();
+        }
+        let uur = f.get(xi + 2, yi - 2, c);
+        // Mean of the two diagonal continuations.
+        let dl = 2 * ul as i32 - uul as i32;
+        let dr = 2 * ur as i32 - uur as i32;
+        self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -461,7 +585,17 @@ impl Model {
             self.indirect.predict_bit(self.bitpos, self.prefix);
             0
         };
-        self.inputs[N_MODELS + 2] = 256; // bias
+        for e in 0..N_PRED_EXPERTS {
+            self.inputs[N_MODELS + 2 + e] = if self.tuning.pred_experts {
+                self.preds[e]
+                    .predict(self.bitpos, self.prefix)
+                    .map(stretch)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        }
+        self.inputs[N_MODELS + 2 + N_PRED_EXPERTS] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
@@ -483,6 +617,11 @@ impl Model {
         self.matchm.update_bit(bit);
         self.indirect.update_bit(bit);
         self.mixer.update(bit);
+        if self.tuning.pred_experts {
+            for e in 0..N_PRED_EXPERTS {
+                self.preds[e].update(bit);
+            }
+        }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
     }

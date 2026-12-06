@@ -12,6 +12,13 @@ fn variants() -> Vec<(String, Tuning)> {
         v.push((format!("level{level}"), Tuning::level(level)));
     }
     v.push((
+        "full-pred-off".into(),
+        Tuning {
+            pred_experts: false,
+            ..base
+        },
+    ));
+    v.push((
         "full+mixmed".into(),
         Tuning {
             mix_med: true,

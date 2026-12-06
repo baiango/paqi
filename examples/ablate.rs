@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use paqi::codec::{self, EncodeOptions};
 use paqi::image;
-use paqi::model::{Tuning, ALL_MODELS};
+use paqi::model::{Tuning, ALL_MODELS, N_MODELS, N_PRED_EXPERTS};
 
 const NAMES: [&str; 20] = [
     "order-0",
@@ -44,7 +44,9 @@ fn main() {
     let t = Instant::now();
     let full = total(&imgs, base);
     let full_secs = t.elapsed().as_secs_f64();
-    println!("full 20-context model: {full} bytes ({full_secs:.1}s)");
+    println!(
+        "full {N_MODELS}-context + {N_PRED_EXPERTS}-predictor model: {full} bytes ({full_secs:.1}s)"
+    );
     println!();
     println!("ablate one model (positive = removing it hurts, i.e. it helps):");
 
@@ -66,6 +68,13 @@ fn main() {
     }
 
     for (label, tuning) in [
+        (
+            "no predictor experts",
+            Tuning {
+                pred_experts: false,
+                ..base
+            },
+        ),
         (
             "no match model",
             Tuning {

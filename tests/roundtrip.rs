@@ -201,6 +201,23 @@ fn effort_levels_roundtrip() {
 }
 
 #[test]
+fn predictor_experts_roundtrip() {
+    let img = make_image(37, 29, 3, 8, |x, y, c| {
+        ((x * 3 + y * 7 + c * 41) % 256) as u16
+    });
+    for pred_experts in [false, true] {
+        let tuning = Tuning {
+            pred_experts,
+            ..Tuning::default()
+        };
+        let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+        let (back, header) = codec::decode(&coded).unwrap();
+        assert_eq!(back, img);
+        assert_eq!(header.tuning.pred_experts, pred_experts);
+    }
+}
+
+#[test]
 fn invalid_model_header_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x + y) as u16);
     let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();

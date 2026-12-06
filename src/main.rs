@@ -32,8 +32,8 @@ decompression. Progressive JPEGs are stored as-is. Use --pixels to force the
 2D pixel model instead.
 
 The pixel model uses a PAQ-style context mixer: neighbourhood, gradient/MED
-and inter-channel contexts plus a match model are mixed by a logistic network
-and coded with a binary arithmetic coder.
+and inter-channel contexts plus a match model and predictor experts are mixed
+by a single logistic network and coded with a binary arithmetic coder.
 ";
 
 fn main() {
@@ -171,9 +171,14 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "model   level {}, {} contexts, lr 2^-{}, count limit {}, colour {}",
+        "model   level {}, {} contexts + {} predictors, lr 2^-{}, count limit {}, colour {}",
         a.level,
         tuning.model_mask.count_ones(),
+        if tuning.pred_experts {
+            paqi::model::N_PRED_EXPERTS
+        } else {
+            0
+        },
         tuning.lr_shift,
         tuning.limit,
         color_name(if a.opts.color == ColorMode::Auto {
@@ -469,8 +474,13 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
         println!("layout    16-bit planar (independent high/low byte planes)");
     }
     println!(
-        "model     {} contexts, lr 2^-{}, count limit {}, tables {:+}",
+        "model     {} contexts + {} predictors, lr 2^-{}, count limit {}, tables {:+}",
         h.tuning.model_mask.count_ones(),
+        if h.tuning.pred_experts {
+            paqi::model::N_PRED_EXPERTS
+        } else {
+            0
+        },
         h.tuning.lr_shift,
         h.tuning.limit,
         h.tuning.table_delta
