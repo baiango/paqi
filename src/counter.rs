@@ -11,11 +11,21 @@
 
 pub const DEFAULT_LIMIT: u32 = 127;
 
-#[inline]
-fn shift_for(n: u32) -> u32 {
-    // 1 + floor(log2(n+1)), capped at 7.
-    (1 + (n + 1).ilog2()).min(7)
-}
+const SHIFT_FOR: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut v = n + 1;
+        let mut bits = 0u32;
+        while v > 1 {
+            v >>= 1;
+            bits += 1;
+        }
+        t[n] = if 1 + bits > 7 { 7 } else { 1 + bits } as u8;
+        n += 1;
+    }
+    t
+};
 
 pub struct CounterTable {
     slots: Vec<u32>,
@@ -46,21 +56,39 @@ impl CounterTable {
     /// 12 bit probability for slot `idx`.
     #[inline]
     pub fn p(&self, idx: usize) -> i32 {
-        let s = self.slots[idx & self.mask];
+        self.p_premasked(idx & self.mask)
+    }
+
+    /// 12 bit probability for an `idx` already masked to table size.
+    #[inline]
+    pub fn p_premasked(&self, idx: usize) -> i32 {
+        debug_assert!(idx < self.slots.len());
+        // SAFETY: `mask == slots.len() - 1` and callers mask the index.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
         let p16 = (s & 0xffff) as i32;
         ((p16 + 8) >> 4).clamp(1, 4095)
     }
 
     #[inline]
     pub fn update(&mut self, idx: usize, bit: u32) {
-        let idx = idx & self.mask;
-        let s = self.slots[idx];
+        self.update_premasked(idx & self.mask, bit);
+    }
+
+    #[inline]
+    pub fn update_premasked(&mut self, idx: usize, bit: u32) {
+        debug_assert!(idx < self.slots.len());
+        // SAFETY: see `p_premasked`.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
         let p = (s & 0xffff) as i32;
         let n = s >> 16;
         let target = (bit as i32) * 65535;
-        let np = p + ((target - p) >> shift_for(n));
+        debug_assert!(n < 256);
+        let shift = SHIFT_FOR[n as usize] as i32;
+        let np = p + ((target - p) >> shift);
         let nn = (n + 1).min(self.limit);
-        self.slots[idx] = (np as u32 & 0xffff) | (nn << 16);
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = (np as u32 & 0xffff) | (nn << 16);
+        }
     }
 }
 

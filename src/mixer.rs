@@ -1,7 +1,5 @@
 //! Logistic mixing.
 
-use crate::tables::squash;
-
 /// A gated linear mixer in the logistic domain.
 ///
 /// Several weight sets ("gates") are kept; the caller selects the one best
@@ -11,6 +9,7 @@ pub struct Mixer {
     pub n_sets: usize,
     w: Vec<i32>,
     inputs: Vec<i32>,
+    squash_tbl: &'static [i16; 4096],
     pub sel: usize,
     pub pr: i32,
     lr_shift: u32,
@@ -27,6 +26,7 @@ impl Mixer {
             n_sets,
             w: vec![(65536 / n as i32).max(1); n * n_sets],
             inputs: vec![0; n],
+            squash_tbl: std::sync::LazyLock::force(&crate::tables::SQUASH),
             sel: 0,
             pr: 2048,
             lr_shift: lr_shift.clamp(8, 24),
@@ -36,6 +36,13 @@ impl Mixer {
     #[inline]
     pub fn set_inputs(&mut self, inputs: &[i32]) {
         self.inputs[..inputs.len()].copy_from_slice(inputs);
+    }
+
+    #[inline(always)]
+    fn squash_logit(&self, x: i32) -> i32 {
+        let idx = (x.clamp(-2047, 2047) + 2048) as usize;
+        // SAFETY: the clamp keeps `idx` in 0..4096.
+        unsafe { *self.squash_tbl.get_unchecked(idx) as i32 }
     }
 
     /// Dot-product prediction using a borrowed input slice without copying it
@@ -49,7 +56,7 @@ impl Mixer {
         for (&w, &x) in ws.iter().zip(inputs.iter()) {
             dot += (w as i64) * (x as i64);
         }
-        self.pr = squash((dot >> 16) as i32);
+        self.pr = self.squash_logit((dot >> 16) as i32);
         self.pr
     }
 
@@ -72,7 +79,7 @@ impl Mixer {
         for i in 0..self.n {
             dot += (self.w[base + i] as i64) * (self.inputs[i] as i64);
         }
-        self.pr = squash((dot >> 16) as i32);
+        self.pr = self.squash_logit((dot >> 16) as i32);
         self.pr
     }
 

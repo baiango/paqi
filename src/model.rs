@@ -13,7 +13,7 @@ use crate::image::ImageData;
 use crate::indirect::IndirectModel;
 use crate::match_model::MatchModel;
 use crate::mixer::Mixer;
-use crate::tables::{grad8, q8, stretch};
+use crate::tables::{grad8, q8};
 
 pub const N_MODELS: usize = 20;
 pub const N_MODELS_V10: usize = 22;
@@ -30,6 +30,8 @@ pub const N_PRED_EXPERTS_V10: usize = 24;
 pub const N_PRED_EXPERTS_V11: usize = 30;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
+const REF_LAGS: usize = 64;
+const REF_MIN_SAMPLES: u32 = 16;
 
 pub const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 pub const N_INPUTS_V10: usize = N_MODELS_V10 + 2 + N_PRED_EXPERTS_V10 + 1;
@@ -37,9 +39,9 @@ pub const N_INPUTS_V11: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V11 + 1;
 
 /// Container format version written by new encoders. Version 10 adds the
 /// self-describing feature header; version 11 widens periods, adds reference
-/// modes and the 26-context/30-predictor model. Streams whose semantics fit an
-/// older version are still emitted as that version.
-pub const CURRENT_FORMAT_VERSION: u8 = 11;
+/// modes and the 26-context/30-predictor model; version 12 fixes the default
+/// path to that geometry with universal causal reference predictors.
+pub const CURRENT_FORMAT_VERSION: u8 = 12;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -388,11 +390,11 @@ struct PredExpert {
     conf: CounterTable,
     idx: usize,
     pbit: u8,
-    bit_valid: bool,
+    /// 0 = no active update, 1 = confidence table, 2 = rescue table.
+    mode: u8,
     /// Sparse table used after the known prefix stops matching the proposal.
     rescue: CounterTable,
     rescue_idx: usize,
-    rescue_valid: bool,
 }
 
 impl PredExpert {
@@ -403,16 +405,16 @@ impl PredExpert {
             conf: CounterTable::with_limit(PRED_CONF_BITS, PRED_CONF_LIMIT),
             idx: 0,
             pbit: 0,
-            bit_valid: false,
+            mode: 0,
             rescue: CounterTable::with_limit(12, 31),
             rescue_idx: 0,
-            rescue_valid: false,
         }
     }
 
     #[inline]
     fn reset(&mut self) {
         self.valid = false;
+        self.mode = 0;
     }
 
     #[inline]
@@ -420,12 +422,12 @@ impl PredExpert {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
         self.valid = true;
+        self.mode = 0;
     }
 
     #[inline(always)]
     fn predict(&mut self, bitpos: u32, prefix: u32, rescue: bool) -> Option<i32> {
-        self.bit_valid = false;
-        self.rescue_valid = false;
+        self.mode = 0;
         if !self.valid {
             return None;
         }
@@ -439,24 +441,51 @@ impl PredExpert {
             let idx = mix2((self.pred as u32) * 9 + bitpos, prefix.wrapping_mul(257)) as usize
                 & self.rescue.mask();
             self.rescue_idx = idx;
-            self.rescue_valid = true;
-            return Some(self.rescue.p(idx));
+            self.mode = 2;
+            return Some(self.rescue.p_premasked(idx));
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
         let idx = (bitpos as usize * 256) + self.pred as usize;
-        let pc = self.conf.p(idx);
+        let pc = self.conf.p_premasked(idx);
         self.idx = idx;
         self.pbit = pbit as u8;
-        self.bit_valid = true;
+        self.mode = 1;
         Some(if pbit == 1 { pc } else { 4096 - pc })
+    }
+
+    /// Fast path for a live expert in a version with rescue enabled: the
+    /// expert is known valid, so no `Option` or validity check is needed.
+    #[inline(always)]
+    fn predict_rescue(&mut self, bitpos: u32, prefix: u32) -> i32 {
+        let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
+        if prefix != expected {
+            let idx = mix2((self.pred as u32) * 9 + bitpos, prefix.wrapping_mul(257)) as usize
+                & self.rescue.mask();
+            self.rescue_idx = idx;
+            self.mode = 2;
+            return self.rescue.p_premasked(idx);
+        }
+        let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
+        let idx = (bitpos as usize * 256) + self.pred as usize;
+        let pc = self.conf.p_premasked(idx);
+        self.idx = idx;
+        self.pbit = pbit as u8;
+        self.mode = 1;
+        if pbit == 1 {
+            pc
+        } else {
+            4096 - pc
+        }
     }
 
     #[inline(always)]
     fn update(&mut self, bit: u32) {
-        if self.bit_valid {
-            self.conf.update(self.idx, (bit == self.pbit as u32) as u32);
-        } else if self.rescue_valid {
-            self.rescue.update(self.rescue_idx, bit);
+        match self.mode {
+            1 => self
+                .conf
+                .update_premasked(self.idx, (bit == self.pbit as u32) as u32),
+            2 => self.rescue.update_premasked(self.rescue_idx, bit),
+            _ => {}
         }
     }
 }
@@ -557,6 +586,8 @@ pub struct Model<
     const NI: usize = N_INPUTS,
 > {
     counters: Vec<CounterTable>,
+    active_ctx: [u8; NM],
+    n_active_ctx: usize,
     mixer: Mixer,
     matchm: MatchModel,
     indirect: IndirectModel,
@@ -585,6 +616,26 @@ pub struct Model<
     /// Raw streams code one channel plane at a time and must not use
     /// co-located samples from another (not yet coded) plane.
     channel_planar: bool,
+    stretch_tbl: &'static [i16; 4096],
+    /// Version-12 universal causal reference adaptation. For every channel,
+    /// row lags 1..=64 and column lags 1..=64 accumulate prediction mismatches
+    /// from already decoded bytes. The counts are only advanced from a pending
+    /// observation at the next `start_byte`, once the decoder has written the
+    /// previous byte into `img`.
+    row_err: Box<[[u32; REF_LAGS + 1]; 4]>,
+    col_err: Box<[[u32; REF_LAGS + 1]; 4]>,
+    row_best: [u8; 4],
+    col_best: [u8; 4],
+    cur_x: u32,
+    cur_y: u32,
+    cur_c: u8,
+    pending_byte: u8,
+    pending_x: u32,
+    pending_y: u32,
+    pending_c: u8,
+    has_pending: bool,
+    live_preds: [u8; NP],
+    n_live_preds: usize,
     n_preds: usize,
     n_inputs: usize,
     config: ModelConfig,
@@ -601,7 +652,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
-        // Version-11 streams always run contexts 20..25; the serialized mask
+        // Version-11+ streams always run contexts 20..25; the serialized mask
         // only carries the legacy 20 bits.
         let mut tuning = tuning;
         if tuning.format_version >= 11 {
@@ -624,8 +675,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             .collect();
         let n_preds = NP;
         let n_inputs = NI;
+        let mut active_ctx = [0u8; NM];
+        let mut n_active_ctx = 0usize;
+        for i in 0..NM {
+            if tuning.is_enabled(i) {
+                active_ctx[n_active_ctx] = i as u8;
+                n_active_ctx += 1;
+            }
+        }
         Self {
             counters,
+            active_ctx,
+            n_active_ctx,
             mixer: Mixer::with_lr(n_inputs, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
             matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: if config.has(6) {
@@ -653,10 +714,127 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ref_byte: 0,
             ref_valid: false,
             channel_planar: config.channel_planar,
+            stretch_tbl: std::sync::LazyLock::force(&crate::tables::STRETCH),
+            row_err: Box::new([[0; REF_LAGS + 1]; 4]),
+            col_err: Box::new([[0; REF_LAGS + 1]; 4]),
+            row_best: [0; 4],
+            col_best: [0; 4],
+            cur_x: 0,
+            cur_y: 0,
+            cur_c: 0,
+            pending_byte: 0,
+            pending_x: 0,
+            pending_y: 0,
+            pending_c: 0,
+            has_pending: false,
+            live_preds: [0; NP],
+            n_live_preds: 0,
             n_preds,
             n_inputs,
             config,
         }
+    }
+
+    /// Pick the smallest-error lag whose deterministic sample count reaches
+    /// `REF_MIN_SAMPLES`. Ties prefer the shorter lag; zero means no choice.
+    #[inline]
+    fn pick_lag(errors: &[u32; REF_LAGS + 1], fixed: u64, extent: u64) -> u8 {
+        let mut best = 0u8;
+        let mut best_err = 0u64;
+        let mut best_n = 1u64;
+        for (lag, &error) in errors.iter().enumerate().take(REF_LAGS + 1).skip(1) {
+            if extent <= lag as u64 {
+                continue;
+            }
+            let n = fixed * (extent - lag as u64);
+            if n < REF_MIN_SAMPLES as u64 {
+                continue;
+            }
+            let e = error as u64;
+            if best == 0 || e * best_n < best_err * n {
+                best = lag as u8;
+                best_err = e;
+                best_n = n;
+            }
+        }
+        best
+    }
+
+    /// Fold the previous byte's pending observation into the universal lag
+    /// scores. Only already-decoded pixels are read; the decoder has written
+    /// the pending byte before the next `start_byte`. The number of valid
+    /// samples for lag q is deterministic from the image size, so only error
+    /// counts need storage.
+    #[inline]
+    fn observe_pending(&mut self, img: &ImageData) {
+        if !self.has_pending {
+            return;
+        }
+        self.has_pending = false;
+        let x = self.pending_x as usize;
+        let y = self.pending_y as usize;
+        let c = self.pending_c as usize;
+        let ch = img.channels as usize;
+        let w = img.width as usize;
+        let stride = w * ch;
+        if x == 0 || y == 0 || ch == 0 {
+            return;
+        }
+        let samples = &img.samples;
+        debug_assert!(samples.len() >= img.expected_samples());
+        let ptr = samples.as_ptr();
+        let actual = self.pending_byte as u32;
+        let pix = y * stride + x * ch + c;
+        // SAFETY: every index below is inside the decoded image: x >= 1,
+        // y >= 1, and the lag loops stay within the rows/columns above and to
+        // the left of (x, y).
+        let left = unsafe { (*ptr.add(pix - ch) & 0xff) as u32 };
+        let qmax = y.min(REF_LAGS);
+        let row_err = &mut self.row_err[c][1..=qmax];
+        let mut ri = pix;
+        for e in row_err.iter_mut() {
+            ri -= stride;
+            let (r, rl) = unsafe {
+                (
+                    (*ptr.add(ri) & 0xff) as u32,
+                    (*ptr.add(ri - ch) & 0xff) as u32,
+                )
+            };
+            let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
+            *e += (actual != pred) as u32;
+        }
+        let pmax = x.min(REF_LAGS);
+        let up_idx = pix - stride;
+        let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
+        let col_err = &mut self.col_err[c][1..=pmax];
+        let mut ci = pix;
+        let mut ui = up_idx;
+        for e in col_err.iter_mut() {
+            ci -= ch;
+            ui -= ch;
+            let (r, ru) = unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
+            let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
+            *e += (actual != pred) as u32;
+        }
+    }
+
+    /// Recompute the best lag for each channel from the observations folded in
+    /// so far. At the start of row `rows_done` the row scores cover rows
+    /// 0..rows_done and the column scores cover rows 0..rows_done.
+    fn update_best(&mut self, w: usize, rows_done: usize) {
+        let row_fixed = w.saturating_sub(1) as u64;
+        let col_fixed = rows_done.saturating_sub(1) as u64;
+        for c in 0..4 {
+            self.row_best[c] = Self::pick_lag(&self.row_err[c], row_fixed, rows_done as u64);
+            self.col_best[c] = Self::pick_lag(&self.col_err[c], col_fixed, w as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn stretch_p(&self, p: i32) -> i32 {
+        debug_assert!((0..4096).contains(&p));
+        // SAFETY: callers pass a 12-bit probability from a probability table.
+        unsafe { *self.stretch_tbl.get_unchecked(p as usize) as i32 }
     }
 
     #[inline]
@@ -668,6 +846,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
+        if self.tuning.format_version >= 12 {
+            self.observe_pending(img);
+            self.cur_x = x as u32;
+            self.cur_y = y as u32;
+            self.cur_c = c as u8;
+        }
         if self.config.has(0)
             && self.config.spatial == 1
             && self.config.period_y > 0
@@ -900,45 +1084,80 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let dr = 2 * ur as i32 - uur as i32;
         self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
 
-        // Version-11 causal references. The state is reset per row/channel and
-        // only ever reads already coded coordinates.
+        // Causal references. Version 12 always runs the adaptive universal
+        // lag predictors; legacy v11 streams use the stored feature modes.
         if NP > N_PRED_EXPERTS {
-            self.ref_valid = false;
-            if x == 0 {
-                for d in self.dc.iter_mut() {
-                    d.reset();
-                }
-            }
-            if self.config.ref_mode != 0 {
-                let q = self.config.period_y as isize;
-                let row_ref = self.config.ref_mode & 1 != 0 && q > 0 && yi >= q;
-                let col_ref = self.config.ref_mode & 2 != 0
-                    && self.config.period_x > 0
-                    && x >= self.config.period_x as usize;
-                if row_ref && (self.config.ref_mode & 2 == 0 || !col_ref) {
-                    let shift = q * self.config.shift_y as isize;
-                    if shift != 0 {
-                        let xr = (xi - shift).rem_euclid(img.width as isize);
-                        let r = f.get(xr, yi - q, c);
-                        self.set_reference(22, r, c);
-                    } else {
-                        let r = f.get(xi, yi - q, c);
-                        self.set_reference(17, r, c);
+            if self.tuning.format_version >= 12 {
+                self.ref_valid = false;
+                self.ref_byte = 0;
+                if x == 0 && c == 0 {
+                    self.update_best(img.width as usize, y);
+                    for d in self.dc.iter_mut() {
+                        d.reset();
                     }
-                } else if col_ref && self.config.ref_mode & 1 == 0 {
-                    let r = f.get(xi - self.config.period_x as isize, yi, c);
-                    self.set_reference(18, r, c);
+                }
+                self.preds[17].reset();
+                self.preds[18].reset();
+                self.preds[19].reset();
+                self.preds[22].reset();
+                let q = self.row_best[c] as usize;
+                if q > 0 && y >= q {
+                    let r = f.get(xi, yi - q as isize, c) & 0xff;
+                    self.ref_byte = r as u8;
+                    self.ref_valid = true;
+                    if x >= 1 {
+                        let latest = self.dc[c].latest as u32;
+                        self.preds[17].set((r + latest) & 0xff);
+                        let mode = self.dc[c].mode as u32;
+                        self.preds[19].set((r + mode) & 0xff);
+                    }
+                }
+                let p = self.col_best[c] as usize;
+                if p > 0 && x >= p && y >= 1 {
+                    let r = f.get(xi - p as isize, yi, c) & 0xff;
+                    let up = f.get(xi, yi - 1, c) & 0xff;
+                    let ru = f.get(xi - p as isize, yi - 1, c) & 0xff;
+                    let pred = r.wrapping_add(up).wrapping_sub(ru) & 0xff;
+                    self.preds[18].set(pred);
+                }
+            } else {
+                self.ref_valid = false;
+                if x == 0 {
+                    for d in self.dc.iter_mut() {
+                        d.reset();
+                    }
+                }
+                if self.config.ref_mode != 0 {
+                    let q = self.config.period_y as isize;
+                    let row_ref = self.config.ref_mode & 1 != 0 && q > 0 && yi >= q;
+                    let col_ref = self.config.ref_mode & 2 != 0
+                        && self.config.period_x > 0
+                        && x >= self.config.period_x as usize;
+                    if row_ref && (self.config.ref_mode & 2 == 0 || !col_ref) {
+                        let shift = q * self.config.shift_y as isize;
+                        if shift != 0 {
+                            let xr = (xi - shift).rem_euclid(img.width as isize);
+                            let r = f.get(xr, yi - q, c);
+                            self.set_reference(22, r, c);
+                        } else {
+                            let r = f.get(xi, yi - q, c);
+                            self.set_reference(17, r, c);
+                        }
+                    } else if col_ref && self.config.ref_mode & 1 == 0 {
+                        let r = f.get(xi - self.config.period_x as isize, yi, c);
+                        self.set_reference(18, r, c);
+                    } else {
+                        self.preds[17].reset();
+                        self.preds[18].reset();
+                        self.preds[19].reset();
+                        self.preds[22].reset();
+                    }
                 } else {
                     self.preds[17].reset();
                     self.preds[18].reset();
                     self.preds[19].reset();
                     self.preds[22].reset();
                 }
-            } else {
-                self.preds[17].reset();
-                self.preds[18].reset();
-                self.preds[19].reset();
-                self.preds[22].reset();
             }
         }
 
@@ -957,6 +1176,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.hashes[23] = mix2(salt, (delta != 0) as u32 | ((self.ref_valid as u32) << 1));
             self.hashes[24] = 0;
             self.hashes[25] = 0;
+        }
+
+        // Maintain the list of predictor experts that are valid for this
+        // byte; inactive experts stay at a zero mixer input without paying a
+        // per-bit scan over every reserved slot.
+        for a in 0..self.n_live_preds {
+            let e = self.live_preds[a] as usize;
+            self.inputs[NM + 2 + e] = 0;
+        }
+        self.n_live_preds = 0;
+        if self.tuning.pred_experts {
+            for e in 0..self.n_preds {
+                if self.preds[e].valid {
+                    self.live_preds[self.n_live_preds] = e as u8;
+                    self.n_live_preds += 1;
+                }
+            }
         }
 
         self.prefix = 1;
@@ -989,51 +1225,61 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn predict(&mut self) -> i32 {
         let ps = self.salts[(self.prefix & 0xff) as usize];
-        for i in 0..NM {
-            if !self.tuning.is_enabled(i) {
-                self.idx[i] = 0;
-                self.inputs[i] = 0;
-                continue;
-            }
+        for a in 0..self.n_active_ctx {
+            // SAFETY: `active_ctx[..n_active_ctx]` holds distinct indices in
+            // `0..NM`; `counter`, `idx`, `hashes` and `inputs` all have NM
+            // entries.
+            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
+            let counter = unsafe { self.counters.get_unchecked(i) };
             let idx = if self.tuning.format_version >= 9 && self.direct_index && i < 2 {
                 let raw = if i == 0 {
                     ((self.ch as u32) << 8) | (self.prefix & 255)
                 } else {
                     ((self.ch as u32) << 16) | ((self.prefix & 255) << 8) | self.left_byte as u32
                 };
-                raw as usize & self.counters[i].mask()
+                raw as usize & counter.mask()
             } else {
-                (self.hashes[i] ^ ps) as usize & self.counters[i].mask()
+                (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask()
             };
-            self.idx[i] = idx;
-            self.inputs[i] = stretch(self.counters[i].p(idx));
+            unsafe {
+                *self.idx.get_unchecked_mut(i) = idx;
+                *self.inputs.get_unchecked_mut(i) = self.stretch_p(counter.p_premasked(idx));
+            }
         }
         self.inputs[NM] = if self.tuning.use_match {
-            self.matchm
-                .predict_bit(self.bitpos, self.prefix)
-                .map(stretch)
-                .unwrap_or(0)
+            let p = self.matchm.predict_bit(self.bitpos, self.prefix);
+            p.map_or(0, |v| self.stretch_p(v))
         } else {
             self.matchm.predict_bit(self.bitpos, self.prefix);
             0
         };
         self.inputs[NM + 1] = if self.indirect_on() {
-            self.indirect
-                .predict_bit(self.bitpos, self.prefix)
-                .map(stretch)
-                .unwrap_or(0)
+            let p = self.indirect.predict_bit(self.bitpos, self.prefix);
+            p.map_or(0, |v| self.stretch_p(v))
         } else {
             0
         };
-        for e in 0..self.n_preds {
-            self.inputs[NM + 2 + e] = if self.tuning.pred_experts {
-                self.preds[e]
-                    .predict(self.bitpos, self.prefix, self.tuning.format_version >= 9)
-                    .map(stretch)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+        if self.tuning.format_version >= 9 {
+            let live = &self.live_preds;
+            let preds = &mut self.preds;
+            let inputs = &mut self.inputs;
+            let tbl = self.stretch_tbl;
+            for a in 0..self.n_live_preds {
+                let e = unsafe { *live.get_unchecked(a) } as usize;
+                let p =
+                    unsafe { preds.get_unchecked_mut(e) }.predict_rescue(self.bitpos, self.prefix);
+                // SAFETY: probabilities are 12-bit values in 0..4096.
+                let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
+                unsafe {
+                    *inputs.get_unchecked_mut(NM + 2 + e) = s;
+                }
+            }
+        } else {
+            for a in 0..self.n_live_preds {
+                let e = self.live_preds[a] as usize;
+                let p = self.preds[e].predict(self.bitpos, self.prefix, false);
+                self.inputs[NM + 2 + e] = p.map_or(0, |v| self.stretch_p(v));
+            }
         }
         self.inputs[NM + 2 + self.n_preds] = 256; // bias
 
@@ -1050,9 +1296,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
-        for i in 0..NM {
-            if self.tuning.is_enabled(i) {
-                self.counters[i].update(self.idx[i], bit);
+        for a in 0..self.n_active_ctx {
+            // SAFETY: same invariant as the context prediction loop.
+            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
+            let idx = unsafe { *self.idx.get_unchecked(i) };
+            unsafe {
+                self.counters
+                    .get_unchecked_mut(i)
+                    .update_premasked(idx, bit);
             }
         }
         self.matchm.update_bit(bit);
@@ -1060,9 +1311,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.indirect.update_bit(bit);
         }
         self.mixer.update_with(bit, &self.inputs[..self.n_inputs]);
-        if self.tuning.pred_experts {
-            for e in 0..self.n_preds {
-                self.preds[e].update(bit);
+        {
+            let live = &self.live_preds;
+            let preds = &mut self.preds;
+            for a in 0..self.n_live_preds {
+                let e = unsafe { *live.get_unchecked(a) } as usize;
+                unsafe { preds.get_unchecked_mut(e) }.update(bit);
             }
         }
         self.prefix = (self.prefix << 1) | bit;
@@ -1071,7 +1325,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
-        if self.ref_valid && self.config.dc_mode != 0 {
+        if self.tuning.format_version >= 12 {
+            if self.ref_valid {
+                let delta = byte.wrapping_sub(self.ref_byte);
+                self.dc[self.ch].push(delta);
+            }
+            self.pending_byte = byte;
+            self.pending_x = self.cur_x;
+            self.pending_y = self.cur_y;
+            self.pending_c = self.cur_c;
+            self.has_pending = true;
+        } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
             self.dc[self.ch].push(delta);
         }

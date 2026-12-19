@@ -4,9 +4,8 @@ use std::sync::LazyLock;
 
 use crate::arith::{Decoder, Encoder};
 use crate::image::{
-    color_forward, color_forward_aligned, color_inverse, color_inverse_aligned,
-    find_horizontal_shift, spatial_forward_sub, spatial_forward_up, spatial_inverse_sub,
-    spatial_inverse_up, ColorMode, ImageData,
+    color_forward, color_inverse, color_inverse_aligned, spatial_inverse_sub, spatial_inverse_up,
+    ColorMode, ImageData,
 };
 use crate::model::{
     Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_MODELS, N_MODELS_V10,
@@ -15,10 +14,10 @@ use crate::model::{
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
 /// Current container version. Version 10 adds the self-describing feature
-/// header; version 11 widens periods to 0..64 and adds reference/DC modes.
-/// Streams whose semantics fit an older version are still emitted as that
-/// version.
-pub(crate) const VERSION: u8 = 11;
+/// header; version 11 widens periods to 0..64 and adds reference/DC modes;
+/// version 12 is the fixed default path using the 26/30/59 model geometry and
+/// universal causal reference predictors with an all-zero feature header.
+pub(crate) const VERSION: u8 = 12;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -111,6 +110,12 @@ impl V10Header {
     }
 
     fn from_bytes(b: &[u8; V10_HEADER_LEN], version: u8) -> Result<Self, String> {
+        if version >= 12 {
+            if b.iter().any(|&v| v != 0) {
+                return Err("nonzero feature fields in fixed version-12 header".into());
+            }
+            return Ok(Self::default());
+        }
         let features = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let allowed = if version >= 11 { 0x0003_ffff } else { 0xff };
         if features & !allowed != 0 {
@@ -321,658 +326,6 @@ fn crc32_image(img: &ImageData) -> u32 {
     !crc
 }
 
-/// Fixed-point `log2(n)` in Q16, for `n >= 1`.
-///
-/// The result is `k<<16` plus 16 fractional bits extracted by repeated
-/// squaring of the Q32 mantissa, so the value is deterministic and integer
-/// only. For the counts used here the error against an exact logarithm is at
-/// most one Q16 unit.
-fn log2_q16(n: u32) -> u64 {
-    debug_assert!(n > 0);
-    let k = 31 - n.leading_zeros();
-    // Q32 mantissa in [1, 2).
-    let mut x = ((n as u64) << 32) >> k;
-    let mut res = (k as u64) << 16;
-    for bit in (0..16).rev() {
-        x = ((x as u128 * x as u128) >> 32) as u64;
-        if x >= 2u64 << 32 {
-            x >>= 1;
-            res |= 1 << bit;
-        }
-    }
-    res
-}
-
-/// Conditional entropy `H(cur|left) + H(cur|up)` of one joint histogram,
-/// summed over all 65,536 `(cur, neighbour)` cells. The neighbour marginal is
-/// derived by summing the joint counts, so only one 256 KiB table is needed.
-fn hist_conditional_entropy(hist: &[u32; 1 << 16]) -> u128 {
-    let mut joint = 0u128;
-    for &c in hist.iter() {
-        if c != 0 {
-            joint += c as u128 * log2_q16(c) as u128;
-        }
-    }
-    let mut marginal = 0u128;
-    for nb in 0..256usize {
-        let mut n = 0u32;
-        for cur in 0..256usize {
-            n += hist[(cur << 8) | nb];
-        }
-        if n != 0 {
-            marginal += n as u128 * log2_q16(n) as u128;
-        }
-    }
-    marginal - joint
-}
-
-/// Interleaved-stream equivalent of `conditional_entropy_total`: left neighbour
-/// is the previous byte in raster order (for chroma that is the previous
-/// channel of the same pixel). Used only by the deterministic layout score.
-fn conditional_entropy_interleaved(img: &ImageData) -> u128 {
-    debug_assert_eq!(img.bits, 8);
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    let stride = w * ch;
-    let mut hist = Box::new([0u32; 1 << 16]);
-    let mut total = 0u128;
-    for c in 0..ch {
-        hist.fill(0);
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * stride + x * ch + c;
-                if i == 0 {
-                    continue;
-                }
-                let cur = img.samples[i] as usize;
-                let nb = img.samples[i - 1] as usize;
-                hist[(cur << 8) | nb] += 1;
-            }
-        }
-        total += hist_conditional_entropy(&hist);
-        hist.fill(0);
-        for y in 1..h {
-            for x in 0..w {
-                let i = y * stride + x * ch + c;
-                let cur = img.samples[i] as usize;
-                let nb = img.samples[i - stride] as usize;
-                hist[(cur << 8) | nb] += 1;
-            }
-        }
-        total += hist_conditional_entropy(&hist);
-    }
-    total
-}
-
-/// Zero-order entropy cost in Q16 bits for a spatial-filtered candidate with
-/// `matched_bytes` exact-repeat bytes (charged 0.5 bit) and the rest at H0,
-/// plus 16 B header and 16 B warmup accounting.
-fn residual_repeat_score(img: &ImageData, matched_bytes: u64) -> u128 {
-    let n = img.samples.len() as u64;
-    let mut hist = [0u32; 256];
-    for &s in &img.samples {
-        hist[(s & 0xff) as usize] += 1;
-    }
-    let mut h_total = (n as u128) * (log2_q16(n as u32) as u128);
-    for &c in &hist {
-        if c != 0 {
-            h_total -= (c as u128) * (log2_q16(c) as u128);
-        }
-    }
-    let h0_per_byte = if n > 0 { h_total / n as u128 } else { 0 };
-    let unmatched = n.saturating_sub(matched_bytes);
-    (unmatched as u128) * h0_per_byte + (matched_bytes as u128) * (1u128 << 15) + (256u128 << 16)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PeriodStats {
-    period: u8,
-    matched_bytes: u64,
-    eligible_bytes: u64,
-    repeats: u64,
-    /// True when matches tolerate a small modular difference.
-    near: bool,
-}
-
-impl PeriodStats {
-    fn coverage_pct_at_least(&self, pct: u64) -> bool {
-        self.matched_bytes * 100 >= self.eligible_bytes * pct
-    }
-    /// Compare coverage fractions without floating point.
-    fn better_than(&self, other: &PeriodStats) -> bool {
-        let lhs = self.matched_bytes as u128 * other.eligible_bytes as u128;
-        let rhs = other.matched_bytes as u128 * self.eligible_bytes as u128;
-        lhs > rhs || (lhs == rhs && self.period < other.period)
-    }
-}
-
-/// Two samples are a near repeat when their modular difference is at most two
-/// in either direction (0/255 wrap included). Jitter cells in the adversarial
-/// set use +-1/+-2, so this is the tightest useful tolerance.
-const NEAR_TOL: u32 = 2;
-
-#[inline]
-fn is_near(a: u16, b: u16) -> bool {
-    let d = (a.wrapping_sub(b) & 0xff) as u32;
-    d <= NEAR_TOL || d >= 256 - NEAR_TOL
-}
-
-#[inline]
-fn hash_filtered_bytes(samples: &[u16]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &s in samples {
-        h ^= (s & 0xff) as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^ (h >> 29)
-}
-
-fn find_row_period(img: &ImageData) -> Option<PeriodStats> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    if h < 2 || w < 2 || ch == 0 {
-        return None;
-    }
-    let row_len = w * ch;
-    // Column 0 is kept raw by Sub and carries no residual repetition; compare
-    // only x>=1 so chance matches there cannot favour multiples of Q.
-    let compared = (w - 1) * ch;
-    let mut hashes = Vec::with_capacity(h);
-    for y in 0..h {
-        let a = y * row_len;
-        hashes.push(hash_filtered_bytes(&img.samples[a + ch..a + row_len]));
-    }
-    let qmax = 64usize.min((h - 1) / 2);
-    let mut best: Option<PeriodStats> = None;
-    for q in 1..=qmax {
-        let mut matched = 0u64;
-        let mut repeats = 0u64;
-        for y in q..h {
-            if hashes[y] != hashes[y - q] {
-                continue;
-            }
-            let a = y * row_len;
-            let b = (y - q) * row_len;
-            if img.samples[a + ch..a + row_len] == img.samples[b + ch..b + row_len] {
-                matched += compared as u64;
-                repeats += 1;
-            }
-        }
-        let eligible = ((h - q) * compared) as u64;
-        let st = PeriodStats {
-            period: q as u8,
-            matched_bytes: matched,
-            eligible_bytes: eligible,
-            repeats,
-            near: false,
-        };
-        if best.is_none_or(|b| st.better_than(&b)) {
-            best = Some(st);
-        }
-    }
-    best
-}
-
-/// Coarse-to-fine near-repeat row scan. A strided estimate over sampled rows
-/// and bytes ranks the 64 candidate periods; only the winner is verified over
-/// the whole plane. The exact-equality scan stays full-resolution because its
-/// hashes make it cheap.
-fn find_row_period_near(img: &ImageData) -> Option<PeriodStats> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    if h < 2 || w < 2 || ch == 0 {
-        return None;
-    }
-    let row_len = w * ch;
-    let compared = (w - 1) * ch;
-    let qmax = 64usize.min((h - 1) / 2);
-    let mut best_q = 0usize;
-    let mut best_m = 0u64;
-    let mut best_t = 1u64;
-    for q in 1..=qmax {
-        let mut m = 0u64;
-        let mut t = 0u64;
-        for y in (q..h).step_by(5) {
-            let a = y * row_len + ch;
-            let b = (y - q) * row_len + ch;
-            for i in (0..compared).step_by(7) {
-                if is_near(img.samples[a + i], img.samples[b + i]) {
-                    m += 1;
-                }
-                t += 1;
-            }
-        }
-        if m * best_t > best_m * t {
-            best_m = m;
-            best_t = t;
-            best_q = q;
-        }
-    }
-    if best_q == 0 || best_m * 100 < best_t * 90 {
-        return None;
-    }
-    Some(near_row_stats_at(img, best_q))
-}
-
-fn near_row_stats_at(img: &ImageData, q: usize) -> PeriodStats {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    let row_len = w * ch;
-    let compared = (w - 1) * ch;
-    let mut matched = 0u64;
-    let mut repeats = 0u64;
-    for y in q..h {
-        let a = y * row_len + ch;
-        let b = (y - q) * row_len + ch;
-        let mut m = 0usize;
-        for i in 0..compared {
-            if is_near(img.samples[a + i], img.samples[b + i]) {
-                m += 1;
-            }
-        }
-        matched += m as u64;
-        if m * 2 >= compared {
-            repeats += 1;
-        }
-    }
-    PeriodStats {
-        period: q as u8,
-        matched_bytes: matched,
-        eligible_bytes: ((h - q) * compared) as u64,
-        repeats,
-        near: true,
-    }
-}
-
-fn find_col_period(img: &ImageData) -> Option<PeriodStats> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    if w < 2 || h < 2 || ch == 0 {
-        return None;
-    }
-    let stride = w * ch;
-    // Row 0 is kept raw by Up; compare only the filtered rows y>=1.
-    let col_len = (h - 1) * ch;
-    let mut hashes = Vec::with_capacity(w);
-    let mut col_buf = Vec::with_capacity(h - 1);
-    for x in 0..w {
-        col_buf.clear();
-        for y in 1..h {
-            for c in 0..ch {
-                col_buf.push(img.samples[y * stride + x * ch + c]);
-            }
-        }
-        hashes.push(hash_filtered_bytes(&col_buf));
-    }
-    let qmax = 64usize.min((w - 1) / 2);
-    let mut best: Option<PeriodStats> = None;
-    for q in 1..=qmax {
-        let mut matched = 0u64;
-        let mut repeats = 0u64;
-        for x in q..w {
-            if hashes[x] != hashes[x - q] {
-                continue;
-            }
-            let mut equal = true;
-            for y in 1..h {
-                let a = y * stride + x * ch;
-                let b = y * stride + (x - q) * ch;
-                if img.samples[a..a + ch] != img.samples[b..b + ch] {
-                    equal = false;
-                    break;
-                }
-            }
-            if equal {
-                matched += col_len as u64;
-                repeats += 1;
-            }
-        }
-        let eligible = ((w - q) * col_len) as u64;
-        let st = PeriodStats {
-            period: q as u8,
-            matched_bytes: matched,
-            eligible_bytes: eligible,
-            repeats,
-            near: false,
-        };
-        if best.is_none_or(|b| st.better_than(&b)) {
-            best = Some(st);
-        }
-    }
-    best
-}
-
-/// Coarse-to-fine near-repeat column scan, the transpose of
-/// [`find_row_period_near`].
-fn find_col_period_near(img: &ImageData) -> Option<PeriodStats> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    if w < 2 || h < 2 || ch == 0 {
-        return None;
-    }
-    let stride = w * ch;
-    let qmax = 64usize.min((w - 1) / 2);
-    let mut best_q = 0usize;
-    let mut best_m = 0u64;
-    let mut best_t = 1u64;
-    for q in 1..=qmax {
-        let mut m = 0u64;
-        let mut t = 0u64;
-        for x in (q..w).step_by(5) {
-            for y in (1..h).step_by(7) {
-                let a = y * stride + x * ch;
-                let b = y * stride + (x - q) * ch;
-                for c in 0..ch {
-                    if is_near(img.samples[a + c], img.samples[b + c]) {
-                        m += 1;
-                    }
-                    t += 1;
-                }
-            }
-        }
-        if m * best_t > best_m * t {
-            best_m = m;
-            best_t = t;
-            best_q = q;
-        }
-    }
-    if best_q == 0 || best_m * 100 < best_t * 90 {
-        return None;
-    }
-    Some(near_col_stats_at(img, best_q))
-}
-
-fn near_col_stats_at(img: &ImageData, q: usize) -> PeriodStats {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    let stride = w * ch;
-    let col_len = (h - 1) * ch;
-    let mut matched = 0u64;
-    let mut repeats = 0u64;
-    for x in q..w {
-        let mut m = 0usize;
-        for y in 1..h {
-            let a = y * stride + x * ch;
-            let b = y * stride + (x - q) * ch;
-            for c in 0..ch {
-                if is_near(img.samples[a + c], img.samples[b + c]) {
-                    m += 1;
-                }
-            }
-        }
-        matched += m as u64;
-        if m * 2 >= col_len {
-            repeats += 1;
-        }
-    }
-    PeriodStats {
-        period: q as u8,
-        matched_bytes: matched,
-        eligible_bytes: ((w - q) * col_len) as u64,
-        repeats,
-        near: true,
-    }
-}
-
-/// Shifted-row scan: residual rows that rotate by a constant pixel amount per
-/// row (PNG Sub filters handle this at distance 3). Tries small lags and every
-/// allowed shift, ranks by a strided sample, then verifies the winner.
-fn find_shifted_row_period(img: &ImageData) -> Option<(PeriodStats, i8)> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    if h < 3 || w < 5 || ch == 0 {
-        return None;
-    }
-    let row_len = w * ch;
-    let compared = (w - 1) * ch;
-    let mut best: Option<(usize, i8, u64, u64)> = None;
-    for q in 1..=8usize {
-        for shift in -8i8..=8 {
-            if shift == 0 {
-                continue;
-            }
-            let mut m = 0u64;
-            let mut t = 0u64;
-            for y in (q..h).step_by(5) {
-                let a = y * row_len;
-                let b = (y - q) * row_len;
-                for x in (1..w).step_by(5) {
-                    let xr = (x as isize - q as isize * shift as isize).rem_euclid(w as isize);
-                    let i = a + x * ch;
-                    let j = b + xr as usize * ch;
-                    for c in 0..ch {
-                        if is_near(img.samples[i + c], img.samples[j + c]) {
-                            m += 1;
-                        }
-                        t += 1;
-                    }
-                }
-            }
-            if best.is_none_or(|(_, _, bm, bt)| m * bt > bm * t) {
-                best = Some((q, shift, m, t));
-            }
-        }
-    }
-    let (q, shift, m, t) = best?;
-    if m * 100 < t * 90 {
-        return None;
-    }
-    let mut matched = 0u64;
-    let mut repeats = 0u64;
-    for y in q..h {
-        let a = y * row_len;
-        let b = (y - q) * row_len;
-        let mut row_m = 0usize;
-        for x in 1..w {
-            let xr = (x as isize - q as isize * shift as isize).rem_euclid(w as isize);
-            let i = a + x * ch;
-            let j = b + xr as usize * ch;
-            for c in 0..ch {
-                if is_near(img.samples[i + c], img.samples[j + c]) {
-                    row_m += 1;
-                }
-            }
-        }
-        matched += row_m as u64;
-        if row_m * 2 >= compared {
-            repeats += 1;
-        }
-    }
-    let st = PeriodStats {
-        period: q as u8,
-        matched_bytes: matched,
-        eligible_bytes: ((h - q) * compared) as u64,
-        repeats,
-        near: true,
-    };
-    if !st.coverage_pct_at_least(90) || st.repeats < 8 {
-        return None;
-    }
-    Some((st, shift))
-}
-
-fn choose_interleaved(img: &ImageData, matched_bytes: u64) -> bool {
-    let n = img.samples.len() as u128;
-    if n == 0 {
-        return false;
-    }
-    let unmatched = (n as u64).saturating_sub(matched_bytes) as u128;
-    let eff = |total: u128| -> u128 {
-        let per = total / (2 * n);
-        unmatched * per + (matched_bytes as u128) * (1u128 << 15)
-    };
-    let planar = eff(conditional_entropy_total(img));
-    let inter = eff(conditional_entropy_interleaved(img));
-    // 1% guard: prefer planar unless interleaved is clearly better.
-    100 * inter <= 99 * planar
-}
-
-/// Minimal local R02/R06-style spatial detector needed to arm feature bit 0.
-/// Looks for wrapping-Sub row periods and wrapping-Up column periods, then
-/// applies the R50 MDL guard against the best non-spatial score.
-#[inline(never)]
-fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, V10Header)> {
-    if img.bits != 8 || img.width < 2 || img.height < 2 {
-        return None;
-    }
-    let mut sub = img.clone();
-    spatial_forward_sub(&mut sub);
-    let sub_exact = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
-    let mut up = img.clone();
-    spatial_forward_up(&mut up);
-    let up_exact = find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
-
-    // Sparse-near path: jittered repeats never satisfy the exact hash, so fall
-    // back to a tolerant scan. It must be clearly denser than the exact match
-    // and nearly all of the residual must agree; the MDL guard below still has
-    // the final say.
-    let near_candidate =
-        |near: Option<PeriodStats>, exact: Option<PeriodStats>| -> Option<PeriodStats> {
-            let n = near?;
-            if !n.coverage_pct_at_least(90) || n.repeats < 8 {
-                return None;
-            }
-            if let Some(e) = exact {
-                if n.matched_bytes * 10 <= e.matched_bytes * 10 + n.eligible_bytes {
-                    return None;
-                }
-            }
-            Some(n)
-        };
-    let sub_near = if sub_exact.is_none_or(|s| !s.coverage_pct_at_least(90)) {
-        near_candidate(find_row_period_near(&sub), sub_exact)
-    } else {
-        None
-    };
-    let up_near = if up_exact.is_none_or(|s| !s.coverage_pct_at_least(90)) {
-        near_candidate(find_col_period_near(&up), up_exact)
-    } else {
-        None
-    };
-    let pick = |exact: Option<PeriodStats>, near: Option<PeriodStats>| -> Option<PeriodStats> {
-        match (exact, near) {
-            (Some(e), Some(n)) => Some(if n.better_than(&e) { n } else { e }),
-            (e, n) => e.or(n),
-        }
-    };
-    let sub_stats = pick(sub_exact, sub_near);
-    let up_stats = pick(up_exact, up_near);
-    // R15: residual rows that rotate by a constant phase per row have no
-    // fixed lag, so the shifted reference is a separate candidate.
-    let shifted = if sub_stats.is_none() {
-        find_shifted_row_period(&sub)
-    } else {
-        None
-    };
-    let (work, stats, spatial, period_y, period_x, shift_y, shifted) = match (sub_stats, up_stats) {
-        (Some(ss), Some(us)) => {
-            let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
-            let up_score = residual_repeat_score(&up, us.matched_bytes);
-            if sub_score <= up_score {
-                (sub, ss, 1u8, ss.period, 0u8, 0i8, false)
-            } else {
-                (up, us, 2u8, 0u8, us.period, 0i8, false)
-            }
-        }
-        (Some(ss), None) => (sub, ss, 1u8, ss.period, 0u8, 0i8, false),
-        (None, Some(us)) => (up, us, 2u8, 0u8, us.period, 0i8, false),
-        (None, None) => match shifted {
-            Some((ss, sh)) => (sub, ss, 1u8, ss.period, 0u8, sh, true),
-            None => return None,
-        },
-    };
-    let score = residual_repeat_score(&work, stats.matched_bytes);
-    if 20 * score > 19 * best_nonspatial {
-        return None;
-    }
-    if best_nonspatial <= score || best_nonspatial - score < ((64u128 * 8) << 16) {
-        return None;
-    }
-    let interleaved = choose_interleaved(&work, stats.matched_bytes);
-    let mut v10 = V10Header {
-        features: 1
-            | 64
-            | if stats.near { 1 << 8 } else { 0 }
-            | if shifted { 1 << 10 } else { 0 }
-            | if !shifted && (period_y > 0 || period_x > 0) {
-                2
-            } else {
-                0
-            },
-        spatial,
-        period_y,
-        period_x,
-        shift_y,
-        variant: 0,
-        // The row-Q reference is available whenever the Sub residual repeats
-        // down the image; it is exact for a true period and near for jitter.
-        // The analogous column-Q reference covers Up residual streams.
-        ref_mode: match spatial {
-            1 if period_y > 0 => 1,
-            2 if period_x > 0 => 2,
-            _ => 0,
-        },
-        // Near streams use the eight-sample modular mode so single jitter
-        // cells cannot poison the reference offset.
-        dc_mode: match (period_y > 0 || period_x > 0, stats.near) {
-            (false, _) => 0,
-            (true, true) => 2,
-            (true, false) => 1,
-        },
-        mismatch_mode: if stats.near { 1 } else { 0 },
-        ..V10Header::default()
-    };
-    if stats.coverage_pct_at_least(90) && stats.repeats >= 8 {
-        v10.variant |= 2;
-    }
-    if interleaved {
-        v10.variant |= 1;
-    }
-    Some((work, v10))
-}
-
-/// The R01 colour-selection statistic: left/up conditional entropy of the
-/// coded bytes, summed over channels and both spatial directions.
-fn conditional_entropy_total(img: &ImageData) -> u128 {
-    debug_assert_eq!(img.bits, 8);
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    let mut hist = Box::new([0u32; 1 << 16]);
-    let mut total = 0u128;
-    for c in 0..ch {
-        hist.fill(0);
-        for y in 0..h {
-            for x in 1..w {
-                let i = (y * w + x) * ch + c;
-                let cur = img.samples[i] as usize;
-                let nb = img.samples[i - ch] as usize;
-                hist[(cur << 8) | nb] += 1;
-            }
-        }
-        total += hist_conditional_entropy(&hist);
-        hist.fill(0);
-        for y in 1..h {
-            for x in 0..w {
-                let i = (y * w + x) * ch + c;
-                let cur = img.samples[i] as usize;
-                let nb = img.samples[i - w * ch] as usize;
-                hist[(cur << 8) | nb] += 1;
-            }
-        }
-        total += hist_conditional_entropy(&hist);
-    }
-    total
-}
-
 /// Reflected CRC-32 (polynomial `0xEDB8_8320`) byte table, built once.
 static CRC32_TABLE: LazyLock<[u32; 256]> = LazyLock::new(|| {
     let mut table = [0u32; 256];
@@ -1055,7 +408,11 @@ fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
         if v10.needs_v11() {
             11
         } else if v10.is_zero() {
-            9
+            if tuning.format_version >= 12 {
+                12
+            } else {
+                9
+            }
         } else {
             10
         }
@@ -1179,6 +536,24 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() <= pos {
         return Err("truncated PAQ2D header".into());
     }
+    if version >= 12 {
+        if channel_planar {
+            return Err("version 12 stream cannot use channel-planar layout".into());
+        }
+        let expected = if bits == 8 && channels >= 3 {
+            ColorMode::YCoCg
+        } else {
+            ColorMode::None
+        };
+        if color != expected {
+            return Err(format!(
+                "version 12 requires fixed colour transform {expected:?}, got {color:?}"
+            ));
+        }
+        if align.is_some() {
+            return Err("version 12 stream cannot carry alignment shifts".into());
+        }
+    }
     let (suggest_ext, end) = if version >= 9 {
         let code = data[pos];
         (ext_name(code)?.to_string(), pos + 1)
@@ -1233,21 +608,35 @@ pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result
 }
 
 /// Encode with explicit model tuning (the tuning is stored in the header).
+///
+/// Default `Auto` encodes always use the single universal version-12 path:
+/// fixed colour transform, fixed 26/30/59 model geometry, all-zero feature
+/// header, and adaptive causal reference predictors. Explicit non-`Auto`
+/// colour modes and legacy `format_version` values remain available for
+/// library compatibility tests.
 pub fn encode_with(
     img: &ImageData,
     opts: EncodeOptions,
     suggest_ext: &str,
-    tuning: Tuning,
+    mut tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
-    // `tuning.format_version` selects the container version: the level
-    // presets default to VERSION, while tests may request a legacy version.
+    if opts.color == ColorMode::Auto && tuning.format_version >= 12 {
+        let color = if img.bits == 8 && img.channels >= 3 {
+            ColorMode::YCoCg
+        } else {
+            ColorMode::None
+        };
+        return encode_one(img, color, suggest_ext, tuning);
+    }
     if opts.color == ColorMode::Auto {
-        if img.bits == 8 && img.channels >= 3 {
-            return encode_auto(img, suggest_ext, tuning);
-        }
         let color = opts.color.resolved(img.channels, img.bits);
         return encode_one(img, color, suggest_ext, tuning);
+    }
+    // Explicit colour overrides and legacy-version tests keep the legacy
+    // encoder path; clamp the current default version to its v11 semantics.
+    if tuning.format_version >= 12 {
+        tuning.format_version = 11;
     }
     if opts.color == ColorMode::Best && img.channels >= 3 {
         let a = encode_one(img, ColorMode::Diff, suggest_ext, tuning)?;
@@ -1256,89 +645,6 @@ pub fn encode_with(
     }
     let color = opts.color.resolved(img.channels, img.bits);
     encode_one(img, color, suggest_ext, tuning)
-}
-
-/// `Auto` for 8-bit colour: keep raw RGB(A) when its left/up conditional
-/// entropy is clearly lower than the YCoCg-R one, otherwise keep YCoCg-R
-/// unless `G / R-G / B-G` is clearly better still. Both candidates need one
-/// pass over the samples; only the chosen workspace is kept, and it goes
-/// straight to the payload coder.
-fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec<u8>, String> {
-    let h_raw = conditional_entropy_total(img);
-    let mut ycocg = img.clone();
-    color_forward(&mut ycocg, ColorMode::YCoCg);
-    let h_ycocg = conditional_entropy_total(&ycocg);
-    // R02's Diff candidate. R05 also needs its statistic even when R01 kept
-    // raw, so it is always available here; the workspace itself is rebuilt
-    // only if Diff wins.
-    let h_diff = {
-        let mut diff = img.clone();
-        color_forward(&mut diff, ColorMode::Diff);
-        conditional_entropy_total(&diff)
-    };
-    // R05: align the R/B planes to G before YCoCg. The candidate is only taken
-    // when it beats the best of the unaligned candidates by the same 0.9
-    // guard used by R01.
-    let dx_r = find_horizontal_shift(img, 0);
-    let dx_b = find_horizontal_shift(img, 2);
-    let mut aligned = img.clone();
-    color_forward_aligned(&mut aligned, dx_r as i8, dx_b as i8);
-    let h_aligned = conditional_entropy_total(&aligned);
-
-    let h_best = h_raw.min(h_ycocg).min(h_diff);
-    // Minimal local R02/R50 gate: a strong spatial repeat candidate competes
-    // with all non-spatial colour candidates by its integer MDL score.
-    let best_nonspatial = h_best.min(h_aligned) / 2;
-    if let Some((work, v10)) = select_spatial(img, best_nonspatial) {
-        return encode_workspace(img, &work, ColorMode::None, None, suggest_ext, tuning, v10);
-    }
-    if 10 * h_aligned < 9 * h_best {
-        return encode_workspace(
-            img,
-            &aligned,
-            ColorMode::AlignedYCoCg,
-            Some((dx_r as i8, dx_b as i8)),
-            suggest_ext,
-            tuning,
-            V10Header::default(),
-        );
-    }
-    if 10 * h_raw < 9 * h_ycocg {
-        return encode_workspace(
-            img,
-            img,
-            ColorMode::None,
-            None,
-            suggest_ext,
-            tuning,
-            V10Header::default(),
-        );
-    }
-    // A deliberately narrow 4% guard: Diff wins on some 4:2:0-sourced photos
-    // but loses badly as a blanket default.
-    if 25 * h_diff < 24 * h_ycocg {
-        let mut diff = img.clone();
-        color_forward(&mut diff, ColorMode::Diff);
-        encode_workspace(
-            img,
-            &diff,
-            ColorMode::Diff,
-            None,
-            suggest_ext,
-            tuning,
-            V10Header::default(),
-        )
-    } else {
-        encode_workspace(
-            img,
-            &ycocg,
-            ColorMode::YCoCg,
-            None,
-            suggest_ext,
-            tuning,
-            V10Header::default(),
-        )
-    }
 }
 
 fn encode_one(
@@ -1396,8 +702,10 @@ fn encode_workspace(
     // Channel-planar raw layout and the aligned transform are version 9
     // features; a legacy container must stay on the version 8 layout. The v10
     // interleaved variant bit selects raster order even for raw streams.
-    let channel_planar =
-        work.bits == 8 && color == ColorMode::None && emitted_version >= 9 && v10.variant & 1 == 0;
+    let channel_planar = work.bits == 8
+        && color == ColorMode::None
+        && (9..12).contains(&emitted_version)
+        && v10.variant & 1 == 0;
 
     let (planar, split_len, payload) = if work.bits == 8 {
         (
@@ -1743,6 +1051,7 @@ pub fn read_header(data: &[u8]) -> Result<Header, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::{spatial_forward_sub, spatial_forward_up};
 
     fn crc32_reference(data: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
@@ -1787,110 +1096,53 @@ mod tests {
     }
 
     #[test]
-    fn log2_q16_exact_at_powers_of_two() {
-        for k in 0..=29u32 {
-            assert_eq!(log2_q16(1 << k), (k as u64) << 16, "2^{k}");
-        }
-    }
-
-    #[test]
-    fn log2_q16_matches_golden_values() {
-        // Exact `round(log2(n) * 65536)` for 1..16 and every power of two
-        // up to 2^16, plus and minus one. Generated once outside the codec.
-        const GOLDEN: [(u32, u64); 46] = [
-            (1, 0),
-            (2, 65536),
-            (3, 103872),
-            (4, 131072),
-            (5, 152170),
-            (6, 169408),
-            (7, 183983),
-            (8, 196608),
-            (9, 207744),
-            (10, 217706),
-            (11, 226717),
-            (12, 234944),
-            (13, 242512),
-            (14, 249519),
-            (15, 256042),
-            (16, 262144),
-            (3, 103872),
-            (7, 183983),
-            (15, 256042),
-            (31, 324678),
-            (63, 391727),
-            (127, 458010),
-            (255, 523918),
-            (511, 589639),
-            (1023, 655268),
-            (2047, 720850),
-            (4095, 786409),
-            (8191, 851956),
-            (16383, 917498),
-            (32767, 983037),
-            (65535, 1048575),
-            (5, 152170),
-            (9, 207744),
-            (17, 267876),
-            (33, 330589),
-            (65, 394682),
-            (129, 459488),
-            (257, 524657),
-            (513, 590008),
-            (1025, 655452),
-            (2049, 720942),
-            (4097, 786455),
-            (8193, 851980),
-            (16385, 917510),
-            (32769, 983043),
-            (65537, 1048577),
-        ];
-        for (n, want) in GOLDEN {
-            let got = log2_q16(n);
-            let diff = got.abs_diff(want);
-            assert!(diff <= 1, "log2_q16({n}) = {got}, want {want} ±1");
-        }
-    }
-
-    #[test]
-    fn log2_q16_is_monotonic() {
-        let mut prev = log2_q16(1);
-        for n in 2..=1_000_000u32 {
-            let cur = log2_q16(n);
-            assert!(cur >= prev, "log2_q16({n}) < previous");
-            prev = cur;
-        }
-    }
-
-    #[test]
-    fn auto_selects_raw_for_independent_channels() {
-        // Three unrelated horizontal ramps: YCoCg mixes them and is worse.
-        let w = 64u32;
-        let h = 32u32;
-        let mut samples = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                samples.push(((x * 3 + y) & 0xff) as u16);
-                samples.push(((x * 7 + y * 2) & 0xff) as u16);
-                samples.push(((x * 11 + y * 5) & 0xff) as u16);
+    fn v12_fixed_header_and_roundtrip() {
+        for &(channels, bits) in &[(1u8, 8u8), (2, 8), (3, 8), (4, 8), (3, 16)] {
+            let modulus = if bits == 8 { 256u32 } else { 65536 };
+            let mut samples = Vec::new();
+            for y in 0..24u32 {
+                for x in 0..31u32 {
+                    for c in 0..channels as u32 {
+                        let v = (x * 7 + y * 13 + c * 53) % modulus;
+                        samples.push(v as u16);
+                    }
+                }
             }
+            let img = ImageData {
+                width: 31,
+                height: 24,
+                channels,
+                bits,
+                samples,
+            };
+            let coded =
+                encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
+            assert_eq!(coded[5], 12, "ch={channels} bits={bits}");
+            let hdr = read_header(&coded).unwrap();
+            assert!(hdr.v10.is_zero());
+            assert!(!hdr.channel_planar);
+            let expected = if bits == 8 && channels >= 3 {
+                ColorMode::YCoCg
+            } else {
+                ColorMode::None
+            };
+            assert_eq!(hdr.color, expected);
+            assert_eq!(hdr.tuning.format_version, 12);
+            let (back, _) = decode(&coded).unwrap();
+            assert_eq!(back, img);
         }
-        let img = ImageData {
-            width: w,
-            height: h,
-            channels: 3,
-            bits: 8,
-            samples,
-        };
-        let mut ycocg = img.clone();
-        color_forward(&mut ycocg, ColorMode::YCoCg);
-        let h_raw = conditional_entropy_total(&img);
-        let h_yc = conditional_entropy_total(&ycocg);
-        assert!(10 * h_raw < 9 * h_yc, "raw {h_raw} vs ycocg {h_yc}");
-        let coded = encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-        assert_eq!(read_header(&coded).unwrap().color, ColorMode::None);
-        let (back, _) = decode(&coded).unwrap();
-        assert_eq!(back, img);
+        // Version 12 carries no feature flags and no layout choices.
+        let img = periodic_row_image(24, 20, 3, false);
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let mut flagged = coded.clone();
+        flagged[30] = 1;
+        assert!(parse_header(&flagged).is_err());
+        let mut planar = coded.clone();
+        planar[6] |= 0x40;
+        assert!(parse_header(&planar).is_err());
+        let mut wrong_colour = coded.clone();
+        wrong_colour[6] = (wrong_colour[6] & !0x3f) | ColorMode::Diff.to_u8();
+        assert!(parse_header(&wrong_colour).is_err());
     }
 
     fn periodic_row_image(w: u32, h: u32, q: u32, interleave_friendly: bool) -> ImageData {
@@ -1960,7 +1212,26 @@ mod tests {
     #[test]
     fn v10_header_rejects_truncation_and_unknown_fields() {
         let img = periodic_row_image(64, 64, 4, false);
-        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let mut work = img.clone();
+        spatial_forward_sub(&mut work);
+        let v11 = V10Header {
+            features: 1 | 2,
+            spatial: 1,
+            period_y: 4,
+            ref_mode: 1,
+            dc_mode: 1,
+            ..V10Header::default()
+        };
+        let coded = encode_workspace(
+            &img,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning::default(),
+            v11,
+        )
+        .unwrap();
         assert_eq!(coded[5], 11, "the periodic fixture should arm v11");
         for cut in [30usize, 35, 45] {
             let err = parse_header(&coded[..cut]).unwrap_err();
@@ -2099,48 +1370,6 @@ mod tests {
     }
 
     #[test]
-    fn near_period_scan_tolerates_jitter_and_wraps() {
-        assert!(is_near(0, 2));
-        assert!(is_near(255, 1));
-        assert!(is_near(1, 255));
-        assert!(!is_near(0, 3));
-        // 16 rows of an 8-byte walk repeating every 4 rows, with two +-1
-        // jitter cells per row: the exact hash fails, the near scan succeeds.
-        let (w, h, q) = (12usize, 16usize, 4usize);
-        let mut samples = vec![0u16; w * h];
-        let mut seed = 0x1234_5678u32;
-        let mut base_rows = vec![vec![0u8; w]; q];
-        for row in base_rows.iter_mut() {
-            for v in row.iter_mut() {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *v = (seed >> 24) as u8;
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let jitter = if x == (3 + y * 5) % w { 1 } else { 0 };
-                samples[y * w + x] = ((base_rows[y % q][x] as u32 + jitter) & 0xff) as u16;
-            }
-        }
-        let img = ImageData {
-            width: w as u32,
-            height: h as u32,
-            channels: 1,
-            bits: 8,
-            samples,
-        };
-        let mut sub = img.clone();
-        spatial_forward_sub(&mut sub);
-        let near = find_row_period_near(&sub).expect("near period");
-        assert_eq!(near.period, q as u8);
-        assert!(near.near);
-        assert!(near.coverage_pct_at_least(90));
-        // The exact scan must not find this period at full coverage.
-        let exact = find_row_period(&sub);
-        assert!(exact.is_none_or(|e| e.matched_bytes < near.matched_bytes));
-    }
-
-    #[test]
     fn v11_near_reference_roundtrips() {
         // Near rows (jitter cells) arm feature bit 8 with dc_mode=2 and the
         // eight-sample modular mode. Every byte must still roundtrip.
@@ -2192,10 +1421,9 @@ mod tests {
     }
 
     #[test]
-    fn shifted_row_reference_roundtrips_and_is_detected() {
+    fn shifted_row_reference_roundtrips() {
         // Row y keeps the base row rotated by 3*y pixels: Sub residual rows
-        // rotate by three pixels per row, which the exact/near period scans
-        // cannot follow.
+        // rotate by three pixels per row.
         let (w, h) = (17u32, 14u32);
         let mut seed = 0x0bad_f00du32;
         let mut base = vec![0u16; w as usize];
@@ -2221,9 +1449,7 @@ mod tests {
         };
         let mut work = img.clone();
         spatial_forward_sub(&mut work);
-        let (stats, shift) = find_shifted_row_period(&work).expect("shifted period");
-        assert_eq!(stats.period, 1);
-        assert_eq!(shift, -3);
+        let shift = -3i8;
         let v11 = V10Header {
             features: 1 | 64 | (1 << 8) | (1 << 10),
             spatial: 1,

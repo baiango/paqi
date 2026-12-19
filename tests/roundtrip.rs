@@ -270,8 +270,11 @@ fn version_eight_streams_decode_on_the_legacy_path() {
     assert_eq!(header.tuning.format_version, 8);
 
     let current = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
-    assert_eq!(current[5], 9);
-    assert_ne!(current, coded, "v9 model semantics must change the payload");
+    assert_eq!(current[5], 12);
+    assert_ne!(
+        current, coded,
+        "v12 model semantics must change the payload"
+    );
 }
 
 #[test]
@@ -455,7 +458,7 @@ fn shift_search_ties_are_deterministic() {
 }
 
 #[test]
-fn auto_selects_aligned_when_planes_are_shifted() {
+fn default_encoding_never_selects_aligned_colour() {
     let w = 64usize;
     let base = |x: isize, y: usize| ((x.rem_euclid(w as isize) as usize * 3 + y * 5) % 200) as u16;
     let img = make_image(w as u32, 32, 3, 8, |x, y, c| match c {
@@ -467,8 +470,9 @@ fn auto_selects_aligned_when_planes_are_shifted() {
     assert_eq!(find_horizontal_shift(&img, 2), 6);
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let h = codec::read_header(&coded).unwrap();
-    assert_eq!(h.color, ColorMode::AlignedYCoCg);
-    assert_eq!(h.align, Some((-4, 6)));
+    assert_eq!(coded[5], 12);
+    assert_eq!(h.color, ColorMode::YCoCg);
+    assert_eq!(h.align, None);
     let (back, _) = codec::decode(&coded).unwrap();
     assert_eq!(back, img);
 }
@@ -489,7 +493,7 @@ fn malformed_layout_flags_are_rejected() {
 #[test]
 fn unknown_container_version_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
-    for v in [7u8, 12] {
+    for v in [7u8, 13] {
         let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
         coded[5] = v;
         let err = codec::decode(&coded).unwrap_err();
