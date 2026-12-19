@@ -16,4 +16,8 @@ instructions) = 32,282,383,262; +10% ceiling = 35,580,861,950.
 | R29 | ACCEPTED | 76,138 | 319,240 | 1,488,788 | 32,276,255,298 | -2,451 adv (-3.12%); two-value indirect-v2 entries (bit6), lazy 2x table |
 | R32 | REVERTED | 76,138 | 319,240 | 1,488,788 | - | limit63 output-identical to current indirect sm (shift cap), and minimal periodic phase slot17 only saved 560 B (75,578) vs -2,500 gate |
 | R33 | REVERTED | 76,138 | 319,240 | 1,488,788 | - | direct 22-bit slot4 (L,U) index measured 76,134 (-4 B, threshold -4,000); R07 predicts repeated rows directly so hash-collision contexts only see seed rows |
-| R46 | ACCEPTED | 76,138 | 319,240 | 1,488,788 | 32,259,027,624 | 0 B change (all .paq byte-identical); rolling u64 match window, speed -0.05% instr |
+| R46 | ACCEPTED | 76,138 | 319,240 | 1,488,788 | 32,260,200,706 | 0 B change (all .paq byte-identical); rolling u64 match window, speed -0.02..0.05% instr |
+
+Final accepted state: adversarial 76,138 B (-93.77% vs 1,222,191), controls
+319,240 B, Kodak 1,488,788 B, kodim05 32.26G instructions. Full report in
+`docs/impl-batch3.md`.
