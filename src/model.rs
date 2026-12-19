@@ -13,7 +13,7 @@ use crate::image::ImageData;
 use crate::indirect::IndirectModel;
 use crate::match_model::MatchModel;
 use crate::mixer::Mixer;
-use crate::tables::{grad, q8, stretch};
+use crate::tables::{grad8, q8, stretch};
 
 pub const N_MODELS: usize = 20;
 
@@ -29,9 +29,17 @@ const PRED_CONF_LIMIT: u32 = 63;
 
 const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 
+/// Container format version written by new encoders. Version 9 changed model
+/// semantics (raw-stream contexts, direct indices and per-context limits);
+/// version 8 files still decode through the legacy paths.
+pub const CURRENT_FORMAT_VERSION: u8 = 9;
+
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
+    /// Container format version this model instance implements. Derived from
+    /// the header when decoding; never serialised into the tuning bytes.
+    pub format_version: u8,
     pub limit: u32,
     pub lr_shift: u32,
     /// Added to the log2 table size derived from the image size.
@@ -44,10 +52,6 @@ pub struct Tuning {
     pub model_mask: u32,
     /// Feed the spatial/channel predictor experts to the mixer.
     pub pred_experts: bool,
-    /// Container format version the stream was written with. Encoders set the
-    /// current version; `parse_header` overwrites it from the file. Derived,
-    /// never serialized.
-    pub format_version: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -55,6 +59,7 @@ pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            format_version: crate::codec::VERSION,
             limit: 15,
             lr_shift: 12,
             table_delta: 0,
@@ -63,7 +68,6 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
-            format_version: crate::codec::VERSION,
         }
     }
 }
@@ -141,6 +145,8 @@ impl Tuning {
             return Err("invalid model parameters in header".into());
         }
         Ok(Self {
+            // The caller replaces this with the container version byte.
+            format_version: 8,
             limit,
             lr_shift,
             table_delta,
@@ -149,7 +155,6 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
-            format_version: 8,
         })
     }
 }
@@ -158,7 +163,7 @@ impl Tuning {
 /// tables; high-order spatial contexts get more.
 const TABLE_BITS: [u32; N_MODELS] = [
     10, // order 0
-    13, // order 1 (left)
+    18, // order 1 (left), direct-indexed for 8-bit streams
     17, // order 2 (left 2)
     20, // order 3 (left 3)
     18, // left, up
@@ -324,6 +329,11 @@ pub struct Model {
     idx: [usize; N_MODELS],
     inputs: [i32; N_INPUTS],
     hashes: [u32; N_MODELS],
+    /// Left sample of the current byte, for the direct order-1 index.
+    left_byte: u8,
+    /// Current byte uses the direct order-0/1 indices (8-bit, not the low
+    /// plane of a 16-bit sample).
+    direct_index: bool,
     prefix: u32,
     bitpos: u32,
     sel_base: usize,
@@ -359,6 +369,8 @@ impl Model {
             idx: [0; N_MODELS],
             inputs: [0; N_INPUTS],
             hashes: [0; N_MODELS],
+            left_byte: 0,
+            direct_index: false,
             prefix: 1,
             bitpos: 0,
             sel_base: 0,
@@ -412,8 +424,8 @@ impl Model {
         let quu = q8(uu);
 
         let med = med_predict(l, u, ul);
-        let g1 = grad(l as i32 - ul as i32);
-        let g2 = grad(u as i32 - ul as i32);
+        let g1 = grad8(l as i32 - ul as i32);
+        let g2 = grad8(u as i32 - ul as i32);
 
         self.hashes[0] = mix2(salt, 0x01);
         self.hashes[1] = mix2(mix2(salt, l), 0x02);
@@ -438,8 +450,21 @@ impl Model {
             mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
         };
         self.hashes[7] = mix2(mix2(mix2(salt, med >> 3), g1), mix2(g2, 0x08));
-        self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
-        self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);
+        if self.tuning.format_version >= 9 {
+            // Linear 4-bit buckets match the roughly uniform ink excursions
+            // better than the logarithmic quantiser.
+            let ql4 = l >> 4;
+            let qu4 = u >> 4;
+            let qul4 = ul >> 4;
+            let qur4 = ur >> 4;
+            let qll4 = ll >> 4;
+            let quu4 = uu >> 4;
+            self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
+            self.hashes[9] = mix2(mix2(mix2(ql4, qll4), mix2(qu4, quu4)), salt);
+        } else {
+            self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
+            self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);
+        }
         self.hashes[10] = mix2(mix2(mix2(salt, u), mix2(uu, uuu)), 0x0b);
         self.hashes[11] = mix2(mix2(mix2(salt, g1), mix2(g2, ql)), qu);
         self.hashes[12] = if !self.channel_planar && c > 0 {
@@ -463,8 +488,8 @@ impl Model {
         // Context from the MED prediction errors of the left and upper pixels.
         let med_l = med_predict(ll, ul, lul);
         let med_u = med_predict(ul, uu, uul);
-        let e1 = grad(l as i32 - med_l as i32);
-        let e2 = grad(u as i32 - med_u as i32);
+        let e1 = grad8(l as i32 - med_l as i32);
+        let e2 = grad8(u as i32 - med_u as i32);
         self.hashes[15] = mix2(mix2(mix2(salt, e1), mix2(e2, med >> 3)), (ql << 4) | qu);
         // Run length of identical samples on the current row.
         let run = (l == ll) as u32 + (l == lll) as u32 + (l == llll) as u32;
@@ -514,6 +539,8 @@ impl Model {
             _ => 3,
         };
         self.ch = c.min(3);
+        self.left_byte = l as u8;
+        self.direct_index = aux == 0;
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + act) * 4 + self.pred_state;
@@ -575,7 +602,18 @@ impl Model {
                 self.inputs[i] = 0;
                 continue;
             }
-            let idx = (self.hashes[i] ^ ps) as usize & self.counters[i].mask();
+            let idx = if self.tuning.format_version >= 9 && self.direct_index && i < 2 {
+                // Order-0 and order-1 states are dense in 8-bit streams; address
+                // them directly instead of hashing through the prefix salt.
+                let raw = if i == 0 {
+                    ((self.ch as u32) << 8) | (self.prefix & 255)
+                } else {
+                    ((self.ch as u32) << 16) | ((self.prefix & 255) << 8) | self.left_byte as u32
+                };
+                raw as usize & self.counters[i].mask()
+            } else {
+                (self.hashes[i] ^ ps) as usize & self.counters[i].mask()
+            };
             self.idx[i] = idx;
             self.inputs[i] = stretch(self.counters[i].p(idx));
         }
@@ -642,5 +680,39 @@ impl Model {
     pub fn end_byte(&mut self, byte: u8) {
         self.matchm.end_byte(byte);
         self.indirect.end_byte(byte);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn direct_order_indices_are_unique() {
+        // Order 0: (channel, prefix) -> 1024 slots.
+        let mut seen0 = vec![false; 1 << 10];
+        for c in 0..4u32 {
+            for prefix in 0..256u32 {
+                let idx = (((c << 8) | prefix) as usize) & ((1 << 10) - 1);
+                assert!(!seen0[idx], "order-0 collision at c={c} prefix={prefix}");
+                seen0[idx] = true;
+            }
+        }
+        assert!(seen0.iter().all(|&s| s));
+
+        // Order 1: (channel, prefix, left byte) -> 262,144 slots.
+        let mut seen1 = vec![false; 1 << 18];
+        for c in 0..4u32 {
+            for prefix in 0..256u32 {
+                for l in 0..256u32 {
+                    let idx = ((c << 16) | (prefix << 8) | l) as usize;
+                    assert!(idx < (1 << 18));
+                    assert!(
+                        !seen1[idx],
+                        "order-1 collision at c={c} prefix={prefix} l={l}"
+                    );
+                    seen1[idx] = true;
+                }
+            }
+        }
+        assert!(seen1.iter().all(|&s| s));
     }
 }

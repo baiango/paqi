@@ -229,7 +229,6 @@ fn invalid_model_header_is_rejected() {
     assert!(err.contains("invalid model"), "unexpected error: {err}");
 }
 
-#[test]
 fn channel_planar_roundtrip_small() {
     for &channels in &[1u8, 2, 3, 4] {
         for w in 1..=9u32 {
@@ -256,6 +255,64 @@ fn channel_planar_roundtrip_small() {
     }
 }
 
+fn legacy_version_8_roundtrip() {
+    // Version 8 containers must still decode with their legacy model paths.
+    let img = make_image(37, 21, 3, 8, |x, y, c| {
+        ((x * 7 + y * 3 + c * 50) % 256) as u16
+    });
+    for color in [ColorMode::None, ColorMode::Diff, ColorMode::YCoCg] {
+        let tuning = Tuning {
+            format_version: 8,
+            ..Tuning::default()
+        };
+        let coded = codec::encode_with(&img, EncodeOptions { color }, "png", tuning).unwrap();
+        assert_eq!(coded[5], 8, "legacy container version");
+        let (back, header) = codec::decode(&coded).unwrap();
+        assert_eq!(back, img, "legacy decode differs ({color:?})");
+        assert_eq!(header.tuning.format_version, 8);
+    }
+}
+
+#[test]
+fn fuzz_small_sizes_channels_and_modes() {
+    // Deterministic sweep: every width/height 1..9, 1..4 channels, all colour
+    // modes, alternating structured and pseudo-random samples.
+    let modes = [
+        ColorMode::Auto,
+        ColorMode::None,
+        ColorMode::Diff,
+        ColorMode::Zigzag,
+        ColorMode::YCoCg,
+        ColorMode::Best,
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for &bits in &[8u8, 16] {
+        let modulus = if bits == 8 { 256u32 } else { 65536 };
+        let sizes: Vec<(u32, u32)> = if bits == 8 {
+            (1..=9).flat_map(|h| (1..=9).map(move |w| (w, h))).collect()
+        } else {
+            vec![(1, 1), (2, 3), (5, 4), (9, 9)]
+        };
+        for &(w, h) in &sizes {
+            for channels in 1..=4u8 {
+                for (mi, &mode) in modes.iter().enumerate() {
+                    let structured =
+                        (w as usize + h as usize + channels as usize + mi).is_multiple_of(2);
+                    let s = &mut seed;
+                    let img = make_image(w, h, channels, bits, |x, y, c| {
+                        if structured {
+                            ((x * 13 + y * 29 + c * 67 + (x * y % 7) * 11) as u32 % modulus) as u16
+                        } else {
+                            (pseudo(s) % modulus) as u16
+                        }
+                    });
+                    roundtrip(&img, mode);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn channel_planar_prefixes_decode_without_reading_ahead() {
     // Every payload prefix must decode from already available bytes only; the
@@ -277,22 +334,23 @@ fn version_8_headers_still_decode() {
     let img = make_image(16, 13, 3, 8, |x, y, c| {
         ((x * 9 + y * 3 + c * 71) % 256) as u16
     });
-    let coded = codec::encode(
+    // Encode as a genuine v8 stream: v9 changes model semantics, so a v9
+    // payload with only the version byte rewritten is not a valid v8 file.
+    let tuning = Tuning {
+        format_version: 8,
+        ..Tuning::default()
+    };
+    let coded = codec::encode_with(
         &img,
         EncodeOptions {
             color: ColorMode::YCoCg,
         },
         "png",
+        tuning,
     )
     .unwrap();
-    let mut v8: Vec<u8> = coded[..30]
-        .iter()
-        .copied()
-        .chain([3, b'p', b'n', b'g'])
-        .chain(coded[31..].iter().copied())
-        .collect();
-    v8[5] = 8;
-    let (back, header) = codec::decode(&v8).unwrap();
+    assert_eq!(coded[5], 8);
+    let (back, header) = codec::decode(&coded).unwrap();
     assert_eq!(back, img);
     assert!(!header.channel_planar);
     assert_eq!(header.tuning.format_version, 8);

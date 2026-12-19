@@ -215,7 +215,7 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 fn write_header(h: &Header) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_FIXED + 4 + h.suggest_ext.len());
     out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    out.push(h.tuning.format_version);
     let mut flags = h.color.to_u8();
     if h.planar {
         flags |= 0x80;
@@ -237,7 +237,13 @@ fn write_header(h: &Header) -> Vec<u8> {
     if h.planar {
         out.extend_from_slice(&h.split_len.to_le_bytes());
     }
-    out.push(ext_code(&h.suggest_ext));
+    if h.tuning.format_version >= 9 {
+        out.push(ext_code(&h.suggest_ext));
+    } else {
+        // Version 8 stored the extension as a length-prefixed ASCII string.
+        out.push(h.suggest_ext.len() as u8);
+        out.extend_from_slice(h.suggest_ext.as_bytes());
+    }
     out
 }
 
@@ -276,6 +282,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
     let mut tuning = Tuning::from_bytes(&tuning)?;
+    // The version byte is authoritative for model semantics; it is not part
+    // of the serialised tuning bytes.
     tuning.format_version = version;
     let mut pos = 30usize; // length of the extension string
     let align = if color == ColorMode::AlignedYCoCg {
@@ -361,10 +369,8 @@ pub fn encode_with(
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
-    // The tuning comes from the encoder; its format_version is derived, not
-    // caller-controlled.
-    let mut tuning = tuning;
-    tuning.format_version = VERSION;
+    // `tuning.format_version` selects the container version: the level
+    // presets default to VERSION, while tests may request a legacy version.
     if opts.color == ColorMode::Auto {
         if img.bits == 8 && img.channels >= 3 {
             return encode_auto(img, suggest_ext, tuning);

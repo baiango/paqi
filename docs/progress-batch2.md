@@ -1,0 +1,12 @@
+# Batch 2 progress (impl #2)
+
+R11 REVERTED adv=1,672,815 kodak=1,526,676 (raw -483 B, needed >=2,000)
+R12 REVERTED adv=1,672,815 kodak=1,526,676 (raw -708 B, targeted raster -25 B)
+R13 REVERTED adv=1,672,815 kodak=1,526,676 (raw -946 B, default -1,628 B)
+R14 ACCEPTED adv=1,670,981 kodak=1,520,491 (raw -8,293 B)
+R15 REVERTED adv=1,670,981 kodak=1,520,491 (default +20,668 B, raw +3,088 B)
+R16 ACCEPTED adv=1,648,657 kodak=1,517,469 (raw -4,203 B)
+R17 REVERTED adv=1,648,657 kodak=1,517,469 (adv -38 B, needed >=250; RSS -1.85 MB)
+R18 ACCEPTED adv=1,648,657 kodak=1,517,469 (0 B, byte-identical)
+R19 REVERTED adv=1,648,657 kodak=1,517,469 (raw +15,857 B, default +12,511 B, kodak +8,315 B)
+R20 REVERTED adv=1,648,657 kodak=1,517,469 (raw +577 B, default +3,450 B, kodak -42 B)
