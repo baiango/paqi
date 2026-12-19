@@ -12,6 +12,8 @@ stable across runs and independent of scheduler contention.
 | merged, L2 | 32.4 G | +9% | 117 MiB | 720,731 (−56.9%) | 1,488,788 (−2.5%) |
 | merged, L3 | 36.1 G | +21% | 175 MiB | 704,789 (−57.9%) | 1,484,777 (−2.7%) |
 
+The CLI default is now **level 2**; levels 1 and 3 remain selectable with `-l`.
+
 ## What this means
 
 - **Level 1 is cheaper than the old default in every dimension**: 4% fewer instructions,

@@ -17,7 +17,7 @@ USAGE:
 
 OPTIONS:
   -o, --output <path>   output file
-  -l, --level <1..3>    effort: 1 fast, 2 balanced, 3 full model (default)
+  -l, --level <1..3>    effort: 1 fast, 2 balanced (default), 3 full model
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --rct             force the G / R-G / B-G residual transform
       --no-rct          disable the colour transform
@@ -75,7 +75,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut color = ColorMode::Auto;
-    let mut level = 3u8;
+    let mut level = 2u8;
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;

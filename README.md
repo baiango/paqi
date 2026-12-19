@@ -56,7 +56,7 @@ Options:
 | option | meaning |
 | --- | --- |
 | `-o`, `--output <path>` | output file |
-| `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced, 3 full model (default) |
+| `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced (default), 3 full model |
 | `--pixels` | force pixel-model coding for JPEG input |
 | `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag`, `ycocg`, `best` |
 | `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
@@ -117,8 +117,11 @@ Speed is the usual context-mixing trade-off: roughly **0.08–0.18 megapixels pe
 second** for the full model on an Apple M4, single-threaded (a 768×512 RGB
 image takes a few seconds). The 17 predictor experts add about 35–40% CPU over
 the previous context-only model, in exchange for a 3.2% smaller Kodak total.
-Effort level 2 is ~1.2× faster at +0.6 % size; level 1 is ~1.5× faster at
-+4.5 % size. Memory use is roughly 60–150 MB for
+The CLI defaults to level 2 (balanced). Level 3 is the full model for the best
+ratio; level 1 is the fast path. Measured on the merged model (retired
+instructions, kodim05): level 1 is 21 % cheaper than level 3 with +6.2 % size and
+55 % less peak RAM, while level 2 is 10 % cheaper than level 3 with +2.3 % size
+on synthetic content and +0.27 % on Kodak photos. Memory use is roughly 60–150 MB for
 typical images, since the context tables scale with the image size.
 
 ## How it works

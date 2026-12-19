@@ -2,7 +2,7 @@
 
 Branch: `integration` (worktree `../paqi-integration`), base `b559ffa`.
 Merged in order: `impl/batch1` → `impl/batch2` → `impl/batch4` → `impl/batch5` → `impl/batch3`.
-All measurements `-l 3`, every file `--verify` bit exact, `cargo test --release` and
+All measurements `-l 3` unless stated, every file `--verify` bit exact, `cargo test --release` and
 `cargo clippy --release --all-targets -- -D warnings` green.
 
 ## Result
@@ -16,7 +16,9 @@ All measurements `-l 3`, every file `--verify` bit exact, `cargo test --release`
 | + batch 5 (match/indirect) | 704,789 | −57.87% | 1,484,777 | −2.74% |
 | + batch 3 (mixer perf) | **704,789** | **−57.87%** | **1,484,777** | **−2.74%** |
 
-- Adversarial set: **968,026 bytes saved (57.87%)**.
+- Adversarial set: **968,026 bytes saved (57.87%)**. At the new CLI default
+  (level 2) the same branch gives 720,731 adversarial / 1,488,788 Kodak at 10% fewer
+  instructions than level 3.
 - Kodak: **41,899 bytes saved (2.74%)** — no regression at any stage.
 - Against PNG on the adversarial set: **1,345,769 → 704,789**, i.e. paqi goes from
   **1.243× PNG to 0.524× PNG**. The set is no longer adversarial for the merged model.
