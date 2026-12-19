@@ -98,7 +98,6 @@ mod tests {
         let mut m = Mixer::with_lr(N, SETS, 12);
         let mut dense_w = vec![65536 / N as i32; N * SETS];
         let mut dense_inputs = [0i32; N];
-        let mut dense_pr = 2048i32;
         let mut x = 0x1234_5678u32;
         for step in 0..600 {
             let sel = (step * 7) % SETS;
@@ -117,9 +116,9 @@ mod tests {
             for i in 0..N {
                 dot += (dense_w[base + i] as i64) * (dense_inputs[i] as i64);
             }
-            dense_pr = squash((dot >> 16) as i32);
+            let dense_pr = squash((dot >> 16) as i32);
             assert_eq!(pr, dense_pr, "step {step}");
-            let bit = ((x >> 20) & 1) as u32;
+            let bit = (x >> 20) & 1;
             m.update(bit);
             let err = bit as i32 * 4096 - dense_pr;
             for i in 0..N {
