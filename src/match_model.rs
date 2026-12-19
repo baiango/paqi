@@ -56,12 +56,20 @@ impl MatchModel {
         }
     }
 
+    /// Avalanche a little-endian word. Six-byte windows are zero padded in the
+    /// top two bytes, so both lengths use the same mixer.
     #[inline]
     fn hash(bytes: &[u8]) -> usize {
-        let mut h = 0x811c_9dc5u32;
-        for &b in bytes {
-            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
-        }
+        let w = if bytes.len() == 8 {
+            u64::from_le_bytes(bytes.try_into().unwrap())
+        } else {
+            let mut w = [0u8; 8];
+            w[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(w)
+        };
+        let mut h = (w ^ (w >> 32)) as u32;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x9E37_79B1);
         (h ^ (h >> 15)) as usize
     }
 
@@ -155,6 +163,29 @@ impl MatchModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_reads_little_endian_words() {
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let w = u64::from_le_bytes(bytes);
+        let mut h = (w ^ (w >> 32)) as u32;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x9E37_79B1);
+        assert_eq!(MatchModel::hash(&bytes), (h ^ (h >> 15)) as usize);
+        // The same bytes in reverse must hash differently.
+        let mut rev = bytes;
+        rev.reverse();
+        assert_ne!(MatchModel::hash(&bytes), MatchModel::hash(&rev));
+    }
+
+    #[test]
+    fn hash_pads_six_byte_windows() {
+        let six = [9u8, 8, 7, 6, 5, 4];
+        let eight = [9u8, 8, 7, 6, 5, 4, 0, 0];
+        assert_eq!(MatchModel::hash(&six), MatchModel::hash(&eight));
+        let other = [9u8, 8, 7, 6, 5, 3];
+        assert_ne!(MatchModel::hash(&six), MatchModel::hash(&other));
+    }
 
     #[test]
     fn finds_repeated_sequence() {
