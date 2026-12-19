@@ -2,10 +2,10 @@
 
 use crate::arith::{Decoder, Encoder};
 use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
-use crate::model::{Model, Tuning};
+use crate::model::{Model, Tuning, CURRENT_FORMAT_VERSION};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-const VERSION: u8 = 8;
+const VERSION: u8 = CURRENT_FORMAT_VERSION;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
@@ -90,7 +90,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     let ext = &ext[..ext.len().min(15)];
     let mut out = Vec::with_capacity(HEADER_FIXED + 4 + ext.len());
     out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    out.push(h.tuning.format_version);
     out.push(h.color.to_u8() | if h.planar { 0x80 } else { 0 });
     out.push(h.channels);
     out.push(h.bits);
@@ -113,9 +113,10 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if &data[0..5] != MAGIC {
         return Err("not a PAQ2D file (bad magic)".into());
     }
-    if data[5] != VERSION {
+    if data[5] != 8 && data[5] != VERSION {
         return Err(format!("unsupported format version {}", data[5]));
     }
+    let format_version = data[5];
     let flags = data[6];
     let planar = flags & 0x80 != 0;
     let color = ColorMode::from_u8(flags & 0x7f)?;
@@ -125,7 +126,10 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let height = u32::from_le_bytes(data[13..17].try_into().unwrap());
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
-    let tuning = Tuning::from_bytes(&tuning)?;
+    let mut tuning = Tuning::from_bytes(&tuning)?;
+    // The version byte is authoritative for model semantics; it is not part
+    // of the serialised tuning bytes.
+    tuning.format_version = format_version;
     let mut pos = 30usize; // length of the extension string
     let split_len = if planar {
         if data.len() < pos + 4 {

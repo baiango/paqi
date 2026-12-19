@@ -29,9 +29,17 @@ const PRED_CONF_LIMIT: u32 = 63;
 
 const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 
+/// Container format version written by new encoders. Version 9 changed model
+/// semantics (raw-stream contexts, direct indices and per-context limits);
+/// version 8 files still decode through the legacy paths.
+pub const CURRENT_FORMAT_VERSION: u8 = 9;
+
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
+    /// Container format version this model instance implements. Derived from
+    /// the header when decoding; never serialised into the tuning bytes.
+    pub format_version: u8,
     pub limit: u32,
     pub lr_shift: u32,
     /// Added to the log2 table size derived from the image size.
@@ -51,6 +59,7 @@ pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            format_version: CURRENT_FORMAT_VERSION,
             limit: 15,
             lr_shift: 12,
             table_delta: 0,
@@ -136,6 +145,8 @@ impl Tuning {
             return Err("invalid model parameters in header".into());
         }
         Ok(Self {
+            // The caller replaces this with the container version byte.
+            format_version: CURRENT_FORMAT_VERSION,
             limit,
             lr_shift,
             table_delta,
@@ -426,8 +437,21 @@ impl Model {
             mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
         };
         self.hashes[7] = mix2(mix2(mix2(salt, med >> 3), g1), mix2(g2, 0x08));
-        self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
-        self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);
+        if self.tuning.format_version >= 9 {
+            // Linear 4-bit buckets match the roughly uniform ink excursions
+            // better than the logarithmic quantiser.
+            let ql4 = l >> 4;
+            let qu4 = u >> 4;
+            let qul4 = ul >> 4;
+            let qur4 = ur >> 4;
+            let qll4 = ll >> 4;
+            let quu4 = uu >> 4;
+            self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
+            self.hashes[9] = mix2(mix2(mix2(ql4, qll4), mix2(qu4, quu4)), salt);
+        } else {
+            self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
+            self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);
+        }
         self.hashes[10] = mix2(mix2(mix2(salt, u), mix2(uu, uuu)), 0x0b);
         self.hashes[11] = mix2(mix2(mix2(salt, g1), mix2(g2, ql)), qu);
         self.hashes[12] = if c > 0 {
