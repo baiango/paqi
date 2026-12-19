@@ -1,5 +1,7 @@
 //! Container format and the encode/decode drivers.
 
+use std::sync::LazyLock;
+
 use crate::arith::{Decoder, Encoder};
 use crate::image::{
     color_forward, color_forward_aligned, color_inverse, color_inverse_aligned,
@@ -133,14 +135,23 @@ fn conditional_entropy_total(img: &ImageData) -> u128 {
     total
 }
 
-#[inline]
-pub(crate) fn crc32_step(mut crc: u32, b: u8) -> u32 {
-    crc ^= b as u32;
-    for _ in 0..8 {
-        let m = (crc & 1).wrapping_neg();
-        crc = (crc >> 1) ^ (0xEDB8_8320 & m);
+/// Reflected CRC-32 (polynomial `0xEDB8_8320`) byte table, built once.
+static CRC32_TABLE: LazyLock<[u32; 256]> = LazyLock::new(|| {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut crc = i as u32;
+        for _ in 0..8 {
+            let m = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & m);
+        }
+        *slot = crc;
     }
-    crc
+    table
+});
+
+#[inline]
+pub(crate) fn crc32_step(crc: u32, b: u8) -> u32 {
+    (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 255) as usize]
 }
 
 pub(crate) fn crc32_bytes(data: &[u8]) -> u32 {
@@ -687,6 +698,48 @@ pub fn read_header(data: &[u8]) -> Result<Header, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crc32_reference(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let m = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & m);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        for b in 0..=255u8 {
+            assert_eq!(crc32_bytes(&[b]), crc32_reference(&[b]), "byte {b}");
+        }
+        let mut seed = 0x1234_5678u64;
+        for len in [
+            0usize,
+            1,
+            2,
+            3,
+            7,
+            8,
+            9,
+            255,
+            256,
+            257,
+            4096,
+            65_536,
+            1 << 20,
+        ] {
+            let mut buf = vec![0u8; len];
+            for v in buf.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *v = (seed >> 33) as u8;
+            }
+            assert_eq!(crc32_bytes(&buf), crc32_reference(&buf), "len {len}");
+        }
+    }
 
     #[test]
     fn log2_q16_exact_at_powers_of_two() {
