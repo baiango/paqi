@@ -1,120 +1,78 @@
-# paqi implementation batch 1 — report
+# paqi implementation batch 1 — report (round 4, R01–R10)
 
-Base: `b559ffac940532da7b646d0e6d3e7d18b790c18f`, branch `impl/batch1`.
-All numbers are `-l 3` byte counts, deterministic. Wall-clock timings were
-unreliable because five agents shared the machine, so they are marked
-indicative and never used to accept or reject an item.
+Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`,
+branch `r3/batch2`, base `7f71f9b`. All 24 acceptance encodes print
+`verify  ok, bit exact`. One unconditional v13 path; no detectors, feature
+flags or per-image dispatch.
 
-Baselines re-measured at the base commit: T15 (default) **1,672,815 B**,
-K4 **1,526,676 B**.
+## Result table
 
-## Items
+Baselines: adversarial 15 **1,286,529 B**; controls 5 **386,774 B**;
+Kodak K4 **1,523,338 B**; `kodim05` **30,845,540,869** instructions
+(ceiling **33,930,094,955**).
 
-Adv and Kodak totals are the totals *after* the item (or after its revert for
-reverted items). Deltas are relative to the previous accepted state.
+| ID | title | status | adv after | ctl after | kodak after | instr | notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| R01 | fixed v13 semantic fence | ACCEPTED | 1,286,529 | 386,774 | 1,523,338 | 30.77G | Emit v13 with zero feature header; accept/decode 8..13; pre-change v8–v12 fixtures (decode + re-encode byte-identical). 0 B delta. |
+| R02 | dual-timescale decayed lag scores | ACCEPTED | 1,228,534 | 386,965 | 1,523,422 | 32.00G | −57,995 adv. Fast ×15/16, slow ×255/256 per completed row, add 16 per mismatch, rank by (3·fast+slow)/n with u128 cross-products. period_switch 107,767→52,591; col_outlier_jitter 135,370→135,357. Small transient +191/+84 ctl/kodak offset by later items. |
+| R03 | best four row lags | ACCEPTED | 1,188,791 | 386,469 | 1,518,391 | 33.42G | −39,743 adv. `row_best` = 4 sorted `(lag,score)`; best in 17/19, candidates 2–4 in 20–22 with own latest-DC (horizontal delta). 1.25× margin; split v13/v12 scoring loops. multi_period_interleave 182,391→154,044; period_switch 52,591→50,157. |
+| R04 | three column-lag candidates | ACCEPTED | 1,097,671 | 385,879 | 1,515,905 | 33.91G | −91,120 adv. `col_best` = 3 sorted lags; best slot 18, second/third slots 23/24 with Up difference formula; 25% margin / min 16 samples. col_outlier_jitter 135,432→51,787. `CounterTable::update_premasked` unchecked SHIFT_FOR saved ~0.93G. |
+| R05 | robust 32-sample DC + median | REVERTED | 1,097,671 | 385,879 | 1,515,905 | 33.91G | Ring32+mode measured adv 1,094,968 (−2,703, gate ≤−6,450), ctl 385,929 (+50), kodak unchanged. Ring32+median measured adv 1,096,183 (−1,488), ctl 385,935 (+56), 34.69G. Median shifts away from exact-match mode. |
+| R06 | independent per-slot DC | REVERTED | 1,097,671 | 385,879 | 1,515,905 | 33.91G | Row candidates already carry equivalent own latest delta from R03 (byte-identical). Column residual latest/mode regressed adv (+13,746 / +2,837); 8-slot pushes measured 38.13G. |
+| R07 | capped modular error cost | REVERTED | 1,097,671 | 385,879 | 1,515,905 | 33.90G | Capped-primary measured adv 1,108,880 (+11,209), ctl 386,020, kodak 1,517,159. Decayed exact-mismatch primary measured adv 1,103,800 (+6,129), ctl 385,869, kodak 1,516,963. Smooth-inexact lags displaced exact sparse matches. |
+| R08 | reference-confidence contexts 24/25 | REVERTED | 1,097,671 | 385,879 | 1,515,905 | 33.90G | Hash24/25 with lag, ratio bucket, mode/latest delta, ref_valid, mismatch-run: adv 1,097,270 (−401, gate ≤−5,150), ctl 385,818, kodak 1,516,280 (+375), 34.21G over ceiling. |
+| R09 | reference-agreement mixer states | REVERTED | 1,097,671 | 385,879 | 1,515,905 | 33.90G | Remapped idle match/indirect bucket 0 to agreement states 0–3: adv 1,097,794 (+123), ctl 387,602 (+1,723), kodak 1,521,590 (+5,685), 34.03G. |
+| R10 | generation resets + four-way unroll | ACCEPTED | 1,097,671 | 385,879 | 1,515,905 | 33.87G | All 24 `.paq` byte-identical to R04; instructions 33,899,473,837 → 33,871,627,949 (−27.8M, −0.08%). `ReferenceDc` v13 per-bin u16 generations (wrap clears; legacy ≤12 old reset); 4-way lag unroll; wrap unit test. |
 
-| ID | title | status | adv total after | Kodak total after | measured adv Δ | Kodak Δ | notes |
-|---|---|---|---:|---:|---:|---:|---|
-| R01 | Conditional-entropy auto raw/YCoCg | ACCEPTED | 758,015 | 1,526,676 | −914,800 (−54.69%) | 0 | Exact match to the estimate. All 15 synthetic images select raw; all four Kodak images keep YCoCg. Integer Q16 log2 by repeated squaring; 0.9 guard. |
-| R02 | Guarded Diff candidate | ACCEPTED | 758,015 | 1,522,416 | 0 | −4,260 (−0.28%) | Only `kodim15` switches (345,035 → 340,775 B), exactly as predicted. `--color best` untouched. |
-| R03 | Raw channel-planar layout | ACCEPTED | 743,995 | 1,522,416 | −14,020 (−1.85%) | 0 | Format version 9 begins here. Bit 6 selects one continuous stream in channel-plane order; contexts 6/12/13/18/19 use spatial fallbacks and predictor experts 14/15 stay reset. `T15 --color none` is identical. |
-| R04 | Dense raw palette ranks | REVERTED | 743,995 | 1,522,416 | 0 (candidate was −2,223) | 0 | Implemented fully (code 5, per-channel tables, v9 header, rank inverse before CRC) and measured **741,772 B**: only −2,223 vs R03, versus the required ≥11,000 B (half of −22,000). g1 fell 338,484 → 336,261 B. A palette is a bijection per channel and R03's planar layout had already removed the cross-channel contexts it could help, so the estimate was not reachable. Reverted with `git checkout`. |
-| R05 | Reversible aligned YCoCg candidate | ACCEPTED | 732,176 | 1,522,416 | −11,819 (−1.59%) | 0 | Only `tiled_hall` switches: 40,707 → 28,888 B; `sphere_anaglyph` stays raw because it misses the 0.9 gate. −11,819 is 66% of the −18,000 estimate and clears the ≥9,000 gate on the two named images. |
-| R06 | Do not clone raw input | ACCEPTED | 732,176 | 1,522,416 | 0 | 0 | All 19 T15+K4 `.paq` files byte-identical. `--color none` peak RSS on kodim05 177,078,272 B vs 180,158,464 B on the YCoCg path (single run, shared machine, indicative). |
-| R07 | Table-driven CRC32 | ACCEPTED | 732,176 | 1,522,416 | 0 | 0 | Byte-identical outputs. `LazyLock` 256-entry table; CRCs cross-checked against the old loop for every byte and buffers up to 1 MiB. Timing too noisy to quote (10.6–14.2 s kodim05 on the loaded machine). |
-| R08 | Two-byte arithmetic flush | REVERTED | 732,176 | 1,522,416 | 0 | 0 | The premise is wrong for this coder: after the final normalisation the interval can be narrower than 2^16 and `x1`'s low bits are non-zero, so the decoder's zero-filled 2-byte value can fall below `x1`. The existing 100k-bit roundtrip fails at its last bits; the new 1,000,000-bit adversarial test also fails. The 4-byte flush stays. Reverted. |
-| R09 | Enum-coded output extension | ACCEPTED | 732,131 | 1,522,404 | −45 | −12 | Exactly the predicted 3 B × 15 and 3 B × 4. One code byte in v9 (0 none, 1 png … 7 tga; 8–255 rejected); v8 keeps the length+string field and has a fixture test. |
-| R10 | Raw 24×8 raster phase | REVERTED | 732,131 | 1,522,404 | 0 (candidate was +650) | 0 | Implemented in `hashes[17]` for channel-planar raw streams. Measured **732,781 B**: every raw file grew slightly (lcd +60, fm +93); the ≥3,000 B saving gate failed. The 192 phases fragment counters more than the extra period helps. Reverted. |
-
-Accepted: **7 of 10** (R01, R02, R03, R05, R06, R07, R09).
+Accepted: **5 of 10** (R01, R02, R03, R04, R10).
 
 ## Final totals
 
-| set | baseline | final | Δ | |
-|---|---:|---:|---:|---|
-| T15 default | 1,672,815 | **732,131** | −940,684 | **56.23% smaller** (43.77% of baseline) |
-| K4 default | 1,526,676 | **1,522,404** | −4,272 | −0.28% |
+| set | baseline | final | delta | |
+| --- | ---: | ---: | ---: | --- |
+| Round-4 adversarial 15 | 1,286,529 | **1,097,671** | −188,858 | **−14.68%** |
+| Round-2 controls 5 | 386,774 | **385,879** | −895 | −0.23% |
+| Kodak K4 | 1,523,338 | **1,515,905** | −7,433 | −0.49% |
+| `kodim05` instr | 30,845,540,869 | **33,879,442,362** | +3,033,901,493 | +9.84%, under 33.93G ceiling |
 
-`T15 --color none` after R03 was 743,995 B (R10 reverted, so it remains that).
-Every file in both sets verifies bit-exact (`--compare-png --verify`).
+Peak RSS unchanged within budget (~115 MB).
 
-Item-sum target was 686,940 B and the checklist bound 735,000 B: the checklist
-bound is met; the optimistic item-sum target is not, because R04 and R10 were
-reverted and R03/R05 landed below their estimates.
+## Files / symbols changed
 
-## Top wins
+- `src/model.rs`: `CURRENT_FORMAT_VERSION = 13`; `LagScore`,
+  `Model::pick_lags<K>`, `Model::ratio_bucket` (removed in reverted R08);
+  `row_fast`/`col_fast` score arrays, dual-timescale decay in `update_best`;
+  `observe_pending` v13/v12 split and 4-way unrolled row/column lag loops;
+  `row_best: [[LagScore;4];4]`, `col_best: [[LagScore;3];4]`;
+  `start_byte` v13 slots 17–24 (row best 17/19, row candidates 20–22, column
+  best 18, column candidates 23/24); `ReferenceDc` `gen_hist`/`gen`/`gen_mode`
+  generation reset; generation-wrap unit test.
+- `src/counter.rs`: `update_premasked` `inline(always)` and unchecked
+  `SHIFT_FOR` lookup (bounds-check removal, output-identical).
+- `src/codec.rs`: `VERSION = 13`; `header_version` emits 13 for default /
+  12 for explicit v12; `V10Header::from_bytes` requires zero fields for >=12;
+  `parse_header` accepts 8..=13; v13 fixed header test; legacy v8–v12
+  fixture decode + re-encode regression test.
+- `tests/data/fixtures/v8.paq` … `v12.paq`: pre-change encode fixtures
+  (R01 fence).
+- `tests/roundtrip.rs`: expected current version 13, unknown version 14.
+- `docs/progress-batch1.md`: per-item measurements.
 
-1. **R01 −914,800 B** (54.69% of the baseline) — per-image raw/YCoCg choice.
-2. **R03 −14,020 B** — channel-planar raw layout, a single arithmetic stream.
-3. **R05 −11,819 B** — aligned YCoCg; `tiled_hall` alone fell 29%.
+## Merge / next-batch notes
 
-## Files and symbols changed (merge planning)
-
-`src/codec.rs`
-- `VERSION = 9`, `VERSION_MIN = 8`; `parse_header` accepts 8..=9.
-- `Header`: new `channel_planar: bool`, `align: Option<(i8, i8)>`; palette did
-  not land, so there is **no** palette field in the committed tree.
-- Colour/layout decisions: `encode_with` (forces `tuning.format_version = 9`),
-  new `encode_auto`, new `encode_workspace` (takes colour + optional align),
-  `encode_one` (borrows when colour is `None`), `encode_payload` /
-  `decode_payload` (extra `channel_planar` argument and plane-order loops).
-- Entropy statistics: `log2_q16`, `hist_conditional_entropy`,
-  `conditional_entropy_total` (plus golden/monotonic tests).
-- Header/extension: `ext_code`, `ext_name`, `write_header`, `parse_header`
-  (v9 colour is `flags & 0x3f`, bit 6 channel-planar; align shifts at offset
-  30 for colour 6; ext code byte after tuning/align/split).
-- CRC: `CRC32_TABLE` (`LazyLock`), `crc32_step` (table form).
-
-`src/image.rs`
-- `ColorMode::AlignedYCoCg` (stored code 6), `to_u8`/`from_u8` arms.
-- `ALIGN_SHIFTS`, `shift_candidates`, `find_horizontal_shift`,
-  `rotate_plane_horizontal`, `color_forward_aligned`, `color_inverse_aligned`.
-- `color_forward`/`color_inverse` ignore code 6 (handled explicitly).
-
-`src/model.rs`
-- `Tuning::format_version: u8` (derived; `from_bytes` yields 8 and
-  `parse_header` overwrites it).
-- `Model.channel_planar` and `Model::new_with(total, tuning, channel_planar)`
-  (signature change: all call sites are in `codec.rs`).
-- `start_byte`: contexts 6/12/13/18/19 spatial fallbacks and preds 14/15
-  reset under `channel_planar`. (R10's phase change is **not** present.)
-
-`src/main.rs`
-- `color_name` arms for `AlignedYCoCg` (and, while R04 existed,
-  `RawPalette`; that arm was removed with the revert).
-
-`tests/roundtrip.rs`, `tests/fuzz_roundtrip.rs`
-- Auto may now store `None`, `Diff` or `AlignedYCoCg`; fuzz assertion updated.
-- New tests: planarity/prefixes/1–4 channels, v8 header fixture, extension
-  codes and malformed header codes, rotation and aligned-transform identity
-  for widths 1–25, deterministic shift ties, aligned selection.
-
-`src/arith.rs` — unchanged (R08 reverted).
-
-## What a merge engineer must know
-
-1. **Version 9 is the current container.** v8 files still parse (old colour
-   mask `&0x7f`, length+string extension, no align field). Any batch adding a
-   version-9 header field must place it after tuning and coordinate with the
-   colour-6 align bytes and the extension code byte; offsets are no longer
-   fixed at 30/31.
-2. **Colour codes taken now:** 1 none, 2 Diff, 3 Zigzag, 4 YCoCg, 6 aligned
-   YCoCg. Code 5 (palette) is free because R04 was reverted; if another batch
-   adds it, extend the `channel_planar` semantic check in `parse_header`
-   (currently `None` only) and decide field order relative to code 6.
-3. **`Model::new_with` has three arguments** and `Model` carries
-   `channel_planar`. Any branch also editing `start_byte` contexts 6/12/13/18/19
-   or the phase context 17 will conflict textually; resolve by keeping the
-   `channel_planar` fallbacks.
-4. **R08 must not be retried naively.** Two flush bytes are not a valid
-   terminal code for this carryless coder; a future attempt needs a proof or a
-   different flush strategy, not just deleting two loop iterations.
-5. **R10's 24×8 phase is not in the tree.** If another batch wants it, note it
-   regressed every raw file here (+650 B total); it is likely incompatible with
-   the channel-planar layout rather than with the base raster stream.
-6. **Benchmark temp paths collide.** All five agents share `/tmp`; the batch's
-   `T15`/`K4` commands write `/tmp/paqi-r-*.paq`, which races. This run used
-   `/tmp/paqi-impl1-{r,k,n}-*.paq`; same commands otherwise.
-7. `README.md` still documents format version 8 and the old static colour
-   default. It was deliberately left untouched to reduce merge conflicts; the
-   file-format and “How it works” sections need one post-merge update.
+- R01–R04 + R10 are committed sequentially on `r3/batch2`; rejected items
+  R05–R09 are recorded with measured reasons and left for batch 2 redesign.
+  R05's ring32+mode was close but failed the −6.45k half-estimate gate and
+  cost +50 controls; R06 row-slot per-slot DC is already covered by R03's
+  horizontal-delta latest prediction (column residual DC regressed);
+  R07/R08/R09 all regressed controls/Kodak or adversarial on this evolved
+  state and should not be re-tried unchanged.
+- Predictor slots now in use: 17/19 = best row lag latest/mode; 20–22 =
+  row candidates 2–4; 18 = best column lag; 23–24 = column candidates 2–3.
+  Slots 25–29 remain free; contexts 24/25 remain zero.
+- Speed headroom is tight: 33.88G vs 33.93G ceiling (~50M instructions).
+  Batch 2 additions need corresponding instruction savings or must reuse
+  candidate slots/existing work; R10's generation reset and 4-way unroll
+  are already in the hot path.
+- Legacy v8–v12 decode/encode fixtures are frozen and tested; all new
+  semantics are gated on `format_version >= 13`.
