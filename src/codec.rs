@@ -579,10 +579,10 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let mut sub = img.clone();
     spatial_forward_sub(&mut sub);
-    let sub_stats = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(60) && s.repeats >= 4);
+    let sub_stats = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
     let mut up = img.clone();
     spatial_forward_up(&mut up);
-    let up_stats = find_col_period(&up).filter(|s| s.coverage_pct_at_least(60) && s.repeats >= 4);
+    let up_stats = find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
     let (work, stats, spatial, period_y, period_x) = match (sub_stats, up_stats) {
         (Some(ss), Some(us)) => {
             let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
@@ -613,8 +613,13 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
         variant: 0,
         // The row-Q reference is available whenever the Sub residual repeats
         // down the image; it is exact for a true period and near for jitter.
-        ref_mode: if spatial == 1 && period_y > 0 { 1 } else { 0 },
-        dc_mode: if spatial == 1 && period_y > 0 { 1 } else { 0 },
+        // The analogous column-Q reference covers Up residual streams.
+        ref_mode: match spatial {
+            1 if period_y > 0 => 1,
+            2 if period_x > 0 => 2,
+            _ => 0,
+        },
+        dc_mode: if period_y > 0 || period_x > 0 { 1 } else { 0 },
         ..V10Header::default()
     };
     if stats.coverage_pct_at_least(90) && stats.repeats >= 8 {
@@ -1648,7 +1653,7 @@ mod tests {
     fn v10_header_rejects_truncation_and_unknown_fields() {
         let img = periodic_row_image(64, 64, 4, false);
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
-        assert_eq!(coded[5], 10, "the periodic fixture should arm v10");
+        assert_eq!(coded[5], 11, "the periodic fixture should arm v11");
         for cut in [30usize, 35, 45] {
             let err = parse_header(&coded[..cut]).unwrap_err();
             assert!(!err.is_empty());
@@ -1672,7 +1677,7 @@ mod tests {
         assert!(parse_header(&variant).is_err());
         // Invalid spatial mode.
         let mut spatial = coded.clone();
-        spatial[34] = 3;
+        spatial[34] = 5;
         assert!(parse_header(&spatial).is_err());
         // Spatial feature with zero period.
         let mut period = coded.clone();
@@ -1745,6 +1750,40 @@ mod tests {
                 assert_eq!(coded[5], 11, "{w}x{h}");
                 assert_eq!(hdr.v10.ref_mode, 1);
                 assert_eq!(hdr.v10.dc_mode, 1);
+                let (back, _) = decode(&coded).unwrap();
+                assert_eq!(back, img, "{w}x{h} interleaved={interleaved}");
+            }
+        }
+    }
+
+    #[test]
+    fn v11_column_reference_roundtrips_at_borders() {
+        // Transpose of the row fixture: columns repeat every 3 after Up.
+        for (w, h) in [(7u32, 5u32), (10, 9), (8, 12)] {
+            let img = periodic_row_image(h, w, 3, false);
+            let mut work = img.clone();
+            spatial_forward_up(&mut work);
+            for interleaved in [false, true] {
+                let v11 = V10Header {
+                    features: 1 | 2,
+                    spatial: 2,
+                    period_x: 3,
+                    variant: interleaved as u8,
+                    ref_mode: 2,
+                    dc_mode: 1,
+                    ..V10Header::default()
+                };
+                let coded = encode_workspace(
+                    &img,
+                    &work,
+                    ColorMode::None,
+                    None,
+                    "png",
+                    Tuning::default(),
+                    v11,
+                )
+                .unwrap();
+                assert_eq!(coded[5], 11);
                 let (back, _) = decode(&coded).unwrap();
                 assert_eq!(back, img, "{w}x{h} interleaved={interleaved}");
             }

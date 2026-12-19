@@ -133,6 +133,13 @@ impl MatchModel {
         stride.saturating_mul(period_y as usize)
     }
 
+    /// Lag in coded bytes of the previous periodic column inside the same row.
+    #[inline]
+    pub fn periodic_lag_x(period_x: u8, channels: usize, channel_planar: bool) -> usize {
+        let stride = if channel_planar { 1 } else { channels };
+        stride.saturating_mul(period_x as usize)
+    }
+
     /// Configure the direct periodic candidate. Calling it repeatedly with the
     /// same lag preserves the running match state; a new lag resets it.
     #[inline]
@@ -423,6 +430,8 @@ mod tests {
         assert_eq!(MatchModel::periodic_lag(9, 256, 3, true), 9 * 256);
         assert_eq!(MatchModel::periodic_lag(9, 256, 3, false), 9 * 256 * 3);
         assert_eq!(MatchModel::periodic_lag(0, 256, 3, false), 0);
+        assert_eq!(MatchModel::periodic_lag_x(5, 3, true), 5);
+        assert_eq!(MatchModel::periodic_lag_x(5, 3, false), 15);
     }
 
     #[test]

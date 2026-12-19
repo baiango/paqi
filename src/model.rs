@@ -676,6 +676,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.channel_planar,
             );
             self.matchm.begin_periodic(lag);
+        } else if self.config.has(0) && self.config.spatial == 2 && self.config.period_x > 0 {
+            let lag = MatchModel::periodic_lag_x(
+                self.config.period_x,
+                img.channels as usize,
+                self.channel_planar,
+            );
+            self.matchm.begin_periodic(lag);
         }
         self.matchm.begin_byte();
         let f = Frame::new(img);
@@ -906,10 +913,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     && x >= self.config.period_x as usize;
                 if row_ref && (self.config.ref_mode & 2 == 0 || !col_ref) {
                     let r = f.get(xi, yi - q, c);
-                    self.set_reference(r, c);
+                    self.set_reference(17, r, c);
                 } else if col_ref && self.config.ref_mode & 1 == 0 {
                     let r = f.get(xi - self.config.period_x as isize, yi, c);
-                    self.set_reference(r, c);
+                    self.set_reference(18, r, c);
                 } else {
                     self.preds[17].reset();
                     self.preds[18].reset();
@@ -944,7 +951,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Arm the row-Q reference expert with a causal reference byte and the
     /// latest modular delta of the current row/channel.
     #[inline]
-    fn set_reference(&mut self, r: u32, c: usize) {
+    fn set_reference(&mut self, slot: usize, r: u32, c: usize) {
         self.ref_byte = (r & 0xff) as u8;
         self.ref_valid = true;
         let delta = if self.config.dc_mode == 1 {
@@ -952,7 +959,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             0
         };
-        self.preds[17].set((r + delta) & 0xff);
+        self.preds[slot].set((r + delta) & 0xff);
     }
 
     /// Probability (12 bit) that the next bit is 1.
