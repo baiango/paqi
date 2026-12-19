@@ -501,6 +501,11 @@ impl PredExpert {
 #[derive(Clone)]
 pub struct ReferenceDc {
     hist: [u16; 256],
+    /// Per-bin generation tags for the v13 generation reset. Legacy v8..v12
+    /// keeps clearing `hist` directly on reset.
+    gen_hist: [u16; 256],
+    gen: u16,
+    gen_mode: bool,
     ring: [u8; 8],
     pos: usize,
     filled: usize,
@@ -514,6 +519,9 @@ impl ReferenceDc {
     fn new() -> Self {
         Self {
             hist: [0; 256],
+            gen_hist: [0; 256],
+            gen: 1,
+            gen_mode: false,
             ring: [0; 8],
             pos: 0,
             filled: 0,
@@ -526,7 +534,16 @@ impl ReferenceDc {
 
     #[inline]
     fn reset(&mut self) {
-        if self.filled != 0 {
+        if self.gen_mode {
+            self.gen = self.gen.wrapping_add(1);
+            if self.gen == 0 {
+                self.gen_hist = [0; 256];
+                self.gen = 1;
+            }
+            self.pos = 0;
+            self.filled = 0;
+            self.dirty = false;
+        } else if self.filled != 0 {
             self.hist = [0; 256];
             self.ring = [0; 8];
             self.pos = 0;
@@ -538,12 +555,29 @@ impl ReferenceDc {
         self.mode_count = 0;
     }
 
+    #[inline]
+    fn bin(&self, v: u8) -> u16 {
+        let i = v as usize;
+        if self.gen_mode && self.gen_hist[i] != self.gen {
+            0
+        } else {
+            self.hist[i]
+        }
+    }
+
     /// Record one observed modular delta.
     #[inline]
     fn push(&mut self, delta: u8) {
         if self.filled == 8 {
             let old = self.ring[self.pos];
-            self.hist[old as usize] -= 1;
+            let i = old as usize;
+            if self.gen_mode {
+                if self.gen_hist[i] == self.gen {
+                    self.hist[i] -= 1;
+                }
+            } else {
+                self.hist[i] -= 1;
+            }
             if old == self.mode {
                 self.dirty = true;
             }
@@ -552,13 +586,26 @@ impl ReferenceDc {
         }
         self.ring[self.pos] = delta;
         self.pos = (self.pos + 1) & 7;
-        self.hist[delta as usize] += 1;
+        let i = delta as usize;
+        if self.gen_mode {
+            if self.gen_hist[i] != self.gen {
+                self.gen_hist[i] = self.gen;
+                self.hist[i] = 1;
+            } else if self.hist[i] < u16::MAX {
+                self.hist[i] += 1;
+            }
+        } else if self.hist[i] < u16::MAX {
+            self.hist[i] += 1;
+        }
         self.latest = delta;
         if self.dirty {
             self.rebuild();
-        } else if self.hist[delta as usize] >= self.mode_count {
-            self.mode = delta;
-            self.mode_count = self.hist[delta as usize];
+        } else {
+            let n = self.bin(delta);
+            if n >= self.mode_count {
+                self.mode = delta;
+                self.mode_count = n;
+            }
         }
     }
 
@@ -566,14 +613,26 @@ impl ReferenceDc {
     fn rebuild(&mut self) {
         let mut best = 0u8;
         let mut best_n = 0u16;
-        for (v, &n) in self.hist.iter().enumerate() {
-            if n > best_n {
-                best_n = n;
-                best = v as u8;
+        if self.gen_mode {
+            for v in 0..256usize {
+                if self.gen_hist[v] == self.gen {
+                    let n = self.hist[v];
+                    if n > best_n {
+                        best_n = n;
+                        best = v as u8;
+                    }
+                }
+            }
+        } else {
+            for (v, &n) in self.hist.iter().enumerate() {
+                if n > best_n {
+                    best_n = n;
+                    best = v as u8;
+                }
             }
         }
         // Ties go to the newest delta.
-        if self.hist[self.latest as usize] == best_n {
+        if self.bin(self.latest) == best_n {
             best = self.latest;
         }
         self.mode = best;
@@ -734,7 +793,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             med_q: 0,
             pred_state: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
-            dc: Box::new(std::array::from_fn(|_| ReferenceDc::new())),
+            dc: {
+                let mut arr: [ReferenceDc; 4] = std::array::from_fn(|_| ReferenceDc::new());
+                if tuning.format_version >= 13 {
+                    for d in arr.iter_mut() {
+                        d.gen_mode = true;
+                    }
+                }
+                Box::new(arr)
+            },
             ref_byte: 0,
             ref_valid: false,
             channel_planar: config.channel_planar,
@@ -859,34 +926,98 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if v13 {
             let row_err = &mut self.row_err[c][1..=qmax];
             let row_fast = &mut self.row_fast[c][1..=qmax];
+            let mut re = row_err.as_mut_ptr();
+            let mut rf = row_fast.as_mut_ptr();
             let mut ri = pix;
-            for (e, f) in row_err.iter_mut().zip(row_fast.iter_mut()) {
+            let mut done = 0usize;
+            macro_rules! row_at {
+                ($ri:expr, $ep:expr, $fp:expr) => {{
+                    let ri = $ri;
+                    let (r, rl) = unsafe {
+                        (
+                            (*ptr.add(ri) & 0xff) as u32,
+                            (*ptr.add(ri - ch) & 0xff) as u32,
+                        )
+                    };
+                    let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
+                    let inc = (actual != pred) as u32 * 16;
+                    unsafe {
+                        *$ep += inc;
+                        *$fp += inc;
+                    }
+                }};
+            }
+            while done + 4 <= qmax {
+                let r0 = ri - stride;
+                let r1 = r0 - stride;
+                let r2 = r1 - stride;
+                let r3 = r2 - stride;
+                row_at!(r0, re, rf);
+                row_at!(r1, re.add(1), rf.add(1));
+                row_at!(r2, re.add(2), rf.add(2));
+                row_at!(r3, re.add(3), rf.add(3));
+                re = unsafe { re.add(4) };
+                rf = unsafe { rf.add(4) };
+                ri = r3;
+                done += 4;
+            }
+            while done < qmax {
                 ri -= stride;
-                let (r, rl) = unsafe {
-                    (
-                        (*ptr.add(ri) & 0xff) as u32,
-                        (*ptr.add(ri - ch) & 0xff) as u32,
-                    )
-                };
-                let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
-                let inc = (actual != pred) as u32 * 16;
-                *e += inc;
-                *f += inc;
+                row_at!(ri, re, rf);
+                re = unsafe { re.add(1) };
+                rf = unsafe { rf.add(1) };
+                done += 1;
             }
             let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
             let col_err = &mut self.col_err[c][1..=pmax];
             let col_fast = &mut self.col_fast[c][1..=pmax];
+            let mut ce = col_err.as_mut_ptr();
+            let mut cf = col_fast.as_mut_ptr();
             let mut ci = pix;
             let mut ui = up_idx;
-            for (e, f) in col_err.iter_mut().zip(col_fast.iter_mut()) {
+            let mut done = 0usize;
+            macro_rules! col_at {
+                ($ci:expr, $ui:expr, $ep:expr, $fp:expr) => {{
+                    let (r, ru) = unsafe {
+                        (
+                            (*ptr.add($ci) & 0xff) as u32,
+                            (*ptr.add($ui) & 0xff) as u32,
+                        )
+                    };
+                    let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
+                    let inc = (actual != pred) as u32 * 16;
+                    unsafe {
+                        *$ep += inc;
+                        *$fp += inc;
+                    }
+                }};
+            }
+            while done + 4 <= pmax {
+                let c0 = ci - ch;
+                let u0 = ui - ch;
+                let c1 = c0 - ch;
+                let u1 = u0 - ch;
+                let c2 = c1 - ch;
+                let u2 = u1 - ch;
+                let c3 = c2 - ch;
+                let u3 = u2 - ch;
+                col_at!(c0, u0, ce, cf);
+                col_at!(c1, u1, ce.add(1), cf.add(1));
+                col_at!(c2, u2, ce.add(2), cf.add(2));
+                col_at!(c3, u3, ce.add(3), cf.add(3));
+                ce = unsafe { ce.add(4) };
+                cf = unsafe { cf.add(4) };
+                ci = c3;
+                ui = u3;
+                done += 4;
+            }
+            while done < pmax {
                 ci -= ch;
                 ui -= ch;
-                let (r, ru) =
-                    unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
-                let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
-                let inc = (actual != pred) as u32 * 16;
-                *e += inc;
-                *f += inc;
+                col_at!(ci, ui, ce, cf);
+                ce = unsafe { ce.add(1) };
+                cf = unsafe { cf.add(1) };
+                done += 1;
             }
         } else {
             let row_err = &mut self.row_err[c][1..=qmax];
@@ -1653,4 +1784,28 @@ mod tests {
         assert_eq!(dc.mode, 0);
         assert_eq!(dc.mode_count, 0);
     }
+    #[test]
+    fn reference_dc_generation_reset_wraps_and_clears_bins() {
+        let mut dc = ReferenceDc::new();
+        dc.gen_mode = true;
+        // 65,535 resets wrap the u16 generation counter once.
+        for _ in 0..65_535 {
+            dc.reset();
+        }
+        for d in [7u8, 7, 7] {
+            dc.push(d);
+        }
+        assert_eq!(dc.latest, 7);
+        assert_eq!(dc.mode, 7);
+        assert_eq!(dc.bin(7), 3);
+        assert_eq!(dc.bin(8), 0);
+        dc.reset();
+        assert_eq!(dc.latest, 0);
+        assert_eq!(dc.mode, 0);
+        assert_eq!(dc.bin(7), 0);
+        dc.push(9);
+        assert_eq!(dc.mode, 9);
+        assert_eq!(dc.bin(9), 1);
+    }
+
 }
