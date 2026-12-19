@@ -507,7 +507,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             counters,
             mixer: Mixer::with_lr(n_inputs, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
             matchm: MatchModel::new(total_bytes, tuning.format_version),
-            indirect: if tuning.use_indirect {
+            indirect: if config.has(6) {
+                IndirectModel::new_v2(total_bytes)
+            } else if tuning.use_indirect {
                 IndirectModel::new(total_bytes)
             } else {
                 IndirectModel::disabled()
@@ -531,6 +533,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_inputs,
             config,
         }
+    }
+
+    #[inline]
+    fn indirect_on(&self) -> bool {
+        self.tuning.use_indirect || self.config.has(6)
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -698,7 +705,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
 
         let ind_hash = mix2(mix2(salt, l), mix2(u, ul));
-        if self.tuning.use_indirect {
+        if self.indirect_on() {
             self.indirect.begin_byte(ind_hash);
         }
 
@@ -793,7 +800,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.matchm.predict_bit(self.bitpos, self.prefix);
             0
         };
-        self.inputs[NM + 1] = if self.tuning.use_indirect {
+        self.inputs[NM + 1] = if self.indirect_on() {
             self.indirect
                 .predict_bit(self.bitpos, self.prefix)
                 .map(stretch)
@@ -831,7 +838,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         self.matchm.update_bit(bit);
-        if self.tuning.use_indirect {
+        if self.indirect_on() {
             self.indirect.update_bit(bit);
         }
         self.mixer.update(bit);
@@ -847,7 +854,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
         self.matchm.end_byte(byte);
-        if self.tuning.use_indirect {
+        if self.indirect_on() {
             self.indirect.end_byte(byte);
         }
     }

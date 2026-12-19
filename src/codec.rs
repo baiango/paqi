@@ -492,7 +492,7 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let interleaved = choose_interleaved(&work, stats.matched_bytes);
     let mut v10 = V10Header {
-        features: 1,
+        features: 1 | 64, // spatial raw + indirect-v2 (R29)
         spatial,
         period_y,
         period_x,
