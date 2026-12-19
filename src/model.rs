@@ -44,6 +44,10 @@ pub struct Tuning {
     pub model_mask: u32,
     /// Feed the spatial/channel predictor experts to the mixer.
     pub pred_experts: bool,
+    /// Container format version the stream was written with. Encoders set the
+    /// current version; `parse_header` overwrites it from the file. Derived,
+    /// never serialized.
+    pub format_version: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -59,6 +63,7 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
+            format_version: crate::codec::VERSION,
         }
     }
 }
@@ -144,6 +149,7 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
+            format_version: 8,
         })
     }
 }
@@ -325,14 +331,17 @@ pub struct Model {
     med_q: u32,
     pred_state: usize,
     preds: [PredExpert; N_PRED_EXPERTS],
+    /// Raw streams code one channel plane at a time and must not use
+    /// co-located samples from another (not yet coded) plane.
+    channel_planar: bool,
 }
 
 impl Model {
     pub fn new(total_bytes: usize) -> Self {
-        Self::new_with(total_bytes, Tuning::default())
+        Self::new_with(total_bytes, Tuning::default(), false)
     }
 
-    pub fn new_with(total_bytes: usize, tuning: Tuning) -> Self {
+    pub fn new_with(total_bytes: usize, tuning: Tuning, channel_planar: bool) -> Self {
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
@@ -357,6 +366,7 @@ impl Model {
             med_q: 0,
             pred_state: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
+            channel_planar,
         }
     }
 
@@ -412,7 +422,9 @@ impl Model {
         self.hashes[4] = mix2(mix2(salt, l), mix2(u, 0x05));
         self.hashes[5] = mix2(mix2(salt, u), mix2(ul, 0x06));
         // Two previous channels at once (their current and left values).
-        self.hashes[6] = if c > 1 {
+        self.hashes[6] = if self.channel_planar {
+            mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
+        } else if c > 1 {
             let p1 = f.get(xi, yi, c - 1);
             let p2 = f.get(xi, yi, c - 2);
             let l1 = f.get(xi - 1, yi, c - 1);
@@ -430,18 +442,18 @@ impl Model {
         self.hashes[9] = mix2(mix2(mix2(ql, qll), mix2(qu, quu)), salt);
         self.hashes[10] = mix2(mix2(mix2(salt, u), mix2(uu, uuu)), 0x0b);
         self.hashes[11] = mix2(mix2(mix2(salt, g1), mix2(g2, ql)), qu);
-        self.hashes[12] = if c > 0 {
+        self.hashes[12] = if !self.channel_planar && c > 0 {
             let pc = f.get(xi, yi, c - 1);
             let pl = f.get(xi - 1, yi, c - 1);
             mix2(mix2(salt, pc), mix2(pl, 0x0d))
         } else {
             mix2(mix2(salt, l), mix2(ll, u))
         };
-        self.hashes[13] = if c >= 2 {
+        self.hashes[13] = if !self.channel_planar && c >= 2 {
             let r0 = f.get(xi, yi, 0);
             let g = f.get(xi, yi, 1);
             mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e)
-        } else if c == 1 {
+        } else if !self.channel_planar && c == 1 {
             let pc = f.get(xi, yi, 0);
             mix2(mix2(salt, pc), mix2(l, u))
         } else {
@@ -467,7 +479,7 @@ impl Model {
 
         // 4:2:0 chroma: chroma was coded on a half-resolution grid, so the
         // chroma samples two pixels away are the relevant neighbourhood.
-        self.hashes[18] = if c > 0 {
+        self.hashes[18] = if !self.channel_planar && c > 0 {
             let pc0 = f.get(xi, yi, c - 1);
             let pcl = f.get(xi - 2, yi, c - 1);
             let pcu = f.get(xi, yi - 2, c - 1);
@@ -478,7 +490,7 @@ impl Model {
 
         // The co-sited 2x2 luma block: in 4:2:0 this is the block the chroma
         // sample was derived from, and (x&1, y&1) is the position inside it.
-        self.hashes[19] = if c > 0 {
+        self.hashes[19] = if !self.channel_planar && c > 0 {
             let g0 = f.get(xi, yi, 0);
             let g1 = f.get(xi - 1, yi, 0);
             let g2 = f.get(xi, yi - 1, 0);
@@ -537,7 +549,7 @@ impl Model {
         self.preds[10].set((2 * l as i32 - ll as i32).clamp(0, 255) as u32);
         self.preds[11].set((2 * u as i32 - uu as i32).clamp(0, 255) as u32);
         // The co-located/left values of the previous channel predict chroma.
-        if c > 0 {
+        if !self.channel_planar && c > 0 {
             self.preds[14].set(f.get(xi, yi, c - 1));
             self.preds[15].set(f.get(xi - 1, yi, c - 1));
         } else {
