@@ -74,7 +74,7 @@ impl CounterTable {
         self.update_premasked(idx & self.mask, bit);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn update_premasked(&mut self, idx: usize, bit: u32) {
         debug_assert!(idx < self.slots.len());
         // SAFETY: see `p_premasked`.
@@ -83,7 +83,9 @@ impl CounterTable {
         let n = s >> 16;
         let target = (bit as i32) * 65535;
         debug_assert!(n < 256);
-        let shift = SHIFT_FOR[n as usize] as i32;
+        // SAFETY: `limit` is clamped to 255 and `n` starts at zero and is
+        // capped at `limit`, so `n` is always in 0..=255.
+        let shift = unsafe { *SHIFT_FOR.get_unchecked(n as usize) } as i32;
         let np = p + ((target - p) >> shift);
         let nn = (n + 1).min(self.limit);
         unsafe {

@@ -649,7 +649,7 @@ pub struct Model<
     row_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [[LagScore; 4]; 4],
-    col_best: [u8; 4],
+    col_best: [[LagScore; 3]; 4],
     cur_x: u32,
     cur_y: u32,
     cur_c: u8,
@@ -744,7 +744,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             row_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [[LagScore::default(); 4]; 4],
-            col_best: [0; 4],
+            col_best: [[LagScore::default(); 3]; 4],
             cur_x: 0,
             cur_y: 0,
             cur_c: 0,
@@ -761,49 +761,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
-    /// Pick the smallest-score lag whose deterministic sample count reaches
-    /// `REF_MIN_SAMPLES`. The score is `(3*fast+slow)/n`, compared exactly with
-    /// `u128` cross-products; ties prefer the shorter lag. Zero means no choice.
-    #[inline]
-    fn pick_lag(
-        errors: &[u32; REF_LAGS + 1],
-        fast: &[u32; REF_LAGS + 1],
-        fixed: u64,
-        extent: u64,
-    ) -> u8 {
-        let mut best = 0u8;
-        let mut best_score = 0u128;
-        let mut best_n = 1u128;
-        for lag in 1..=REF_LAGS {
-            if extent <= lag as u64 {
-                continue;
-            }
-            let n = fixed * (extent - lag as u64);
-            if n < REF_MIN_SAMPLES as u64 {
-                continue;
-            }
-            let score = 3 * fast[lag] as u128 + errors[lag] as u128;
-            let n = n as u128;
-            if best == 0 || score * best_n < best_score * n {
-                best = lag as u8;
-                best_score = score;
-                best_n = n;
-            }
-        }
-        best
-    }
-
-    /// Rank the best four distinct row lags for a channel by normalized
+    /// Rank the best `K` distinct lags for a channel by normalized
     /// `(3*fast+slow)/n`, preserving shorter-lag ties. Lower candidates are
     /// dropped unless their score is under `1.25*best_score + 1`.
     #[inline]
-    fn pick_row_lags(
+    fn pick_lags<const K: usize>(
         errors: &[u32; REF_LAGS + 1],
         fast: &[u32; REF_LAGS + 1],
         fixed: u64,
         extent: u64,
-    ) -> [LagScore; 4] {
-        let mut out = [LagScore::default(); 4];
+    ) -> [LagScore; K] {
+        let mut out = [LagScore::default(); K];
         let mut count = 0usize;
         for lag in 1..=REF_LAGS {
             if extent <= lag as u64 {
@@ -818,7 +786,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 num: 3 * fast[lag] as u64 + errors[lag] as u64,
                 n,
             };
-            if count < 4 {
+            if count < K {
                 let mut pos = count;
                 while pos > 0 && LagScore::better(&cand, &out[pos - 1]) {
                     out[pos] = out[pos - 1];
@@ -826,8 +794,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 out[pos] = cand;
                 count += 1;
-            } else if LagScore::better(&cand, &out[3]) {
-                let mut pos = 3;
+            } else if LagScore::better(&cand, &out[K - 1]) {
+                let mut pos = K - 1;
                 while pos > 0 && LagScore::better(&cand, &out[pos - 1]) {
                     out[pos] = out[pos - 1];
                     pos -= 1;
@@ -839,7 +807,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return out;
         }
         let best = out[0];
-        for k in 1..4 {
+        for k in 1..K {
             if out[k].lag == 0 {
                 break;
             }
@@ -964,14 +932,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.col_err[c][lag] = (self.col_err[c][lag] * 255) >> 8;
                 }
             }
-            self.row_best[c] = Self::pick_row_lags(
+            self.row_best[c] = Self::pick_lags::<4>(
                 &self.row_err[c],
                 &self.row_fast[c],
                 row_fixed,
                 rows_done as u64,
             );
-            self.col_best[c] =
-                Self::pick_lag(&self.col_err[c], &self.col_fast[c], col_fixed, w as u64);
+            self.col_best[c] = Self::pick_lags::<3>(
+                &self.col_err[c],
+                &self.col_fast[c],
+                col_fixed,
+                w as u64,
+            );
         }
     }
 
@@ -1247,6 +1219,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.preds[20].reset();
                 self.preds[21].reset();
                 self.preds[22].reset();
+                self.preds[23].reset();
+                self.preds[24].reset();
                 let q = self.row_best[c][0].lag as usize;
                 if q > 0 && y >= q {
                     let r = f.get(xi, yi - q as isize, c) & 0xff;
@@ -1270,13 +1244,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                let p = self.col_best[c] as usize;
+                let p = self.col_best[c][0].lag as usize;
                 if p > 0 && x >= p && y >= 1 {
                     let r = f.get(xi - p as isize, yi, c) & 0xff;
                     let up = f.get(xi, yi - 1, c) & 0xff;
                     let ru = f.get(xi - p as isize, yi - 1, c) & 0xff;
                     let pred = r.wrapping_add(up).wrapping_sub(ru) & 0xff;
                     self.preds[18].set(pred);
+                    if self.tuning.format_version >= 13 {
+                        for (k, slot) in [23usize, 24].into_iter().enumerate() {
+                            let pk = self.col_best[c][k + 1].lag as usize;
+                            if pk > 0 && x >= pk && y >= 1 {
+                                let r = f.get(xi - pk as isize, yi, c) & 0xff;
+                                let ru = f.get(xi - pk as isize, yi - 1, c) & 0xff;
+                                let pred = r.wrapping_add(up).wrapping_sub(ru) & 0xff;
+                                self.preds[slot].set(pred);
+                            }
+                        }
+                    }
                 }
             } else {
                 self.ref_valid = false;
