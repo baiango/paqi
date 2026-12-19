@@ -84,11 +84,15 @@ impl Tuning {
             0 | 1 => Self {
                 model_mask: FAST,
                 table_delta: -2,
+                // Near neutral in ratio and a table lookup per byte; the fast
+                // levels skip it and its table entirely.
+                use_indirect: false,
                 ..base
             },
             2 => Self {
                 model_mask: MEDIUM,
                 table_delta: -1,
+                use_indirect: false,
                 ..base
             },
             _ => base,
@@ -351,7 +355,11 @@ impl Model {
             counters,
             mixer: Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
             matchm: MatchModel::new(total_bytes, tuning.format_version),
-            indirect: IndirectModel::new(total_bytes),
+            indirect: if tuning.use_indirect {
+                IndirectModel::new(total_bytes)
+            } else {
+                IndirectModel::disabled()
+            },
             tuning,
             salts: build_prefix_salts(),
             idx: [0; N_MODELS],
@@ -499,7 +507,9 @@ impl Model {
         };
 
         let ind_hash = mix2(mix2(salt, l), mix2(u, ul));
-        self.indirect.begin_byte(ind_hash);
+        if self.tuning.use_indirect {
+            self.indirect.begin_byte(ind_hash);
+        }
 
         let activity = (l as i32 - u as i32).unsigned_abs() + (u as i32 - ul as i32).unsigned_abs();
         let act = match activity {
@@ -589,7 +599,6 @@ impl Model {
                 .map(stretch)
                 .unwrap_or(0)
         } else {
-            self.indirect.predict_bit(self.bitpos, self.prefix);
             0
         };
         for e in 0..N_PRED_EXPERTS {
@@ -622,7 +631,9 @@ impl Model {
             }
         }
         self.matchm.update_bit(bit);
-        self.indirect.update_bit(bit);
+        if self.tuning.use_indirect {
+            self.indirect.update_bit(bit);
+        }
         self.mixer.update(bit);
         if self.tuning.pred_experts {
             for e in 0..N_PRED_EXPERTS {
@@ -636,6 +647,8 @@ impl Model {
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
         self.matchm.end_byte(byte);
-        self.indirect.end_byte(byte);
+        if self.tuning.use_indirect {
+            self.indirect.end_byte(byte);
+        }
     }
 }

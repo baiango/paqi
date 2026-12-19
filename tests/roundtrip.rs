@@ -218,6 +218,38 @@ fn predictor_experts_roundtrip() {
 }
 
 #[test]
+fn indirect_toggle_roundtrip() {
+    let img = make_image(37, 29, 3, 8, |x, y, c| {
+        ((x * 5 + y * 13 + c * 61) % 256) as u16
+    });
+    for use_indirect in [false, true] {
+        let tuning = Tuning {
+            use_indirect,
+            ..Tuning::default()
+        };
+        let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+        let (back, header) = codec::decode(&coded).unwrap();
+        assert_eq!(back, img);
+        assert_eq!(header.tuning.use_indirect, use_indirect);
+    }
+}
+
+#[test]
+fn fast_levels_skip_the_indirect_model() {
+    for level in 1..=3u8 {
+        let tuning = Tuning::level(level);
+        assert_eq!(tuning.use_indirect, level >= 3, "level {level}");
+    }
+    // A level-1 stream decodes without allocating the model's table.
+    let img = make_image(24, 24, 3, 8, |x, y, c| ((x ^ y ^ c) % 256) as u16);
+    let coded =
+        codec::encode_with(&img, EncodeOptions::default(), "png", Tuning::level(1)).unwrap();
+    let (back, header) = codec::decode(&coded).unwrap();
+    assert_eq!(back, img);
+    assert!(!header.tuning.use_indirect);
+}
+
+#[test]
 fn invalid_model_header_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x + y) as u16);
     let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
