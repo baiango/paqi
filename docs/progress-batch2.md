@@ -1,12 +1,8 @@
-# Batch 2 progress (impl #2)
+# Batch 2 progress (round 3, impl #2)
 
-R11 REVERTED adv=1,672,815 kodak=1,526,676 (raw -483 B, needed >=2,000)
-R12 REVERTED adv=1,672,815 kodak=1,526,676 (raw -708 B, targeted raster -25 B)
-R13 REVERTED adv=1,672,815 kodak=1,526,676 (raw -946 B, default -1,628 B)
-R14 ACCEPTED adv=1,670,981 kodak=1,520,491 (raw -8,293 B)
-R15 REVERTED adv=1,670,981 kodak=1,520,491 (default +20,668 B, raw +3,088 B)
-R16 ACCEPTED adv=1,648,657 kodak=1,517,469 (raw -4,203 B)
-R17 REVERTED adv=1,648,657 kodak=1,517,469 (adv -38 B, needed >=250; RSS -1.85 MB)
-R18 ACCEPTED adv=1,648,657 kodak=1,517,469 (0 B, byte-identical)
-R19 REVERTED adv=1,648,657 kodak=1,517,469 (raw +15,857 B, default +12,511 B, kodak +8,315 B)
-R20 REVERTED adv=1,648,657 kodak=1,517,469 (raw +577 B, default +3,450 B, kodak -42 B)
+Base `be5605b`. Baselines: adv 1,789,902 B, controls 319,240 B, Kodak 1,488,788 B,
+kodim05 encode 29,935,557,336 instructions (ceiling 32,929,113,070).
+
+| item | before adv | after adv | delta | status |
+| --- | ---: | ---: | ---: | --- |
+| R11 causal row-Q reference | 1,789,902 | 934,918 | -854,984 | accepted |

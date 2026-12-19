@@ -17,6 +17,7 @@ use crate::tables::{grad8, q8, stretch};
 
 pub const N_MODELS: usize = 20;
 pub const N_MODELS_V10: usize = 22;
+pub const N_MODELS_V11: usize = 26;
 
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
@@ -26,16 +27,19 @@ pub const N_MODELS_V10: usize = 22;
 /// pixel stream remains raw; the experts only steer the mixer.
 pub const N_PRED_EXPERTS: usize = 17;
 pub const N_PRED_EXPERTS_V10: usize = 24;
+pub const N_PRED_EXPERTS_V11: usize = 30;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
 
 pub const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 pub const N_INPUTS_V10: usize = N_MODELS_V10 + 2 + N_PRED_EXPERTS_V10 + 1;
+pub const N_INPUTS_V11: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V11 + 1;
 
 /// Container format version written by new encoders. Version 10 adds the
-/// self-describing feature header; streams with no active fields are still
-/// emitted as version 9.
-pub const CURRENT_FORMAT_VERSION: u8 = 10;
+/// self-describing feature header; version 11 widens periods, adds reference
+/// modes and the 26-context/30-predictor model. Streams whose semantics fit an
+/// older version are still emitted as that version.
+pub const CURRENT_FORMAT_VERSION: u8 = 11;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +65,7 @@ pub struct Tuning {
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
 
-/// Parsed self-describing v10 feature state handed to the model.
+/// Parsed self-describing v10/v11 feature state handed to the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModelConfig {
     pub features: u32,
@@ -70,6 +74,14 @@ pub struct ModelConfig {
     pub period_x: u8,
     pub variant: u8,
     pub channel_planar: bool,
+    /// v11 fields (zero for v8/v9/v10 streams).
+    pub period_y2: u8,
+    pub period_x2: u8,
+    pub shift_y: i8,
+    pub shift_x: i8,
+    pub mismatch_mode: u8,
+    pub dc_mode: u8,
+    pub ref_mode: u8,
 }
 
 impl ModelConfig {
@@ -220,6 +232,14 @@ const TABLE_BITS: [u32; N_MODELS] = [
 /// Version-10 slot table sizes (R01 contract); slots 20/21 are fixed at 16.
 const TABLE_BITS_V10: [u32; N_MODELS_V10] = [
     10, 18, 17, 20, 18, 18, 18, 22, 22, 22, 20, 18, 21, 21, 20, 22, 18, 20, 21, 21, 16, 16,
+];
+
+/// Version-11 slot table sizes. Slots 0..21 keep their v10 meanings; 22..25
+/// are the wrapped-delta, mismatch/run, dual-direction phase and reserved
+/// contexts.
+const TABLE_BITS_V11: [u32; N_MODELS_V11] = [
+    10, 18, 17, 20, 18, 18, 18, 22, 22, 22, 20, 18, 21, 21, 20, 22, 18, 20, 21, 21, 16, 18, 18, 18,
+    18, 16,
 ];
 
 #[inline]
@@ -441,6 +461,96 @@ impl PredExpert {
     }
 }
 
+/// Causal modular reference state for one channel of the current row.
+///
+/// The last eight decoded deltas `(byte - reference) & 255` are kept with a
+/// 256-bin histogram, so the latest delta and the most frequent delta (ties
+/// newest) are both available without storing any map. Reset at the start of
+/// every row/channel: row bases differ by a uniform offset, not by history.
+#[derive(Clone)]
+pub struct ReferenceDc {
+    hist: [u16; 256],
+    ring: [u8; 8],
+    pos: usize,
+    filled: usize,
+    dirty: bool,
+    latest: u8,
+    mode: u8,
+    mode_count: u16,
+}
+
+impl ReferenceDc {
+    fn new() -> Self {
+        Self {
+            hist: [0; 256],
+            ring: [0; 8],
+            pos: 0,
+            filled: 0,
+            dirty: false,
+            latest: 0,
+            mode: 0,
+            mode_count: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        if self.filled != 0 {
+            self.hist = [0; 256];
+            self.ring = [0; 8];
+            self.pos = 0;
+            self.filled = 0;
+            self.dirty = false;
+        }
+        self.latest = 0;
+        self.mode = 0;
+        self.mode_count = 0;
+    }
+
+    /// Record one observed modular delta.
+    #[inline]
+    fn push(&mut self, delta: u8) {
+        if self.filled == 8 {
+            let old = self.ring[self.pos];
+            self.hist[old as usize] -= 1;
+            if old == self.mode {
+                self.dirty = true;
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.ring[self.pos] = delta;
+        self.pos = (self.pos + 1) & 7;
+        self.hist[delta as usize] += 1;
+        self.latest = delta;
+        if self.dirty {
+            self.rebuild();
+        } else if self.hist[delta as usize] >= self.mode_count {
+            self.mode = delta;
+            self.mode_count = self.hist[delta as usize];
+        }
+    }
+
+    #[cold]
+    fn rebuild(&mut self) {
+        let mut best = 0u8;
+        let mut best_n = 0u16;
+        for (v, &n) in self.hist.iter().enumerate() {
+            if n > best_n {
+                best_n = n;
+                best = v as u8;
+            }
+        }
+        // Ties go to the newest delta.
+        if self.hist[self.latest as usize] == best_n {
+            best = self.latest;
+        }
+        self.mode = best;
+        self.mode_count = best_n;
+        self.dirty = false;
+    }
+}
+
 pub struct Model<
     const NM: usize = N_MODELS,
     const NP: usize = N_PRED_EXPERTS,
@@ -467,6 +577,11 @@ pub struct Model<
     med_q: u32,
     pred_state: usize,
     preds: [PredExpert; NP],
+    /// Per-channel causal reference deltas of the current row (v11).
+    dc: Box<[ReferenceDc; 4]>,
+    /// Reference byte sampled for the byte currently being coded.
+    ref_byte: u8,
+    ref_valid: bool,
     /// Raw streams code one channel plane at a time and must not use
     /// co-located samples from another (not yet coded) plane.
     channel_planar: bool,
@@ -486,10 +601,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
-        let mut table_bits: Vec<u32> = if NM == N_MODELS && NP == N_PRED_EXPERTS {
-            TABLE_BITS.to_vec()
-        } else {
-            TABLE_BITS_V10.to_vec()
+        // Version-11 streams always run contexts 20..25; the serialized mask
+        // only carries the legacy 20 bits.
+        let mut tuning = tuning;
+        if tuning.format_version >= 11 {
+            tuning.model_mask |= 0x3f0_0000;
+        }
+        let mut table_bits: Vec<u32> = match NM {
+            N_MODELS => TABLE_BITS.to_vec(),
+            N_MODELS_V10 => TABLE_BITS_V10.to_vec(),
+            _ => TABLE_BITS_V11.to_vec(),
         };
         if tuning.format_version < 9 {
             // Version 8 used a much smaller order-1 table; keep it so legacy
@@ -528,6 +649,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             med_q: 0,
             pred_state: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
+            dc: Box::new(std::array::from_fn(|_| ReferenceDc::new())),
+            ref_byte: 0,
+            ref_valid: false,
             channel_planar: config.channel_planar,
             n_preds,
             n_inputs,
@@ -764,8 +888,71 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let dl = 2 * ul as i32 - uul as i32;
         let dr = 2 * ur as i32 - uur as i32;
         self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
+
+        // Version-11 causal references. The state is reset per row/channel and
+        // only ever reads already coded coordinates.
+        if NP > N_PRED_EXPERTS {
+            self.ref_valid = false;
+            if x == 0 {
+                for d in self.dc.iter_mut() {
+                    d.reset();
+                }
+            }
+            if self.config.ref_mode != 0 {
+                let q = self.config.period_y as isize;
+                let row_ref = self.config.ref_mode & 1 != 0 && q > 0 && yi >= q;
+                let col_ref = self.config.ref_mode & 2 != 0
+                    && self.config.period_x > 0
+                    && x >= self.config.period_x as usize;
+                if row_ref && (self.config.ref_mode & 2 == 0 || !col_ref) {
+                    let r = f.get(xi, yi - q, c);
+                    self.set_reference(r, c);
+                } else if col_ref && self.config.ref_mode & 1 == 0 {
+                    let r = f.get(xi - self.config.period_x as isize, yi, c);
+                    self.set_reference(r, c);
+                } else {
+                    self.preds[17].reset();
+                    self.preds[18].reset();
+                }
+            } else {
+                self.preds[17].reset();
+                self.preds[18].reset();
+            }
+        }
+
+        if NM > N_MODELS_V10 {
+            // v11 contexts: 20 phase, 21 reference confidence, 22 wrapped
+            // delta, 23 mismatch/run; 24/25 stay zero until their feature is
+            // armed so they act as neutral priors.
+            self.hashes[20] = mix2(salt, phase);
+            let delta = self.dc[self.ch].latest as u32;
+            self.hashes[21] = if self.ref_valid {
+                mix2(mix2(salt, self.ref_byte as u32), delta)
+            } else {
+                0
+            };
+            self.hashes[22] = mix2(mix2(salt, delta), (ql << 4) | qu);
+            self.hashes[23] = mix2(salt, (delta != 0) as u32 | ((self.ref_valid as u32) << 1));
+            self.hashes[24] = 0;
+            self.hashes[25] = 0;
+        }
+
         self.prefix = 1;
         self.bitpos = 0;
+    }
+
+    /// Arm the row-Q reference expert with a causal reference byte and the
+    /// latest modular delta of the current row/channel.
+    #[inline]
+    fn set_reference(&mut self, r: u32, c: usize) {
+        self.ref_byte = (r & 0xff) as u8;
+        self.ref_valid = true;
+        let delta = if self.config.dc_mode == 1 {
+            self.dc[c].latest as u32
+        } else {
+            0
+        };
+        self.preds[17].set((r + delta) & 0xff);
     }
 
     /// Probability (12 bit) that the next bit is 1.
@@ -854,6 +1041,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.ref_valid && self.config.dc_mode != 0 {
+            let delta = byte.wrapping_sub(self.ref_byte);
+            self.dc[self.ch].push(delta);
+        }
         self.matchm.end_byte(byte);
         if self.indirect_on() {
             self.indirect.end_byte(byte);
@@ -990,5 +1181,39 @@ mod tests {
         e.update(1);
         let after = e.predict(3, 0b1_111, true).unwrap();
         assert!(after > before, "agreement should raise the confidence");
+    }
+
+    #[test]
+    fn reference_dc_tracks_latest_and_newest_mode() {
+        let mut dc = ReferenceDc::new();
+        // 0/255 wrap is just a modular byte: the latest delta wins.
+        dc.push(255);
+        assert_eq!(dc.latest, 255);
+        assert_eq!(dc.mode, 255);
+        dc.push(1);
+        dc.push(1);
+        assert_eq!(dc.latest, 1);
+        assert_eq!(dc.mode, 1);
+        // Eight unique values, then a tie must go to the newest.
+        let mut dc = ReferenceDc::new();
+        for d in 0..8u8 {
+            dc.push(d);
+        }
+        assert_eq!(dc.latest, 7);
+        assert_eq!(dc.mode, 7);
+        // Repeating an old value ties it with the newest: newest still wins.
+        dc.push(7);
+        dc.push(3);
+        assert_eq!(dc.mode, 3);
+        // Dropping the mode's sample rebuilds the histogram over the ring.
+        for d in [9u8, 9, 9, 9, 9, 9, 9] {
+            dc.push(d);
+        }
+        assert_eq!(dc.mode, 9);
+        assert_eq!(dc.latest, 9);
+        dc.reset();
+        assert_eq!(dc.latest, 0);
+        assert_eq!(dc.mode, 0);
+        assert_eq!(dc.mode_count, 0);
     }
 }

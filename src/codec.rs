@@ -9,18 +9,20 @@ use crate::image::{
     spatial_inverse_up, ColorMode, ImageData,
 };
 use crate::model::{
-    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_MODELS, N_MODELS_V10, N_PRED_EXPERTS,
-    N_PRED_EXPERTS_V10,
+    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_MODELS, N_MODELS_V10,
+    N_MODELS_V11, N_PRED_EXPERTS, N_PRED_EXPERTS_V10, N_PRED_EXPERTS_V11,
 };
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
 /// Current container version. Version 10 adds the self-describing feature
-/// header; streams with no active v10 fields are still emitted as version 9.
-pub(crate) const VERSION: u8 = 10;
+/// header; version 11 widens periods to 0..64 and adds reference/DC modes.
+/// Streams whose semantics fit an older version are still emitted as that
+/// version.
+pub(crate) const VERSION: u8 = 11;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
-/// Bytes inserted after the tuning block by version 10.
+/// Bytes inserted after the tuning block by version 10 and later.
 const V10_HEADER_LEN: usize = 16;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
@@ -48,8 +50,9 @@ pub struct Header {
     pub v10: V10Header,
 }
 
-/// Version-10 self-describing feature header. All-zero means the stream is
-/// emitted as a legacy version-9 container and uses no v10 semantics.
+/// Self-describing feature header shared by version 10 and version 11. The
+/// 16-byte layout is fixed; version 10 must leave bytes 8..15 zero and version
+/// 11 fills the reference/DC fields at 38..44.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct V10Header {
     pub features: u32,
@@ -57,6 +60,14 @@ pub struct V10Header {
     pub period_y: u8,
     pub period_x: u8,
     pub variant: u8,
+    // v11 fields.
+    pub period_y2: u8,
+    pub period_x2: u8,
+    pub shift_y: i8,
+    pub shift_x: i8,
+    pub mismatch_mode: u8,
+    pub dc_mode: u8,
+    pub ref_mode: u8,
 }
 
 impl V10Header {
@@ -68,6 +79,20 @@ impl V10Header {
             && self.variant == 0
     }
 
+    /// True when any field needs version-11 semantics.
+    pub fn needs_v11(&self) -> bool {
+        self.period_y2 != 0
+            || self.period_x2 != 0
+            || self.shift_y != 0
+            || self.shift_x != 0
+            || self.mismatch_mode != 0
+            || self.dc_mode != 0
+            || self.ref_mode != 0
+            || self.period_y > 32
+            || self.period_x > 32
+            || self.features & !0xff != 0
+    }
+
     fn to_bytes(self) -> [u8; V10_HEADER_LEN] {
         let mut out = [0u8; V10_HEADER_LEN];
         out[0..4].copy_from_slice(&self.features.to_le_bytes());
@@ -75,16 +100,30 @@ impl V10Header {
         out[5] = self.period_y;
         out[6] = self.period_x;
         out[7] = self.variant;
+        out[8] = self.period_y2;
+        out[9] = self.period_x2;
+        out[10] = self.shift_y as u8;
+        out[11] = self.shift_x as u8;
+        out[12] = self.mismatch_mode;
+        out[13] = self.dc_mode;
+        out[14] = self.ref_mode;
         out
     }
 
-    fn from_bytes(b: &[u8; V10_HEADER_LEN]) -> Result<Self, String> {
+    fn from_bytes(b: &[u8; V10_HEADER_LEN], version: u8) -> Result<Self, String> {
         let features = u32::from_le_bytes(b[0..4].try_into().unwrap());
-        if features & !0xff != 0 {
-            return Err(format!("unknown v10 feature bits 0x{:08x}", features));
+        let allowed = if version >= 11 { 0x0003_ffff } else { 0xff };
+        if features & !allowed != 0 {
+            return Err(format!(
+                "unknown v{version} feature bits 0x{:08x}",
+                features
+            ));
         }
-        if b[8..16].iter().any(|&v| v != 0) {
+        if version < 11 && b[8..16].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in v10 header".into());
+        }
+        if version >= 11 && b[15] != 0 {
+            return Err("nonzero reserved byte in v11 header".into());
         }
         let h = Self {
             features,
@@ -92,35 +131,108 @@ impl V10Header {
             period_y: b[5],
             period_x: b[6],
             variant: b[7],
+            period_y2: b[8],
+            period_x2: b[9],
+            shift_y: b[10] as i8,
+            shift_x: b[11] as i8,
+            mismatch_mode: b[12],
+            dc_mode: b[13],
+            ref_mode: b[14],
         };
-        h.validate_fields()?;
+        h.validate_fields(version)?;
         Ok(h)
     }
 
-    fn validate_fields(&self) -> Result<(), String> {
-        if self.spatial > 2 {
+    fn validate_fields(&self, version: u8) -> Result<(), String> {
+        let spatial_max = if version >= 11 { 4 } else { 2 };
+        if self.spatial > spatial_max {
             return Err(format!("invalid spatial mode {}", self.spatial));
         }
-        if self.period_y > 32 || self.period_x > 32 {
-            return Err("v10 period out of range (0..32)".into());
+        let pmax = if version >= 11 { 64 } else { 32 };
+        if self.period_y > pmax || self.period_x > pmax {
+            return Err(format!("v{version} period out of range (0..{pmax})"));
         }
         if self.variant & !0x03 != 0 {
-            return Err(format!("unknown v10 variant bits 0x{:02x}", self.variant));
+            return Err(format!(
+                "unknown v{version} variant bits 0x{:02x}",
+                self.variant
+            ));
+        }
+        if version < 11 {
+            return Ok(());
+        }
+        if self.period_y2 > 64 || self.period_x2 > 64 {
+            return Err("v11 second period out of range (0..64)".into());
+        }
+        if !(-8..=8).contains(&self.shift_y) || !(-8..=8).contains(&self.shift_x) {
+            return Err("v11 shift out of range (-8..8)".into());
+        }
+        if self.mismatch_mode > 2 {
+            return Err(format!("invalid v11 mismatch mode {}", self.mismatch_mode));
+        }
+        if self.dc_mode > 3 {
+            return Err(format!("invalid v11 dc mode {}", self.dc_mode));
+        }
+        if self.ref_mode & !0x3f != 0 {
+            return Err(format!("unknown v11 ref-mode bits 0x{:02x}", self.ref_mode));
+        }
+        if self.mismatch_mode != 0 && self.features & (1 << 8) == 0 {
+            return Err("v11 mismatch mode needs the approximate-repeat feature".into());
+        }
+        if self.ref_mode != 0 {
+            if self.period_y == 0 && self.period_x == 0 {
+                return Err("v11 reference needs a stored period".into());
+            }
+            if self.ref_mode & 1 != 0 && self.period_y == 0 {
+                return Err("row reference needs period_y".into());
+            }
+            if self.ref_mode & 2 != 0 && self.period_x == 0 {
+                return Err("column reference needs period_x".into());
+            }
+            if self.ref_mode & 4 != 0 && self.period_y2 == 0 && self.period_x2 == 0 {
+                return Err("second-period reference needs a second period".into());
+            }
+            if self.ref_mode & 8 != 0 && (self.period_y == 0 || self.period_x == 0) {
+                return Err("dual-direction reference needs both periods".into());
+            }
+            if self.ref_mode & 32 != 0 && self.features & (1 << 13) == 0 {
+                return Err("transformed reference needs the transformed-spatial feature".into());
+            }
+        }
+        if self.dc_mode != 0 && self.ref_mode == 0 {
+            return Err("v11 DC mode needs a reference mode".into());
+        }
+        if self.features & (1 << 9) != 0 && self.period_y2 == 0 && self.period_x2 == 0 {
+            return Err("second-period feature needs a second period".into());
+        }
+        if self.features & (1 << 9) == 0 && (self.period_y2 != 0 || self.period_x2 != 0) {
+            return Err("second period needs the second-period feature".into());
+        }
+        if self.features & (1 << 10) != 0 && self.shift_y == 0 && self.shift_x == 0 {
+            return Err("shifted-reference feature needs a nonzero shift".into());
+        }
+        if self.features & (1 << 12) != 0 && (self.period_y == 0 || self.period_x == 0) {
+            return Err("dual-direction feature needs both periods".into());
+        }
+        if self.features & (1 << 11) != 0 && self.dc_mode != 3 {
+            return Err("reference-residual feature needs dc_mode=3".into());
         }
         Ok(())
     }
 
     fn validate_layout(
         &self,
+        version: u8,
         color: ColorMode,
         bits: u8,
         planar: bool,
         channel_planar: bool,
     ) -> Result<(), String> {
-        self.validate_fields()?;
+        self.validate_fields(version)?;
         if self.features & 1 != 0 {
-            if !(1..=2).contains(&self.spatial) {
-                return Err("spatial feature needs spatial=Sub or Up".into());
+            let spatial_max = if version >= 11 { 4 } else { 2 };
+            if !(1..=spatial_max).contains(&self.spatial) {
+                return Err("spatial feature needs a stored spatial mode".into());
             }
             if color != ColorMode::None || bits != 8 || planar {
                 return Err("spatial feature requires 8-bit non-planar raw colour".into());
@@ -146,8 +258,7 @@ impl V10Header {
             }
         }
         if self.features & 8 != 0 {
-            let periodic = self.features & 2 != 0
-                && (self.period_y > 0 || self.period_x > 0);
+            let periodic = self.features & 2 != 0 && (self.period_y > 0 || self.period_x > 0);
             if self.features & 1 == 0 && !periodic {
                 return Err("delta contexts require spatial or periodic feature".into());
             }
@@ -166,6 +277,15 @@ impl V10Header {
         }
         if self.variant & 1 != 0 && channel_planar {
             return Err("interleaved variant requires channel-planar flag unset".into());
+        }
+        if self.features & (0x3f << 12) != 0 {
+            return Err(format!(
+                "v11 feature bits 14..17 are not implemented by this build (0x{:08x})",
+                self.features
+            ));
+        }
+        if self.features & (1 << 13) != 0 && color == ColorMode::None {
+            return Err("transformed spatial references need a colour transform".into());
         }
         Ok(())
     }
@@ -296,9 +416,7 @@ fn residual_repeat_score(img: &ImageData, matched_bytes: u64) -> u128 {
     }
     let h0_per_byte = if n > 0 { h_total / n as u128 } else { 0 };
     let unmatched = n.saturating_sub(matched_bytes);
-    (unmatched as u128) * h0_per_byte
-        + (matched_bytes as u128) * (1u128 << 15)
-        + (256u128 << 16)
+    (unmatched as u128) * h0_per_byte + (matched_bytes as u128) * (1u128 << 15) + (256u128 << 16)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -347,7 +465,7 @@ fn find_row_period(img: &ImageData) -> Option<PeriodStats> {
         let a = y * row_len;
         hashes.push(hash_filtered_bytes(&img.samples[a + ch..a + row_len]));
     }
-    let qmax = 32usize.min((h - 1) / 2);
+    let qmax = 64usize.min((h - 1) / 2);
     let mut best: Option<PeriodStats> = None;
     for q in 1..=qmax {
         let mut matched = 0u64;
@@ -398,7 +516,7 @@ fn find_col_period(img: &ImageData) -> Option<PeriodStats> {
         }
         hashes.push(hash_filtered_bytes(&col_buf));
     }
-    let qmax = 32usize.min((w - 1) / 2);
+    let qmax = 64usize.min((w - 1) / 2);
     let mut best: Option<PeriodStats> = None;
     for q in 1..=qmax {
         let mut matched = 0u64;
@@ -461,14 +579,10 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let mut sub = img.clone();
     spatial_forward_sub(&mut sub);
-    let sub_stats = find_row_period(&sub).filter(|s| {
-        s.coverage_pct_at_least(60) && s.repeats >= 4
-    });
+    let sub_stats = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(60) && s.repeats >= 4);
     let mut up = img.clone();
     spatial_forward_up(&mut up);
-    let up_stats = find_col_period(&up).filter(|s| {
-        s.coverage_pct_at_least(60) && s.repeats >= 4
-    });
+    let up_stats = find_col_period(&up).filter(|s| s.coverage_pct_at_least(60) && s.repeats >= 4);
     let (work, stats, spatial, period_y, period_x) = match (sub_stats, up_stats) {
         (Some(ss), Some(us)) => {
             let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
@@ -492,11 +606,16 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let interleaved = choose_interleaved(&work, stats.matched_bytes);
     let mut v10 = V10Header {
-        features: 1 | 64, // spatial raw + indirect-v2 (R29)
+        features: 1 | 2 | 64, // spatial raw + periodic reference + indirect-v2
         spatial,
         period_y,
         period_x,
         variant: 0,
+        // The row-Q reference is available whenever the Sub residual repeats
+        // down the image; it is exact for a true period and near for jitter.
+        ref_mode: if spatial == 1 && period_y > 0 { 1 } else { 0 },
+        dc_mode: if spatial == 1 && period_y > 0 { 1 } else { 0 },
+        ..V10Header::default()
     };
     if stats.coverage_pct_at_least(90) && stats.repeats >= 8 {
         v10.variant |= 2;
@@ -619,7 +738,15 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 10 && v10.is_zero() {
+    if tuning.format_version >= 11 {
+        if v10.needs_v11() {
+            11
+        } else if v10.is_zero() {
+            9
+        } else {
+            10
+        }
+    } else if tuning.format_version >= 10 && v10.is_zero() {
         9
     } else {
         tuning.format_version
@@ -711,7 +838,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         }
         let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
         pos += V10_HEADER_LEN;
-        V10Header::from_bytes(&bytes)?
+        V10Header::from_bytes(&bytes, version)?
     } else {
         V10Header::default()
     };
@@ -751,7 +878,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         }
         (String::from_utf8_lossy(&data[pos..end]).to_string(), end)
     };
-    v10.validate_layout(color, bits, planar, channel_planar)?;
+    v10.validate_layout(version, color, bits, planar, channel_planar)?;
     Ok((
         Header {
             width,
@@ -850,15 +977,7 @@ fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec
     // with all non-spatial colour candidates by its integer MDL score.
     let best_nonspatial = h_best.min(h_aligned) / 2;
     if let Some((work, v10)) = select_spatial(img, best_nonspatial) {
-        return encode_workspace(
-            img,
-            &work,
-            ColorMode::None,
-            None,
-            suggest_ext,
-            tuning,
-            v10,
-        );
+        return encode_workspace(img, &work, ColorMode::None, None, suggest_ext, tuning, v10);
     }
     if 10 * h_aligned < 9 * h_best {
         return encode_workspace(
@@ -956,15 +1075,16 @@ fn encode_workspace(
     if !v10.is_zero() && emitted_version < 10 {
         return Err("v10 features require a version-10 container".into());
     }
+    if v10.needs_v11() && emitted_version < 11 {
+        return Err("v11 features require a version-11 container".into());
+    }
     let mut eff_tuning = tuning;
     eff_tuning.format_version = emitted_version;
     // Channel-planar raw layout and the aligned transform are version 9
     // features; a legacy container must stay on the version 8 layout. The v10
     // interleaved variant bit selects raster order even for raw streams.
-    let channel_planar = work.bits == 8
-        && color == ColorMode::None
-        && emitted_version >= 9
-        && v10.variant & 1 == 0;
+    let channel_planar =
+        work.bits == 8 && color == ColorMode::None && emitted_version >= 9 && v10.variant & 1 == 0;
 
     let (planar, split_len, payload) = if work.bits == 8 {
         (
@@ -977,18 +1097,8 @@ fn encode_workspace(
         // ordinary 8-bit images. No adaptive cross-plane modelling.
         let hi = byte_plane(work, 8);
         let lo = byte_plane(work, 0);
-        let hi_payload = encode_payload(
-            &hi,
-            eff_tuning,
-            false,
-            &V10Header::default(),
-        )?;
-        let lo_payload = encode_payload(
-            &lo,
-            eff_tuning,
-            false,
-            &V10Header::default(),
-        )?;
+        let hi_payload = encode_payload(&hi, eff_tuning, false, &V10Header::default())?;
+        let lo_payload = encode_payload(&lo, eff_tuning, false, &V10Header::default())?;
         let split = hi_payload.len() as u32;
         let mut payload = hi_payload;
         payload.extend_from_slice(&lo_payload);
@@ -1025,6 +1135,24 @@ fn byte_plane(img: &ImageData, shift: u32) -> ImageData {
     }
 }
 
+fn model_config(v10: &V10Header, channel_planar: bool) -> ModelConfig {
+    ModelConfig {
+        features: v10.features,
+        spatial: v10.spatial,
+        period_y: v10.period_y,
+        period_x: v10.period_x,
+        variant: v10.variant,
+        channel_planar,
+        period_y2: v10.period_y2,
+        period_x2: v10.period_x2,
+        shift_y: v10.shift_y,
+        shift_x: v10.shift_x,
+        mismatch_mode: v10.mismatch_mode,
+        dc_mode: v10.dc_mode,
+        ref_mode: v10.ref_mode,
+    }
+}
+
 fn encode_payload(
     img: &ImageData,
     tuning: Tuning,
@@ -1034,20 +1162,11 @@ fn encode_payload(
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let config = ModelConfig {
-        features: v10.features,
-        spatial: v10.spatial,
-        period_y: v10.period_y,
-        period_x: v10.period_x,
-        variant: v10.variant,
-        channel_planar,
-    };
-    if tuning.format_version >= 10 {
-        encode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(
-            img,
-            tuning,
-            config,
-        )
+    let config = model_config(v10, channel_planar);
+    if tuning.format_version >= 11 {
+        encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V11, N_INPUTS_V11>(img, tuning, config)
+    } else if tuning.format_version >= 10 {
+        encode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(img, tuning, config)
     } else {
         encode_stream::<N_MODELS, N_PRED_EXPERTS, N_INPUTS>(img, tuning, config)
     }
@@ -1234,20 +1353,14 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let config = ModelConfig {
-        features: v10.features,
-        spatial: v10.spatial,
-        period_y: v10.period_y,
-        period_x: v10.period_x,
-        variant: v10.variant,
-        channel_planar,
-    };
-    if tuning.format_version >= 10 {
+    let config = model_config(v10, channel_planar);
+    if tuning.format_version >= 11 {
+        decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V11, N_INPUTS_V11>(
+            &mut img, payload, tuning, config,
+        )?;
+    } else if tuning.format_version >= 10 {
         decode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(
-            &mut img,
-            payload,
-            tuning,
-            config,
+            &mut img, payload, tuning, config,
         )?;
     } else {
         decode_stream::<N_MODELS, N_PRED_EXPERTS, N_INPUTS>(&mut img, payload, tuning, config)?;
@@ -1580,6 +1693,7 @@ mod tests {
                 period_y: 4,
                 period_x: 0,
                 variant,
+                ..V10Header::default()
             };
             let coded = encode_workspace(
                 &img,
@@ -1597,5 +1711,92 @@ mod tests {
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
+    }
+
+    #[test]
+    fn v11_row_reference_roundtrips_at_borders() {
+        // Rows repeat every 3 with a per-row DC offset; the Sub residual rows
+        // are exact, so the row-Q reference is testable at y=2/3 and x=0/1.
+        for (w, h) in [(5u32, 7u32), (9, 10), (12, 8)] {
+            let img = periodic_row_image(w, h, 3, false);
+            let mut work = img.clone();
+            spatial_forward_sub(&mut work);
+            for interleaved in [false, true] {
+                let v11 = V10Header {
+                    features: 1 | 2,
+                    spatial: 1,
+                    period_y: 3,
+                    variant: interleaved as u8,
+                    ref_mode: 1,
+                    dc_mode: 1,
+                    ..V10Header::default()
+                };
+                let coded = encode_workspace(
+                    &img,
+                    &work,
+                    ColorMode::None,
+                    None,
+                    "png",
+                    Tuning::default(),
+                    v11,
+                )
+                .unwrap();
+                let hdr = read_header(&coded).unwrap();
+                assert_eq!(coded[5], 11, "{w}x{h}");
+                assert_eq!(hdr.v10.ref_mode, 1);
+                assert_eq!(hdr.v10.dc_mode, 1);
+                let (back, _) = decode(&coded).unwrap();
+                assert_eq!(back, img, "{w}x{h} interleaved={interleaved}");
+            }
+        }
+    }
+
+    #[test]
+    fn v11_header_rejects_invalid_reference_fields() {
+        let img = periodic_row_image(32, 32, 3, false);
+        let mut work = img.clone();
+        spatial_forward_sub(&mut work);
+        let good = V10Header {
+            features: 1 | 2,
+            spatial: 1,
+            period_y: 3,
+            ref_mode: 1,
+            dc_mode: 1,
+            ..V10Header::default()
+        };
+        let coded = encode_workspace(
+            &img,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning::default(),
+            good,
+        )
+        .unwrap();
+        assert_eq!(coded[5], 11);
+        let cases: [(usize, u8); 7] = [
+            (40, 9),    // shift_y out of range
+            (35, 65),   // period_y out of range
+            (43, 4),    // dc_mode out of range
+            (42, 3),    // mismatch_mode out of range
+            (44, 0x40), // ref_mode reserved bit
+            (38, 7),    // second period without the feature bit
+            (45, 1),    // reserved byte
+        ];
+        for (off, val) in cases {
+            let mut bad = coded.clone();
+            bad[off] = val;
+            let err = parse_header(&bad).unwrap_err();
+            assert!(!err.is_empty(), "offset {off} value {val}");
+        }
+        // A reference mode without a period is rejected.
+        let mut noq = coded.clone();
+        noq[35] = 0;
+        assert!(parse_header(&noq).is_err());
+        // DC mode without any reference is rejected.
+        let mut nodc = coded.clone();
+        nodc[44] = 0;
+        assert!(parse_header(&nodc).is_err());
     }
 }
