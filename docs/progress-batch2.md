@@ -7,3 +7,4 @@ controls 385,879 B, Kodak 1,515,905 B, kodim05 encode 33.88 G instructions
 | item | before adv | after adv | delta | status |
 | --- | ---: | ---: | ---: | --- |
 | R11 always-on causal shifted-row reference search | 1,097,671 | 738,670 | -359,001 | accepted |
+| R12 temporal shift tracking and velocity extrapolation | 738,670 | 738,670 | 0 | reverted: measured 735,515 (-3,155, gate -19,300), ctl +3, 34.02G > ceiling; ±16 search cannot observe alternating parity shift 22 needed to seed velocity |
