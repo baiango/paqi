@@ -24,6 +24,8 @@ pub const N_MODELS: usize = 20;
 /// the bit position and the proposed byte itself. Unlike a residual coder, the
 /// pixel stream remains raw; the experts only steer the mixer.
 pub const N_PRED_EXPERTS: usize = 17;
+/// Predictor count used by version-8 streams (all later additions are v9).
+const N_PRED_EXPERTS_V8: usize = 17;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
 
@@ -44,6 +46,10 @@ pub struct Tuning {
     pub model_mask: u32,
     /// Feed the spatial/channel predictor experts to the mixer.
     pub pred_experts: bool,
+    /// Container format version. Derived from the header, never serialized.
+    /// Encoders emit the current version; decoders take it from the stream so
+    /// older files keep their original model semantics.
+    pub format_version: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -59,6 +65,7 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
+            format_version: 9,
         }
     }
 }
@@ -144,6 +151,8 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
+            // Overwritten by the container parser with the stream version.
+            format_version: 8,
         })
     }
 }
@@ -255,6 +264,10 @@ struct PredExpert {
     idx: usize,
     pbit: u8,
     bit_valid: bool,
+    /// Sparse table used after the known prefix stops matching the proposal.
+    rescue: CounterTable,
+    rescue_idx: usize,
+    rescue_valid: bool,
 }
 
 impl PredExpert {
@@ -266,6 +279,9 @@ impl PredExpert {
             idx: 0,
             pbit: 0,
             bit_valid: false,
+            rescue: CounterTable::with_limit(12, 31),
+            rescue_idx: 0,
+            rescue_valid: false,
         }
     }
 
@@ -282,14 +298,24 @@ impl PredExpert {
     }
 
     #[inline]
-    fn predict(&mut self, bitpos: u32, prefix: u32) -> Option<i32> {
+    fn predict(&mut self, bitpos: u32, prefix: u32, rescue: bool) -> Option<i32> {
         self.bit_valid = false;
+        self.rescue_valid = false;
         if !self.valid {
             return None;
         }
         let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
         if prefix != expected {
-            return None;
+            if !rescue {
+                return None;
+            }
+            // The prefix no longer follows the proposal. Recover the bit from
+            // a sparse table keyed by the proposal and the actual prefix.
+            let idx = mix2((self.pred as u32) * 9 + bitpos, prefix.wrapping_mul(257)) as usize
+                & self.rescue.mask();
+            self.rescue_idx = idx;
+            self.rescue_valid = true;
+            return Some(self.rescue.p(idx));
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
         let idx = (bitpos as usize * 256) + self.pred as usize;
@@ -304,6 +330,8 @@ impl PredExpert {
     fn update(&mut self, bit: u32) {
         if self.bit_valid {
             self.conf.update(self.idx, (bit == self.pbit as u32) as u32);
+        } else if self.rescue_valid {
+            self.rescue.update(self.rescue_idx, bit);
         }
     }
 }
@@ -325,6 +353,8 @@ pub struct Model {
     med_q: u32,
     pred_state: usize,
     preds: [PredExpert; N_PRED_EXPERTS],
+    n_preds: usize,
+    n_inputs: usize,
 }
 
 impl Model {
@@ -340,9 +370,15 @@ impl Model {
             .iter()
             .map(|&b| CounterTable::with_limit(b.min(cap), tuning.limit))
             .collect();
+        let n_preds = if tuning.format_version >= 9 {
+            N_PRED_EXPERTS
+        } else {
+            N_PRED_EXPERTS_V8
+        };
+        let n_inputs = N_MODELS + 2 + n_preds + 1;
         Self {
             counters,
-            mixer: Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
+            mixer: Mixer::with_lr(n_inputs, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
             matchm: MatchModel::new(total_bytes),
             indirect: IndirectModel::new(total_bytes),
             tuning,
@@ -357,6 +393,8 @@ impl Model {
             med_q: 0,
             pred_state: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
+            n_preds,
+            n_inputs,
         }
     }
 
@@ -585,17 +623,17 @@ impl Model {
             self.indirect.predict_bit(self.bitpos, self.prefix);
             0
         };
-        for e in 0..N_PRED_EXPERTS {
+        for e in 0..self.n_preds {
             self.inputs[N_MODELS + 2 + e] = if self.tuning.pred_experts {
                 self.preds[e]
-                    .predict(self.bitpos, self.prefix)
+                    .predict(self.bitpos, self.prefix, self.tuning.format_version >= 9)
                     .map(stretch)
                     .unwrap_or(0)
             } else {
                 0
             };
         }
-        self.inputs[N_MODELS + 2 + N_PRED_EXPERTS] = 256; // bias
+        self.inputs[N_MODELS + 2 + self.n_preds] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
@@ -603,7 +641,7 @@ impl Model {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
-        self.mixer.set_inputs(&self.inputs);
+        self.mixer.set_inputs(&self.inputs[..self.n_inputs]);
         self.mixer.predict().clamp(1, 4095)
     }
 
@@ -618,7 +656,7 @@ impl Model {
         self.indirect.update_bit(bit);
         self.mixer.update(bit);
         if self.tuning.pred_experts {
-            for e in 0..N_PRED_EXPERTS {
+            for e in 0..self.n_preds {
                 self.preds[e].update(bit);
             }
         }
@@ -630,5 +668,45 @@ impl Model {
     pub fn end_byte(&mut self, byte: u8) {
         self.matchm.end_byte(byte);
         self.indirect.end_byte(byte);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescue_activates_at_every_bit_position() {
+        for bitpos in 0..8u32 {
+            let mut e = PredExpert::new();
+            e.set(0b1010_1010);
+            let expected = (1u32 << bitpos) | (0b1010_1010u32 >> (8 - bitpos));
+            let prefix = expected ^ 1;
+            let first = e.predict(bitpos, prefix, true).expect("rescue emits");
+            for _ in 0..200 {
+                e.update(1);
+            }
+            let later = e.predict(bitpos, prefix, true).unwrap();
+            assert!(later > first, "bit {bitpos}: {later} <= {first}");
+        }
+    }
+
+    #[test]
+    fn rescue_is_disabled_for_v8() {
+        let mut e = PredExpert::new();
+        e.set(0b0000_0000);
+        assert!(e.predict(4, 0b1_1111, false).is_none());
+        assert!(e.predict(4, 0b1_1111, true).is_some());
+    }
+
+    #[test]
+    fn conf_path_is_unchanged_when_prefix_matches() {
+        let mut e = PredExpert::new();
+        e.set(0b1111_0000);
+        let p = e.predict(3, 0b1_111, true).expect("prefix matches");
+        let before = p;
+        e.update(1);
+        let after = e.predict(3, 0b1_111, true).unwrap();
+        assert!(after > before, "agreement should raise the confidence");
     }
 }
