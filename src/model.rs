@@ -335,6 +335,26 @@ unsafe fn mismatch_count_ptr(ap: *const u8, bp: *const u8, n: usize) -> u32 {
     }
 }
 
+/// Build circular horizontal modular first differences of one completed row.
+#[inline(always)]
+unsafe fn build_diff_row(
+    ptr: *const u16,
+    base: usize,
+    channels: usize,
+    w: usize,
+    out: *mut u8,
+) {
+    let row = ptr.add(base);
+    let mut last = (*row.add((w - 1) * channels) & 0xff) as u8;
+    let mut x = 0usize;
+    while x < w {
+        let cur = (*row.add(x * channels) & 0xff) as u8;
+        *out.add(x) = cur.wrapping_sub(last);
+        last = cur;
+        x += 1;
+    }
+}
+
 /// Count differing bytes in up to 16 bytes using a byte-lane high-bit mask.
 /// Only the low `n` bytes are compared; the caller provides 16 readable bytes.
 #[inline]
@@ -351,6 +371,26 @@ fn mismatch_count_u128(ap: *const u8, bp: *const u8, n: usize) -> u32 {
         (1u128 << (n * 8)) - 1
     };
     (hi & mask).count_ones()
+}
+
+/// Deterministic shift-candidate ordering: lower cost, then zero/smaller
+/// |s|, then smaller q, then signed s.
+#[inline]
+fn cand_better(
+    cost: u32,
+    abs_s: i32,
+    q: u8,
+    s: i32,
+    best_cost: u32,
+    best_abs: i32,
+    best_q: u8,
+    best_s: i32,
+) -> bool {
+    cost < best_cost
+        || (cost == best_cost
+            && (abs_s < best_abs
+                || (abs_s == best_abs
+                    && (q < best_q || (q == best_q && s < best_s)))))
 }
 
 /// Signed modulo map for a shifted row reference: `(x + s) mod w`.
@@ -828,6 +868,9 @@ pub struct Model<
     shift_q: [u8; 4],
     shift_s: [i32; 4],
     shift_off: [usize; 4],
+    shift_inc_q: [u8; 4],
+    shift_inc_s: [i32; 4],
+    shift_inc_cost: [u32; 4],
     dc25_latest: [u8; 4],
     ref25_byte: u8,
     ref25_valid: bool,
@@ -939,6 +982,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             shift_q: [0; 4],
             shift_s: [0; 4],
             shift_off: [0; 4],
+            shift_inc_q: [0; 4],
+            shift_inc_s: [0; 4],
+            shift_inc_cost: [0; 4],
             dc25_latest: [0; 4],
             ref25_byte: 0,
             ref25_valid: false,
@@ -1256,6 +1302,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mut best_abs = i32::MAX;
             let mut best_s = 0i32;
             let mut best_q = 0u8;
+            let inc_q = self.shift_inc_q[c];
+            let inc_s = self.shift_inc_s[c];
+            let mut inc_cost = u32::MAX;
             for k in 0..4 {
                 let q = self.row_best[c][k].lag;
                 if q == 0 || q as usize >= y {
@@ -1280,13 +1329,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for (idx, &start) in starts.iter().enumerate() {
                     let s = idx as i32 - 16;
                     let cost = unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
+                    if q == inc_q && s == inc_s {
+                        inc_cost = cost;
+                    }
                     let abs_s = s.abs();
-                    if cost < best_cost
-                        || (cost == best_cost
-                            && (abs_s < best_abs
-                                || (abs_s == best_abs
-                                    && (s < best_s || (s == best_s && q < best_q)))))
-                    {
+                    if cand_better(cost, abs_s, q, s, best_cost, best_abs, best_q, best_s) {
                         best_cost = cost;
                         best_abs = abs_s;
                         best_s = s;
@@ -1294,10 +1341,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
-            if best_q != 0 && best_cost * 4 <= w as u32 {
-                self.shift_q[c] = best_q;
-                self.shift_s[c] = best_s;
-                self.shift_off[c] = best_s.rem_euclid(w as i32) as usize;
+            // R19 hysteresis: after >=32 samples retain the incumbent unless
+            // the challenger is at least 1/16 better.
+            let mut chosen_q = best_q;
+            let mut chosen_s = best_s;
+            let mut chosen_cost = best_cost;
+            if inc_q != 0 && w.saturating_sub(1) >= 32 {
+                if inc_cost == u32::MAX && (inc_q as usize) < y {
+                    inc_cost = self.shift_inc_cost[c];
+                }
+                let zero_tie = best_cost == inc_cost && best_s == 0 && inc_s != 0;
+                if best_q != 0
+                    && inc_cost != u32::MAX
+                    && !zero_tie
+                    && (best_cost as u64) * 16 >= (inc_cost as u64) * 15
+                {
+                    chosen_q = inc_q;
+                    chosen_s = inc_s;
+                    chosen_cost = inc_cost;
+                }
+            }
+            if chosen_q != 0 && chosen_cost * 4 <= w as u32 {
+                self.shift_q[c] = chosen_q;
+                self.shift_s[c] = chosen_s;
+                self.shift_off[c] = chosen_s.rem_euclid(w as i32) as usize;
+                self.shift_inc_q[c] = chosen_q;
+                self.shift_inc_s[c] = chosen_s;
+                self.shift_inc_cost[c] = chosen_cost;
+            } else {
+                self.shift_q[c] = 0;
+                self.shift_s[c] = 0;
+                self.shift_off[c] = 0;
+                self.shift_inc_q[c] = 0;
+                self.shift_inc_s[c] = 0;
             }
         }
     }
@@ -1381,13 +1457,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         inc_cost = cost;
                     }
                     let abs_s = s.abs();
-                    if cost < best_cost
-                        || (cost == best_cost
-                            && (abs_s < best_abs
-                                || (abs_s == best_abs
-                                    && (s < best_s
-                                        || (s == best_s && (q as u8) < best_q)))))
-                    {
+                    if cand_better(
+                        cost, abs_s, q as u8, s, best_cost, best_abs, best_q, best_s,
+                    ) {
                         best_cost = cost;
                         best_abs = abs_s;
                         best_s = s;
@@ -1400,6 +1472,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 false
             } else if inc_q == 0 {
                 best_q != 0 && strong
+            } else if (inc_cost as u64) * 4 > n as u64 {
+                best_q != 0 && strong && best_cost < inc_cost
             } else {
                 best_q != 0
                     && strong
@@ -1410,6 +1484,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.shift_q[c] = best_q;
                 self.shift_s[c] = best_s;
                 self.shift_off[c] = best_s.rem_euclid(w as i32) as usize;
+                self.shift_inc_q[c] = best_q;
+                self.shift_inc_s[c] = best_s;
                 let mut last_x = ((x - 1) as i32 + best_s).rem_euclid(w as i32) as usize;
                 let ref_last = unsafe {
                     (*ptr.add(
