@@ -44,6 +44,10 @@ pub struct Tuning {
     pub model_mask: u32,
     /// Feed the spatial/channel predictor experts to the mixer.
     pub pred_experts: bool,
+    /// Container format version this stream was written with. It is derived
+    /// from the container (not serialized in the tuning block) and gates every
+    /// version-9 model semantic; 8 means the legacy behaviour.
+    pub format_version: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -59,6 +63,7 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
+            format_version: 9,
         }
     }
 }
@@ -91,6 +96,12 @@ impl Tuning {
 
     pub fn is_enabled(&self, i: usize) -> bool {
         self.model_mask & (1 << i) != 0
+    }
+
+    /// True when the stream uses the version-9 model semantics.
+    #[inline]
+    pub fn is_v9(&self) -> bool {
+        self.format_version >= 9
     }
 
     pub fn to_bytes(&self) -> [u8; 9] {
@@ -144,6 +155,7 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
+            format_version: 9,
         })
     }
 }
@@ -340,9 +352,10 @@ impl Model {
             .iter()
             .map(|&b| CounterTable::with_limit(b.min(cap), tuning.limit))
             .collect();
+        let mixer = Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift);
         Self {
             counters,
-            mixer: Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
+            mixer,
             matchm: MatchModel::new(total_bytes),
             indirect: IndirectModel::new(total_bytes),
             tuning,

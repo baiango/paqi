@@ -225,3 +225,33 @@ fn invalid_model_header_is_rejected() {
     let err = codec::decode(&coded).unwrap_err();
     assert!(err.contains("invalid model"), "unexpected error: {err}");
 }
+
+/// Version-8 containers must keep decoding with the legacy model semantics.
+#[test]
+fn version8_container_still_decodes() {
+    let img = make_image(29, 23, 3, 8, |x, y, c| {
+        ((x * 11 + y * 5 + c * 61) % 256) as u16
+    });
+    let legacy = Tuning {
+        format_version: 8,
+        ..Tuning::default()
+    };
+    let mut coded = codec::encode_with(&img, EncodeOptions::default(), "png", legacy).unwrap();
+    assert_eq!(coded[5], 9, "encoder writes version 9");
+    coded[5] = 8; // present the same legacy payload as an old container
+    let (back, header) = codec::decode(&coded).unwrap();
+    assert_eq!(back, img);
+    assert_eq!(header.tuning.format_version, 8);
+}
+
+/// A truncated or oversized version byte is rejected before any decoding.
+#[test]
+fn unknown_container_version_is_rejected() {
+    let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
+    for v in [7u8, 10] {
+        let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+        coded[5] = v;
+        let err = codec::decode(&coded).unwrap_err();
+        assert!(err.contains("version"), "unexpected error: {err}");
+    }
+}
