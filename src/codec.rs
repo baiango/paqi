@@ -211,6 +211,9 @@ impl V10Header {
         if self.features & (1 << 10) != 0 && self.shift_y == 0 && self.shift_x == 0 {
             return Err("shifted-reference feature needs a nonzero shift".into());
         }
+        if self.features & (1 << 10) == 0 && (self.shift_y != 0 || self.shift_x != 0) {
+            return Err("stored shift needs the shifted-reference feature".into());
+        }
         if self.features & (1 << 12) != 0 && (self.period_y == 0 || self.period_x == 0) {
             return Err("dual-direction feature needs both periods".into());
         }
@@ -716,6 +719,84 @@ fn near_col_stats_at(img: &ImageData, q: usize) -> PeriodStats {
     }
 }
 
+/// Shifted-row scan: residual rows that rotate by a constant pixel amount per
+/// row (PNG Sub filters handle this at distance 3). Tries small lags and every
+/// allowed shift, ranks by a strided sample, then verifies the winner.
+fn find_shifted_row_period(img: &ImageData) -> Option<(PeriodStats, i8)> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if h < 3 || w < 5 || ch == 0 {
+        return None;
+    }
+    let row_len = w * ch;
+    let compared = (w - 1) * ch;
+    let mut best: Option<(usize, i8, u64, u64)> = None;
+    for q in 1..=8usize {
+        for shift in -8i8..=8 {
+            if shift == 0 {
+                continue;
+            }
+            let mut m = 0u64;
+            let mut t = 0u64;
+            for y in (q..h).step_by(5) {
+                let a = y * row_len;
+                let b = (y - q) * row_len;
+                for x in (1..w).step_by(5) {
+                    let xr = (x as isize - q as isize * shift as isize).rem_euclid(w as isize);
+                    let i = a + x * ch;
+                    let j = b + xr as usize * ch;
+                    for c in 0..ch {
+                        if is_near(img.samples[i + c], img.samples[j + c]) {
+                            m += 1;
+                        }
+                        t += 1;
+                    }
+                }
+            }
+            if best.is_none_or(|(_, _, bm, bt)| m * bt > bm * t) {
+                best = Some((q, shift, m, t));
+            }
+        }
+    }
+    let (q, shift, m, t) = best?;
+    if m * 100 < t * 90 {
+        return None;
+    }
+    let mut matched = 0u64;
+    let mut repeats = 0u64;
+    for y in q..h {
+        let a = y * row_len;
+        let b = (y - q) * row_len;
+        let mut row_m = 0usize;
+        for x in 1..w {
+            let xr = (x as isize - q as isize * shift as isize).rem_euclid(w as isize);
+            let i = a + x * ch;
+            let j = b + xr as usize * ch;
+            for c in 0..ch {
+                if is_near(img.samples[i + c], img.samples[j + c]) {
+                    row_m += 1;
+                }
+            }
+        }
+        matched += row_m as u64;
+        if row_m * 2 >= compared {
+            repeats += 1;
+        }
+    }
+    let st = PeriodStats {
+        period: q as u8,
+        matched_bytes: matched,
+        eligible_bytes: ((h - q) * compared) as u64,
+        repeats,
+        near: true,
+    };
+    if !st.coverage_pct_at_least(90) || st.repeats < 8 {
+        return None;
+    }
+    Some((st, shift))
+}
+
 fn choose_interleaved(img: &ImageData, matched_bytes: u64) -> bool {
     let n = img.samples.len() as u128;
     if n == 0 {
@@ -783,19 +864,30 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     };
     let sub_stats = pick(sub_exact, sub_near);
     let up_stats = pick(up_exact, up_near);
-    let (work, stats, spatial, period_y, period_x) = match (sub_stats, up_stats) {
+    // R15: residual rows that rotate by a constant phase per row have no
+    // fixed lag, so the shifted reference is a separate candidate.
+    let shifted = if sub_stats.is_none() {
+        find_shifted_row_period(&sub)
+    } else {
+        None
+    };
+    let (work, stats, spatial, period_y, period_x, shift_y, shifted) = match (sub_stats, up_stats)
+    {
         (Some(ss), Some(us)) => {
             let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
             let up_score = residual_repeat_score(&up, us.matched_bytes);
             if sub_score <= up_score {
-                (sub, ss, 1u8, ss.period, 0u8)
+                (sub, ss, 1u8, ss.period, 0u8, 0i8, false)
             } else {
-                (up, us, 2u8, 0u8, us.period)
+                (up, us, 2u8, 0u8, us.period, 0i8, false)
             }
         }
-        (Some(ss), None) => (sub, ss, 1u8, ss.period, 0u8),
-        (None, Some(us)) => (up, us, 2u8, 0u8, us.period),
-        (None, None) => return None,
+        (Some(ss), None) => (sub, ss, 1u8, ss.period, 0u8, 0i8, false),
+        (None, Some(us)) => (up, us, 2u8, 0u8, us.period, 0i8, false),
+        (None, None) => match shifted {
+            Some((ss, sh)) => (sub, ss, 1u8, ss.period, 0u8, sh, true),
+            None => return None,
+        },
     };
     let score = residual_repeat_score(&work, stats.matched_bytes);
     if 20 * score > 19 * best_nonspatial {
@@ -806,10 +898,14 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let interleaved = choose_interleaved(&work, stats.matched_bytes);
     let mut v10 = V10Header {
-        features: 1 | 2 | 64 | if stats.near { 1 << 8 } else { 0 },
+        features: 1 | 64
+            | if stats.near { 1 << 8 } else { 0 }
+            | if shifted { 1 << 10 } else { 0 }
+            | if !shifted && (period_y > 0 || period_x > 0) { 2 } else { 0 },
         spatial,
         period_y,
         period_x,
+        shift_y,
         variant: 0,
         // The row-Q reference is available whenever the Sub residual repeats
         // down the image; it is exact for a true period and near for jitter.
@@ -2086,6 +2182,66 @@ mod tests {
         assert_eq!(coded[5], 11);
         assert!(hdr.v10.has(8));
         assert_eq!(hdr.v10.dc_mode, 2);
+        let (back, _) = decode(&coded).unwrap();
+        assert_eq!(back, img);
+    }
+
+    #[test]
+    fn shifted_row_reference_roundtrips_and_is_detected() {
+        // Row y keeps the base row rotated by 3*y pixels: Sub residual rows
+        // rotate by three pixels per row, which the exact/near period scans
+        // cannot follow.
+        let (w, h) = (17u32, 14u32);
+        let mut seed = 0x0bad_f00du32;
+        let mut base = vec![0u16; w as usize];
+        for v in base.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        let mut samples = Vec::new();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                for c in 0..3usize {
+                    let v = base[(x + 3 * y + c) % w as usize] as u16;
+                    samples.push((v + (y * 7 + c * 11) as u16) & 0xff);
+                }
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let mut work = img.clone();
+        spatial_forward_sub(&mut work);
+        let (stats, shift) = find_shifted_row_period(&work).expect("shifted period");
+        assert_eq!(stats.period, 1);
+        assert_eq!(shift, -3);
+        let v11 = V10Header {
+            features: 1 | 64 | (1 << 8) | (1 << 10),
+            spatial: 1,
+            period_y: 1,
+            shift_y: shift,
+            ref_mode: 1,
+            dc_mode: 2,
+            mismatch_mode: 1,
+            ..V10Header::default()
+        };
+        let coded = encode_workspace(
+            &img,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning::default(),
+            v11,
+        )
+        .unwrap();
+        let hdr = read_header(&coded).unwrap();
+        assert_eq!(coded[5], 11);
+        assert_eq!(hdr.v10.shift_y, -3);
         let (back, _) = decode(&coded).unwrap();
         assert_eq!(back, img);
     }

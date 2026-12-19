@@ -668,7 +668,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
-        if self.config.has(0) && self.config.spatial == 1 && self.config.period_y > 0 {
+        if self.config.has(0)
+            && self.config.spatial == 1
+            && self.config.period_y > 0
+            && self.config.shift_y == 0
+        {
             let lag = MatchModel::periodic_lag(
                 self.config.period_y,
                 img.width as usize,
@@ -912,8 +916,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     && self.config.period_x > 0
                     && x >= self.config.period_x as usize;
                 if row_ref && (self.config.ref_mode & 2 == 0 || !col_ref) {
-                    let r = f.get(xi, yi - q, c);
-                    self.set_reference(17, r, c);
+                    let shift = q * self.config.shift_y as isize;
+                    if shift != 0 {
+                        let xr = (xi - shift).rem_euclid(img.width as isize);
+                        let r = f.get(xr, yi - q, c);
+                        self.set_reference(22, r, c);
+                    } else {
+                        let r = f.get(xi, yi - q, c);
+                        self.set_reference(17, r, c);
+                    }
                 } else if col_ref && self.config.ref_mode & 1 == 0 {
                     let r = f.get(xi - self.config.period_x as isize, yi, c);
                     self.set_reference(18, r, c);
@@ -921,11 +932,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.preds[17].reset();
                     self.preds[18].reset();
                     self.preds[19].reset();
+                    self.preds[22].reset();
                 }
             } else {
                 self.preds[17].reset();
                 self.preds[18].reset();
                 self.preds[19].reset();
+                self.preds[22].reset();
             }
         }
 
