@@ -154,9 +154,9 @@ pub fn find_horizontal_shift(img: &ImageData, c: usize) -> i32 {
         let mut cost = 0u64;
         for y in 0..h {
             let row = y * w * ch;
-            for x in 0..w {
+            for (x, &sx) in map.iter().enumerate() {
                 let g = img.samples[row + x * ch + 1] as i64;
-                let v = img.samples[row + map[x] * ch + c] as i64;
+                let v = img.samples[row + sx * ch + c] as i64;
                 cost += (g - v).unsigned_abs();
             }
         }
