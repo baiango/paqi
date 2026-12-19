@@ -863,6 +863,11 @@ pub struct Model<
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [[LagScore; 4]; 4],
     col_best: [[LagScore; 3]; 4],
+    /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
+    /// lag, plus the deterministic per-lag slow score used at revalidation.
+    row_prefix: Box<[[u32; REF_LAGS + 1]; 4]>,
+    row_prefix_n: [u32; 4],
+    row_slow_fp: Box<[[u64; REF_LAGS + 1]; 4]>,
     /// Version-13 causal shifted-row expert (slot 25): chosen lag/shift per
     /// channel, its independent delta state, and row-difference scratch.
     shift_q: [u8; 4],
@@ -979,6 +984,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [[LagScore::default(); 4]; 4],
             col_best: [[LagScore::default(); 3]; 4],
+            row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
+            row_prefix_n: [0; 4],
+            row_slow_fp: Box::new([[0; REF_LAGS + 1]; 4]),
             shift_q: [0; 4],
             shift_s: [0; 4],
             shift_off: [0; 4],
@@ -1102,14 +1110,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pmax = x.min(REF_LAGS);
         let up_idx = pix - stride;
         if v13 {
-            let row_err = &mut self.row_err[c][1..=qmax];
-            let row_fast = &mut self.row_fast[c][1..=qmax];
-            let mut re = row_err.as_mut_ptr();
-            let mut rf = row_fast.as_mut_ptr();
+            let row_prefix = &mut self.row_prefix[c][1..=qmax];
+            let mut rp = row_prefix.as_mut_ptr();
             let mut ri = pix;
             let mut done = 0usize;
+            self.row_prefix_n[c] = self.row_prefix_n[c].wrapping_add(1);
             macro_rules! row_at {
-                ($ri:expr, $ep:expr, $fp:expr) => {{
+                ($ri:expr, $ep:expr) => {{
                     let ri = $ri;
                     let (r, rl) = unsafe {
                         (
@@ -1121,7 +1128,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let inc = (actual != pred) as u32 * 16;
                     unsafe {
                         *$ep += inc;
-                        *$fp += inc;
                     }
                 }};
             }
@@ -1130,20 +1136,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let r1 = r0 - stride;
                 let r2 = r1 - stride;
                 let r3 = r2 - stride;
-                row_at!(r0, re, rf);
-                row_at!(r1, re.add(1), rf.add(1));
-                row_at!(r2, re.add(2), rf.add(2));
-                row_at!(r3, re.add(3), rf.add(3));
-                re = unsafe { re.add(4) };
-                rf = unsafe { rf.add(4) };
+                row_at!(r0, rp);
+                row_at!(r1, rp.add(1));
+                row_at!(r2, rp.add(2));
+                row_at!(r3, rp.add(3));
+                rp = unsafe { rp.add(4) };
                 ri = r3;
                 done += 4;
             }
             while done < qmax {
                 ri -= stride;
-                row_at!(ri, re, rf);
-                re = unsafe { re.add(1) };
-                rf = unsafe { rf.add(1) };
+                row_at!(ri, rp);
+                rp = unsafe { rp.add(1) };
                 done += 1;
             }
             let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
@@ -1226,6 +1230,158 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    /// R21: fold the completed row's prefix mismatch sums into the decaying
+    /// global row scores at row start, matching the legacy recurrence.
+    fn fold_row_scores(&mut self) {
+        for cc in 0..4 {
+            for lag in 1..=REF_LAGS {
+                let t = self.row_prefix[cc][lag] as u64;
+                self.row_err[cc][lag] =
+                    (((self.row_err[cc][lag] as u64 + t) * 255) >> 8) as u32;
+                self.row_fast[cc][lag] =
+                    (((self.row_fast[cc][lag] as u64 + t) * 15) >> 4) as u32;
+                self.row_prefix[cc][lag] = 0;
+            }
+            self.row_prefix_n[cc] = 0;
+        }
+    }
+
+    /// R21: re-rank the top four row lags from the current-row decoded prefix
+    /// score `3*prefix_fast + global_slow` at 16-pixel checkpoints. Applies
+    /// the R19 1/16 incumbent margin and rebuilds the primary lag's causal
+    /// modular DC history from the decoded row before switching.
+    fn revalidate_row(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
+        if self.tuning.format_version < 13
+            || x < 16
+            || x > 240
+            || x & 15 != 0
+            || y == 0
+            || c >= 4
+            || c >= img.channels as usize
+        {
+            return;
+        }
+        let n_prefix = self.row_prefix_n[c] as u64;
+        if n_prefix == 0 {
+            return;
+        }
+        let qmax = y.min(REF_LAGS);
+        let prefix = &self.row_prefix[c];
+        let slow = &self.row_slow_fp[c];
+        // Rank entries are proportional to `3*prefix_fast + global_slow`;
+        // 2^20 fixed-point scaling is common to all candidate lags.
+        let mut top_q = [0u8; 4];
+        let mut top_rank = [u64::MAX; 4];
+        let mut count = 0usize;
+        for q in 1..=qmax {
+            let rank = 3u64
+                .saturating_mul(prefix[q] as u64)
+                .saturating_mul(1 << 20)
+                .saturating_add(slow[q].saturating_mul(n_prefix));
+            let cq = q as u8;
+            let better = |r: u64, qq: u8, br: u64, bq: u8| {
+                r < br || (r == br && qq < bq)
+            };
+            if count < 4 {
+                let mut pos = count;
+                while pos > 0 && better(rank, cq, top_rank[pos - 1], top_q[pos - 1]) {
+                    top_q[pos] = top_q[pos - 1];
+                    top_rank[pos] = top_rank[pos - 1];
+                    pos -= 1;
+                }
+                top_q[pos] = cq;
+                top_rank[pos] = rank;
+                count += 1;
+            } else if better(rank, cq, top_rank[3], top_q[3]) {
+                let mut pos = 3;
+                while pos > 0 && better(rank, cq, top_rank[pos - 1], top_q[pos - 1]) {
+                    top_q[pos] = top_q[pos - 1];
+                    top_rank[pos] = top_rank[pos - 1];
+                    pos -= 1;
+                }
+                top_q[pos] = cq;
+                top_rank[pos] = rank;
+            }
+        }
+        if count == 0 || top_q[0] == 0 {
+            return;
+        }
+        let inc_q = self.row_best[c][0].lag;
+        if inc_q == top_q[0] {
+            return;
+        }
+        // Only trust a prefix revalidation when the challenger predicts the
+        // decoded current row exactly and the incumbent is clearly failing the
+        // prefix; photos keep their slow global ranking untouched.
+        if prefix[top_q[0] as usize] != 0 {
+            return;
+        }
+        if inc_q != 0 && (inc_q as usize) <= qmax {
+            if (prefix[inc_q as usize] as u64) < n_prefix.saturating_mul(14) {
+                return;
+            }
+        }
+        // Keep the 1.25x candidate envelope used by pick_lags.
+        let best_rank = top_rank[0];
+        let mut keep = 1usize;
+        for k in 1..count {
+            let ok = (top_rank[k] as u128) * 4 < 5u128 * best_rank as u128;
+            if !ok {
+                break;
+            }
+            keep += 1;
+        }
+        if keep < 4 {
+            for k in keep..4 {
+                top_q[k] = 0;
+            }
+        }
+        let mut adopt = true;
+        if inc_q != 0 && inc_q != top_q[0] && (inc_q as usize) <= qmax {
+            let inc_rank = 3u64
+                .saturating_mul(prefix[inc_q as usize] as u64)
+                .saturating_mul(1 << 20)
+                .saturating_add(slow[inc_q as usize].saturating_mul(n_prefix));
+            // R19 hysteresis: retain the incumbent unless the challenger is at
+            // least 1/16 better.
+            if (top_rank[0] as u128) * 16 >= (inc_rank as u128) * 15 {
+                adopt = false;
+            }
+        }
+        if !adopt {
+            return;
+        }
+        let changed_primary = inc_q != top_q[0];
+        for k in 0..4 {
+            self.row_best[c][k] = if top_q[k] == 0 {
+                LagScore::default()
+            } else {
+                LagScore {
+                    lag: top_q[k],
+                    num: 1,
+                    n: 1,
+                }
+            };
+        }
+        if changed_primary && top_q[0] != 0 {
+            // Preserve the new lag's modular DC history causally by rebuilding
+            // its latest/mode ring from the decoded prefix pixels.
+            let q = top_q[0] as usize;
+            let ch = img.channels as usize;
+            let w = img.width as usize;
+            let stride = w * ch;
+            let n = x.min(8);
+            let samples = &img.samples;
+            self.dc[c].reset();
+            for k in (1..=n).rev() {
+                let xi = x - k;
+                let actual = (samples[y * stride + xi * ch + c] & 0xff) as u8;
+                let refv = (samples[(y - q) * stride + xi * ch + c] & 0xff) as u8;
+                self.dc[c].push(actual.wrapping_sub(refv));
+            }
+        }
+    }
+
     /// Recompute the best lag for each channel from the observations folded in
     /// so far. At the start of row `rows_done` the row scores cover rows
     /// 0..rows_done and the column scores cover rows 0..rows_done.
@@ -1236,8 +1392,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for c in 0..nch {
             if self.tuning.format_version >= 13 {
                 for lag in 1..=REF_LAGS {
-                    self.row_fast[c][lag] = (self.row_fast[c][lag] * 15) >> 4;
-                    self.row_err[c][lag] = (self.row_err[c][lag] * 255) >> 8;
+                    let q = lag as u64;
+                    if rows_done as u64 > q {
+                        let n = row_fixed * (rows_done as u64 - q);
+                        self.row_slow_fp[c][lag] = if n >= REF_MIN_SAMPLES as u64 {
+                            ((self.row_err[c][lag] as u64) << 20) / n
+                        } else {
+                            0
+                        };
+                    } else {
+                        self.row_slow_fp[c][lag] = 0;
+                    }
                     self.col_fast[c][lag] = (self.col_fast[c][lag] * 15) >> 4;
                     self.col_err[c][lag] = (self.col_err[c][lag] * 255) >> 8;
                 }
@@ -1400,6 +1565,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_y = y as u32;
             self.cur_c = c as u8;
         }
+        self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 13
             && (x == 8 || x == 16)
             && y >= 1
@@ -1739,6 +1905,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.ref_valid = false;
                 self.ref_byte = 0;
                 if x == 0 && c == 0 {
+                    if self.tuning.format_version >= 13 {
+                        self.fold_row_scores();
+                    }
                     self.update_best(img, img.width as usize, y);
                     for d in self.dc.iter_mut() {
                         d.reset();
