@@ -398,6 +398,10 @@ fn encode_one(
     suggest_ext: &str,
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
+    if color == ColorMode::None {
+        // No transform: borrow the caller's samples instead of cloning them.
+        return encode_workspace(img, img, color, None, suggest_ext, tuning);
+    }
     let mut work = img.clone();
     color_forward(&mut work, color);
     encode_workspace(img, &work, color, None, suggest_ext, tuning)
