@@ -37,6 +37,8 @@ pub struct MatchModel {
     sm_idx: usize,
     pbit: u8,
     bit_valid: bool,
+    /// Rolling last-eight-byte window; newest byte in the low 8 bits.
+    window: u64,
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
@@ -66,6 +68,7 @@ impl MatchModel {
             sm_idx: 0,
             pbit: 0,
             bit_valid: false,
+            window: 0,
             v9: format_version >= 9,
             input: 0,
         }
@@ -81,17 +84,9 @@ impl MatchModel {
         (h ^ (h >> 15)) as usize
     }
 
-    #[inline]
-    fn hash_for(&self, bytes: &[u8]) -> usize {
-        if self.v9 {
-            Self::hash(bytes)
-        } else {
-            Self::hash_legacy(bytes)
-        }
-    }
-
     /// Avalanche a little-endian word. Six-byte windows are zero padded in the
     /// top two bytes, so both lengths use the same mixer.
+    #[cfg(test)]
     #[inline]
     fn hash(bytes: &[u8]) -> usize {
         let w = if bytes.len() == 8 {
@@ -100,6 +95,24 @@ impl MatchModel {
             let mut w = [0u8; 8];
             w[..bytes.len()].copy_from_slice(bytes);
             u64::from_le_bytes(w)
+        };
+        let mut h = (w ^ (w >> 32)) as u32;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x9E37_79B1);
+        (h ^ (h >> 15)) as usize
+    }
+
+    /// Hash the last `len` bytes (4, 6 or 8) from the rolling window. The
+    /// window is shifted left as bytes arrive, so the byte-reverse plus right
+    /// shift reconstructs the same little-endian zero-padded word as `hash`.
+    #[inline]
+    fn hash_window(window: u64, len: usize) -> usize {
+        let rev = window.swap_bytes();
+        let w = match len {
+            8 => rev,
+            6 => rev >> 16,
+            4 => rev >> 32,
+            _ => rev,
         };
         let mut h = (w ^ (w >> 32)) as u32;
         h ^= h >> 16;
@@ -143,7 +156,11 @@ impl MatchModel {
             }
         }
         if pos >= self.hash_len {
-            let h = self.hash_for(&self.buf[pos - self.hash_len..pos]);
+            let h = if self.v9 {
+                Self::hash_window(self.window, self.hash_len)
+            } else {
+                Self::hash_legacy(&self.buf[pos - self.hash_len..pos])
+            };
             let h = h & self.mask;
             let cand = self.table[h] as usize;
             self.table[h] = pos as u32;
@@ -246,6 +263,7 @@ impl MatchModel {
     /// Record the byte that was just coded.
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
+        self.window = (self.window << 8) | byte as u64;
         self.buf.push(byte);
     }
 }
@@ -294,6 +312,51 @@ mod tests {
             m.end_byte(b);
         }
         assert!(matched, "match model never predicted correctly");
+    }
+
+    #[test]
+    fn rolling_window_hash_matches_old_hash_for_lengths() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut payload = vec![0u8; 10_001];
+        for v in payload.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (seed >> 33) as u8;
+        }
+        for len in [4usize, 6, 8] {
+            let mut window = 0u64;
+            for i in 0..payload.len() {
+                if i >= len {
+                    let old = MatchModel::hash(&payload[i - len..i]);
+                    let new = MatchModel::hash_window(window, len);
+                    assert_eq!(old, new, "len {len} pos {i}");
+                }
+                window = (window << 8) | payload[i] as u64;
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_window_matches_old_model_state_machine() {
+        let mut seed = 0x1234_5678u64;
+        let mut payload = vec![0u8; 4096];
+        for v in payload.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (seed >> 33) as u8;
+        }
+        for total in [1024usize, 1 << 20] {
+            let mut m = MatchModel::new(total, 9);
+            let mut win = 0u64;
+            for (pos, &b) in payload.iter().enumerate() {
+                m.begin_byte();
+                if pos >= m.hash_len {
+                    let old = MatchModel::hash(&m.buf[pos - m.hash_len..pos]);
+                    let new = MatchModel::hash_window(win, m.hash_len);
+                    assert_eq!(old, new, "total {total} pos {pos}");
+                }
+                m.end_byte(b);
+                win = (win << 8) | b as u64;
+            }
+        }
     }
 
     #[test]
