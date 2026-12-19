@@ -170,7 +170,7 @@ impl V10Header {
         if self.mismatch_mode > 2 {
             return Err(format!("invalid v11 mismatch mode {}", self.mismatch_mode));
         }
-        if self.dc_mode > 3 {
+        if self.dc_mode > 2 {
             return Err(format!("invalid v11 dc mode {}", self.dc_mode));
         }
         if self.ref_mode & !0x3f != 0 {
@@ -281,9 +281,12 @@ impl V10Header {
         if self.variant & 1 != 0 && channel_planar {
             return Err("interleaved variant requires channel-planar flag unset".into());
         }
-        if self.features & (0x3f << 12) != 0 {
+        // Bits 0..8 and 10 are implemented here; 9, 11..17 belong to items
+        // that another batch owns, so fail cleanly instead of mis-decoding.
+        const V11_IMPLEMENTED: u32 = 0x1ff | (1 << 10);
+        if self.features & !V11_IMPLEMENTED != 0 {
             return Err(format!(
-                "v11 feature bits 14..17 are not implemented by this build (0x{:08x})",
+                "v11 feature bits not implemented by this build (0x{:08x})",
                 self.features
             ));
         }
@@ -654,7 +657,6 @@ fn find_col_period_near(img: &ImageData) -> Option<PeriodStats> {
         return None;
     }
     let stride = w * ch;
-    let col_len = (h - 1) * ch;
     let qmax = 64usize.min((w - 1) / 2);
     let mut best_q = 0usize;
     let mut best_m = 0u64;
@@ -823,29 +825,28 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let mut sub = img.clone();
     spatial_forward_sub(&mut sub);
-    let sub_exact =
-        find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
+    let sub_exact = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
     let mut up = img.clone();
     spatial_forward_up(&mut up);
-    let up_exact =
-        find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
+    let up_exact = find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
 
     // Sparse-near path: jittered repeats never satisfy the exact hash, so fall
     // back to a tolerant scan. It must be clearly denser than the exact match
     // and nearly all of the residual must agree; the MDL guard below still has
     // the final say.
-    let near_candidate = |near: Option<PeriodStats>, exact: Option<PeriodStats>| -> Option<PeriodStats> {
-        let n = near?;
-        if !n.coverage_pct_at_least(90) || n.repeats < 8 {
-            return None;
-        }
-        if let Some(e) = exact {
-            if n.matched_bytes * 10 <= e.matched_bytes * 10 + n.eligible_bytes {
+    let near_candidate =
+        |near: Option<PeriodStats>, exact: Option<PeriodStats>| -> Option<PeriodStats> {
+            let n = near?;
+            if !n.coverage_pct_at_least(90) || n.repeats < 8 {
                 return None;
             }
-        }
-        Some(n)
-    };
+            if let Some(e) = exact {
+                if n.matched_bytes * 10 <= e.matched_bytes * 10 + n.eligible_bytes {
+                    return None;
+                }
+            }
+            Some(n)
+        };
     let sub_near = if sub_exact.is_none_or(|s| !s.coverage_pct_at_least(90)) {
         near_candidate(find_row_period_near(&sub), sub_exact)
     } else {
@@ -871,8 +872,7 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     } else {
         None
     };
-    let (work, stats, spatial, period_y, period_x, shift_y, shifted) = match (sub_stats, up_stats)
-    {
+    let (work, stats, spatial, period_y, period_x, shift_y, shifted) = match (sub_stats, up_stats) {
         (Some(ss), Some(us)) => {
             let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
             let up_score = residual_repeat_score(&up, us.matched_bytes);
@@ -898,10 +898,15 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let interleaved = choose_interleaved(&work, stats.matched_bytes);
     let mut v10 = V10Header {
-        features: 1 | 64
+        features: 1
+            | 64
             | if stats.near { 1 << 8 } else { 0 }
             | if shifted { 1 << 10 } else { 0 }
-            | if !shifted && (period_y > 0 || period_x > 0) { 2 } else { 0 },
+            | if !shifted && (period_y > 0 || period_x > 0) {
+                2
+            } else {
+                0
+            },
         spatial,
         period_y,
         period_x,
