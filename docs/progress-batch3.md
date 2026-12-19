@@ -7,3 +7,4 @@ kodim05 encode = 33.925 G instructions (ceiling 33.930 G).
 | item | before adv | after adv | delta | status |
 | --- | ---: | ---: | ---: | --- |
 | R21 within-row multi-period candidate revalidation | 639,950 | 499,734 | -140,216 | accepted: row prefix errors folded into fast/slow scores, exact-prefix + R19-margin re-rank at x=16..240; multi_period 130,982->21,344, period_switch 46,311->16,862, block_shear -316, cluster_jitter -448, block_permute -365; controls/Kodak exact; 33.70G |
+| R22 independent lag scores in four 64-column banks | 499,734 | 499,734 | 0 | reverted: best attempt col_outlier_jitter 51,793->30,904 (-20,889, 40.3%, passes item 40% test but below half-estimate gate -32,150), Kodak +482 B regression (1,516,386), adv ~-20.9k; bank overfitting/sum-of-banks rounding and cross-bank boundary residual left gain below gate |
