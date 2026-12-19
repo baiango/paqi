@@ -38,6 +38,33 @@ impl Mixer {
         self.inputs[..inputs.len()].copy_from_slice(inputs);
     }
 
+    /// Dot-product prediction using a borrowed input slice without copying it
+    /// into the mixer. The caller must keep the slice contents unchanged until
+    /// the matching [`Mixer::update_with`] call.
+    #[inline]
+    pub fn predict_with(&mut self, inputs: &[i32]) -> i32 {
+        let base = self.sel * self.n;
+        let ws = &self.w[base..base + self.n];
+        let mut dot: i64 = 0;
+        for (&w, &x) in ws.iter().zip(inputs.iter()) {
+            dot += (w as i64) * (x as i64);
+        }
+        self.pr = squash((dot >> 16) as i32);
+        self.pr
+    }
+
+    /// Weight update using the same borrowed inputs as [`Mixer::predict_with`].
+    #[inline]
+    pub fn update_with(&mut self, bit: u32, inputs: &[i32]) {
+        let err = (bit as i32) * 4096 - self.pr;
+        let base = self.sel * self.n;
+        let ws = &mut self.w[base..base + self.n];
+        for (w, &x) in ws.iter_mut().zip(inputs.iter()) {
+            let d = (err * x) >> self.lr_shift;
+            *w = (*w + d).clamp(-(1 << 22), 1 << 22);
+        }
+    }
+
     #[inline]
     pub fn predict(&mut self) -> i32 {
         let base = self.sel * self.n;
@@ -75,5 +102,32 @@ mod tests {
         }
         m.set_inputs(&[512, -512]);
         assert!(m.predict() > 3000);
+    }
+
+    #[test]
+    fn borrowed_input_path_matches_copy_path() {
+        let mut a = Mixer::with_lr(49, 8, 12);
+        let mut b = Mixer::with_lr(49, 8, 12);
+        let mut seed = 0x1234_5678u64;
+        for step in 0..1000u32 {
+            let inputs: Vec<i32> = (0..49)
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let v = ((seed >> 33) % 4097) as i32 - 2048;
+                    if i == 48 { 256 } else { v }
+                })
+                .collect();
+            let bit = (step * 7 + 3) & 1;
+            a.sel = (step as usize * 5) & 7;
+            b.sel = a.sel;
+            a.set_inputs(&inputs);
+            let pa = a.predict();
+            let pb = b.predict_with(&inputs);
+            assert_eq!(pa, pb, "step {step}");
+            a.update(bit);
+            b.update_with(bit, &inputs);
+            assert_eq!(a.pr, b.pr);
+            assert_eq!(a.w, b.w, "weights diverge at step {step}");
+        }
     }
 }

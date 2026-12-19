@@ -826,8 +826,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
-        self.mixer.set_inputs(&self.inputs[..self.n_inputs]);
-        self.mixer.predict().clamp(1, 4095)
+        self.mixer
+            .predict_with(&self.inputs[..self.n_inputs])
+            .clamp(1, 4095)
     }
 
     #[inline]
@@ -841,7 +842,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.indirect_on() {
             self.indirect.update_bit(bit);
         }
-        self.mixer.update(bit);
+        self.mixer.update_with(bit, &self.inputs[..self.n_inputs]);
         if self.tuning.pred_experts {
             for e in 0..self.n_preds {
                 self.preds[e].update(bit);
