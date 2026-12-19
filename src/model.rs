@@ -619,13 +619,17 @@ pub struct Model<
     /// co-located samples from another (not yet coded) plane.
     channel_planar: bool,
     stretch_tbl: &'static [i16; 4096],
-    /// Version-12 universal causal reference adaptation. For every channel,
-    /// row lags 1..=64 and column lags 1..=64 accumulate prediction mismatches
-    /// from already decoded bytes. The counts are only advanced from a pending
-    /// observation at the next `start_byte`, once the decoder has written the
-    /// previous byte into `img`.
+    /// Version-12+ universal causal reference adaptation. For every channel,
+    /// row lags 1..=64 and column lags 1..=64 accumulate prediction costs from
+    /// already decoded bytes. `row_fast`/`col_fast` decay quickly (recent
+    /// period); `row_err`/`col_err` are the slow component. Both are only
+    /// advanced from a pending observation at the next `start_byte`, once the
+    /// decoder has written the previous byte into `img`, and decayed at each
+    /// completed row boundary.
     row_err: Box<[[u32; REF_LAGS + 1]; 4]>,
     col_err: Box<[[u32; REF_LAGS + 1]; 4]>,
+    row_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
+    col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [u8; 4],
     col_best: [u8; 4],
     cur_x: u32,
@@ -719,6 +723,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             stretch_tbl: std::sync::LazyLock::force(&crate::tables::STRETCH),
             row_err: Box::new([[0; REF_LAGS + 1]; 4]),
             col_err: Box::new([[0; REF_LAGS + 1]; 4]),
+            row_fast: Box::new([[0; REF_LAGS + 1]; 4]),
+            col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [0; 4],
             col_best: [0; 4],
             cur_x: 0,
@@ -737,14 +743,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
-    /// Pick the smallest-error lag whose deterministic sample count reaches
-    /// `REF_MIN_SAMPLES`. Ties prefer the shorter lag; zero means no choice.
+    /// Pick the smallest-score lag whose deterministic sample count reaches
+    /// `REF_MIN_SAMPLES`. The score is `(3*fast+slow)/n`, compared exactly with
+    /// `u128` cross-products; ties prefer the shorter lag. Zero means no choice.
     #[inline]
-    fn pick_lag(errors: &[u32; REF_LAGS + 1], fixed: u64, extent: u64) -> u8 {
+    fn pick_lag(
+        errors: &[u32; REF_LAGS + 1],
+        fast: &[u32; REF_LAGS + 1],
+        fixed: u64,
+        extent: u64,
+    ) -> u8 {
         let mut best = 0u8;
-        let mut best_err = 0u64;
-        let mut best_n = 1u64;
-        for (lag, &error) in errors.iter().enumerate().take(REF_LAGS + 1).skip(1) {
+        let mut best_score = 0u128;
+        let mut best_n = 1u128;
+        for lag in 1..=REF_LAGS {
             if extent <= lag as u64 {
                 continue;
             }
@@ -752,10 +764,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if n < REF_MIN_SAMPLES as u64 {
                 continue;
             }
-            let e = error as u64;
-            if best == 0 || e * best_n < best_err * n {
+            let score = 3 * fast[lag] as u128 + errors[lag] as u128;
+            let n = n as u128;
+            if best == 0 || score * best_n < best_score * n {
                 best = lag as u8;
-                best_err = e;
+                best_score = score;
                 best_n = n;
             }
         }
@@ -793,8 +806,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left = unsafe { (*ptr.add(pix - ch) & 0xff) as u32 };
         let qmax = y.min(REF_LAGS);
         let row_err = &mut self.row_err[c][1..=qmax];
+        let row_fast = &mut self.row_fast[c][1..=qmax];
         let mut ri = pix;
-        for e in row_err.iter_mut() {
+        for (e, f) in row_err.iter_mut().zip(row_fast.iter_mut()) {
             ri -= stride;
             let (r, rl) = unsafe {
                 (
@@ -803,20 +817,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             };
             let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
-            *e += (actual != pred) as u32;
+            let mismatch = (actual != pred) as u32;
+            if self.tuning.format_version >= 13 {
+                let c = mismatch * 16;
+                *e += c;
+                *f += c;
+            } else {
+                *e += mismatch;
+            }
         }
         let pmax = x.min(REF_LAGS);
         let up_idx = pix - stride;
         let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
         let col_err = &mut self.col_err[c][1..=pmax];
+        let col_fast = &mut self.col_fast[c][1..=pmax];
         let mut ci = pix;
         let mut ui = up_idx;
-        for e in col_err.iter_mut() {
+        for (e, f) in col_err.iter_mut().zip(col_fast.iter_mut()) {
             ci -= ch;
             ui -= ch;
             let (r, ru) = unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
             let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
-            *e += (actual != pred) as u32;
+            let mismatch = (actual != pred) as u32;
+            if self.tuning.format_version >= 13 {
+                let c = mismatch * 16;
+                *e += c;
+                *f += c;
+            } else {
+                *e += mismatch;
+            }
         }
     }
 
@@ -827,8 +856,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let row_fixed = w.saturating_sub(1) as u64;
         let col_fixed = rows_done.saturating_sub(1) as u64;
         for c in 0..4 {
-            self.row_best[c] = Self::pick_lag(&self.row_err[c], row_fixed, rows_done as u64);
-            self.col_best[c] = Self::pick_lag(&self.col_err[c], col_fixed, w as u64);
+            if self.tuning.format_version >= 13 {
+                for lag in 1..=REF_LAGS {
+                    self.row_fast[c][lag] = (self.row_fast[c][lag] * 15) >> 4;
+                    self.row_err[c][lag] = (self.row_err[c][lag] * 255) >> 8;
+                    self.col_fast[c][lag] = (self.col_fast[c][lag] * 15) >> 4;
+                    self.col_err[c][lag] = (self.col_err[c][lag] * 255) >> 8;
+                }
+            }
+            self.row_best[c] =
+                Self::pick_lag(&self.row_err[c], &self.row_fast[c], row_fixed, rows_done as u64);
+            self.col_best[c] =
+                Self::pick_lag(&self.col_err[c], &self.col_fast[c], col_fixed, w as u64);
         }
     }
 
