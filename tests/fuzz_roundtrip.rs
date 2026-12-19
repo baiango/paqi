@@ -75,7 +75,7 @@ fn randomised_roundtrips() {
             );
         } else if color == ColorMode::Auto {
             let expected = if channels >= 3 && bits == 8 {
-                ColorMode::YCoCg
+                ColorMode::Diff
             } else {
                 ColorMode::None
             };

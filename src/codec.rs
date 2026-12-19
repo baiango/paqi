@@ -541,7 +541,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("version 12 stream cannot use channel-planar layout".into());
         }
         let expected = if bits == 8 && channels >= 3 {
-            ColorMode::YCoCg
+            ColorMode::Diff
         } else {
             ColorMode::None
         };
@@ -623,7 +623,7 @@ pub fn encode_with(
     validate(img)?;
     if opts.color == ColorMode::Auto && tuning.format_version >= 12 {
         let color = if img.bits == 8 && img.channels >= 3 {
-            ColorMode::YCoCg
+            ColorMode::Diff
         } else {
             ColorMode::None
         };
@@ -1122,7 +1122,7 @@ mod tests {
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
             let expected = if bits == 8 && channels >= 3 {
-                ColorMode::YCoCg
+                ColorMode::Diff
             } else {
                 ColorMode::None
             };
@@ -1141,7 +1141,7 @@ mod tests {
         planar[6] |= 0x40;
         assert!(parse_header(&planar).is_err());
         let mut wrong_colour = coded.clone();
-        wrong_colour[6] = (wrong_colour[6] & !0x3f) | ColorMode::Diff.to_u8();
+        wrong_colour[6] = (wrong_colour[6] & !0x3f) | ColorMode::YCoCg.to_u8();
         assert!(parse_header(&wrong_colour).is_err());
     }
 

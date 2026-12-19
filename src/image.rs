@@ -65,15 +65,14 @@ impl ColorMode {
     }
 
     /// Resolve `Auto`/`Best` for the given pixel format.
-    pub fn resolved(self, channels: u8, bits: u8) -> ColorMode {
+    pub fn resolved(self, channels: u8, _bits: u8) -> ColorMode {
         match self {
             ColorMode::Auto => {
                 if channels >= 3 {
-                    if bits == 16 {
-                        ColorMode::Diff
-                    } else {
-                        ColorMode::YCoCg
-                    }
+                    // Fixed universal transform: G stays in channel 1, R-G
+                    // and B-G are linear mod 2^bits, so row/column DC
+                    // cancellation survives exactly and photos decorrelate.
+                    ColorMode::Diff
                 } else {
                     ColorMode::None
                 }

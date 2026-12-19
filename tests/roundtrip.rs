@@ -176,7 +176,7 @@ fn header_is_readable_without_full_decode() {
     assert_eq!((h.width, h.height), (5, 6));
     assert_eq!((h.channels, h.bits), (3, 8));
     assert_eq!(h.suggest_ext, "bmp");
-    assert_eq!(h.color, ColorMode::YCoCg);
+    assert_eq!(h.color, ColorMode::Diff);
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn default_encoding_never_selects_aligned_colour() {
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let h = codec::read_header(&coded).unwrap();
     assert_eq!(coded[5], 12);
-    assert_eq!(h.color, ColorMode::YCoCg);
+    assert_eq!(h.color, ColorMode::Diff);
     assert_eq!(h.align, None);
     let (back, _) = codec::decode(&coded).unwrap();
     assert_eq!(back, img);

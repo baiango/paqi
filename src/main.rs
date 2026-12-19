@@ -7,9 +7,6 @@ use paqi::image::{self, ColorMode};
 use paqi::jpeg;
 use paqi::model::Tuning;
 
-/// Single fixed effort preset: no CLI switch, no per-run variance.
-const EFFORT_LEVEL: u8 = 2;
-
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
 
@@ -18,14 +15,12 @@ USAGE:
   paqi decompress <file.paq> [-o <out>]
   paqi info <file.paq>
 
-Effort is fixed at the balanced preset; there is no level switch.
+Every image is encoded through the same fixed path: G / R-G / B-G transform
+for 8-bit colour, one model, no level or mode switches.
 
 OPTIONS:
   -o, --output <path>   output file
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
-      --rct             force the G / R-G / B-G residual transform
-      --no-rct          disable the colour transform
-      --color <mode>    auto (default), none, diff, zigzag, ycocg, best
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
   -h, --help            show this help
@@ -77,7 +72,6 @@ struct CompressArgs {
 fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
-    let mut color = ColorMode::Auto;
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
@@ -91,26 +85,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                     args.get(i).ok_or("-o needs a path argument")?,
                 ));
             }
-            "--rct" => color = ColorMode::Diff,
-            "--no-rct" => color = ColorMode::None,
             "--pixels" => pixels = true,
-            "--color" => {
-                i += 1;
-                let v = args.get(i).ok_or("--color needs a value")?;
-                color = match v.to_ascii_lowercase().as_str() {
-                    "auto" => ColorMode::Auto,
-                    "none" => ColorMode::None,
-                    "diff" | "rct" => ColorMode::Diff,
-                    "zigzag" | "zz" => ColorMode::Zigzag,
-                    "ycocg" | "ycocg-r" => ColorMode::YCoCg,
-                    "best" => ColorMode::Best,
-                    other => {
-                        return Err(format!(
-                            "invalid colour mode '{other}' (auto, none, diff, zigzag, ycocg, best)"
-                        ))
-                    }
-                };
-            }
             "--verify" => verify = true,
             "--compare-png" | "--stats" => compare_png = true,
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
@@ -128,7 +103,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     Ok(CompressArgs {
         input,
         output,
-        opts: EncodeOptions { color },
+        opts: EncodeOptions::default(),
         pixels,
         verify,
         compare_png,
@@ -150,7 +125,8 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let img = image::load(&a.input)?;
     let load_time = t0.elapsed();
     let raw_bytes = img.samples.len() * (img.bits as usize / 8);
-    let tuning = Tuning::level(EFFORT_LEVEL);
+    // One fixed preset: the balanced model, same for every image.
+    let tuning = Tuning::level(2);
     println!(
         "input   {}  ({}x{}, {} channel{}, {} bit, {:.2} MiB)",
         a.input.display(),
@@ -162,21 +138,11 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "model   level {}, {} contexts + {} predictors, lr 2^-{}, count limit {}, colour {}",
-        EFFORT_LEVEL,
-        tuning.model_mask.count_ones(),
-        if tuning.pred_experts {
-            paqi::model::N_PRED_EXPERTS
-        } else {
-            0
-        },
+        "model   fixed path, {} contexts + 30 predictors, lr 2^-{}, count limit {}, colour {}",
+        tuning.model_mask.count_ones() + 6,
         tuning.lr_shift,
         tuning.limit,
-        color_name(if a.opts.color == ColorMode::Auto {
-            a.opts.color.resolved(img.channels, img.bits)
-        } else {
-            a.opts.color
-        })
+        color_name(ColorMode::Auto.resolved(img.channels, img.bits))
     );
 
     let t1 = Instant::now();
@@ -219,10 +185,6 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
                 100.0 * coded.len() as f64 / n as f64
             );
         }
-    }
-    if a.opts.color == ColorMode::Best {
-        let chosen = codec::read_header(&coded)?.color;
-        println!("chosen  {}", color_name(chosen));
     }
     println!(
         "time    load {:.2}s, encode {:.2}s ({:.2} Mpx/s)",
