@@ -21,7 +21,15 @@ pub struct MatchModel {
     mask: usize,
     min_match: usize,
     hash_len: usize,
+    /// Hash-candidate continuation pointer and length.
     ptr: usize,
+    hlen: u32,
+    /// Direct periodic-candidate length (0 when inactive or broken). The
+    /// candidate pointer is always `pos - lag`, so no extra pointer is needed.
+    plen: u32,
+    /// Stored byte lag of the periodic candidate; 0 disables the feature.
+    lag: usize,
+    /// Active chosen match length (longer of hash and periodic, ties periodic).
     len: u32,
     pred: u8,
     valid: bool,
@@ -29,6 +37,8 @@ pub struct MatchModel {
     sm_idx: usize,
     pbit: u8,
     bit_valid: bool,
+    /// Rolling last-eight-byte window; newest byte in the low 8 bits.
+    window: u64,
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
@@ -48,6 +58,9 @@ impl MatchModel {
             min_match,
             hash_len,
             ptr: 0,
+            hlen: 0,
+            plen: 0,
+            lag: 0,
             len: 0,
             pred: 0,
             valid: false,
@@ -55,6 +68,7 @@ impl MatchModel {
             sm_idx: 0,
             pbit: 0,
             bit_valid: false,
+            window: 0,
             v9: format_version >= 9,
             input: 0,
         }
@@ -70,17 +84,9 @@ impl MatchModel {
         (h ^ (h >> 15)) as usize
     }
 
-    #[inline]
-    fn hash_for(&self, bytes: &[u8]) -> usize {
-        if self.v9 {
-            Self::hash(bytes)
-        } else {
-            Self::hash_legacy(bytes)
-        }
-    }
-
     /// Avalanche a little-endian word. Six-byte windows are zero padded in the
     /// top two bytes, so both lengths use the same mixer.
+    #[cfg(test)]
     #[inline]
     fn hash(bytes: &[u8]) -> usize {
         let w = if bytes.len() == 8 {
@@ -96,37 +102,115 @@ impl MatchModel {
         (h ^ (h >> 15)) as usize
     }
 
+    /// Hash the last `len` bytes (4, 6 or 8) from the rolling window. The
+    /// window is shifted left as bytes arrive, so the byte-reverse plus right
+    /// shift reconstructs the same little-endian zero-padded word as `hash`.
+    #[inline]
+    fn hash_window(window: u64, len: usize) -> usize {
+        let rev = window.swap_bytes();
+        let w = match len {
+            8 => rev,
+            6 => rev >> 16,
+            4 => rev >> 32,
+            _ => rev,
+        };
+        let mut h = (w ^ (w >> 32)) as u32;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x9E37_79B1);
+        (h ^ (h >> 15)) as usize
+    }
+
+    /// Lag in coded bytes of the previous periodic row. Planar streams code
+    /// one channel plane at a time (`period_y * width`), interleaved streams
+    /// include all channels per pixel (`period_y * width * channels`).
+    #[inline]
+    pub fn periodic_lag(period_y: u8, width: usize, channels: usize, channel_planar: bool) -> usize {
+        let stride = if channel_planar {
+            width
+        } else {
+            width.saturating_mul(channels)
+        };
+        stride.saturating_mul(period_y as usize)
+    }
+
+    /// Configure the direct periodic candidate. Calling it repeatedly with the
+    /// same lag preserves the running match state; a new lag resets it.
+    #[inline]
+    pub fn begin_periodic(&mut self, lag: usize) {
+        if self.lag != lag {
+            self.lag = lag;
+            self.plen = 0;
+        }
+    }
+
     /// Prepare to code the next byte at position `buf.len()`.
+    #[inline(always)]
     pub fn begin_byte(&mut self) {
         let pos = self.buf.len();
-        if self.len > 0 {
+        if self.hlen > 0 {
             if self.ptr < pos && self.buf[self.ptr] == self.buf[pos - 1] {
-                self.len += 1;
+                self.hlen += 1;
                 self.ptr += 1;
             } else {
-                self.len = 0;
+                self.hlen = 0;
             }
         }
         if pos >= self.hash_len {
-            let h = self.hash_for(&self.buf[pos - self.hash_len..pos]);
+            let h = if self.v9 {
+                Self::hash_window(self.window, self.hash_len)
+            } else {
+                Self::hash_legacy(&self.buf[pos - self.hash_len..pos])
+            };
             let h = h & self.mask;
             let cand = self.table[h] as usize;
             self.table[h] = pos as u32;
-            if self.len == 0 && cand > 0 && cand < pos {
+            if self.hlen == 0 && cand > 0 && cand < pos {
                 let max_back = cand.min(64);
                 let mut k = 0usize;
                 while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
                     k += 1;
                 }
                 if k >= self.min_match {
-                    self.len = k as u32;
+                    self.hlen = k as u32;
                     self.ptr = cand;
                 }
             }
         }
-        if self.len > 0 && self.ptr < pos {
+        let mut best_len = if self.hlen > 0 && self.ptr < pos {
+            self.hlen
+        } else {
+            0
+        };
+        let mut best_ptr = self.ptr;
+        if self.lag > 0 && pos >= self.lag {
+            let cand = pos - self.lag;
+            if self.plen > 0 && cand > 0 && self.buf[cand - 1] == self.buf[pos - 1] {
+                self.plen = (self.plen + 1).min(255);
+            } else {
+                self.plen = 0;
+            }
+            if self.plen == 0 {
+                let max_back = cand.min(64);
+                let mut k = 0usize;
+                while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
+                    k += 1;
+                }
+                if k >= self.min_match {
+                    self.plen = (k as u32).min(255);
+                }
+            }
+            if self.plen > 0 {
+                let p_len = self.plen;
+                if best_len == 0 || p_len >= best_len {
+                    best_len = p_len;
+                    best_ptr = cand;
+                }
+            }
+        }
+        if best_len > 0 && best_ptr < pos {
             self.valid = true;
-            self.pred = self.buf[self.ptr];
+            self.len = best_len;
+            self.pred = self.buf[best_ptr];
         } else {
             self.valid = false;
             self.len = 0;
@@ -134,7 +218,7 @@ impl MatchModel {
     }
 
     /// Match length bucket for the mixer / APM selectors.
-    #[inline]
+    #[inline(always)]
     pub fn len_bucket(&self) -> usize {
         if self.len == 0 {
             0
@@ -149,7 +233,7 @@ impl MatchModel {
 
     /// Probability (12 bit) that the next bit is 1, or `None` when the match
     /// does not apply to the current partial byte.
-    #[inline]
+    #[inline(always)]
     pub fn predict_bit(&mut self, bitpos: u32, prefix: u32) -> Option<i32> {
         self.bit_valid = false;
         if !self.valid {
@@ -168,7 +252,7 @@ impl MatchModel {
         Some(if pbit == 1 { pc } else { 4096 - pc })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn update_bit(&mut self, bit: u32) {
         if self.bit_valid {
             self.sm
@@ -177,8 +261,9 @@ impl MatchModel {
     }
 
     /// Record the byte that was just coded.
-    #[inline]
+    #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
+        self.window = (self.window << 8) | byte as u64;
         self.buf.push(byte);
     }
 }
@@ -227,6 +312,51 @@ mod tests {
             m.end_byte(b);
         }
         assert!(matched, "match model never predicted correctly");
+    }
+
+    #[test]
+    fn rolling_window_hash_matches_old_hash_for_lengths() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut payload = vec![0u8; 10_001];
+        for v in payload.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (seed >> 33) as u8;
+        }
+        for len in [4usize, 6, 8] {
+            let mut window = 0u64;
+            for i in 0..payload.len() {
+                if i >= len {
+                    let old = MatchModel::hash(&payload[i - len..i]);
+                    let new = MatchModel::hash_window(window, len);
+                    assert_eq!(old, new, "len {len} pos {i}");
+                }
+                window = (window << 8) | payload[i] as u64;
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_window_matches_old_model_state_machine() {
+        let mut seed = 0x1234_5678u64;
+        let mut payload = vec![0u8; 4096];
+        for v in payload.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (seed >> 33) as u8;
+        }
+        for total in [1024usize, 1 << 20] {
+            let mut m = MatchModel::new(total, 9);
+            let mut win = 0u64;
+            for (pos, &b) in payload.iter().enumerate() {
+                m.begin_byte();
+                if pos >= m.hash_len {
+                    let old = MatchModel::hash(&m.buf[pos - m.hash_len..pos]);
+                    let new = MatchModel::hash_window(win, m.hash_len);
+                    assert_eq!(old, new, "total {total} pos {pos}");
+                }
+                m.end_byte(b);
+                win = (win << 8) | b as u64;
+            }
+        }
     }
 
     #[test]
@@ -286,5 +416,43 @@ mod tests {
         stream.extend_from_slice(&pattern);
         after(&mut m, &stream);
         assert_eq!(m.len, 0);
+    }
+
+    #[test]
+    fn periodic_lag_matches_layout() {
+        assert_eq!(MatchModel::periodic_lag(9, 256, 3, true), 9 * 256);
+        assert_eq!(MatchModel::periodic_lag(9, 256, 3, false), 9 * 256 * 3);
+        assert_eq!(MatchModel::periodic_lag(0, 256, 3, false), 0);
+    }
+
+    #[test]
+    fn periodic_candidate_latches_on_second_cycle_row_start() {
+        // Three seed rows of width 100 repeated; row 4's preceding 64 bytes
+        // match row 1, so the direct periodic candidate confirms at x=0.
+        let w = 100usize;
+        let q = 3usize;
+        let seed: Vec<Vec<u8>> = (0..q)
+            .map(|r| {
+                (0..w)
+                    .map(|x| ((x * 37 + r * 91 + 17) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut m = MatchModel::new(5 * w, 10);
+        let lag = MatchModel::periodic_lag(q as u8, w, 1, true);
+        for y in 0..5 {
+            for x in 0..w {
+                m.begin_periodic(lag);
+                m.begin_byte();
+                if y == 4 {
+                    assert!(m.plen >= 6, "periodic candidate did not confirm at {x}");
+                    assert!(m.valid);
+                    assert_eq!(m.pred, seed[1][x]);
+                    assert_eq!(m.len, m.plen.max(m.hlen));
+                    break;
+                }
+                m.end_byte(seed[y % q][x]);
+            }
+        }
     }
 }

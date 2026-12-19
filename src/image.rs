@@ -286,6 +286,93 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
     }
 }
 
+/// Wrapping horizontal difference `d[x] = p[x] - p[x-1]` per channel, keeping
+/// column 0. Applying it cancels a uniform per-row offset so periodic rows
+/// become literal repeats.
+pub fn spatial_forward_sub(img: &mut ImageData) {
+    if img.bits != 8 || img.channels == 0 {
+        return;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w < 2 {
+        return;
+    }
+    for y in 0..h {
+        let base = y * w * ch;
+        for x in (1..w).rev() {
+            let i = base + x * ch;
+            let prev = i - ch;
+            for c in 0..ch {
+                img.samples[i + c] =
+                    (img.samples[i + c].wrapping_sub(img.samples[prev + c])) & 0xff;
+            }
+        }
+    }
+}
+
+/// Inverse of [`spatial_forward_sub`]: accumulate left to right per channel.
+pub fn spatial_inverse_sub(img: &mut ImageData) {
+    if img.bits != 8 || img.channels == 0 {
+        return;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    for y in 0..h {
+        let base = y * w * ch;
+        for x in 1..w {
+            let i = base + x * ch;
+            let prev = i - ch;
+            for c in 0..ch {
+                img.samples[i + c] = (img.samples[i + c] + img.samples[prev + c]) & 0xff;
+            }
+        }
+    }
+}
+
+/// Wrapping vertical difference `d[y] = p[y] - p[y-1]` per channel, keeping
+/// row 0. Cancels a uniform per-column offset.
+pub fn spatial_forward_up(img: &mut ImageData) {
+    if img.bits != 8 || img.channels == 0 {
+        return;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if h < 2 {
+        return;
+    }
+    let stride = w * ch;
+    for y in (1..h).rev() {
+        let base = y * stride;
+        let prev = base - stride;
+        for i in 0..stride {
+            img.samples[base + i] =
+                (img.samples[base + i].wrapping_sub(img.samples[prev + i])) & 0xff;
+        }
+    }
+}
+
+/// Inverse of [`spatial_forward_up`]: accumulate top to bottom per channel.
+pub fn spatial_inverse_up(img: &mut ImageData) {
+    if img.bits != 8 || img.channels == 0 {
+        return;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let stride = w * ch;
+    for y in 1..h {
+        let base = y * stride;
+        let prev = base - stride;
+        for i in 0..stride {
+            img.samples[base + i] = (img.samples[base + i] + img.samples[prev + i]) & 0xff;
+        }
+    }
+}
+
 /// Apply the reversible JPEG2000-style colour transform (G, R-G, B-G).
 pub fn forward_rct(img: &mut ImageData) {
     color_forward(img, ColorMode::Diff);
