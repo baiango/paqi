@@ -163,7 +163,7 @@ impl Tuning {
 /// tables; high-order spatial contexts get more.
 const TABLE_BITS: [u32; N_MODELS] = [
     10, // order 0
-    13, // order 1 (left)
+    18, // order 1 (left), direct-indexed for 8-bit streams
     17, // order 2 (left 2)
     20, // order 3 (left 3)
     18, // left, up
@@ -329,6 +329,11 @@ pub struct Model {
     idx: [usize; N_MODELS],
     inputs: [i32; N_INPUTS],
     hashes: [u32; N_MODELS],
+    /// Left sample of the current byte, for the direct order-1 index.
+    left_byte: u8,
+    /// Current byte uses the direct order-0/1 indices (8-bit, not the low
+    /// plane of a 16-bit sample).
+    direct_index: bool,
     prefix: u32,
     bitpos: u32,
     sel_base: usize,
@@ -361,6 +366,8 @@ impl Model {
             idx: [0; N_MODELS],
             inputs: [0; N_INPUTS],
             hashes: [0; N_MODELS],
+            left_byte: 0,
+            direct_index: false,
             prefix: 1,
             bitpos: 0,
             sel_base: 0,
@@ -526,6 +533,8 @@ impl Model {
             _ => 3,
         };
         self.ch = c.min(3);
+        self.left_byte = l as u8;
+        self.direct_index = aux == 0;
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + act) * 4 + self.pred_state;
@@ -587,7 +596,18 @@ impl Model {
                 self.inputs[i] = 0;
                 continue;
             }
-            let idx = (self.hashes[i] ^ ps) as usize & self.counters[i].mask();
+            let idx = if self.tuning.format_version >= 9 && self.direct_index && i < 2 {
+                // Order-0 and order-1 states are dense in 8-bit streams; address
+                // them directly instead of hashing through the prefix salt.
+                let raw = if i == 0 {
+                    ((self.ch as u32) << 8) | (self.prefix & 255)
+                } else {
+                    ((self.ch as u32) << 16) | ((self.prefix & 255) << 8) | self.left_byte as u32
+                };
+                raw as usize & self.counters[i].mask()
+            } else {
+                (self.hashes[i] ^ ps) as usize & self.counters[i].mask()
+            };
             self.idx[i] = idx;
             self.inputs[i] = stretch(self.counters[i].p(idx));
         }
@@ -654,5 +674,39 @@ impl Model {
     pub fn end_byte(&mut self, byte: u8) {
         self.matchm.end_byte(byte);
         self.indirect.end_byte(byte);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn direct_order_indices_are_unique() {
+        // Order 0: (channel, prefix) -> 1024 slots.
+        let mut seen0 = vec![false; 1 << 10];
+        for c in 0..4u32 {
+            for prefix in 0..256u32 {
+                let idx = (((c << 8) | prefix) as usize) & ((1 << 10) - 1);
+                assert!(!seen0[idx], "order-0 collision at c={c} prefix={prefix}");
+                seen0[idx] = true;
+            }
+        }
+        assert!(seen0.iter().all(|&s| s));
+
+        // Order 1: (channel, prefix, left byte) -> 262,144 slots.
+        let mut seen1 = vec![false; 1 << 18];
+        for c in 0..4u32 {
+            for prefix in 0..256u32 {
+                for l in 0..256u32 {
+                    let idx = ((c << 16) | (prefix << 8) | l) as usize;
+                    assert!(idx < (1 << 18));
+                    assert!(
+                        !seen1[idx],
+                        "order-1 collision at c={c} prefix={prefix} l={l}"
+                    );
+                    seen1[idx] = true;
+                }
+            }
+        }
+        assert!(seen1.iter().all(|&s| s));
     }
 }
