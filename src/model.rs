@@ -40,8 +40,10 @@ pub const N_INPUTS_V11: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V11 + 1;
 /// Container format version written by new encoders. Version 10 adds the
 /// self-describing feature header; version 11 widens periods, adds reference
 /// modes and the 26-context/30-predictor model; version 12 fixes the default
-/// path to that geometry with universal causal reference predictors.
-pub const CURRENT_FORMAT_VERSION: u8 = 12;
+/// path to that geometry with universal causal reference predictors. Version
+/// 13 fences new model semantics behind the same fixed header; v8..v12
+/// decode behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 13;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]

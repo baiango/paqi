@@ -16,8 +16,9 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// Current container version. Version 10 adds the self-describing feature
 /// header; version 11 widens periods to 0..64 and adds reference/DC modes;
 /// version 12 is the fixed default path using the 26/30/59 model geometry and
-/// universal causal reference predictors with an all-zero feature header.
-pub(crate) const VERSION: u8 = 12;
+/// universal causal reference predictors with an all-zero feature header;
+/// version 13 fences new model semantics behind the same fixed header.
+pub(crate) const VERSION: u8 = 13;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -112,7 +113,7 @@ impl V10Header {
     fn from_bytes(b: &[u8; V10_HEADER_LEN], version: u8) -> Result<Self, String> {
         if version >= 12 {
             if b.iter().any(|&v| v != 0) {
-                return Err("nonzero feature fields in fixed version-12 header".into());
+                return Err(format!("nonzero feature fields in fixed version-{version} header"));
             }
             return Ok(Self::default());
         }
@@ -408,7 +409,9 @@ fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
         if v10.needs_v11() {
             11
         } else if v10.is_zero() {
-            if tuning.format_version >= 12 {
+            if tuning.format_version >= 13 {
+                13
+            } else if tuning.format_version >= 12 {
                 12
             } else {
                 9
@@ -1117,7 +1120,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 12, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 13, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1127,11 +1130,11 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 12);
+            assert_eq!(hdr.tuning.format_version, 13);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
-        // Version 12 carries no feature flags and no layout choices.
+        // Version 13 carries no feature flags and no layout choices.
         let img = periodic_row_image(24, 20, 3, false);
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
         let mut flagged = coded.clone();
@@ -1525,4 +1528,97 @@ mod tests {
         nodc[44] = 0;
         assert!(parse_header(&nodc).is_err());
     }
+    fn fixture_rgb(w: u32, h: u32) -> ImageData {
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        let mut seed = 0x51f1_2026u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = ((seed >> 24) & 7) as u32;
+                let r = (x * 9 + y * 3 + n) & 0xff;
+                let g = (x * 4 + y * 7 + (n >> 1)) & 0xff;
+                let b = ((x ^ y) * 5 + n) & 0xff;
+                samples.push(r as u16);
+                samples.push(g as u16);
+                samples.push(b as u16);
+            }
+        }
+        ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        }
+    }
+
+    #[test]
+    fn legacy_v8_to_v12_fixtures_decode_and_reencode_unchanged() {
+        let rgb = fixture_rgb(24, 20);
+        for (v, bytes) in [
+            (8u8, &include_bytes!("../tests/data/fixtures/v8.paq")[..]),
+            (9, &include_bytes!("../tests/data/fixtures/v9.paq")[..]),
+            (12, &include_bytes!("../tests/data/fixtures/v12.paq")[..]),
+        ] {
+            let (back, _) = decode(bytes).unwrap();
+            assert_eq!(back, rgb, "v{v} decode");
+            let tuning = Tuning {
+                format_version: v,
+                ..Tuning::default()
+            };
+            let coded = encode_with(&rgb, EncodeOptions::default(), "png", tuning).unwrap();
+            assert_eq!(coded, bytes, "v{v} re-encode");
+        }
+        let p = periodic_row_image(24, 20, 4, false);
+        let mut work = p.clone();
+        spatial_forward_sub(&mut work);
+        let v10 = V10Header {
+            features: 1,
+            spatial: 1,
+            period_y: 4,
+            variant: 1,
+            ..V10Header::default()
+        };
+        let f10 = &include_bytes!("../tests/data/fixtures/v10.paq")[..];
+        assert_eq!(decode(f10).unwrap().0, p);
+        let coded10 = encode_workspace(
+            &p,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning {
+                format_version: 10,
+                ..Tuning::default()
+            },
+            v10,
+        )
+        .unwrap();
+        assert_eq!(coded10, f10, "v10 re-encode");
+        let v11 = V10Header {
+            features: 1 | 2,
+            spatial: 1,
+            period_y: 4,
+            ref_mode: 1,
+            dc_mode: 1,
+            ..V10Header::default()
+        };
+        let f11 = &include_bytes!("../tests/data/fixtures/v11.paq")[..];
+        assert_eq!(decode(f11).unwrap().0, p);
+        let coded11 = encode_workspace(
+            &p,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning {
+                format_version: 11,
+                ..Tuning::default()
+            },
+            v11,
+        )
+        .unwrap();
+        assert_eq!(coded11, f11, "v11 re-encode");
+    }
+
 }
