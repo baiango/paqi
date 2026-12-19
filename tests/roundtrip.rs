@@ -1,5 +1,8 @@
 use paqi::codec::{self, EncodeOptions};
-use paqi::image::{color_forward, color_inverse, ColorMode};
+use paqi::image::{
+    color_forward, color_forward_aligned, color_inverse, color_inverse_aligned,
+    find_horizontal_shift, rotate_plane_horizontal, ColorMode,
+};
 use paqi::model::Tuning;
 use paqi::ImageData;
 
@@ -288,6 +291,66 @@ fn version_8_headers_still_decode() {
     assert_eq!(back, img);
     assert!(!header.channel_planar);
     assert_eq!(header.tuning.format_version, 8);
+}
+
+#[test]
+fn horizontal_rotation_is_reversible() {
+    for w in 1..=25u32 {
+        for dx in -20..=20i32 {
+            let img = make_image(w, 3, 3, 8, |x, y, c| {
+                ((x * 37 + y * 11 + c * 53) % 256) as u16
+            });
+            let mut r = img.clone();
+            for c in [0usize, 2] {
+                rotate_plane_horizontal(&mut r, c, dx);
+                rotate_plane_horizontal(&mut r, c, -dx);
+            }
+            assert_eq!(r, img, "width {w}, dx {dx}");
+        }
+    }
+}
+
+#[test]
+fn aligned_colour_transform_is_reversible() {
+    for (dx_r, dx_b) in [(-20i8, -18i8), (-4, 6), (0, 0), (20, -20)] {
+        let img = make_image(31, 17, 3, 8, |x, y, c| {
+            ((x * 7 + y * 3 + c * 90) % 256) as u16
+        });
+        let mut t = img.clone();
+        color_forward_aligned(&mut t, dx_r, dx_b);
+        color_inverse_aligned(&mut t, dx_r, dx_b);
+        assert_eq!(t, img, "dx_r {dx_r}, dx_b {dx_b}");
+    }
+}
+
+#[test]
+fn shift_search_ties_are_deterministic() {
+    // Constant planes give every candidate cost 0; the tie rule must pick 0.
+    let flat = make_image(40, 8, 3, 8, |_, _, _| 77);
+    assert_eq!(find_horizontal_shift(&flat, 0), 0);
+    assert_eq!(find_horizontal_shift(&flat, 2), 0);
+    // A width-1 image can only rotate by 0.
+    let one = make_image(1, 5, 3, 8, |_, y, c| ((y * 7 + c * 3) % 256) as u16);
+    assert_eq!(find_horizontal_shift(&one, 0), 0);
+}
+
+#[test]
+fn auto_selects_aligned_when_planes_are_shifted() {
+    let w = 64usize;
+    let base = |x: isize, y: usize| ((x.rem_euclid(w as isize) as usize * 3 + y * 5) % 200) as u16;
+    let img = make_image(w as u32, 32, 3, 8, |x, y, c| match c {
+        0 => base(x as isize + 4, y),
+        1 => base(x as isize, y),
+        _ => base(x as isize - 6, y),
+    });
+    assert_eq!(find_horizontal_shift(&img, 0), -4);
+    assert_eq!(find_horizontal_shift(&img, 2), 6);
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    let h = codec::read_header(&coded).unwrap();
+    assert_eq!(h.color, ColorMode::AlignedYCoCg);
+    assert_eq!(h.align, Some((-4, 6)));
+    let (back, _) = codec::decode(&coded).unwrap();
+    assert_eq!(back, img);
 }
 
 #[test]

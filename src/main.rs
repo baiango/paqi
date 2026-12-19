@@ -506,6 +506,7 @@ fn color_name(mode: ColorMode) -> &'static str {
         ColorMode::Diff => "G / R-G / B-G",
         ColorMode::Zigzag => "G / zig-zag(R-G) / zig-zag(B-G)",
         ColorMode::YCoCg => "YCoCg-R (Y / Co / Cg)",
+        ColorMode::AlignedYCoCg => "aligned YCoCg-R (circular R/B shifts)",
         ColorMode::Best => "best of diff / YCoCg-R",
     }
 }

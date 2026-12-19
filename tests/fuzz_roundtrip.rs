@@ -78,7 +78,7 @@ fn randomised_roundtrips() {
             assert!(
                 matches!(
                     header.color,
-                    ColorMode::None | ColorMode::Diff | ColorMode::YCoCg
+                    ColorMode::None | ColorMode::Diff | ColorMode::YCoCg | ColorMode::AlignedYCoCg
                 ),
                 "case {case}: auto mode stored {:?}",
                 header.color

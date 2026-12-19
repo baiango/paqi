@@ -34,6 +34,8 @@ pub enum ColorMode {
     Zigzag,
     /// Reversible YCoCg-R: true luma plus two chroma planes.
     YCoCg,
+    /// YCoCg-R after circularly aligning the R and B planes to G.
+    AlignedYCoCg,
     /// Encoder-only: try Diff and YCoCg and keep the smaller (not stored).
     Best,
 }
@@ -46,6 +48,7 @@ impl ColorMode {
             ColorMode::Diff => 2,
             ColorMode::Zigzag => 3,
             ColorMode::YCoCg => 4,
+            ColorMode::AlignedYCoCg => 6,
             ColorMode::Best => 2,
         }
     }
@@ -56,6 +59,7 @@ impl ColorMode {
             2 => ColorMode::Diff,
             3 => ColorMode::Zigzag,
             4 => ColorMode::YCoCg,
+            6 => ColorMode::AlignedYCoCg,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -105,9 +109,106 @@ fn sign_extend(v: i32, bits: u32) -> i32 {
     }
 }
 
+/// Horizontal circular-shift candidates for the aligned colour candidate.
+const ALIGN_SHIFTS: [i32; 21] = [
+    -20, -18, -16, -14, -12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20,
+];
+
+/// One representative per shift residue modulo the image width. Ties between
+/// equivalent shifts prefer the smaller `|dx|`, then the smaller signed value.
+fn shift_candidates(width: usize) -> Vec<i32> {
+    let w = width.max(1) as isize;
+    let mut reps: Vec<(isize, i32)> = Vec::new();
+    for dx in ALIGN_SHIFTS {
+        let residue = (dx as isize).rem_euclid(w);
+        match reps.iter_mut().find(|(r, _)| *r == residue) {
+            Some((_, cur)) => {
+                if (dx.abs(), dx) < (cur.abs(), *cur) {
+                    *cur = dx;
+                }
+            }
+            None => reps.push((residue, dx)),
+        }
+    }
+    reps.into_iter().map(|(_, dx)| dx).collect()
+}
+
+/// Best horizontal circular shift of channel `c` against green, by the
+/// minimum of `sum |G(x,y) - C((x+dx) mod width, y)|`.
+pub fn find_horizontal_shift(img: &ImageData, c: usize) -> i32 {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w == 0 || h == 0 || ch < 3 || c == 1 {
+        return 0;
+    }
+    let wi = w as isize;
+    let mut best = 0i32;
+    let mut best_cost = u64::MAX;
+    for dx in shift_candidates(w) {
+        let mut cost = 0u64;
+        for y in 0..h {
+            let row = y * w * ch;
+            for x in 0..w {
+                let g = img.samples[row + x * ch + 1] as i64;
+                let sx = (x as isize + dx as isize).rem_euclid(wi) as usize;
+                let v = img.samples[row + sx * ch + c] as i64;
+                cost += (g - v).unsigned_abs();
+            }
+        }
+        if cost < best_cost || (cost == best_cost && (dx.abs(), dx) < (best.abs(), best)) {
+            best_cost = cost;
+            best = dx;
+        }
+    }
+    best
+}
+
+/// Rotate channel `c` so that `new(x,y) = old((x + dx) mod width, y)`.
+pub fn rotate_plane_horizontal(img: &mut ImageData, c: usize, dx: i32) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w == 0 || c >= ch {
+        return;
+    }
+    let wi = w as isize;
+    let mut row = vec![0u16; w];
+    for y in 0..h {
+        let base = y * w * ch;
+        for (x, r) in row.iter_mut().enumerate() {
+            let sx = (x as isize + dx as isize).rem_euclid(wi) as usize;
+            *r = img.samples[base + sx * ch + c];
+        }
+        for (x, &v) in row.iter().enumerate() {
+            img.samples[base + x * ch + c] = v;
+        }
+    }
+}
+
+/// Rotate R and B to G, then apply YCoCg-R.
+pub fn color_forward_aligned(img: &mut ImageData, dx_r: i8, dx_b: i8) {
+    if img.channels < 3 {
+        return;
+    }
+    rotate_plane_horizontal(img, 0, dx_r as i32);
+    rotate_plane_horizontal(img, 2, dx_b as i32);
+    color_forward(img, ColorMode::YCoCg);
+}
+
+/// Undo [`color_forward_aligned`] exactly.
+pub fn color_inverse_aligned(img: &mut ImageData, dx_r: i8, dx_b: i8) {
+    if img.channels < 3 {
+        return;
+    }
+    color_inverse(img, ColorMode::YCoCg);
+    rotate_plane_horizontal(img, 0, -(dx_r as i32));
+    rotate_plane_horizontal(img, 2, -(dx_b as i32));
+}
+
 /// Apply a reversible colour transform in place.
 pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
-    if img.channels < 3 || mode == ColorMode::None {
+    if img.channels < 3 || mode == ColorMode::None || mode == ColorMode::AlignedYCoCg {
         return;
     }
     let bits = img.bits as u32;
@@ -144,7 +245,7 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
 }
 
 pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
-    if img.channels < 3 || mode == ColorMode::None {
+    if img.channels < 3 || mode == ColorMode::None || mode == ColorMode::AlignedYCoCg {
         return;
     }
     let bits = img.bits as u32;

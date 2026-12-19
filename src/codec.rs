@@ -1,7 +1,10 @@
 //! Container format and the encode/decode drivers.
 
 use crate::arith::{Decoder, Encoder};
-use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
+use crate::image::{
+    color_forward, color_forward_aligned, color_inverse, color_inverse_aligned,
+    find_horizontal_shift, ColorMode, ImageData,
+};
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
@@ -27,6 +30,8 @@ pub struct Header {
     pub planar: bool,
     /// Version-9 raw streams code one channel plane at a time.
     pub channel_planar: bool,
+    /// Version-9 `AlignedYCoCg` R/B horizontal circular shifts.
+    pub align: Option<(i8, i8)>,
     /// Length of the high-byte plane payload (planar containers only).
     pub split_len: u32,
 }
@@ -188,6 +193,10 @@ fn write_header(h: &Header) -> Vec<u8> {
     out.extend_from_slice(&h.height.to_le_bytes());
     out.extend_from_slice(&h.crc.to_le_bytes());
     out.extend_from_slice(&h.tuning.to_bytes());
+    if let Some((dx_r, dx_b)) = h.align {
+        out.push(dx_r as u8);
+        out.push(dx_b as u8);
+    }
     if h.planar {
         out.extend_from_slice(&h.split_len.to_le_bytes());
     }
@@ -218,6 +227,9 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         return Err("planar 16-bit and channel-planar flags are exclusive".into());
     }
     let color = ColorMode::from_u8(color_bits)?;
+    if version < 9 && color == ColorMode::AlignedYCoCg {
+        return Err("aligned YCoCg is a version 9 feature".into());
+    }
     let channels = data[7];
     let bits = data[8];
     if channel_planar && (bits != 8 || color != ColorMode::None) {
@@ -230,6 +242,17 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let mut tuning = Tuning::from_bytes(&tuning)?;
     tuning.format_version = version;
     let mut pos = 30usize; // length of the extension string
+    let align = if color == ColorMode::AlignedYCoCg {
+        if data.len() < pos + 2 {
+            return Err("truncated aligned-colour header".into());
+        }
+        let dx_r = data[pos] as i8;
+        let dx_b = data[pos + 1] as i8;
+        pos += 2;
+        Some((dx_r, dx_b))
+    } else {
+        None
+    };
     let split_len = if planar {
         if data.len() < pos + 4 {
             return Err("truncated planar header".into());
@@ -262,6 +285,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             tuning,
             planar,
             channel_planar,
+            align,
             split_len,
         },
         end,
@@ -322,22 +346,49 @@ pub fn encode_with(
 /// pass over the samples; only the chosen workspace is kept, and it goes
 /// straight to the payload coder.
 fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec<u8>, String> {
+    let h_raw = conditional_entropy_total(img);
     let mut ycocg = img.clone();
     color_forward(&mut ycocg, ColorMode::YCoCg);
-    let h_raw = conditional_entropy_total(img);
     let h_ycocg = conditional_entropy_total(&ycocg);
+    // R02's Diff candidate. R05 also needs its statistic even when R01 kept
+    // raw, so it is always available here; the workspace itself is rebuilt
+    // only if Diff wins.
+    let h_diff = {
+        let mut diff = img.clone();
+        color_forward(&mut diff, ColorMode::Diff);
+        conditional_entropy_total(&diff)
+    };
+    // R05: align the R/B planes to G before YCoCg. The candidate is only taken
+    // when it beats the best of the unaligned candidates by the same 0.9
+    // guard used by R01.
+    let dx_r = find_horizontal_shift(img, 0);
+    let dx_b = find_horizontal_shift(img, 2);
+    let mut aligned = img.clone();
+    color_forward_aligned(&mut aligned, dx_r as i8, dx_b as i8);
+    let h_aligned = conditional_entropy_total(&aligned);
+
+    let h_best = h_raw.min(h_ycocg).min(h_diff);
+    if 10 * h_aligned < 9 * h_best {
+        return encode_workspace(
+            img,
+            &aligned,
+            ColorMode::AlignedYCoCg,
+            Some((dx_r as i8, dx_b as i8)),
+            suggest_ext,
+            tuning,
+        );
+    }
     if 10 * h_raw < 9 * h_ycocg {
-        return encode_workspace(img, img, ColorMode::None, suggest_ext, tuning);
+        return encode_workspace(img, img, ColorMode::None, None, suggest_ext, tuning);
     }
     // A deliberately narrow 4% guard: Diff wins on some 4:2:0-sourced photos
     // but loses badly as a blanket default.
-    let mut diff = img.clone();
-    color_forward(&mut diff, ColorMode::Diff);
-    let h_diff = conditional_entropy_total(&diff);
     if 25 * h_diff < 24 * h_ycocg {
-        encode_workspace(img, &diff, ColorMode::Diff, suggest_ext, tuning)
+        let mut diff = img.clone();
+        color_forward(&mut diff, ColorMode::Diff);
+        encode_workspace(img, &diff, ColorMode::Diff, None, suggest_ext, tuning)
     } else {
-        encode_workspace(img, &ycocg, ColorMode::YCoCg, suggest_ext, tuning)
+        encode_workspace(img, &ycocg, ColorMode::YCoCg, None, suggest_ext, tuning)
     }
 }
 
@@ -349,7 +400,7 @@ fn encode_one(
 ) -> Result<Vec<u8>, String> {
     let mut work = img.clone();
     color_forward(&mut work, color);
-    encode_workspace(img, &work, color, suggest_ext, tuning)
+    encode_workspace(img, &work, color, None, suggest_ext, tuning)
 }
 
 /// Encode an already transformed workspace; the CRC always covers the
@@ -358,6 +409,7 @@ fn encode_workspace(
     img: &ImageData,
     work: &ImageData,
     color: ColorMode,
+    align: Option<(i8, i8)>,
     suggest_ext: &str,
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
@@ -390,6 +442,7 @@ fn encode_workspace(
         tuning,
         planar,
         channel_planar,
+        align,
         split_len,
     };
     let mut out = write_header(&header);
@@ -535,8 +588,15 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         samples,
     };
 
-    if header.color != ColorMode::None {
-        color_inverse(&mut img, header.color);
+    match header.color {
+        ColorMode::None => {}
+        ColorMode::AlignedYCoCg => {
+            let (dx_r, dx_b) = header
+                .align
+                .ok_or("aligned-colour stream is missing its shifts")?;
+            color_inverse_aligned(&mut img, dx_r, dx_b);
+        }
+        color => color_inverse(&mut img, color),
     }
     let got = crc32_image(&img);
     if got != header.crc {
