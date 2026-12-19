@@ -12,3 +12,4 @@ instructions) = 32,282,383,262; +10% ceiling = 35,580,861,950.
 | R08 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | normalized match gave only 76,503 (-2,086, 0.3% of estimate; threshold 390,000) because local R04/R07 spatial+periodic already covers the same adversarial cases |
 | R11 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | prefix-divergence rescue measured 78,933 (+344, threshold -4,000); exact periodic rows leave almost no prefix divergence to rescue |
 | R12 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | 4-byte spatial hashes measured 77,895 (-694, H0<4 armed) / 77,444 (-1,145, all spatial); both below the -2,000 gate; also needs a stored entropy proxy not in the v10 contract |
+| R26 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | residual-run slot16 measured 78,279 (-310, threshold -2,000); R07 periodic rows leave only seed rows for contexts |
