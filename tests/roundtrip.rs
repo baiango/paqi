@@ -283,6 +283,7 @@ fn invalid_model_header_is_rejected() {
     assert!(err.contains("invalid model"), "unexpected error: {err}");
 }
 
+#[test]
 fn channel_planar_roundtrip_small() {
     for &channels in &[1u8, 2, 3, 4] {
         for w in 1..=9u32 {
@@ -309,6 +310,7 @@ fn channel_planar_roundtrip_small() {
     }
 }
 
+#[test]
 fn legacy_version_8_roundtrip() {
     // Version 8 containers must still decode with their legacy model paths.
     let img = make_image(37, 21, 3, 8, |x, y, c| {
@@ -483,4 +485,14 @@ fn malformed_layout_flags_are_rejected() {
     let mut yc = coded.clone();
     yc[6] = (yc[6] & !0x3f) | 0x40 | 4;
     assert!(codec::decode(&yc).is_err());
+}
+#[test]
+fn unknown_container_version_is_rejected() {
+    let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
+    for v in [7u8, 10] {
+        let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+        coded[5] = v;
+        let err = codec::decode(&coded).unwrap_err();
+        assert!(err.contains("version"), "unexpected error: {err}");
+    }
 }

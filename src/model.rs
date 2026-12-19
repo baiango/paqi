@@ -110,6 +110,12 @@ impl Tuning {
         self.model_mask & (1 << i) != 0
     }
 
+    /// True when the stream uses the version-9 model semantics.
+    #[inline]
+    pub fn is_v9(&self) -> bool {
+        self.format_version >= 9
+    }
+
     pub fn to_bytes(&self) -> [u8; 9] {
         let mut flags = 0u8;
         if self.use_match {
@@ -449,7 +455,13 @@ impl Model {
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
-        let counters = TABLE_BITS
+        let mut table_bits = TABLE_BITS;
+        if tuning.format_version < 9 {
+            // Version 8 used a much smaller order-1 table; keep it so legacy
+            // streams reproduce their original collisions.
+            table_bits[1] = 13;
+        }
+        let counters = table_bits
             .iter()
             .map(|&b| CounterTable::with_limit(b.min(cap), tuning.limit))
             .collect();

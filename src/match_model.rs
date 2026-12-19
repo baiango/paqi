@@ -29,6 +29,9 @@ pub struct MatchModel {
     sm_idx: usize,
     pbit: u8,
     bit_valid: bool,
+    /// Version 9 streams use the word-at-a-time hash; version 8 streams must
+    /// keep the original FNV hash so old files still decode.
+    v9: bool,
     pub input: i32,
 }
 
@@ -52,7 +55,27 @@ impl MatchModel {
             sm_idx: 0,
             pbit: 0,
             bit_valid: false,
+            v9: format_version >= 9,
             input: 0,
+        }
+    }
+
+    /// Original version 8 hash, kept for decoding legacy containers.
+    #[inline]
+    fn hash_legacy(bytes: &[u8]) -> usize {
+        let mut h = 0x811c_9dc5u32;
+        for &b in bytes {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        (h ^ (h >> 15)) as usize
+    }
+
+    #[inline]
+    fn hash_for(&self, bytes: &[u8]) -> usize {
+        if self.v9 {
+            Self::hash(bytes)
+        } else {
+            Self::hash_legacy(bytes)
         }
     }
 
@@ -85,7 +108,7 @@ impl MatchModel {
             }
         }
         if pos >= self.hash_len {
-            let h = Self::hash(&self.buf[pos - self.hash_len..pos]);
+            let h = self.hash_for(&self.buf[pos - self.hash_len..pos]);
             let h = h & self.mask;
             let cand = self.table[h] as usize;
             self.table[h] = pos as u32;

@@ -468,7 +468,10 @@ fn encode_workspace(
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let channel_planar = work.bits == 8 && color == ColorMode::None;
+    // Channel-planar raw layout and the aligned transform are version 9
+    // features; a legacy container must stay on the version 8 layout.
+    let channel_planar =
+        work.bits == 8 && color == ColorMode::None && tuning.format_version >= 9;
 
     let (planar, split_len, payload) = if work.bits == 8 {
         (false, 0u32, encode_payload(work, tuning, channel_planar)?)
