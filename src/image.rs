@@ -146,13 +146,17 @@ pub fn find_horizontal_shift(img: &ImageData, c: usize) -> i32 {
     let mut best = 0i32;
     let mut best_cost = u64::MAX;
     for dx in shift_candidates(w) {
+        // Precompute the circular shift: one division per column instead of
+        // one per pixel per candidate. Output is unchanged.
+        let map: Vec<usize> = (0..w)
+            .map(|x| (x as isize + dx as isize).rem_euclid(wi) as usize)
+            .collect();
         let mut cost = 0u64;
         for y in 0..h {
             let row = y * w * ch;
             for x in 0..w {
                 let g = img.samples[row + x * ch + 1] as i64;
-                let sx = (x as isize + dx as isize).rem_euclid(wi) as usize;
-                let v = img.samples[row + sx * ch + c] as i64;
+                let v = img.samples[row + map[x] * ch + c] as i64;
                 cost += (g - v).unsigned_abs();
             }
         }

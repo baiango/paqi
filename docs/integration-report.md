@@ -22,9 +22,10 @@ All measurements `-l 3`, every file `--verify` bit exact, `cargo test --release`
   **1.243× PNG to 0.524× PNG**. The set is no longer adversarial for the merged model.
 - Batch 3's R21 is byte-identical, so the last row is unchanged.
 
-Speed (kodim05, single-threaded, 3 interleaved runs each): baseline median 6.87 s,
-merged median 7.10 s. The machine was noisy (4.07–9.03 s spread), so treat this as
-"no measurable change beyond noise", not a measured +3%.
+Speed: see `docs/speed.md`. Wall-clock measurement on this machine was unusable
+(unrelated load 13–22; 2.4–5.3 s spread for one binary), so cost is reported in retired
+instructions: merged L3 is +21% over the old default, L2 +9%, L1 −4%. R21 was found to
+cost ~10.9 G instructions despite being byte-identical, and has been reverted.
 
 ## Merge work required (not just conflict resolution)
 
