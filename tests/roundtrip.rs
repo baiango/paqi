@@ -285,12 +285,18 @@ fn version_8_headers_still_decode() {
         "png",
     )
     .unwrap();
-    let mut v8 = coded.clone();
+    let mut v8: Vec<u8> = coded[..30]
+        .iter()
+        .copied()
+        .chain([3, b'p', b'n', b'g'])
+        .chain(coded[31..].iter().copied())
+        .collect();
     v8[5] = 8;
     let (back, header) = codec::decode(&v8).unwrap();
     assert_eq!(back, img);
     assert!(!header.channel_planar);
     assert_eq!(header.tuning.format_version, 8);
+    assert_eq!(header.suggest_ext, "png");
 }
 
 #[test]

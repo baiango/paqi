@@ -184,10 +184,36 @@ fn validate(img: &ImageData) -> Result<(), String> {
     Ok(())
 }
 
+/// Version-9 output-extension codes. `0` means no suggested extension.
+fn ext_code(ext: &str) -> u8 {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => 1,
+        "bmp" => 2,
+        "tif" => 3,
+        "ppm" => 4,
+        "pgm" => 5,
+        "pnm" => 6,
+        "tga" => 7,
+        _ => 0,
+    }
+}
+
+fn ext_name(code: u8) -> Result<&'static str, String> {
+    Ok(match code {
+        0 => "",
+        1 => "png",
+        2 => "bmp",
+        3 => "tif",
+        4 => "ppm",
+        5 => "pgm",
+        6 => "pnm",
+        7 => "tga",
+        other => return Err(format!("invalid output-extension code {other}")),
+    })
+}
+
 fn write_header(h: &Header) -> Vec<u8> {
-    let ext = h.suggest_ext.as_bytes();
-    let ext = &ext[..ext.len().min(15)];
-    let mut out = Vec::with_capacity(HEADER_FIXED + 4 + ext.len());
+    let mut out = Vec::with_capacity(HEADER_FIXED + 4 + h.suggest_ext.len());
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     let mut flags = h.color.to_u8();
@@ -211,8 +237,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     if h.planar {
         out.extend_from_slice(&h.split_len.to_le_bytes());
     }
-    out.push(ext.len() as u8);
-    out.extend_from_slice(ext);
+    out.push(ext_code(&h.suggest_ext));
     out
 }
 
@@ -277,13 +302,18 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() <= pos {
         return Err("truncated PAQ2D header".into());
     }
-    let ext_len = data[pos] as usize;
-    pos += 1;
-    let end = pos + ext_len;
-    if data.len() < end {
-        return Err("truncated PAQ2D header".into());
-    }
-    let suggest_ext = String::from_utf8_lossy(&data[pos..end]).to_string();
+    let (suggest_ext, end) = if version >= 9 {
+        let code = data[pos];
+        (ext_name(code)?.to_string(), pos + 1)
+    } else {
+        let ext_len = data[pos] as usize;
+        pos += 1;
+        let end = pos + ext_len;
+        if data.len() < end {
+            return Err("truncated PAQ2D header".into());
+        }
+        (String::from_utf8_lossy(&data[pos..end]).to_string(), end)
+    };
     Ok((
         Header {
             width,
