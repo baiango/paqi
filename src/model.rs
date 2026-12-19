@@ -254,6 +254,102 @@ fn mix2(a: u32, b: u32) -> u32 {
     h ^ (h >> 13)
 }
 
+/// Number of differing bytes between two equal-length slices. Every lane
+/// accumulates a mismatch bit; the sum is independent of the evaluation
+/// order, so vector and scalar paths agree exactly.
+#[inline]
+fn mismatch_count(a: &[u8], b: &[u8]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    unsafe { mismatch_count_ptr(a.as_ptr(), b.as_ptr(), a.len()) }
+}
+
+#[inline]
+unsafe fn mismatch_count_ptr(ap: *const u8, bp: *const u8, n: usize) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut acc0 = vdupq_n_u16(0);
+        let mut acc1 = vdupq_n_u16(0);
+        let mut acc2 = vdupq_n_u16(0);
+        let mut acc3 = vdupq_n_u16(0);
+        let one = vdupq_n_u8(1);
+        let mut pa = ap;
+        let mut pb = bp;
+        let mut rem = n;
+        while rem >= 128 {
+            let a0 = vld1q_u8(pa);
+            let b0 = vld1q_u8(pb);
+            let a1 = vld1q_u8(pa.add(16));
+            let b1 = vld1q_u8(pb.add(16));
+            let a2 = vld1q_u8(pa.add(32));
+            let b2 = vld1q_u8(pb.add(32));
+            let a3 = vld1q_u8(pa.add(48));
+            let b3 = vld1q_u8(pb.add(48));
+            acc0 = vpadalq_u8(acc0, vbicq_u8(one, vceqq_u8(a0, b0)));
+            acc1 = vpadalq_u8(acc1, vbicq_u8(one, vceqq_u8(a1, b1)));
+            acc2 = vpadalq_u8(acc2, vbicq_u8(one, vceqq_u8(a2, b2)));
+            acc3 = vpadalq_u8(acc3, vbicq_u8(one, vceqq_u8(a3, b3)));
+            let a4 = vld1q_u8(pa.add(64));
+            let b4 = vld1q_u8(pb.add(64));
+            let a5 = vld1q_u8(pa.add(80));
+            let b5 = vld1q_u8(pb.add(80));
+            let a6 = vld1q_u8(pa.add(96));
+            let b6 = vld1q_u8(pb.add(96));
+            let a7 = vld1q_u8(pa.add(112));
+            let b7 = vld1q_u8(pb.add(112));
+            acc0 = vpadalq_u8(acc0, vbicq_u8(one, vceqq_u8(a4, b4)));
+            acc1 = vpadalq_u8(acc1, vbicq_u8(one, vceqq_u8(a5, b5)));
+            acc2 = vpadalq_u8(acc2, vbicq_u8(one, vceqq_u8(a6, b6)));
+            acc3 = vpadalq_u8(acc3, vbicq_u8(one, vceqq_u8(a7, b7)));
+            pa = pa.add(128);
+            pb = pb.add(128);
+            rem -= 128;
+        }
+        while rem >= 16 {
+            let va = vld1q_u8(pa);
+            let vb = vld1q_u8(pb);
+            acc0 = vpadalq_u8(acc0, vbicq_u8(one, vceqq_u8(va, vb)));
+            pa = pa.add(16);
+            pb = pb.add(16);
+            rem -= 16;
+        }
+        let acc = vaddq_u16(vaddq_u16(acc0, acc1), vaddq_u16(acc2, acc3));
+        let mut sum = vaddlvq_u16(acc) as u32;
+        while rem > 0 {
+            sum += (*pa != *pb) as u32;
+            pa = pa.add(1);
+            pb = pb.add(1);
+            rem -= 1;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0u32;
+        let mut i = 0usize;
+        while i < n {
+            sum += (*ap.add(i) != *bp.add(i)) as u32;
+            i += 1;
+        }
+        sum
+    }
+}
+
+/// Signed modulo map for a shifted row reference: `(x + s) mod w`.
+#[inline]
+fn shift_x(x: usize, s: i32, w: usize) -> usize {
+    if w == 0 {
+        return 0;
+    }
+    let start = s.rem_euclid(w as i32) as usize;
+    let v = x + start;
+    if v >= w {
+        v - w
+    } else {
+        v
+    }
+}
+
 struct Frame<'a> {
     img: &'a ImageData,
     w: isize,
@@ -578,7 +674,7 @@ impl ReferenceDc {
             } else {
                 self.hist[i] -= 1;
             }
-            if old == self.mode {
+            if old == self.mode && old != delta {
                 self.dirty = true;
             }
         } else {
@@ -709,6 +805,16 @@ pub struct Model<
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [[LagScore; 4]; 4],
     col_best: [[LagScore; 3]; 4],
+    /// Version-13 causal shifted-row expert (slot 25): chosen lag/shift per
+    /// channel, its independent delta state, and row-difference scratch.
+    shift_q: [u8; 4],
+    shift_s: [i32; 4],
+    shift_off: [usize; 4],
+    dc25_latest: [u8; 4],
+    ref25_byte: u8,
+    ref25_valid: bool,
+    shift_prev: Vec<u8>,
+    shift_ref: Vec<u8>,
     cur_x: u32,
     cur_y: u32,
     cur_c: u8,
@@ -812,6 +918,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [[LagScore::default(); 4]; 4],
             col_best: [[LagScore::default(); 3]; 4],
+            shift_q: [0; 4],
+            shift_s: [0; 4],
+            shift_off: [0; 4],
+            dc25_latest: [0; 4],
+            ref25_byte: 0,
+            ref25_valid: false,
+            shift_prev: Vec::new(),
+            shift_ref: Vec::new(),
             cur_x: 0,
             cur_y: 0,
             cur_c: 0,
@@ -1051,10 +1165,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Recompute the best lag for each channel from the observations folded in
     /// so far. At the start of row `rows_done` the row scores cover rows
     /// 0..rows_done and the column scores cover rows 0..rows_done.
-    fn update_best(&mut self, w: usize, rows_done: usize) {
+    fn update_best(&mut self, img: &ImageData, w: usize, rows_done: usize) {
         let row_fixed = w.saturating_sub(1) as u64;
         let col_fixed = rows_done.saturating_sub(1) as u64;
-        for c in 0..4 {
+        let nch = (img.channels as usize).min(4);
+        for c in 0..nch {
             if self.tuning.format_version >= 13 {
                 for lag in 1..=REF_LAGS {
                     self.row_fast[c][lag] = (self.row_fast[c][lag] * 15) >> 4;
@@ -1075,6 +1190,97 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 col_fixed,
                 w as u64,
             );
+        }
+        if self.tuning.format_version >= 13 {
+            self.search_shift_reference(img, w, rows_done);
+        }
+    }
+
+    /// R11: at row start score each of the top-four row lags on the completed
+    /// previous row over shifts `-16..=16`, comparing circular horizontal
+    /// modular first differences. The best `(q, s)` is purely causal.
+    fn search_shift_reference(&mut self, img: &ImageData, w: usize, rows_done: usize) {
+        for c in 0..4 {
+            self.shift_q[c] = 0;
+            self.shift_s[c] = 0;
+            self.shift_off[c] = 0;
+        }
+        if w == 0 || rows_done < 2 {
+            return;
+        }
+        let channels = img.channels as usize;
+        let y = rows_done; // current row; previous row is y - 1
+        let stride = w * channels;
+        if self.shift_prev.len() < w {
+            self.shift_prev.resize(w, 0);
+            self.shift_ref.resize(2 * w, 0);
+        }
+        let samples = &img.samples;
+        let ptr = samples.as_ptr();
+        let mut starts = [0usize; 33];
+        for (idx, start) in starts.iter_mut().enumerate() {
+            let s = idx as i32 - 16;
+            *start = s.rem_euclid(w as i32) as usize;
+        }
+        for c in 0..channels.min(4) {
+            // Horizontal modular first differences of row y-1.
+            let prev_base = (y - 1) * stride + c;
+            unsafe {
+                let row = ptr.add(prev_base);
+                let mut last = (*row.add((w - 1) * channels) & 0xff) as u8;
+                for x in 0..w {
+                    let cur = (*row.add(x * channels) & 0xff) as u8;
+                    self.shift_prev[x] = cur.wrapping_sub(last);
+                    last = cur;
+                }
+            }
+            let mut best_cost = u32::MAX;
+            let mut best_abs = i32::MAX;
+            let mut best_s = 0i32;
+            let mut best_q = 0u8;
+            for k in 0..4 {
+                let q = self.row_best[c][k].lag;
+                if q == 0 || q as usize >= y {
+                    continue;
+                }
+                // Circular first differences of the reference row y-1-q,
+                // duplicated so a shift becomes one contiguous slice.
+                let ref_base = (y - 1 - q as usize) * stride + c;
+                unsafe {
+                    let row = ptr.add(ref_base);
+                    let mut last = (*row.add((w - 1) * channels) & 0xff) as u8;
+                    for x in 0..w {
+                        let cur = (*row.add(x * channels) & 0xff) as u8;
+                        let d = cur.wrapping_sub(last);
+                        self.shift_ref[x] = d;
+                        self.shift_ref[x + w] = d;
+                        last = cur;
+                    }
+                }
+                let aptr = self.shift_prev.as_ptr();
+                let bptr = self.shift_ref.as_ptr();
+                for (idx, &start) in starts.iter().enumerate() {
+                    let s = idx as i32 - 16;
+                    let cost = unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
+                    let abs_s = s.abs();
+                    if cost < best_cost
+                        || (cost == best_cost
+                            && (abs_s < best_abs
+                                || (abs_s == best_abs
+                                    && (s < best_s || (s == best_s && q < best_q)))))
+                    {
+                        best_cost = cost;
+                        best_abs = abs_s;
+                        best_s = s;
+                        best_q = q;
+                    }
+                }
+            }
+            if best_q != 0 && best_cost * 4 <= w as u32 {
+                self.shift_q[c] = best_q;
+                self.shift_s[c] = best_s;
+                self.shift_off[c] = best_s.rem_euclid(w as i32) as usize;
+            }
         }
     }
 
@@ -1339,9 +1545,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.ref_valid = false;
                 self.ref_byte = 0;
                 if x == 0 && c == 0 {
-                    self.update_best(img.width as usize, y);
+                    self.update_best(img, img.width as usize, y);
                     for d in self.dc.iter_mut() {
                         d.reset();
+                    }
+                    if self.tuning.format_version >= 13 {
+                        self.dc25_latest = [0; 4];
                     }
                 }
                 self.preds[17].reset();
@@ -1352,6 +1561,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.preds[22].reset();
                 self.preds[23].reset();
                 self.preds[24].reset();
+                self.ref25_valid = false;
+                if self.tuning.format_version >= 13 {
+                    self.preds[25].reset();
+                }
                 let q = self.row_best[c][0].lag as usize;
                 if q > 0 && y >= q {
                     let r = f.get(xi, yi - q as isize, c) & 0xff;
@@ -1391,6 +1604,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 let pred = r.wrapping_add(up).wrapping_sub(ru) & 0xff;
                                 self.preds[slot].set(pred);
                             }
+                        }
+                    }
+                }
+                if self.tuning.format_version >= 13 {
+                    let q25 = self.shift_q[c] as usize;
+                    if q25 > 0 && y >= q25 {
+                        let w = img.width as usize;
+                        let mut xm = x + self.shift_off[c];
+                        if xm >= w {
+                            xm -= w;
+                        }
+                        let r = f.get(xm as isize, yi - q25 as isize, c) & 0xff;
+                        self.ref25_byte = r as u8;
+                        self.ref25_valid = true;
+                        if x >= 1 {
+                            let latest = self.dc25_latest[c] as u32;
+                            self.preds[25].set((r + latest) & 0xff);
                         }
                     }
                 }
@@ -1603,6 +1833,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if self.ref_valid {
                 let delta = byte.wrapping_sub(self.ref_byte);
                 self.dc[self.ch].push(delta);
+            }
+            if self.tuning.format_version >= 13 && self.ref25_valid {
+                self.dc25_latest[self.ch] = byte.wrapping_sub(self.ref25_byte);
             }
             self.pending_byte = byte;
             self.pending_x = self.cur_x;
