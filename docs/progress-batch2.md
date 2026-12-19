@@ -11,3 +11,4 @@ controls 385,879 B, Kodak 1,515,905 B, kodim05 encode 33.88 G instructions
 | R13 full-width coarse-to-fine shift search | 738,670 | 738,670 | 0 | reverted: measured 733,797 (-4,873; gate -51,500), 34.04G > ceiling; coarse grid misses narrow non-multiple-of-8 shifts on lags not landing on q=64 |
 | R14 independent per-lag/channel shift memory | 738,670 | 738,670 | 0 | skipped: velocity/slot-26 and full-width search from R12/R13 were reverted; R11 already ranks `(q,s)` per channel and per-q state has no observable consumer |
 | R15 precomputed wrap-safe shift maps | 738,670 | 738,670 | 0 | reverted: bytes unchanged (R11 already used exact rem_euclid wrap), but instruction growth +0.35% (33.92G -> 34.04G) over perf gate; map build/load cost not offset on this path |
+| R16 shifted-Up column reference (slot 27) | 738,670 | 738,670 | 0 | reverted: measured 735,730 (-2,940; gate -12,800), col_outlier_jitter 51,793->50,311, rowbase_shift_col unchanged, 34.01G > ceiling |
