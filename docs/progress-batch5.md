@@ -8,3 +8,5 @@ R45 REVERTED adv=1,670,318 kodak=1,526,853 (premise: stored candidates are alway
 R46 REVERTED adv=1,665,708 kodak=1,527,264 (adv -4,610 but Kodak +411)
 R47 REVERTED adv=1,670,638 kodak=1,527,107 (adv +320, worse)
 R48 REVERTED adv=1,670,309 kodak=1,526,774 (adv gain 9 B, estimate 2,000)
+R49 ACCEPTED adv=1,670,318 kodak=1,526,853 (L3 exact; L1/L2 RSS -16.8/-16.3 MiB, L1/L2 ratios improved)
+R50 ACCEPTED adv=1,670,318 kodak=1,526,853 (all totals byte-exact)

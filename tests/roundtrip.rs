@@ -250,6 +250,28 @@ fn fast_levels_skip_the_indirect_model() {
 }
 
 #[test]
+fn version_eight_streams_decode_on_the_legacy_path() {
+    let img = make_image(23, 17, 3, 8, |x, y, c| {
+        ((x * 7 + y * 3 + c * 29) % 256) as u16
+    });
+    // Encode with the legacy model semantics, then label the container 8, as a
+    // v8 encoder would have written it.
+    let legacy = Tuning {
+        format_version: 8,
+        ..Tuning::default()
+    };
+    let mut coded = codec::encode_with(&img, EncodeOptions::default(), "png", legacy).unwrap();
+    coded[5] = 8;
+    let (back, header) = codec::decode(&coded).unwrap();
+    assert_eq!(back, img);
+    assert_eq!(header.tuning.format_version, 8);
+
+    let current = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(current[5], 9);
+    assert_ne!(current, coded, "v9 model semantics must change the payload");
+}
+
+#[test]
 fn invalid_model_header_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x + y) as u16);
     let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();

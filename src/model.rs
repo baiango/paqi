@@ -200,6 +200,24 @@ struct Frame<'a> {
     shift: u32,
 }
 
+/// The 8-bit neighbourhood of one sample, read once per coded byte.
+#[derive(Debug, PartialEq, Eq)]
+struct Neighbours {
+    l: u32,
+    ll: u32,
+    lll: u32,
+    llll: u32,
+    u: u32,
+    uu: u32,
+    uuu: u32,
+    ul: u32,
+    ur: u32,
+    lul: u32,
+    uul: u32,
+    nne: u32,
+    uur: u32,
+}
+
 impl<'a> Frame<'a> {
     #[inline]
     fn new(img: &'a ImageData) -> Self {
@@ -234,6 +252,53 @@ impl<'a> Frame<'a> {
         }
         let i = ((y as usize * self.w as usize) + x as usize) * self.ch + c;
         self.img.samples[i] as u32
+    }
+
+    /// Neighbourhood of an interior sample: every read is inside the image, so
+    /// the four rows are sliced once and indexed directly. The compiler can
+    /// then drop the per-read bounds branches of [`Frame::get`].
+    #[inline]
+    fn neighbours_interior(&self, x: usize, y: usize, c: usize) -> Neighbours {
+        let stride = self.w as usize * self.ch;
+        let row = |yy: usize| &self.img.samples[yy * stride..(yy + 1) * stride];
+        let (r0, r1, r2, r3) = (row(y), row(y - 1), row(y - 2), row(y - 3));
+        let i = x * self.ch + c;
+        let ch = self.ch;
+        Neighbours {
+            l: r0[i - ch] as u32,
+            ll: r0[i - 2 * ch] as u32,
+            lll: r0[i - 3 * ch] as u32,
+            llll: r0[i - 4 * ch] as u32,
+            u: r1[i] as u32,
+            uu: r2[i] as u32,
+            uuu: r3[i] as u32,
+            ul: r1[i - ch] as u32,
+            ur: r1[i + ch] as u32,
+            lul: r1[i - 2 * ch] as u32,
+            uul: r2[i - ch] as u32,
+            nne: r2[i + ch] as u32,
+            uur: r2[i + 2 * ch] as u32,
+        }
+    }
+
+    /// Generic reader with zero outside the image (borders, 16-bit aux).
+    #[inline]
+    fn neighbours_generic(&self, x: isize, y: isize, c: usize) -> Neighbours {
+        Neighbours {
+            l: self.get(x - 1, y, c),
+            ll: self.get(x - 2, y, c),
+            lll: self.get(x - 3, y, c),
+            llll: self.get(x - 4, y, c),
+            u: self.get(x, y - 1, c),
+            uu: self.get(x, y - 2, c),
+            uuu: self.get(x, y - 3, c),
+            ul: self.get(x - 1, y - 1, c),
+            ur: self.get(x + 1, y - 1, c),
+            lul: self.get(x - 2, y - 1, c),
+            uul: self.get(x - 1, y - 2, c),
+            nne: self.get(x + 1, y - 2, c),
+            uur: self.get(x + 2, y - 2, c),
+        }
     }
 }
 
@@ -383,17 +448,26 @@ impl Model {
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);
 
-        let l = f.get(xi - 1, yi, c);
-        let ll = f.get(xi - 2, yi, c);
-        let lll = f.get(xi - 3, yi, c);
-        let llll = f.get(xi - 4, yi, c);
-        let u = f.get(xi, yi - 1, c);
-        let uu = f.get(xi, yi - 2, c);
-        let uuu = f.get(xi, yi - 3, c);
-        let ul = f.get(xi - 1, yi - 1, c);
-        let ur = f.get(xi + 1, yi - 1, c);
-        let lul = f.get(xi - 2, yi - 1, c);
-        let uul = f.get(xi - 1, yi - 2, c);
+        let nb = if f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+            f.neighbours_interior(x, y, c)
+        } else {
+            f.neighbours_generic(xi, yi, c)
+        };
+        let Neighbours {
+            l,
+            ll,
+            lll,
+            llll,
+            u,
+            uu,
+            uuu,
+            ul,
+            ur,
+            lul,
+            uul,
+            nne,
+            uur,
+        } = nb;
 
         let ch = c as u32 + 1;
         let mut salt = mix2(
@@ -526,7 +600,6 @@ impl Model {
         self.preds[0].set(med);
         self.preds[1].set((l + u) >> 1);
         self.preds[2].set((l + u).saturating_sub(ul).min(255));
-        let nne = f.get(xi + 1, yi - 2, c);
         let dh = (l as i32 - ll as i32).abs()
             + (u as i32 - ul as i32).abs()
             + (ur as i32 - u as i32).abs();
@@ -561,7 +634,6 @@ impl Model {
             self.preds[14].reset();
             self.preds[15].reset();
         }
-        let uur = f.get(xi + 2, yi - 2, c);
         // Mean of the two diagonal continuations.
         let dl = 2 * ul as i32 - uul as i32;
         let dr = 2 * ur as i32 - uur as i32;
@@ -650,5 +722,72 @@ impl Model {
         if self.tuning.use_indirect {
             self.indirect.end_byte(byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::ImageData;
+
+    #[test]
+    fn interior_neighbours_match_generic() {
+        let mut seed = 0x1234_5678u32;
+        for w in 1..=12u32 {
+            for h in 1..=12u32 {
+                for ch in 1..=4u8 {
+                    let mut samples = Vec::new();
+                    for _ in 0..w as usize * h as usize * ch as usize {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        samples.push((seed >> 24) as u16);
+                    }
+                    let img = ImageData {
+                        width: w,
+                        height: h,
+                        channels: ch,
+                        bits: 8,
+                        samples,
+                    };
+                    let f = Frame::new(&img);
+                    for y in 0..h as usize {
+                        for x in 0..w as usize {
+                            for c in 0..ch as usize {
+                                let slow = f.neighbours_generic(x as isize, y as isize, c);
+                                if x >= 4 && y >= 4 && x + 2 < w as usize {
+                                    let fast = f.neighbours_interior(x, y, c);
+                                    assert_eq!(fast, slow, "w={w} h={h} ch={ch} x={x} y={y} c={c}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interior_neighbours_read_the_right_samples() {
+        let img = ImageData {
+            width: 7,
+            height: 5,
+            channels: 1,
+            bits: 8,
+            samples: (0..35u16).collect(),
+        };
+        let f = Frame::new(&img);
+        // Row 4, column 4 is the first sample with all neighbours in range.
+        let (x, y, w) = (4usize, 4usize, 7usize);
+        assert!(x >= 4 && y >= 4 && x + 2 < w);
+        let nb = f.neighbours_interior(4, 4, 0);
+        assert_eq!(nb.l, 31);
+        assert_eq!(nb.lll, 29);
+        assert_eq!(nb.llll, 28);
+        assert_eq!(nb.u, 25);
+        assert_eq!(nb.uu, 18);
+        assert_eq!(nb.uuu, 11);
+        assert_eq!(nb.ul, 24);
+        assert_eq!(nb.ur, 26);
+        assert_eq!(nb.nne, 19);
+        assert_eq!(nb.uur, 20);
     }
 }
