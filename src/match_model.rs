@@ -441,7 +441,7 @@ mod tests {
         let mut m = MatchModel::new(5 * w, 10);
         let lag = MatchModel::periodic_lag(q as u8, w, 1, true);
         for y in 0..5 {
-            for x in 0..w {
+            for (x, &value) in seed[y % q].iter().enumerate() {
                 m.begin_periodic(lag);
                 m.begin_byte();
                 if y == 4 {
@@ -451,7 +451,7 @@ mod tests {
                     assert_eq!(m.len, m.plen.max(m.hlen));
                     break;
                 }
-                m.end_byte(seed[y % q][x]);
+                m.end_byte(value);
             }
         }
     }

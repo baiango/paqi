@@ -68,7 +68,7 @@ impl V10Header {
             && self.variant == 0
     }
 
-    fn to_bytes(&self) -> [u8; V10_HEADER_LEN] {
+    fn to_bytes(self) -> [u8; V10_HEADER_LEN] {
         let mut out = [0u8; V10_HEADER_LEN];
         out[0..4].copy_from_slice(&self.features.to_le_bytes());
         out[4] = self.spatial;
