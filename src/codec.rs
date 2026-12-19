@@ -45,6 +45,85 @@ fn crc32_image(img: &ImageData) -> u32 {
     !crc
 }
 
+/// Fixed-point `log2(n)` in Q16, for `n >= 1`.
+///
+/// The result is `k<<16` plus 16 fractional bits extracted by repeated
+/// squaring of the Q32 mantissa, so the value is deterministic and integer
+/// only. For the counts used here the error against an exact logarithm is at
+/// most one Q16 unit.
+fn log2_q16(n: u32) -> u64 {
+    debug_assert!(n > 0);
+    let k = 31 - n.leading_zeros();
+    // Q32 mantissa in [1, 2).
+    let mut x = ((n as u64) << 32) >> k;
+    let mut res = (k as u64) << 16;
+    for bit in (0..16).rev() {
+        x = ((x as u128 * x as u128) >> 32) as u64;
+        if x >= 2u64 << 32 {
+            x >>= 1;
+            res |= 1 << bit;
+        }
+    }
+    res
+}
+
+/// Conditional entropy `H(cur|left) + H(cur|up)` of one joint histogram,
+/// summed over all 65,536 `(cur, neighbour)` cells. The neighbour marginal is
+/// derived by summing the joint counts, so only one 256 KiB table is needed.
+fn hist_conditional_entropy(hist: &[u32; 1 << 16]) -> u128 {
+    let mut joint = 0u128;
+    for &c in hist.iter() {
+        if c != 0 {
+            joint += c as u128 * log2_q16(c) as u128;
+        }
+    }
+    let mut marginal = 0u128;
+    for nb in 0..256usize {
+        let mut n = 0u32;
+        for cur in 0..256usize {
+            n += hist[(cur << 8) | nb];
+        }
+        if n != 0 {
+            marginal += n as u128 * log2_q16(n) as u128;
+        }
+    }
+    marginal - joint
+}
+
+/// The R01 colour-selection statistic: left/up conditional entropy of the
+/// coded bytes, summed over channels and both spatial directions.
+fn conditional_entropy_total(img: &ImageData) -> u128 {
+    debug_assert_eq!(img.bits, 8);
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let mut hist = Box::new([0u32; 1 << 16]);
+    let mut total = 0u128;
+    for c in 0..ch {
+        hist.fill(0);
+        for y in 0..h {
+            for x in 1..w {
+                let i = (y * w + x) * ch + c;
+                let cur = img.samples[i] as usize;
+                let nb = img.samples[i - ch] as usize;
+                hist[(cur << 8) | nb] += 1;
+            }
+        }
+        total += hist_conditional_entropy(&hist);
+        hist.fill(0);
+        for y in 1..h {
+            for x in 0..w {
+                let i = (y * w + x) * ch + c;
+                let cur = img.samples[i] as usize;
+                let nb = img.samples[i - w * ch] as usize;
+                hist[(cur << 8) | nb] += 1;
+            }
+        }
+        total += hist_conditional_entropy(&hist);
+    }
+    total
+}
+
 #[inline]
 pub(crate) fn crc32_step(mut crc: u32, b: u8) -> u32 {
     crc ^= b as u32;
@@ -192,13 +271,36 @@ pub fn encode_with(
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
-    let color = opts.color.resolved(img.channels, img.bits);
+    if opts.color == ColorMode::Auto {
+        if img.bits == 8 && img.channels >= 3 {
+            return encode_auto(img, suggest_ext, tuning);
+        }
+        let color = opts.color.resolved(img.channels, img.bits);
+        return encode_one(img, color, suggest_ext, tuning);
+    }
     if opts.color == ColorMode::Best && img.channels >= 3 {
         let a = encode_one(img, ColorMode::Diff, suggest_ext, tuning)?;
         let b = encode_one(img, ColorMode::YCoCg, suggest_ext, tuning)?;
         return Ok(if b.len() < a.len() { b } else { a });
     }
+    let color = opts.color.resolved(img.channels, img.bits);
     encode_one(img, color, suggest_ext, tuning)
+}
+
+/// `Auto` for 8-bit colour: keep raw RGB(A) when its left/up conditional
+/// entropy is clearly lower than the YCoCg-R one, otherwise keep YCoCg-R.
+/// Both candidates need one pass over the samples; only the YCoCg candidate is
+/// materialised, and the chosen workspace goes straight to the payload coder.
+fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec<u8>, String> {
+    let mut ycocg = img.clone();
+    color_forward(&mut ycocg, ColorMode::YCoCg);
+    let h_raw = conditional_entropy_total(img);
+    let h_ycocg = conditional_entropy_total(&ycocg);
+    if 10 * h_raw < 9 * h_ycocg {
+        encode_workspace(img, img, ColorMode::None, suggest_ext, tuning)
+    } else {
+        encode_workspace(img, &ycocg, ColorMode::YCoCg, suggest_ext, tuning)
+    }
 }
 
 fn encode_one(
@@ -208,16 +310,28 @@ fn encode_one(
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     let mut work = img.clone();
-    let crc = crc32_image(img);
     color_forward(&mut work, color);
+    encode_workspace(img, &work, color, suggest_ext, tuning)
+}
+
+/// Encode an already transformed workspace; the CRC always covers the
+/// original samples.
+fn encode_workspace(
+    img: &ImageData,
+    work: &ImageData,
+    color: ColorMode,
+    suggest_ext: &str,
+    tuning: Tuning,
+) -> Result<Vec<u8>, String> {
+    let crc = crc32_image(img);
 
     let (planar, split_len, payload) = if work.bits == 8 {
-        (false, 0u32, encode_payload(&work, tuning)?)
+        (false, 0u32, encode_payload(work, tuning)?)
     } else {
         // Static 16-bit layout: code the high-byte and low-byte planes as two
         // ordinary 8-bit images. No adaptive cross-plane modelling.
-        let hi = byte_plane(&work, 8);
-        let lo = byte_plane(&work, 0);
+        let hi = byte_plane(work, 8);
+        let lo = byte_plane(work, 0);
         let hi_payload = encode_payload(&hi, tuning)?;
         let lo_payload = encode_payload(&lo, tuning)?;
         let split = hi_payload.len() as u32;
@@ -413,4 +527,116 @@ fn decode_payload(
 /// Read just the container header (for `paqi info`).
 pub fn read_header(data: &[u8]) -> Result<Header, String> {
     parse_header(data).map(|(h, _)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log2_q16_exact_at_powers_of_two() {
+        for k in 0..=29u32 {
+            assert_eq!(log2_q16(1 << k), (k as u64) << 16, "2^{k}");
+        }
+    }
+
+    #[test]
+    fn log2_q16_matches_golden_values() {
+        // Exact `round(log2(n) * 65536)` for 1..16 and every power of two
+        // up to 2^16, plus and minus one. Generated once outside the codec.
+        const GOLDEN: [(u32, u64); 46] = [
+            (1, 0),
+            (2, 65536),
+            (3, 103872),
+            (4, 131072),
+            (5, 152170),
+            (6, 169408),
+            (7, 183983),
+            (8, 196608),
+            (9, 207744),
+            (10, 217706),
+            (11, 226717),
+            (12, 234944),
+            (13, 242512),
+            (14, 249519),
+            (15, 256042),
+            (16, 262144),
+            (3, 103872),
+            (7, 183983),
+            (15, 256042),
+            (31, 324678),
+            (63, 391727),
+            (127, 458010),
+            (255, 523918),
+            (511, 589639),
+            (1023, 655268),
+            (2047, 720850),
+            (4095, 786409),
+            (8191, 851956),
+            (16383, 917498),
+            (32767, 983037),
+            (65535, 1048575),
+            (5, 152170),
+            (9, 207744),
+            (17, 267876),
+            (33, 330589),
+            (65, 394682),
+            (129, 459488),
+            (257, 524657),
+            (513, 590008),
+            (1025, 655452),
+            (2049, 720942),
+            (4097, 786455),
+            (8193, 851980),
+            (16385, 917510),
+            (32769, 983043),
+            (65537, 1048577),
+        ];
+        for (n, want) in GOLDEN {
+            let got = log2_q16(n);
+            let diff = got.abs_diff(want);
+            assert!(diff <= 1, "log2_q16({n}) = {got}, want {want} ±1");
+        }
+    }
+
+    #[test]
+    fn log2_q16_is_monotonic() {
+        let mut prev = log2_q16(1);
+        for n in 2..=1_000_000u32 {
+            let cur = log2_q16(n);
+            assert!(cur >= prev, "log2_q16({n}) < previous");
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn auto_selects_raw_for_independent_channels() {
+        // Three unrelated horizontal ramps: YCoCg mixes them and is worse.
+        let w = 64u32;
+        let h = 32u32;
+        let mut samples = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                samples.push(((x * 3 + y) & 0xff) as u16);
+                samples.push(((x * 7 + y * 2) & 0xff) as u16);
+                samples.push(((x * 11 + y * 5) & 0xff) as u16);
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let mut ycocg = img.clone();
+        color_forward(&mut ycocg, ColorMode::YCoCg);
+        let h_raw = conditional_entropy_total(&img);
+        let h_yc = conditional_entropy_total(&ycocg);
+        assert!(10 * h_raw < 9 * h_yc, "raw {h_raw} vs ycocg {h_yc}");
+        let coded = encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
+        assert_eq!(read_header(&coded).unwrap().color, ColorMode::None);
+        let (back, _) = decode(&coded).unwrap();
+        assert_eq!(back, img);
+    }
 }

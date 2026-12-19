@@ -73,6 +73,13 @@ fn randomised_roundtrips() {
                 "case {case}: best mode stored {:?}",
                 header.color
             );
+        } else if color == ColorMode::Auto && channels >= 3 && bits == 8 {
+            // The conditional-entropy choice may keep raw or YCoCg.
+            assert!(
+                matches!(header.color, ColorMode::None | ColorMode::YCoCg),
+                "case {case}: auto mode stored {:?}",
+                header.color
+            );
         } else {
             assert_eq!(header.color, color.resolved(channels, bits), "case {case}");
         }
