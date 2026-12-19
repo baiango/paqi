@@ -13,7 +13,7 @@ use crate::image::ImageData;
 use crate::indirect::IndirectModel;
 use crate::match_model::MatchModel;
 use crate::mixer::Mixer;
-use crate::tables::{grad, q8, stretch};
+use crate::tables::{grad8, q8, stretch};
 
 pub const N_MODELS: usize = 20;
 
@@ -420,8 +420,8 @@ impl Model {
         let quu = q8(uu);
 
         let med = med_predict(l, u, ul);
-        let g1 = grad(l as i32 - ul as i32);
-        let g2 = grad(u as i32 - ul as i32);
+        let g1 = grad8(l as i32 - ul as i32);
+        let g2 = grad8(u as i32 - ul as i32);
 
         self.hashes[0] = mix2(salt, 0x01);
         self.hashes[1] = mix2(mix2(salt, l), 0x02);
@@ -482,8 +482,8 @@ impl Model {
         // Context from the MED prediction errors of the left and upper pixels.
         let med_l = med_predict(ll, ul, lul);
         let med_u = med_predict(ul, uu, uul);
-        let e1 = grad(l as i32 - med_l as i32);
-        let e2 = grad(u as i32 - med_u as i32);
+        let e1 = grad8(l as i32 - med_l as i32);
+        let e2 = grad8(u as i32 - med_u as i32);
         self.hashes[15] = mix2(mix2(mix2(salt, e1), mix2(e2, med >> 3)), (ql << 4) | qu);
         // Run length of identical samples on the current row.
         let run = (l == ll) as u32 + (l == lll) as u32 + (l == llll) as u32;
