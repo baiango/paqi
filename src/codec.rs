@@ -10,8 +10,10 @@ use crate::image::{
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-/// Current container version. Version 8 files still parse and decode.
+/// Current container version. Version 9 changes model semantics in a way that
+/// is fixed and needs no per-image flag, so the version byte alone selects it.
 pub(crate) const VERSION: u8 = 9;
+/// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
@@ -258,6 +260,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if !(VERSION_MIN..=VERSION).contains(&version) {
         return Err(format!("unsupported format version {version}"));
     }
+    let version = data[5];
     let flags = data[6];
     let planar = flags & 0x80 != 0;
     let (color_bits, channel_planar) = if version >= 9 {
@@ -282,8 +285,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
     let mut tuning = Tuning::from_bytes(&tuning)?;
-    // The version byte is authoritative for model semantics; it is not part
-    // of the serialised tuning bytes.
+    // The container version selects legacy (8) or current (9) model
+    // semantics. It is derived from the header, never serialized in `Tuning`.
     tuning.format_version = version;
     let mut pos = 30usize; // length of the extension string
     let align = if color == ColorMode::AlignedYCoCg {

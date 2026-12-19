@@ -40,6 +40,22 @@ impl IndirectModel {
         }
     }
 
+    /// A stand-in used when the tuning disables the model: one slot, no work.
+    pub fn disabled() -> Self {
+        Self {
+            table: vec![0u32],
+            mask: 0,
+            hash: 0,
+            pred: 0,
+            valid: false,
+            bucket: 0,
+            sm: CounterTable::new(4),
+            sm_idx: 0,
+            pbit: 0,
+            bit_valid: false,
+        }
+    }
+
     /// `hash` must be a hash of the current 2D neighbourhood (channel included).
     pub fn begin_byte(&mut self, hash: u32) {
         self.hash = (hash as usize) & self.mask;
