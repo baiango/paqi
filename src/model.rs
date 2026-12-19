@@ -44,6 +44,11 @@ pub struct Tuning {
     pub model_mask: u32,
     /// Feed the spatial/channel predictor experts to the mixer.
     pub pred_experts: bool,
+    /// Container version of the stream being coded. Encoders set the current
+    /// version; `parse_header` overwrites it from the version byte on decode.
+    /// It is derived, not serialized, and selects legacy (8) or current (9)
+    /// model semantics.
+    pub format_version: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -59,6 +64,7 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
+            format_version: 9,
         }
     }
 }
@@ -144,6 +150,7 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
+            format_version: 9,
         })
     }
 }
@@ -343,7 +350,7 @@ impl Model {
         Self {
             counters,
             mixer: Mixer::with_lr(N_INPUTS, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
-            matchm: MatchModel::new(total_bytes),
+            matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: IndirectModel::new(total_bytes),
             tuning,
             salts: build_prefix_salts(),

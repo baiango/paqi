@@ -5,7 +5,11 @@ use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
 use crate::model::{Model, Tuning};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-const VERSION: u8 = 8;
+/// Current container version. Version 9 changes model semantics in a way that
+/// is fixed and needs no per-image flag, so the version byte alone selects it.
+const VERSION: u8 = 9;
+/// Oldest container this build still decodes.
+const MIN_VERSION: u8 = 8;
 const HEADER_FIXED: usize = 31;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
@@ -113,9 +117,10 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if &data[0..5] != MAGIC {
         return Err("not a PAQ2D file (bad magic)".into());
     }
-    if data[5] != VERSION {
+    if data[5] < MIN_VERSION || data[5] > VERSION {
         return Err(format!("unsupported format version {}", data[5]));
     }
+    let version = data[5];
     let flags = data[6];
     let planar = flags & 0x80 != 0;
     let color = ColorMode::from_u8(flags & 0x7f)?;
@@ -125,7 +130,10 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let height = u32::from_le_bytes(data[13..17].try_into().unwrap());
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
-    let tuning = Tuning::from_bytes(&tuning)?;
+    let mut tuning = Tuning::from_bytes(&tuning)?;
+    // The container version selects legacy (8) or current (9) model
+    // semantics. It is derived from the header, never serialized in `Tuning`.
+    tuning.format_version = version;
     let mut pos = 30usize; // length of the extension string
     let split_len = if planar {
         if data.len() < pos + 4 {

@@ -10,11 +10,17 @@ use crate::counter::CounterTable;
 
 const MIN_MATCH: usize = 6;
 const HASH_LEN: usize = 8;
+/// Images up to this many coded bytes use six-byte match contexts: short
+/// repeats are common in quantised or permuted planes, while on photos the
+/// extra short matches are mostly noise and cost table space.
+const SMALL_STREAM: usize = 262_144;
 
 pub struct MatchModel {
     buf: Vec<u8>,
     table: Vec<u32>,
     mask: usize,
+    min_match: usize,
+    hash_len: usize,
     ptr: usize,
     len: u32,
     pred: u8,
@@ -27,13 +33,17 @@ pub struct MatchModel {
 }
 
 impl MatchModel {
-    pub fn new(total_bytes: usize) -> Self {
+    pub fn new(total_bytes: usize, format_version: u8) -> Self {
         let bits = (usize::BITS - total_bytes.max(1).leading_zeros()).clamp(12, 22);
         let size = 1usize << bits;
+        let small = format_version >= 9 && total_bytes <= SMALL_STREAM;
+        let (min_match, hash_len) = if small { (6, 6) } else { (MIN_MATCH, HASH_LEN) };
         Self {
             buf: Vec::with_capacity(total_bytes.max(16)),
             table: vec![0u32; size],
             mask: size - 1,
+            min_match,
+            hash_len,
             ptr: 0,
             len: 0,
             pred: 0,
@@ -66,8 +76,8 @@ impl MatchModel {
                 self.len = 0;
             }
         }
-        if pos >= HASH_LEN {
-            let h = Self::hash(&self.buf[pos - HASH_LEN..pos]);
+        if pos >= self.hash_len {
+            let h = Self::hash(&self.buf[pos - self.hash_len..pos]);
             let h = h & self.mask;
             let cand = self.table[h] as usize;
             self.table[h] = pos as u32;
@@ -77,7 +87,7 @@ impl MatchModel {
                 while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
                     k += 1;
                 }
-                if k >= MIN_MATCH {
+                if k >= self.min_match {
                     self.len = k as u32;
                     self.ptr = cand;
                 }
@@ -149,7 +159,7 @@ mod tests {
     #[test]
     fn finds_repeated_sequence() {
         let seq: Vec<u8> = b"the quick brown fox jumps over the lazy dog".to_vec();
-        let mut m = MatchModel::new(1024);
+        let mut m = MatchModel::new(1024, 9);
         let mut feed = Vec::new();
         while feed.len() < 200 {
             feed.extend_from_slice(&seq);
@@ -167,8 +177,60 @@ mod tests {
 
     #[test]
     fn no_prediction_without_history() {
-        let mut m = MatchModel::new(1024);
+        let mut m = MatchModel::new(1024, 9);
         m.begin_byte();
         assert!(m.predict_bit(0, 1).is_none());
+    }
+
+    /// Feed `data`, then prepare the byte after it.
+    fn after(m: &mut MatchModel, data: &[u8]) {
+        for &b in data {
+            m.begin_byte();
+            m.end_byte(b);
+        }
+        m.begin_byte();
+    }
+
+    #[test]
+    fn hash_length_follows_stream_size() {
+        // Small streams hash six bytes; larger ones and legacy streams eight.
+        let small = MatchModel::new(262_144, 9);
+        assert_eq!((small.min_match, small.hash_len), (6, 6));
+        let large = MatchModel::new(262_145, 9);
+        assert_eq!((large.min_match, large.hash_len), (MIN_MATCH, HASH_LEN));
+        let legacy = MatchModel::new(1024, 8);
+        assert_eq!((legacy.min_match, legacy.hash_len), (MIN_MATCH, HASH_LEN));
+    }
+
+    #[test]
+    fn six_byte_mode_finds_short_repeats() {
+        // A distinct-byte pattern of `len` bytes repeated with a separator
+        // between the copies. The backwards check can only confirm `len`
+        // bytes, so a match exists exactly from length six upwards.
+        for (len, found) in [(5u8, false), (6, true), (7, true), (8, true)] {
+            let mut m = MatchModel::new(1024, 9);
+            let pattern: Vec<u8> = (10..10 + len).collect();
+            let mut stream = vec![200, 201, 202, 203];
+            stream.extend_from_slice(&pattern);
+            stream.push(99);
+            stream.extend_from_slice(&pattern);
+            after(&mut m, &stream);
+            assert_eq!(m.len > 0, found, "match length {len}");
+            if found {
+                assert_eq!(m.pred, 99, "match length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn eight_byte_mode_needs_eight_bytes() {
+        let mut m = MatchModel::new(1 << 20, 9);
+        let pattern: Vec<u8> = (10..17).collect();
+        let mut stream = vec![200, 201, 202, 203];
+        stream.extend_from_slice(&pattern);
+        stream.push(99);
+        stream.extend_from_slice(&pattern);
+        after(&mut m, &stream);
+        assert_eq!(m.len, 0);
     }
 }
