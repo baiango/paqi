@@ -7,17 +7,21 @@ use paqi::image::{self, ColorMode};
 use paqi::jpeg;
 use paqi::model::Tuning;
 
+/// Single fixed effort preset: no CLI switch, no per-run variance.
+const EFFORT_LEVEL: u8 = 2;
+
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
 
 USAGE:
-  paqi compress <image> [-o <out.paq>] [--level 1|2|3] [--pixels] [--verify] [--compare-png]
+  paqi compress <image> [-o <out.paq>] [--pixels] [--verify] [--compare-png]
   paqi decompress <file.paq> [-o <out>]
   paqi info <file.paq>
 
+Effort is fixed at the balanced preset; there is no level switch.
+
 OPTIONS:
   -o, --output <path>   output file
-  -l, --level <1..3>    effort: 1 fast, 2 balanced (default), 3 full model
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --rct             force the G / R-G / B-G residual transform
       --no-rct          disable the colour transform
@@ -65,7 +69,6 @@ struct CompressArgs {
     input: PathBuf,
     output: PathBuf,
     opts: EncodeOptions,
-    level: u8,
     pixels: bool,
     verify: bool,
     compare_png: bool,
@@ -75,7 +78,6 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut color = ColorMode::Auto;
-    let mut level = 2u8;
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
@@ -88,16 +90,6 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                 output = Some(PathBuf::from(
                     args.get(i).ok_or("-o needs a path argument")?,
                 ));
-            }
-            "-l" | "--level" => {
-                i += 1;
-                let v = args.get(i).ok_or("--level needs a value")?;
-                level = v
-                    .parse::<u8>()
-                    .map_err(|_| format!("invalid level '{v}' (expected 1, 2 or 3)"))?;
-                if !(1..=3).contains(&level) {
-                    return Err(format!("invalid level {level} (expected 1, 2 or 3)"));
-                }
             }
             "--rct" => color = ColorMode::Diff,
             "--no-rct" => color = ColorMode::None,
@@ -137,7 +129,6 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         input,
         output,
         opts: EncodeOptions { color },
-        level,
         pixels,
         verify,
         compare_png,
@@ -159,7 +150,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let img = image::load(&a.input)?;
     let load_time = t0.elapsed();
     let raw_bytes = img.samples.len() * (img.bits as usize / 8);
-    let tuning = Tuning::level(a.level);
+    let tuning = Tuning::level(EFFORT_LEVEL);
     println!(
         "input   {}  ({}x{}, {} channel{}, {} bit, {:.2} MiB)",
         a.input.display(),
@@ -172,7 +163,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     );
     println!(
         "model   level {}, {} contexts + {} predictors, lr 2^-{}, count limit {}, colour {}",
-        a.level,
+        EFFORT_LEVEL,
         tuning.model_mask.count_ones(),
         if tuning.pred_experts {
             paqi::model::N_PRED_EXPERTS

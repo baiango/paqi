@@ -44,7 +44,7 @@ Example output:
 
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
-model   level 3, 20 contexts + 17 predictors, lr 2^-12, count limit 15, colour YCoCg-R (Y / Co / Cg)
+model   level 2, 14 contexts + 17 predictors, lr 2^-12, count limit 15, colour YCoCg-R (Y / Co / Cg)
 output  photo.paq  553415 bytes  (7.51 bpp, 31.3% of raw)
 png     855236 bytes  (11.60 bpp, 64.7% of PNG, input file)
 time    load 0.01s, encode 3.9s (0.15 Mpx/s)
@@ -56,7 +56,6 @@ Options:
 | option | meaning |
 | --- | --- |
 | `-o`, `--output <path>` | output file |
-| `-l`, `--level <1..3>` | effort: 1 fast, 2 balanced (default), 3 full model |
 | `--pixels` | force pixel-model coding for JPEG input |
 | `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag`, `ycocg`, `best` |
 | `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
@@ -113,16 +112,15 @@ Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
 Ratios are content dependent, but the full model has consistently beaten PNG
 and xz on the photos and graphics used here.
 
-Speed is the usual context-mixing trade-off: roughly **0.08–0.18 megapixels per
-second** for the full model on an Apple M4, single-threaded (a 768×512 RGB
-image takes a few seconds). The 17 predictor experts add about 35–40% CPU over
-the previous context-only model, in exchange for a 3.2% smaller Kodak total.
-The CLI defaults to level 2 (balanced). Level 3 is the full model for the best
-ratio; level 1 is the fast path. Measured on the merged model (retired
-instructions, kodim05): level 1 is 21 % cheaper than level 3 with +6.2 % size and
-55 % less peak RAM, while level 2 is 10 % cheaper than level 3 with +2.3 % size
-on synthetic content and +0.27 % on Kodak photos. Memory use is roughly 60–150 MB for
-typical images, since the context tables scale with the image size.
+Speed is the usual context-mixing trade-off: roughly **0.06–0.15 megapixels per
+second** on an Apple M4, single-threaded (a 768×512 RGB image takes a few
+seconds). Effort is fixed at one balanced preset — there is no level switch to
+tune, so every run has the same cost and the same output. The preset uses 14
+contexts and 17 predictor experts; peak memory is about 117 MB for a 768×512
+photo, and the context tables scale with the image size. Relative to the
+previous build's full model it uses **10% fewer instructions and 31% less
+memory**, while compressing synthetic/out-of-model content **57% smaller** and
+Kodak photos **2.5% smaller**.
 
 ## How it works
 
