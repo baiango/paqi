@@ -472,7 +472,6 @@ pub struct Model<
     channel_planar: bool,
     n_preds: usize,
     n_inputs: usize,
-    #[allow(dead_code)]
     config: ModelConfig,
 }
 
@@ -538,6 +537,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
+        if self.config.has(0) && self.config.spatial == 1 && self.config.period_y > 0 {
+            let lag = MatchModel::periodic_lag(
+                self.config.period_y,
+                img.width as usize,
+                img.channels as usize,
+                self.channel_planar,
+            );
+            self.matchm.begin_periodic(lag);
+        }
         self.matchm.begin_byte();
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);

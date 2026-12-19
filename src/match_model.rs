@@ -21,7 +21,15 @@ pub struct MatchModel {
     mask: usize,
     min_match: usize,
     hash_len: usize,
+    /// Hash-candidate continuation pointer and length.
     ptr: usize,
+    hlen: u32,
+    /// Direct periodic-candidate length (0 when inactive or broken). The
+    /// candidate pointer is always `pos - lag`, so no extra pointer is needed.
+    plen: u32,
+    /// Stored byte lag of the periodic candidate; 0 disables the feature.
+    lag: usize,
+    /// Active chosen match length (longer of hash and periodic, ties periodic).
     len: u32,
     pred: u8,
     valid: bool,
@@ -48,6 +56,9 @@ impl MatchModel {
             min_match,
             hash_len,
             ptr: 0,
+            hlen: 0,
+            plen: 0,
+            lag: 0,
             len: 0,
             pred: 0,
             valid: false,
@@ -96,16 +107,39 @@ impl MatchModel {
         (h ^ (h >> 15)) as usize
     }
 
+    /// Lag in coded bytes of the previous periodic row. Planar streams code
+    /// one channel plane at a time (`period_y * width`), interleaved streams
+    /// include all channels per pixel (`period_y * width * channels`).
+    #[inline]
+    pub fn periodic_lag(period_y: u8, width: usize, channels: usize, channel_planar: bool) -> usize {
+        let stride = if channel_planar {
+            width
+        } else {
+            width.saturating_mul(channels)
+        };
+        stride.saturating_mul(period_y as usize)
+    }
+
+    /// Configure the direct periodic candidate. Calling it repeatedly with the
+    /// same lag preserves the running match state; a new lag resets it.
+    #[inline]
+    pub fn begin_periodic(&mut self, lag: usize) {
+        if self.lag != lag {
+            self.lag = lag;
+            self.plen = 0;
+        }
+    }
+
     /// Prepare to code the next byte at position `buf.len()`.
     #[inline(always)]
     pub fn begin_byte(&mut self) {
         let pos = self.buf.len();
-        if self.len > 0 {
+        if self.hlen > 0 {
             if self.ptr < pos && self.buf[self.ptr] == self.buf[pos - 1] {
-                self.len += 1;
+                self.hlen += 1;
                 self.ptr += 1;
             } else {
-                self.len = 0;
+                self.hlen = 0;
             }
         }
         if pos >= self.hash_len {
@@ -113,21 +147,53 @@ impl MatchModel {
             let h = h & self.mask;
             let cand = self.table[h] as usize;
             self.table[h] = pos as u32;
-            if self.len == 0 && cand > 0 && cand < pos {
+            if self.hlen == 0 && cand > 0 && cand < pos {
                 let max_back = cand.min(64);
                 let mut k = 0usize;
                 while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
                     k += 1;
                 }
                 if k >= self.min_match {
-                    self.len = k as u32;
+                    self.hlen = k as u32;
                     self.ptr = cand;
                 }
             }
         }
-        if self.len > 0 && self.ptr < pos {
+        let mut best_len = if self.hlen > 0 && self.ptr < pos {
+            self.hlen
+        } else {
+            0
+        };
+        let mut best_ptr = self.ptr;
+        if self.lag > 0 && pos >= self.lag {
+            let cand = pos - self.lag;
+            if self.plen > 0 && cand > 0 && self.buf[cand - 1] == self.buf[pos - 1] {
+                self.plen = (self.plen + 1).min(255);
+            } else {
+                self.plen = 0;
+            }
+            if self.plen == 0 {
+                let max_back = cand.min(64);
+                let mut k = 0usize;
+                while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
+                    k += 1;
+                }
+                if k >= self.min_match {
+                    self.plen = (k as u32).min(255);
+                }
+            }
+            if self.plen > 0 {
+                let p_len = self.plen;
+                if best_len == 0 || p_len >= best_len {
+                    best_len = p_len;
+                    best_ptr = cand;
+                }
+            }
+        }
+        if best_len > 0 && best_ptr < pos {
             self.valid = true;
-            self.pred = self.buf[self.ptr];
+            self.len = best_len;
+            self.pred = self.buf[best_ptr];
         } else {
             self.valid = false;
             self.len = 0;
@@ -287,5 +353,43 @@ mod tests {
         stream.extend_from_slice(&pattern);
         after(&mut m, &stream);
         assert_eq!(m.len, 0);
+    }
+
+    #[test]
+    fn periodic_lag_matches_layout() {
+        assert_eq!(MatchModel::periodic_lag(9, 256, 3, true), 9 * 256);
+        assert_eq!(MatchModel::periodic_lag(9, 256, 3, false), 9 * 256 * 3);
+        assert_eq!(MatchModel::periodic_lag(0, 256, 3, false), 0);
+    }
+
+    #[test]
+    fn periodic_candidate_latches_on_second_cycle_row_start() {
+        // Three seed rows of width 100 repeated; row 4's preceding 64 bytes
+        // match row 1, so the direct periodic candidate confirms at x=0.
+        let w = 100usize;
+        let q = 3usize;
+        let seed: Vec<Vec<u8>> = (0..q)
+            .map(|r| {
+                (0..w)
+                    .map(|x| ((x * 37 + r * 91 + 17) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut m = MatchModel::new(5 * w, 10);
+        let lag = MatchModel::periodic_lag(q as u8, w, 1, true);
+        for y in 0..5 {
+            for x in 0..w {
+                m.begin_periodic(lag);
+                m.begin_byte();
+                if y == 4 {
+                    assert!(m.plen >= 6, "periodic candidate did not confirm at {x}");
+                    assert!(m.valid);
+                    assert_eq!(m.pred, seed[1][x]);
+                    assert_eq!(m.len, m.plen.max(m.hlen));
+                    break;
+                }
+                m.end_byte(seed[y % q][x]);
+            }
+        }
     }
 }

@@ -8,3 +8,4 @@ instructions) = 32,282,383,262; +10% ceiling = 35,580,861,950.
 |---|---|---:|---:|---:|---:|---|
 | baseline | - | 1,222,191 | 319,240 | 1,488,788 | 32,282,383,262 | verified |
 | R04 | ACCEPTED | 98,011 | 319,240 | 1,488,788 | 32,254,891,310 | -1,124,180 adv (-91.98%); v10 header + minimal local spatial selection overlap |
+| R07 | ACCEPTED | 78,589 | 319,240 | 1,488,788 | 32,245,487,452 | -19,422 adv (-19.82%); direct periodic lag candidate, ties prefer periodic |
