@@ -920,10 +920,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     self.preds[17].reset();
                     self.preds[18].reset();
+                    self.preds[19].reset();
                 }
             } else {
                 self.preds[17].reset();
                 self.preds[18].reset();
+                self.preds[19].reset();
             }
         }
 
@@ -954,12 +956,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     fn set_reference(&mut self, slot: usize, r: u32, c: usize) {
         self.ref_byte = (r & 0xff) as u8;
         self.ref_valid = true;
-        let delta = if self.config.dc_mode == 1 {
+        let latest = if self.config.dc_mode != 0 {
             self.dc[c].latest as u32
         } else {
             0
         };
-        self.preds[slot].set((r + delta) & 0xff);
+        self.preds[slot].set((r + latest) & 0xff);
+        if self.config.dc_mode == 2 {
+            // Eight-sample modular mode: robust to the one or two jitter
+            // cells per row that would mislead the latest delta.
+            let mode = self.dc[c].mode as u32;
+            self.preds[19].set((r + mode) & 0xff);
+        } else {
+            self.preds[19].reset();
+        }
     }
 
     /// Probability (12 bit) that the next bit is 1.

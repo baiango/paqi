@@ -425,6 +425,8 @@ struct PeriodStats {
     matched_bytes: u64,
     eligible_bytes: u64,
     repeats: u64,
+    /// True when matches tolerate a small modular difference.
+    near: bool,
 }
 
 impl PeriodStats {
@@ -437,6 +439,17 @@ impl PeriodStats {
         let rhs = other.matched_bytes as u128 * self.eligible_bytes as u128;
         lhs > rhs || (lhs == rhs && self.period < other.period)
     }
+}
+
+/// Two samples are a near repeat when their modular difference is at most two
+/// in either direction (0/255 wrap included). Jitter cells in the adversarial
+/// set use +-1/+-2, so this is the tightest useful tolerance.
+const NEAR_TOL: u32 = 2;
+
+#[inline]
+fn is_near(a: u16, b: u16) -> bool {
+    let d = (a.wrapping_sub(b) & 0xff) as u32;
+    d <= NEAR_TOL || d >= 256 - NEAR_TOL
 }
 
 #[inline]
@@ -487,12 +500,86 @@ fn find_row_period(img: &ImageData) -> Option<PeriodStats> {
             matched_bytes: matched,
             eligible_bytes: eligible,
             repeats,
+            near: false,
         };
         if best.is_none_or(|b| st.better_than(&b)) {
             best = Some(st);
         }
     }
     best
+}
+
+/// Coarse-to-fine near-repeat row scan. A strided estimate over sampled rows
+/// and bytes ranks the 64 candidate periods; only the winner is verified over
+/// the whole plane. The exact-equality scan stays full-resolution because its
+/// hashes make it cheap.
+fn find_row_period_near(img: &ImageData) -> Option<PeriodStats> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if h < 2 || w < 2 || ch == 0 {
+        return None;
+    }
+    let row_len = w * ch;
+    let compared = (w - 1) * ch;
+    let qmax = 64usize.min((h - 1) / 2);
+    let mut best_q = 0usize;
+    let mut best_m = 0u64;
+    let mut best_t = 1u64;
+    for q in 1..=qmax {
+        let mut m = 0u64;
+        let mut t = 0u64;
+        for y in (q..h).step_by(5) {
+            let a = y * row_len + ch;
+            let b = (y - q) * row_len + ch;
+            for i in (0..compared).step_by(7) {
+                if is_near(img.samples[a + i], img.samples[b + i]) {
+                    m += 1;
+                }
+                t += 1;
+            }
+        }
+        if m * best_t > best_m * t {
+            best_m = m;
+            best_t = t;
+            best_q = q;
+        }
+    }
+    if best_q == 0 || best_m * 100 < best_t * 90 {
+        return None;
+    }
+    Some(near_row_stats_at(img, best_q))
+}
+
+fn near_row_stats_at(img: &ImageData, q: usize) -> PeriodStats {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let row_len = w * ch;
+    let compared = (w - 1) * ch;
+    let mut matched = 0u64;
+    let mut repeats = 0u64;
+    for y in q..h {
+        let a = y * row_len + ch;
+        let b = (y - q) * row_len + ch;
+        let mut m = 0usize;
+        for i in 0..compared {
+            if is_near(img.samples[a + i], img.samples[b + i]) {
+                m += 1;
+            }
+        }
+        matched += m as u64;
+        if m * 2 >= compared {
+            repeats += 1;
+        }
+    }
+    PeriodStats {
+        period: q as u8,
+        matched_bytes: matched,
+        eligible_bytes: ((h - q) * compared) as u64,
+        repeats,
+        near: true,
+    }
 }
 
 fn find_col_period(img: &ImageData) -> Option<PeriodStats> {
@@ -545,12 +632,88 @@ fn find_col_period(img: &ImageData) -> Option<PeriodStats> {
             matched_bytes: matched,
             eligible_bytes: eligible,
             repeats,
+            near: false,
         };
         if best.is_none_or(|b| st.better_than(&b)) {
             best = Some(st);
         }
     }
     best
+}
+
+/// Coarse-to-fine near-repeat column scan, the transpose of
+/// [`find_row_period_near`].
+fn find_col_period_near(img: &ImageData) -> Option<PeriodStats> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w < 2 || h < 2 || ch == 0 {
+        return None;
+    }
+    let stride = w * ch;
+    let col_len = (h - 1) * ch;
+    let qmax = 64usize.min((w - 1) / 2);
+    let mut best_q = 0usize;
+    let mut best_m = 0u64;
+    let mut best_t = 1u64;
+    for q in 1..=qmax {
+        let mut m = 0u64;
+        let mut t = 0u64;
+        for x in (q..w).step_by(5) {
+            for y in (1..h).step_by(7) {
+                let a = y * stride + x * ch;
+                let b = y * stride + (x - q) * ch;
+                for c in 0..ch {
+                    if is_near(img.samples[a + c], img.samples[b + c]) {
+                        m += 1;
+                    }
+                    t += 1;
+                }
+            }
+        }
+        if m * best_t > best_m * t {
+            best_m = m;
+            best_t = t;
+            best_q = q;
+        }
+    }
+    if best_q == 0 || best_m * 100 < best_t * 90 {
+        return None;
+    }
+    Some(near_col_stats_at(img, best_q))
+}
+
+fn near_col_stats_at(img: &ImageData, q: usize) -> PeriodStats {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let stride = w * ch;
+    let col_len = (h - 1) * ch;
+    let mut matched = 0u64;
+    let mut repeats = 0u64;
+    for x in q..w {
+        let mut m = 0usize;
+        for y in 1..h {
+            let a = y * stride + x * ch;
+            let b = y * stride + (x - q) * ch;
+            for c in 0..ch {
+                if is_near(img.samples[a + c], img.samples[b + c]) {
+                    m += 1;
+                }
+            }
+        }
+        matched += m as u64;
+        if m * 2 >= col_len {
+            repeats += 1;
+        }
+    }
+    PeriodStats {
+        period: q as u8,
+        matched_bytes: matched,
+        eligible_bytes: ((w - q) * col_len) as u64,
+        repeats,
+        near: true,
+    }
 }
 
 fn choose_interleaved(img: &ImageData, matched_bytes: u64) -> bool {
@@ -579,10 +742,47 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let mut sub = img.clone();
     spatial_forward_sub(&mut sub);
-    let sub_stats = find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
+    let sub_exact =
+        find_row_period(&sub).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
     let mut up = img.clone();
     spatial_forward_up(&mut up);
-    let up_stats = find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
+    let up_exact =
+        find_col_period(&up).filter(|s| s.coverage_pct_at_least(40) && s.repeats >= 4);
+
+    // Sparse-near path: jittered repeats never satisfy the exact hash, so fall
+    // back to a tolerant scan. It must be clearly denser than the exact match
+    // and nearly all of the residual must agree; the MDL guard below still has
+    // the final say.
+    let near_candidate = |near: Option<PeriodStats>, exact: Option<PeriodStats>| -> Option<PeriodStats> {
+        let n = near?;
+        if !n.coverage_pct_at_least(90) || n.repeats < 8 {
+            return None;
+        }
+        if let Some(e) = exact {
+            if n.matched_bytes * 10 <= e.matched_bytes * 10 + n.eligible_bytes {
+                return None;
+            }
+        }
+        Some(n)
+    };
+    let sub_near = if sub_exact.is_none_or(|s| !s.coverage_pct_at_least(90)) {
+        near_candidate(find_row_period_near(&sub), sub_exact)
+    } else {
+        None
+    };
+    let up_near = if up_exact.is_none_or(|s| !s.coverage_pct_at_least(90)) {
+        near_candidate(find_col_period_near(&up), up_exact)
+    } else {
+        None
+    };
+    let pick = |exact: Option<PeriodStats>, near: Option<PeriodStats>| -> Option<PeriodStats> {
+        match (exact, near) {
+            (Some(e), Some(n)) => Some(if n.better_than(&e) { n } else { e }),
+            (e, n) => e.or(n),
+        }
+    };
+    let sub_stats = pick(sub_exact, sub_near);
+    let up_stats = pick(up_exact, up_near);
     let (work, stats, spatial, period_y, period_x) = match (sub_stats, up_stats) {
         (Some(ss), Some(us)) => {
             let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
@@ -606,7 +806,7 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
     }
     let interleaved = choose_interleaved(&work, stats.matched_bytes);
     let mut v10 = V10Header {
-        features: 1 | 2 | 64, // spatial raw + periodic reference + indirect-v2
+        features: 1 | 2 | 64 | if stats.near { 1 << 8 } else { 0 },
         spatial,
         period_y,
         period_x,
@@ -619,7 +819,14 @@ fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, 
             2 if period_x > 0 => 2,
             _ => 0,
         },
-        dc_mode: if period_y > 0 || period_x > 0 { 1 } else { 0 },
+        // Near streams use the eight-sample modular mode so single jitter
+        // cells cannot poison the reference offset.
+        dc_mode: match (period_y > 0 || period_x > 0, stats.near) {
+            (false, _) => 0,
+            (true, true) => 2,
+            (true, false) => 1,
+        },
+        mismatch_mode: if stats.near { 1 } else { 0 },
         ..V10Header::default()
     };
     if stats.coverage_pct_at_least(90) && stats.repeats >= 8 {
@@ -1788,6 +1995,99 @@ mod tests {
                 assert_eq!(back, img, "{w}x{h} interleaved={interleaved}");
             }
         }
+    }
+
+    #[test]
+    fn near_period_scan_tolerates_jitter_and_wraps() {
+        assert!(is_near(0, 2));
+        assert!(is_near(255, 1));
+        assert!(is_near(1, 255));
+        assert!(!is_near(0, 3));
+        // 16 rows of an 8-byte walk repeating every 4 rows, with two +-1
+        // jitter cells per row: the exact hash fails, the near scan succeeds.
+        let (w, h, q) = (12usize, 16usize, 4usize);
+        let mut samples = vec![0u16; w * h];
+        let mut seed = 0x1234_5678u32;
+        let mut base_rows = vec![vec![0u8; w]; q];
+        for row in base_rows.iter_mut() {
+            for v in row.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (seed >> 24) as u8;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let jitter = if x == (3 + y * 5) % w { 1 } else { 0 };
+                samples[y * w + x] = ((base_rows[y % q][x] as u32 + jitter) & 0xff) as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 1,
+            bits: 8,
+            samples,
+        };
+        let mut sub = img.clone();
+        spatial_forward_sub(&mut sub);
+        let near = find_row_period_near(&sub).expect("near period");
+        assert_eq!(near.period, q as u8);
+        assert!(near.near);
+        assert!(near.coverage_pct_at_least(90));
+        // The exact scan must not find this period at full coverage.
+        let exact = find_row_period(&sub);
+        assert!(exact.is_none_or(|e| e.matched_bytes < near.matched_bytes));
+    }
+
+    #[test]
+    fn v11_near_reference_roundtrips() {
+        // Near rows (jitter cells) arm feature bit 8 with dc_mode=2 and the
+        // eight-sample modular mode. Every byte must still roundtrip.
+        let (w, h, q) = (24u32, 20u32, 4u32);
+        let mut samples = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3u32 {
+                    let base = ((y % q) * 29 + x * 7 + c * 53 + (y / q) * 5) & 0xff;
+                    let jitter = if x == 3 + (y % 3) { 1 } else { 0 };
+                    samples.push(((base + jitter) & 0xff) as u16);
+                }
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let mut work = img.clone();
+        spatial_forward_sub(&mut work);
+        let v11 = V10Header {
+            features: 1 | 2 | 64 | (1 << 8),
+            spatial: 1,
+            period_y: q as u8,
+            ref_mode: 1,
+            dc_mode: 2,
+            mismatch_mode: 1,
+            ..V10Header::default()
+        };
+        let coded = encode_workspace(
+            &img,
+            &work,
+            ColorMode::None,
+            None,
+            "png",
+            Tuning::default(),
+            v11,
+        )
+        .unwrap();
+        let hdr = read_header(&coded).unwrap();
+        assert_eq!(coded[5], 11);
+        assert!(hdr.v10.has(8));
+        assert_eq!(hdr.v10.dc_mode, 2);
+        let (back, _) = decode(&coded).unwrap();
+        assert_eq!(back, img);
     }
 
     #[test]
