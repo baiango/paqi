@@ -225,3 +225,81 @@ fn invalid_model_header_is_rejected() {
     let err = codec::decode(&coded).unwrap_err();
     assert!(err.contains("invalid model"), "unexpected error: {err}");
 }
+
+#[test]
+fn channel_planar_roundtrip_small() {
+    for &channels in &[1u8, 2, 3, 4] {
+        for w in 1..=9u32 {
+            for h in 1..=9u32 {
+                let img = make_image(w, h, channels, 8, |x, y, c| {
+                    ((x * 31 + y * 17 + c * 97 + 13) % 256) as u16
+                });
+                let coded = codec::encode(
+                    &img,
+                    EncodeOptions {
+                        color: ColorMode::None,
+                    },
+                    "png",
+                )
+                .unwrap();
+                let (back, header) = codec::decode(&coded).unwrap();
+                assert_eq!(back, img, "{w}x{h} ch={channels}");
+                assert!(
+                    header.channel_planar,
+                    "{w}x{h} ch={channels}: expected channel-planar layout"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn channel_planar_prefixes_decode_without_reading_ahead() {
+    // Every payload prefix must decode from already available bytes only; the
+    // coder zero-fills. A panic or out-of-bounds read here would mean the
+    // decoder depends on bytes (or planes) it has not produced yet.
+    let img = make_image(32, 24, 3, 8, |x, y, c| {
+        ((x * 5 + y * 7 + c * 61) % 256) as u16
+    });
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    // Non-planar header: 31 fixed bytes + extension string.
+    let start = (31 + coded[30] as usize).min(coded.len());
+    for end in start..=coded.len() {
+        let _ = codec::decode(&coded[..end]);
+    }
+}
+
+#[test]
+fn version_8_headers_still_decode() {
+    let img = make_image(16, 13, 3, 8, |x, y, c| {
+        ((x * 9 + y * 3 + c * 71) % 256) as u16
+    });
+    let coded = codec::encode(
+        &img,
+        EncodeOptions {
+            color: ColorMode::YCoCg,
+        },
+        "png",
+    )
+    .unwrap();
+    let mut v8 = coded.clone();
+    v8[5] = 8;
+    let (back, header) = codec::decode(&v8).unwrap();
+    assert_eq!(back, img);
+    assert!(!header.channel_planar);
+    assert_eq!(header.tuning.format_version, 8);
+}
+
+#[test]
+fn malformed_layout_flags_are_rejected() {
+    let img = make_image(8, 8, 3, 8, |x, y, c| ((x + y + c) % 256) as u16);
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    // Bit 7 and bit 6 are mutually exclusive.
+    let mut both = coded.clone();
+    both[6] |= 0xc0;
+    assert!(codec::decode(&both).is_err());
+    // Channel-planar only applies to raw streams.
+    let mut yc = coded.clone();
+    yc[6] = (yc[6] & !0x3f) | 0x40 | 4;
+    assert!(codec::decode(&yc).is_err());
+}
