@@ -5,17 +5,23 @@ use std::sync::LazyLock;
 use crate::arith::{Decoder, Encoder};
 use crate::image::{
     color_forward, color_forward_aligned, color_inverse, color_inverse_aligned,
-    find_horizontal_shift, ColorMode, ImageData,
+    find_horizontal_shift, spatial_forward_sub, spatial_forward_up, spatial_inverse_sub,
+    spatial_inverse_up, ColorMode, ImageData,
 };
-use crate::model::{Model, Tuning};
+use crate::model::{
+    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_MODELS, N_MODELS_V10, N_PRED_EXPERTS,
+    N_PRED_EXPERTS_V10,
+};
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
-/// Current container version. Version 9 changes model semantics in a way that
-/// is fixed and needs no per-image flag, so the version byte alone selects it.
-pub(crate) const VERSION: u8 = 9;
+/// Current container version. Version 10 adds the self-describing feature
+/// header; streams with no active v10 fields are still emitted as version 9.
+pub(crate) const VERSION: u8 = 10;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
+/// Bytes inserted after the tuning block by version 10.
+const V10_HEADER_LEN: usize = 16;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
 const MAX_SAMPLES: usize = 1 << 29;
@@ -38,6 +44,137 @@ pub struct Header {
     pub align: Option<(i8, i8)>,
     /// Length of the high-byte plane payload (planar containers only).
     pub split_len: u32,
+    /// Version-10 feature fields (zero for v8/v9 containers).
+    pub v10: V10Header,
+}
+
+/// Version-10 self-describing feature header. All-zero means the stream is
+/// emitted as a legacy version-9 container and uses no v10 semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V10Header {
+    pub features: u32,
+    pub spatial: u8,
+    pub period_y: u8,
+    pub period_x: u8,
+    pub variant: u8,
+}
+
+impl V10Header {
+    pub fn is_zero(&self) -> bool {
+        self.features == 0
+            && self.spatial == 0
+            && self.period_y == 0
+            && self.period_x == 0
+            && self.variant == 0
+    }
+
+    fn to_bytes(&self) -> [u8; V10_HEADER_LEN] {
+        let mut out = [0u8; V10_HEADER_LEN];
+        out[0..4].copy_from_slice(&self.features.to_le_bytes());
+        out[4] = self.spatial;
+        out[5] = self.period_y;
+        out[6] = self.period_x;
+        out[7] = self.variant;
+        out
+    }
+
+    fn from_bytes(b: &[u8; V10_HEADER_LEN]) -> Result<Self, String> {
+        let features = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        if features & !0xff != 0 {
+            return Err(format!("unknown v10 feature bits 0x{:08x}", features));
+        }
+        if b[8..16].iter().any(|&v| v != 0) {
+            return Err("nonzero reserved bytes in v10 header".into());
+        }
+        let h = Self {
+            features,
+            spatial: b[4],
+            period_y: b[5],
+            period_x: b[6],
+            variant: b[7],
+        };
+        h.validate_fields()?;
+        Ok(h)
+    }
+
+    fn validate_fields(&self) -> Result<(), String> {
+        if self.spatial > 2 {
+            return Err(format!("invalid spatial mode {}", self.spatial));
+        }
+        if self.period_y > 32 || self.period_x > 32 {
+            return Err("v10 period out of range (0..32)".into());
+        }
+        if self.variant & !0x03 != 0 {
+            return Err(format!("unknown v10 variant bits 0x{:02x}", self.variant));
+        }
+        Ok(())
+    }
+
+    fn validate_layout(
+        &self,
+        color: ColorMode,
+        bits: u8,
+        planar: bool,
+        channel_planar: bool,
+    ) -> Result<(), String> {
+        self.validate_fields()?;
+        if self.features & 1 != 0 {
+            if !(1..=2).contains(&self.spatial) {
+                return Err("spatial feature needs spatial=Sub or Up".into());
+            }
+            if color != ColorMode::None || bits != 8 || planar {
+                return Err("spatial feature requires 8-bit non-planar raw colour".into());
+            }
+            if self.spatial == 1 && self.period_y == 0 {
+                return Err("spatial Sub needs period_y>0".into());
+            }
+            if self.spatial == 2 && self.period_x == 0 {
+                return Err("spatial Up needs period_x>0".into());
+            }
+        } else if self.spatial != 0 {
+            return Err("spatial mode requires feature bit 0".into());
+        }
+        if self.features & 2 != 0 && self.period_y == 0 && self.period_x == 0 {
+            return Err("periodic feature needs a stored period".into());
+        }
+        if self.features & 4 != 0 {
+            if self.features & 1 != 0 {
+                return Err("normalized match is mutually exclusive with spatial".into());
+            }
+            if self.variant & 1 == 0 || channel_planar {
+                return Err("normalized match needs interleaved variant bit 0".into());
+            }
+        }
+        if self.features & 8 != 0 {
+            let periodic = self.features & 2 != 0
+                && (self.period_y > 0 || self.period_x > 0);
+            if self.features & 1 == 0 && !periodic {
+                return Err("delta contexts require spatial or periodic feature".into());
+            }
+        }
+        if self.features & 16 != 0 && bits != 8 {
+            return Err("source-colour experts require 8-bit samples".into());
+        }
+        if self.features & 32 != 0 && (self.features & (2 | 16) != (2 | 16)) {
+            return Err("LUT experts require periodic and source-colour features".into());
+        }
+        if self.features & 64 != 0 && (self.features & (1 | 2)) == 0 {
+            return Err("indirect-v2 requires spatial or periodic feature".into());
+        }
+        if self.features & 128 != 0 && self.features & 2 == 0 {
+            return Err("reference mixer requires periodic feature".into());
+        }
+        if self.variant & 1 != 0 && channel_planar {
+            return Err("interleaved variant requires channel-planar flag unset".into());
+        }
+        Ok(())
+    }
+
+    /// Feature bits armed by parsed-header consumers.
+    #[inline]
+    pub fn has(&self, bit: u32) -> bool {
+        self.features & (1 << bit) != 0
+    }
 }
 
 impl Header {
@@ -101,6 +238,273 @@ fn hist_conditional_entropy(hist: &[u32; 1 << 16]) -> u128 {
         }
     }
     marginal - joint
+}
+
+/// Interleaved-stream equivalent of `conditional_entropy_total`: left neighbour
+/// is the previous byte in raster order (for chroma that is the previous
+/// channel of the same pixel). Used only by the deterministic layout score.
+fn conditional_entropy_interleaved(img: &ImageData) -> u128 {
+    debug_assert_eq!(img.bits, 8);
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let stride = w * ch;
+    let mut hist = Box::new([0u32; 1 << 16]);
+    let mut total = 0u128;
+    for c in 0..ch {
+        hist.fill(0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * stride + x * ch + c;
+                if i == 0 {
+                    continue;
+                }
+                let cur = img.samples[i] as usize;
+                let nb = img.samples[i - 1] as usize;
+                hist[(cur << 8) | nb] += 1;
+            }
+        }
+        total += hist_conditional_entropy(&hist);
+        hist.fill(0);
+        for y in 1..h {
+            for x in 0..w {
+                let i = y * stride + x * ch + c;
+                let cur = img.samples[i] as usize;
+                let nb = img.samples[i - stride] as usize;
+                hist[(cur << 8) | nb] += 1;
+            }
+        }
+        total += hist_conditional_entropy(&hist);
+    }
+    total
+}
+
+/// Zero-order entropy cost in Q16 bits for a spatial-filtered candidate with
+/// `matched_bytes` exact-repeat bytes (charged 0.5 bit) and the rest at H0,
+/// plus 16 B header and 16 B warmup accounting.
+fn residual_repeat_score(img: &ImageData, matched_bytes: u64) -> u128 {
+    let n = img.samples.len() as u64;
+    let mut hist = [0u32; 256];
+    for &s in &img.samples {
+        hist[(s & 0xff) as usize] += 1;
+    }
+    let mut h_total = (n as u128) * (log2_q16(n as u32) as u128);
+    for &c in &hist {
+        if c != 0 {
+            h_total -= (c as u128) * (log2_q16(c) as u128);
+        }
+    }
+    let h0_per_byte = if n > 0 { h_total / n as u128 } else { 0 };
+    let unmatched = n.saturating_sub(matched_bytes);
+    (unmatched as u128) * h0_per_byte
+        + (matched_bytes as u128) * (1u128 << 15)
+        + (256u128 << 16)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeriodStats {
+    period: u8,
+    matched_bytes: u64,
+    eligible_bytes: u64,
+    repeats: u64,
+}
+
+impl PeriodStats {
+    fn coverage_pct_at_least(&self, pct: u64) -> bool {
+        self.matched_bytes * 100 >= self.eligible_bytes * pct
+    }
+    /// Compare coverage fractions without floating point.
+    fn better_than(&self, other: &PeriodStats) -> bool {
+        let lhs = self.matched_bytes as u128 * other.eligible_bytes as u128;
+        let rhs = other.matched_bytes as u128 * self.eligible_bytes as u128;
+        lhs > rhs || (lhs == rhs && self.period < other.period)
+    }
+}
+
+#[inline]
+fn hash_filtered_bytes(samples: &[u16]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &s in samples {
+        h ^= (s & 0xff) as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (h >> 29)
+}
+
+fn find_row_period(img: &ImageData) -> Option<PeriodStats> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if h < 2 || w < 2 || ch == 0 {
+        return None;
+    }
+    let row_len = w * ch;
+    // Column 0 is kept raw by Sub and carries no residual repetition; compare
+    // only x>=1 so chance matches there cannot favour multiples of Q.
+    let compared = (w - 1) * ch;
+    let mut hashes = Vec::with_capacity(h);
+    for y in 0..h {
+        let a = y * row_len;
+        hashes.push(hash_filtered_bytes(&img.samples[a + ch..a + row_len]));
+    }
+    let qmax = 32usize.min((h - 1) / 2);
+    let mut best: Option<PeriodStats> = None;
+    for q in 1..=qmax {
+        let mut matched = 0u64;
+        let mut repeats = 0u64;
+        for y in q..h {
+            if hashes[y] != hashes[y - q] {
+                continue;
+            }
+            let a = y * row_len;
+            let b = (y - q) * row_len;
+            if img.samples[a + ch..a + row_len] == img.samples[b + ch..b + row_len] {
+                matched += compared as u64;
+                repeats += 1;
+            }
+        }
+        let eligible = ((h - q) * compared) as u64;
+        let st = PeriodStats {
+            period: q as u8,
+            matched_bytes: matched,
+            eligible_bytes: eligible,
+            repeats,
+        };
+        if best.is_none_or(|b| st.better_than(&b)) {
+            best = Some(st);
+        }
+    }
+    best
+}
+
+fn find_col_period(img: &ImageData) -> Option<PeriodStats> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w < 2 || h < 2 || ch == 0 {
+        return None;
+    }
+    let stride = w * ch;
+    // Row 0 is kept raw by Up; compare only the filtered rows y>=1.
+    let col_len = (h - 1) * ch;
+    let mut hashes = Vec::with_capacity(w);
+    let mut col_buf = Vec::with_capacity(h - 1);
+    for x in 0..w {
+        col_buf.clear();
+        for y in 1..h {
+            for c in 0..ch {
+                col_buf.push(img.samples[y * stride + x * ch + c]);
+            }
+        }
+        hashes.push(hash_filtered_bytes(&col_buf));
+    }
+    let qmax = 32usize.min((w - 1) / 2);
+    let mut best: Option<PeriodStats> = None;
+    for q in 1..=qmax {
+        let mut matched = 0u64;
+        let mut repeats = 0u64;
+        for x in q..w {
+            if hashes[x] != hashes[x - q] {
+                continue;
+            }
+            let mut equal = true;
+            for y in 1..h {
+                let a = y * stride + x * ch;
+                let b = y * stride + (x - q) * ch;
+                if img.samples[a..a + ch] != img.samples[b..b + ch] {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal {
+                matched += col_len as u64;
+                repeats += 1;
+            }
+        }
+        let eligible = ((w - q) * col_len) as u64;
+        let st = PeriodStats {
+            period: q as u8,
+            matched_bytes: matched,
+            eligible_bytes: eligible,
+            repeats,
+        };
+        if best.is_none_or(|b| st.better_than(&b)) {
+            best = Some(st);
+        }
+    }
+    best
+}
+
+fn choose_interleaved(img: &ImageData, matched_bytes: u64) -> bool {
+    let n = img.samples.len() as u128;
+    if n == 0 {
+        return false;
+    }
+    let unmatched = (n as u64).saturating_sub(matched_bytes) as u128;
+    let eff = |total: u128| -> u128 {
+        let per = total / (2 * n);
+        unmatched * per + (matched_bytes as u128) * (1u128 << 15)
+    };
+    let planar = eff(conditional_entropy_total(img));
+    let inter = eff(conditional_entropy_interleaved(img));
+    // 1% guard: prefer planar unless interleaved is clearly better.
+    100 * inter <= 99 * planar
+}
+
+/// Minimal local R02/R06-style spatial detector needed to arm feature bit 0.
+/// Looks for wrapping-Sub row periods and wrapping-Up column periods, then
+/// applies the R50 MDL guard against the best non-spatial score.
+#[inline(never)]
+fn select_spatial(img: &ImageData, best_nonspatial: u128) -> Option<(ImageData, V10Header)> {
+    if img.bits != 8 || img.width < 2 || img.height < 2 {
+        return None;
+    }
+    let mut sub = img.clone();
+    spatial_forward_sub(&mut sub);
+    let sub_stats = find_row_period(&sub).filter(|s| {
+        s.coverage_pct_at_least(60) && s.repeats >= 4
+    });
+    let mut up = img.clone();
+    spatial_forward_up(&mut up);
+    let up_stats = find_col_period(&up).filter(|s| {
+        s.coverage_pct_at_least(60) && s.repeats >= 4
+    });
+    let (work, stats, spatial, period_y, period_x) = match (sub_stats, up_stats) {
+        (Some(ss), Some(us)) => {
+            let sub_score = residual_repeat_score(&sub, ss.matched_bytes);
+            let up_score = residual_repeat_score(&up, us.matched_bytes);
+            if sub_score <= up_score {
+                (sub, ss, 1u8, ss.period, 0u8)
+            } else {
+                (up, us, 2u8, 0u8, us.period)
+            }
+        }
+        (Some(ss), None) => (sub, ss, 1u8, ss.period, 0u8),
+        (None, Some(us)) => (up, us, 2u8, 0u8, us.period),
+        (None, None) => return None,
+    };
+    let score = residual_repeat_score(&work, stats.matched_bytes);
+    if 20 * score > 19 * best_nonspatial {
+        return None;
+    }
+    if best_nonspatial <= score || best_nonspatial - score < ((64u128 * 8) << 16) {
+        return None;
+    }
+    let interleaved = choose_interleaved(&work, stats.matched_bytes);
+    let mut v10 = V10Header {
+        features: 1,
+        spatial,
+        period_y,
+        period_x,
+        variant: 0,
+    };
+    if stats.coverage_pct_at_least(90) && stats.repeats >= 8 {
+        v10.variant |= 2;
+    }
+    if interleaved {
+        v10.variant |= 1;
+    }
+    Some((work, v10))
 }
 
 /// The R01 colour-selection statistic: left/up conditional entropy of the
@@ -214,10 +618,19 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
     })
 }
 
+fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
+    if tuning.format_version >= 10 && v10.is_zero() {
+        9
+    } else {
+        tuning.format_version
+    }
+}
+
 fn write_header(h: &Header) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_FIXED + 4 + h.suggest_ext.len());
+    let version = header_version(h.tuning, &h.v10);
+    let mut out = Vec::with_capacity(HEADER_FIXED + V10_HEADER_LEN + 4 + h.suggest_ext.len());
     out.extend_from_slice(MAGIC);
-    out.push(h.tuning.format_version);
+    out.push(version);
     let mut flags = h.color.to_u8();
     if h.planar {
         flags |= 0x80;
@@ -232,6 +645,9 @@ fn write_header(h: &Header) -> Vec<u8> {
     out.extend_from_slice(&h.height.to_le_bytes());
     out.extend_from_slice(&h.crc.to_le_bytes());
     out.extend_from_slice(&h.tuning.to_bytes());
+    if version >= 10 {
+        out.extend_from_slice(&h.v10.to_bytes());
+    }
     if let Some((dx_r, dx_b)) = h.align {
         out.push(dx_r as u8);
         out.push(dx_b as u8);
@@ -239,7 +655,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     if h.planar {
         out.extend_from_slice(&h.split_len.to_le_bytes());
     }
-    if h.tuning.format_version >= 9 {
+    if version >= 9 {
         out.push(ext_code(&h.suggest_ext));
     } else {
         // Version 8 stored the extension as a length-prefixed ASCII string.
@@ -285,10 +701,20 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning: [u8; 9] = data[21..30].try_into().unwrap();
     let mut tuning = Tuning::from_bytes(&tuning)?;
-    // The container version selects legacy (8) or current (9) model
-    // semantics. It is derived from the header, never serialized in `Tuning`.
+    // The container version selects legacy (8/9) or v10 model semantics. It
+    // is derived from the header, never serialized in `Tuning`.
     tuning.format_version = version;
-    let mut pos = 30usize; // length of the extension string
+    let mut pos = 30usize;
+    let v10 = if version >= 10 {
+        if data.len() < pos + V10_HEADER_LEN {
+            return Err("truncated v10 header".into());
+        }
+        let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
+        pos += V10_HEADER_LEN;
+        V10Header::from_bytes(&bytes)?
+    } else {
+        V10Header::default()
+    };
     let align = if color == ColorMode::AlignedYCoCg {
         if data.len() < pos + 2 {
             return Err("truncated aligned-colour header".into());
@@ -325,6 +751,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         }
         (String::from_utf8_lossy(&data[pos..end]).to_string(), end)
     };
+    v10.validate_layout(color, bits, planar, channel_planar)?;
     Ok((
         Header {
             width,
@@ -339,6 +766,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             channel_planar,
             align,
             split_len,
+            v10,
         },
         end,
     ))
@@ -418,6 +846,20 @@ fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec
     let h_aligned = conditional_entropy_total(&aligned);
 
     let h_best = h_raw.min(h_ycocg).min(h_diff);
+    // Minimal local R02/R50 gate: a strong spatial repeat candidate competes
+    // with all non-spatial colour candidates by its integer MDL score.
+    let best_nonspatial = h_best.min(h_aligned) / 2;
+    if let Some((work, v10)) = select_spatial(img, best_nonspatial) {
+        return encode_workspace(
+            img,
+            &work,
+            ColorMode::None,
+            None,
+            suggest_ext,
+            tuning,
+            v10,
+        );
+    }
     if 10 * h_aligned < 9 * h_best {
         return encode_workspace(
             img,
@@ -426,19 +868,44 @@ fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec
             Some((dx_r as i8, dx_b as i8)),
             suggest_ext,
             tuning,
+            V10Header::default(),
         );
     }
     if 10 * h_raw < 9 * h_ycocg {
-        return encode_workspace(img, img, ColorMode::None, None, suggest_ext, tuning);
+        return encode_workspace(
+            img,
+            img,
+            ColorMode::None,
+            None,
+            suggest_ext,
+            tuning,
+            V10Header::default(),
+        );
     }
     // A deliberately narrow 4% guard: Diff wins on some 4:2:0-sourced photos
     // but loses badly as a blanket default.
     if 25 * h_diff < 24 * h_ycocg {
         let mut diff = img.clone();
         color_forward(&mut diff, ColorMode::Diff);
-        encode_workspace(img, &diff, ColorMode::Diff, None, suggest_ext, tuning)
+        encode_workspace(
+            img,
+            &diff,
+            ColorMode::Diff,
+            None,
+            suggest_ext,
+            tuning,
+            V10Header::default(),
+        )
     } else {
-        encode_workspace(img, &ycocg, ColorMode::YCoCg, None, suggest_ext, tuning)
+        encode_workspace(
+            img,
+            &ycocg,
+            ColorMode::YCoCg,
+            None,
+            suggest_ext,
+            tuning,
+            V10Header::default(),
+        )
     }
 }
 
@@ -450,11 +917,27 @@ fn encode_one(
 ) -> Result<Vec<u8>, String> {
     if color == ColorMode::None {
         // No transform: borrow the caller's samples instead of cloning them.
-        return encode_workspace(img, img, color, None, suggest_ext, tuning);
+        return encode_workspace(
+            img,
+            img,
+            color,
+            None,
+            suggest_ext,
+            tuning,
+            V10Header::default(),
+        );
     }
     let mut work = img.clone();
     color_forward(&mut work, color);
-    encode_workspace(img, &work, color, None, suggest_ext, tuning)
+    encode_workspace(
+        img,
+        &work,
+        color,
+        None,
+        suggest_ext,
+        tuning,
+        V10Header::default(),
+    )
 }
 
 /// Encode an already transformed workspace; the CRC always covers the
@@ -466,22 +949,46 @@ fn encode_workspace(
     align: Option<(i8, i8)>,
     suggest_ext: &str,
     tuning: Tuning,
+    v10: V10Header,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
+    let emitted_version = header_version(tuning, &v10);
+    if !v10.is_zero() && emitted_version < 10 {
+        return Err("v10 features require a version-10 container".into());
+    }
+    let mut eff_tuning = tuning;
+    eff_tuning.format_version = emitted_version;
     // Channel-planar raw layout and the aligned transform are version 9
-    // features; a legacy container must stay on the version 8 layout.
-    let channel_planar =
-        work.bits == 8 && color == ColorMode::None && tuning.format_version >= 9;
+    // features; a legacy container must stay on the version 8 layout. The v10
+    // interleaved variant bit selects raster order even for raw streams.
+    let channel_planar = work.bits == 8
+        && color == ColorMode::None
+        && emitted_version >= 9
+        && v10.variant & 1 == 0;
 
     let (planar, split_len, payload) = if work.bits == 8 {
-        (false, 0u32, encode_payload(work, tuning, channel_planar)?)
+        (
+            false,
+            0u32,
+            encode_payload(work, eff_tuning, channel_planar, &v10)?,
+        )
     } else {
         // Static 16-bit layout: code the high-byte and low-byte planes as two
         // ordinary 8-bit images. No adaptive cross-plane modelling.
         let hi = byte_plane(work, 8);
         let lo = byte_plane(work, 0);
-        let hi_payload = encode_payload(&hi, tuning, false)?;
-        let lo_payload = encode_payload(&lo, tuning, false)?;
+        let hi_payload = encode_payload(
+            &hi,
+            eff_tuning,
+            false,
+            &V10Header::default(),
+        )?;
+        let lo_payload = encode_payload(
+            &lo,
+            eff_tuning,
+            false,
+            &V10Header::default(),
+        )?;
         let split = hi_payload.len() as u32;
         let mut payload = hi_payload;
         payload.extend_from_slice(&lo_payload);
@@ -496,11 +1003,12 @@ fn encode_workspace(
         color,
         crc,
         suggest_ext: suggest_ext.to_string(),
-        tuning,
+        tuning: eff_tuning,
         planar,
         channel_planar,
         align,
         split_len,
+        v10,
     };
     let mut out = write_header(&header);
     out.extend_from_slice(&payload);
@@ -521,11 +1029,36 @@ fn encode_payload(
     img: &ImageData,
     tuning: Tuning,
     channel_planar: bool,
+    v10: &V10Header,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let mut model = Model::new_with(img.samples.len(), tuning, channel_planar);
+    let config = ModelConfig {
+        features: v10.features,
+        spatial: v10.spatial,
+        period_y: v10.period_y,
+        period_x: v10.period_x,
+        variant: v10.variant,
+        channel_planar,
+    };
+    if tuning.format_version >= 10 {
+        encode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(
+            img,
+            tuning,
+            config,
+        )
+    } else {
+        encode_stream::<N_MODELS, N_PRED_EXPERTS, N_INPUTS>(img, tuning, config)
+    }
+}
+
+fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
+    img: &ImageData,
+    tuning: Tuning,
+    config: ModelConfig,
+) -> Result<Vec<u8>, String> {
+    let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
     let mut enc = Encoder::new();
     let (w, h, ch) = (
         img.width as usize,
@@ -533,7 +1066,7 @@ fn encode_payload(
         img.channels as usize,
     );
     let mut idx = 0usize;
-    if channel_planar {
+    if config.channel_planar {
         // One continuous stream, one channel plane after another.
         for c in 0..ch {
             idx = c;
@@ -614,6 +1147,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             &payload[..split],
             false,
+            &V10Header::default(),
         )?;
         let lo = decode_payload(
             header.width,
@@ -622,6 +1156,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             &payload[split..],
             false,
+            &V10Header::default(),
         )?;
         hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
     } else {
@@ -635,6 +1170,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             payload,
             header.channel_planar,
+            &header.v10,
         )?
     };
     let mut img = ImageData {
@@ -644,6 +1180,16 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         bits: header.bits,
         samples,
     };
+    if header.v10.has(0) {
+        if header.bits != 8 || header.planar {
+            return Err("spatial feature requires an 8-bit non-planar stream".into());
+        }
+        match header.v10.spatial {
+            1 => spatial_inverse_sub(&mut img),
+            2 => spatial_inverse_up(&mut img),
+            v => return Err(format!("invalid spatial mode {v}")),
+        }
+    }
 
     match header.color {
         ColorMode::None => {}
@@ -672,6 +1218,7 @@ fn decode_payload(
     tuning: Tuning,
     payload: &[u8],
     channel_planar: bool,
+    v10: &V10Header,
 ) -> Result<Vec<u16>, String> {
     let w = width as usize;
     let h = height as usize;
@@ -687,15 +1234,45 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let mut model = Model::new_with(total, tuning, channel_planar);
+    let config = ModelConfig {
+        features: v10.features,
+        spatial: v10.spatial,
+        period_y: v10.period_y,
+        period_x: v10.period_x,
+        variant: v10.variant,
+        channel_planar,
+    };
+    if tuning.format_version >= 10 {
+        decode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(
+            &mut img,
+            payload,
+            tuning,
+            config,
+        )?;
+    } else {
+        decode_stream::<N_MODELS, N_PRED_EXPERTS, N_INPUTS>(&mut img, payload, tuning, config)?;
+    }
+    Ok(img.samples)
+}
+
+fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
+    img: &mut ImageData,
+    payload: &[u8],
+    tuning: Tuning,
+    config: ModelConfig,
+) -> Result<(), String> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
     let mut dec = Decoder::new(payload);
     let mut idx;
-    if channel_planar {
+    if config.channel_planar {
         for c in 0..ch {
             idx = c;
             for y in 0..h {
                 for x in 0..w {
-                    model.start_byte(&img, x, y, c, 0);
+                    model.start_byte(img, x, y, c, 0);
                     let mut byte = 0u8;
                     for _ in 0..8 {
                         let p = model.predict() as u32;
@@ -714,7 +1291,7 @@ fn decode_payload(
         for y in 0..h {
             for x in 0..w {
                 for c in 0..ch {
-                    model.start_byte(&img, x, y, c, 0);
+                    model.start_byte(img, x, y, c, 0);
                     let mut byte = 0u8;
                     for _ in 0..8 {
                         let p = model.predict() as u32;
@@ -729,7 +1306,7 @@ fn decode_payload(
             }
         }
     }
-    Ok(img.samples)
+    Ok(())
 }
 
 /// Read just the container header (for `paqi info`).
@@ -888,5 +1465,137 @@ mod tests {
         assert_eq!(read_header(&coded).unwrap().color, ColorMode::None);
         let (back, _) = decode(&coded).unwrap();
         assert_eq!(back, img);
+    }
+
+    fn periodic_row_image(w: u32, h: u32, q: u32, interleave_friendly: bool) -> ImageData {
+        let ch = 3usize;
+        let mut samples = vec![0u16; w as usize * h as usize * ch];
+        let mut base = vec![0u32; w as usize * ch];
+        let mut seed = 0x1234_5678u32;
+        for b in base.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (seed >> 24) & 0xff;
+        }
+        for y in 0..h as usize {
+            let dc = (y * 37 + 11) as u32;
+            for x in 0..w as usize {
+                for c in 0..ch {
+                    let phase = (y as u32 + (q / 2) * c as u32) % q;
+                    let v = if interleave_friendly {
+                        // Shared residual per pixel across channels.
+                        base[x * ch] + phase * 3 + dc
+                    } else {
+                        base[x * ch + c] + phase * 17 + dc
+                    };
+                    samples[(y * w as usize + x) * ch + c] = (v & 0xff) as u16;
+                }
+            }
+        }
+        ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        }
+    }
+
+    #[test]
+    fn spatial_sub_and_up_roundtrip() {
+        for w in 1..=13u32 {
+            for h in 1..=13u32 {
+                let mut samples = Vec::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..3u32 {
+                            samples.push(((x * 31 + y * 17 + c * 97) & 0xff) as u16);
+                        }
+                    }
+                }
+                let img = ImageData {
+                    width: w,
+                    height: h,
+                    channels: 3,
+                    bits: 8,
+                    samples,
+                };
+                let mut sub = img.clone();
+                spatial_forward_sub(&mut sub);
+                spatial_inverse_sub(&mut sub);
+                assert_eq!(sub, img, "sub {w}x{h}");
+                let mut up = img.clone();
+                spatial_forward_up(&mut up);
+                spatial_inverse_up(&mut up);
+                assert_eq!(up, img, "up {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn v10_header_rejects_truncation_and_unknown_fields() {
+        let img = periodic_row_image(64, 64, 4, false);
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        assert_eq!(coded[5], 10, "the periodic fixture should arm v10");
+        for cut in [30usize, 35, 45] {
+            let err = parse_header(&coded[..cut]).unwrap_err();
+            assert!(!err.is_empty());
+        }
+        // Unknown feature bit 8.
+        let mut high = coded.clone();
+        high[33] |= 0x01;
+        assert!(parse_header(&high).is_err());
+        // Feature bit 4 without the required 8-bit source constraints is still
+        // accepted structurally; a feature bit outside the mask is not.
+        let mut unknown = coded.clone();
+        unknown[34] = 0x80; // reference mixer without periodic bit
+        assert!(parse_header(&unknown).is_err());
+        // Nonzero reserved byte.
+        let mut reserved = coded.clone();
+        reserved[38] = 1;
+        assert!(parse_header(&reserved).is_err());
+        // Variant reserved bits.
+        let mut variant = coded.clone();
+        variant[37] |= 0x04;
+        assert!(parse_header(&variant).is_err());
+        // Invalid spatial mode.
+        let mut spatial = coded.clone();
+        spatial[34] = 3;
+        assert!(parse_header(&spatial).is_err());
+        // Spatial feature with zero period.
+        let mut period = coded.clone();
+        period[35] = 0;
+        period[36] = 0;
+        assert!(parse_header(&period).is_err());
+    }
+
+    #[test]
+    fn spatial_v10_interleaved_and_planar_headers_match_coded_order() {
+        let img = periodic_row_image(64, 64, 4, true);
+        let mut work = img.clone();
+        spatial_forward_sub(&mut work);
+        for (variant, interleaved) in [(2u8, false), (3u8, true)] {
+            let v10 = V10Header {
+                features: 1,
+                spatial: 1,
+                period_y: 4,
+                period_x: 0,
+                variant,
+            };
+            let coded = encode_workspace(
+                &img,
+                &work,
+                ColorMode::None,
+                None,
+                "png",
+                Tuning::default(),
+                v10,
+            )
+            .unwrap();
+            let hdr = read_header(&coded).unwrap();
+            assert_eq!(hdr.v10.variant & 1 != 0, interleaved);
+            assert_eq!(hdr.channel_planar, !interleaved);
+            let (back, _) = decode(&coded).unwrap();
+            assert_eq!(back, img);
+        }
     }
 }

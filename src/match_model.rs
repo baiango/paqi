@@ -97,6 +97,7 @@ impl MatchModel {
     }
 
     /// Prepare to code the next byte at position `buf.len()`.
+    #[inline(always)]
     pub fn begin_byte(&mut self) {
         let pos = self.buf.len();
         if self.len > 0 {
@@ -134,7 +135,7 @@ impl MatchModel {
     }
 
     /// Match length bucket for the mixer / APM selectors.
-    #[inline]
+    #[inline(always)]
     pub fn len_bucket(&self) -> usize {
         if self.len == 0 {
             0
@@ -149,7 +150,7 @@ impl MatchModel {
 
     /// Probability (12 bit) that the next bit is 1, or `None` when the match
     /// does not apply to the current partial byte.
-    #[inline]
+    #[inline(always)]
     pub fn predict_bit(&mut self, bitpos: u32, prefix: u32) -> Option<i32> {
         self.bit_valid = false;
         if !self.valid {
@@ -168,7 +169,7 @@ impl MatchModel {
         Some(if pbit == 1 { pc } else { 4096 - pc })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn update_bit(&mut self, bit: u32) {
         if self.bit_valid {
             self.sm
@@ -177,7 +178,7 @@ impl MatchModel {
     }
 
     /// Record the byte that was just coded.
-    #[inline]
+    #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
         self.buf.push(byte);
     }

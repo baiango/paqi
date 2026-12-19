@@ -16,6 +16,7 @@ use crate::mixer::Mixer;
 use crate::tables::{grad8, q8, stretch};
 
 pub const N_MODELS: usize = 20;
+pub const N_MODELS_V10: usize = 22;
 
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
@@ -24,17 +25,17 @@ pub const N_MODELS: usize = 20;
 /// the bit position and the proposed byte itself. Unlike a residual coder, the
 /// pixel stream remains raw; the experts only steer the mixer.
 pub const N_PRED_EXPERTS: usize = 17;
-/// Predictor count used by version-8 streams (all later additions are v9).
-const N_PRED_EXPERTS_V8: usize = 17;
+pub const N_PRED_EXPERTS_V10: usize = 24;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
 
-const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
+pub const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
+pub const N_INPUTS_V10: usize = N_MODELS_V10 + 2 + N_PRED_EXPERTS_V10 + 1;
 
-/// Container format version written by new encoders. Version 9 changed model
-/// semantics (raw-stream contexts, direct indices and per-context limits);
-/// version 8 files still decode through the legacy paths.
-pub const CURRENT_FORMAT_VERSION: u8 = 9;
+/// Container format version written by new encoders. Version 10 adds the
+/// self-describing feature header; streams with no active fields are still
+/// emitted as version 9.
+pub const CURRENT_FORMAT_VERSION: u8 = 10;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +60,24 @@ pub struct Tuning {
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
+
+/// Parsed self-describing v10 feature state handed to the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelConfig {
+    pub features: u32,
+    pub spatial: u8,
+    pub period_y: u8,
+    pub period_x: u8,
+    pub variant: u8,
+    pub channel_planar: bool,
+}
+
+impl ModelConfig {
+    #[inline]
+    pub fn has(&self, bit: u32) -> bool {
+        self.features & (1 << bit) != 0
+    }
+}
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -196,6 +215,11 @@ const TABLE_BITS: [u32; N_MODELS] = [
     21, // JPEG 8x8 block phase (DCT-II grid)
     21, // 4:2:0 chroma: half-resolution chroma neighbours
     21, // 4:2:0 chroma: co-sited luma 2x2
+];
+
+/// Version-10 slot table sizes (R01 contract); slots 20/21 are fixed at 16.
+const TABLE_BITS_V10: [u32; N_MODELS_V10] = [
+    10, 18, 17, 20, 18, 18, 18, 22, 22, 22, 20, 18, 21, 21, 20, 22, 18, 20, 21, 21, 16, 16,
 ];
 
 #[inline]
@@ -378,7 +402,7 @@ impl PredExpert {
         self.valid = true;
     }
 
-    #[inline]
+    #[inline(always)]
     fn predict(&mut self, bitpos: u32, prefix: u32, rescue: bool) -> Option<i32> {
         self.bit_valid = false;
         self.rescue_valid = false;
@@ -407,7 +431,7 @@ impl PredExpert {
         Some(if pbit == 1 { pc } else { 4096 - pc })
     }
 
-    #[inline]
+    #[inline(always)]
     fn update(&mut self, bit: u32) {
         if self.bit_valid {
             self.conf.update(self.idx, (bit == self.pbit as u32) as u32);
@@ -417,16 +441,20 @@ impl PredExpert {
     }
 }
 
-pub struct Model {
+pub struct Model<
+    const NM: usize = N_MODELS,
+    const NP: usize = N_PRED_EXPERTS,
+    const NI: usize = N_INPUTS,
+> {
     counters: Vec<CounterTable>,
     mixer: Mixer,
     matchm: MatchModel,
     indirect: IndirectModel,
     tuning: Tuning,
     salts: [u32; 256],
-    idx: [usize; N_MODELS],
-    inputs: [i32; N_INPUTS],
-    hashes: [u32; N_MODELS],
+    idx: [usize; NM],
+    inputs: [i32; NI],
+    hashes: [u32; NM],
     /// Left sample of the current byte, for the direct order-1 index.
     left_byte: u8,
     /// Current byte uses the direct order-0/1 indices (8-bit, not the low
@@ -438,24 +466,32 @@ pub struct Model {
     ch: usize,
     med_q: u32,
     pred_state: usize,
-    preds: [PredExpert; N_PRED_EXPERTS],
+    preds: [PredExpert; NP],
     /// Raw streams code one channel plane at a time and must not use
     /// co-located samples from another (not yet coded) plane.
     channel_planar: bool,
     n_preds: usize,
     n_inputs: usize,
+    #[allow(dead_code)]
+    config: ModelConfig,
 }
 
-impl Model {
+impl Model<20, 17, N_INPUTS> {
     pub fn new(total_bytes: usize) -> Self {
-        Self::new_with(total_bytes, Tuning::default(), false)
+        Self::new_with(total_bytes, Tuning::default(), ModelConfig::default())
     }
+}
 
-    pub fn new_with(total_bytes: usize, tuning: Tuning, channel_planar: bool) -> Self {
+impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
+    pub fn new_with(total_bytes: usize, tuning: Tuning, config: ModelConfig) -> Self {
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
-        let mut table_bits = TABLE_BITS;
+        let mut table_bits: Vec<u32> = if NM == N_MODELS && NP == N_PRED_EXPERTS {
+            TABLE_BITS.to_vec()
+        } else {
+            TABLE_BITS_V10.to_vec()
+        };
         if tuning.format_version < 9 {
             // Version 8 used a much smaller order-1 table; keep it so legacy
             // streams reproduce their original collisions.
@@ -463,14 +499,11 @@ impl Model {
         }
         let counters = table_bits
             .iter()
+            .take(NM)
             .map(|&b| CounterTable::with_limit(b.min(cap), tuning.limit))
             .collect();
-        let n_preds = if tuning.format_version >= 9 {
-            N_PRED_EXPERTS
-        } else {
-            N_PRED_EXPERTS_V8
-        };
-        let n_inputs = N_MODELS + 2 + n_preds + 1;
+        let n_preds = NP;
+        let n_inputs = NI;
         Self {
             counters,
             mixer: Mixer::with_lr(n_inputs, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
@@ -482,9 +515,9 @@ impl Model {
             },
             tuning,
             salts: build_prefix_salts(),
-            idx: [0; N_MODELS],
-            inputs: [0; N_INPUTS],
-            hashes: [0; N_MODELS],
+            idx: [0; NM],
+            inputs: [0; NI],
+            hashes: [0; NM],
             left_byte: 0,
             direct_index: false,
             prefix: 1,
@@ -494,9 +527,10 @@ impl Model {
             med_q: 0,
             pred_state: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
-            channel_planar,
+            channel_planar: config.channel_planar,
             n_preds,
             n_inputs,
+            config,
         }
     }
 
@@ -723,15 +757,13 @@ impl Model {
     #[inline]
     pub fn predict(&mut self) -> i32 {
         let ps = self.salts[(self.prefix & 0xff) as usize];
-        for i in 0..N_MODELS {
+        for i in 0..NM {
             if !self.tuning.is_enabled(i) {
                 self.idx[i] = 0;
                 self.inputs[i] = 0;
                 continue;
             }
             let idx = if self.tuning.format_version >= 9 && self.direct_index && i < 2 {
-                // Order-0 and order-1 states are dense in 8-bit streams; address
-                // them directly instead of hashing through the prefix salt.
                 let raw = if i == 0 {
                     ((self.ch as u32) << 8) | (self.prefix & 255)
                 } else {
@@ -744,7 +776,7 @@ impl Model {
             self.idx[i] = idx;
             self.inputs[i] = stretch(self.counters[i].p(idx));
         }
-        self.inputs[N_MODELS] = if self.tuning.use_match {
+        self.inputs[NM] = if self.tuning.use_match {
             self.matchm
                 .predict_bit(self.bitpos, self.prefix)
                 .map(stretch)
@@ -753,7 +785,7 @@ impl Model {
             self.matchm.predict_bit(self.bitpos, self.prefix);
             0
         };
-        self.inputs[N_MODELS + 1] = if self.tuning.use_indirect {
+        self.inputs[NM + 1] = if self.tuning.use_indirect {
             self.indirect
                 .predict_bit(self.bitpos, self.prefix)
                 .map(stretch)
@@ -762,7 +794,7 @@ impl Model {
             0
         };
         for e in 0..self.n_preds {
-            self.inputs[N_MODELS + 2 + e] = if self.tuning.pred_experts {
+            self.inputs[NM + 2 + e] = if self.tuning.pred_experts {
                 self.preds[e]
                     .predict(self.bitpos, self.prefix, self.tuning.format_version >= 9)
                     .map(stretch)
@@ -771,7 +803,7 @@ impl Model {
                 0
             };
         }
-        self.inputs[N_MODELS + 2 + self.n_preds] = 256; // bias
+        self.inputs[NM + 2 + self.n_preds] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
@@ -785,7 +817,7 @@ impl Model {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
-        for i in 0..N_MODELS {
+        for i in 0..NM {
             if self.tuning.is_enabled(i) {
                 self.counters[i].update(self.idx[i], bit);
             }
