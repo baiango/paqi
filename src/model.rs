@@ -582,6 +582,24 @@ impl ReferenceDc {
     }
 }
 
+/// One ranked lag candidate with its normalized score numerator `3*fast+slow`
+/// and deterministic sample count `n`. A zero `lag` marks an empty slot.
+#[derive(Clone, Copy, Debug, Default)]
+struct LagScore {
+    lag: u8,
+    num: u64,
+    n: u64,
+}
+
+impl LagScore {
+    #[inline]
+    fn better(a: &LagScore, b: &LagScore) -> bool {
+        let l = a.num as u128 * b.n as u128;
+        let r = b.num as u128 * a.n as u128;
+        l < r || (l == r && a.lag < b.lag)
+    }
+}
+
 pub struct Model<
     const NM: usize = N_MODELS,
     const NP: usize = N_PRED_EXPERTS,
@@ -630,7 +648,7 @@ pub struct Model<
     col_err: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
-    row_best: [u8; 4],
+    row_best: [[LagScore; 4]; 4],
     col_best: [u8; 4],
     cur_x: u32,
     cur_y: u32,
@@ -725,7 +743,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             col_err: Box::new([[0; REF_LAGS + 1]; 4]),
             row_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
-            row_best: [0; 4],
+            row_best: [[LagScore::default(); 4]; 4],
             col_best: [0; 4],
             cur_x: 0,
             cur_y: 0,
@@ -775,6 +793,68 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         best
     }
 
+    /// Rank the best four distinct row lags for a channel by normalized
+    /// `(3*fast+slow)/n`, preserving shorter-lag ties. Lower candidates are
+    /// dropped unless their score is under `1.25*best_score + 1`.
+    #[inline]
+    fn pick_row_lags(
+        errors: &[u32; REF_LAGS + 1],
+        fast: &[u32; REF_LAGS + 1],
+        fixed: u64,
+        extent: u64,
+    ) -> [LagScore; 4] {
+        let mut out = [LagScore::default(); 4];
+        let mut count = 0usize;
+        for lag in 1..=REF_LAGS {
+            if extent <= lag as u64 {
+                continue;
+            }
+            let n = fixed * (extent - lag as u64);
+            if n < REF_MIN_SAMPLES as u64 {
+                continue;
+            }
+            let cand = LagScore {
+                lag: lag as u8,
+                num: 3 * fast[lag] as u64 + errors[lag] as u64,
+                n,
+            };
+            if count < 4 {
+                let mut pos = count;
+                while pos > 0 && LagScore::better(&cand, &out[pos - 1]) {
+                    out[pos] = out[pos - 1];
+                    pos -= 1;
+                }
+                out[pos] = cand;
+                count += 1;
+            } else if LagScore::better(&cand, &out[3]) {
+                let mut pos = 3;
+                while pos > 0 && LagScore::better(&cand, &out[pos - 1]) {
+                    out[pos] = out[pos - 1];
+                    pos -= 1;
+                }
+                out[pos] = cand;
+            }
+        }
+        if out[0].lag == 0 {
+            return out;
+        }
+        let best = out[0];
+        for k in 1..4 {
+            if out[k].lag == 0 {
+                break;
+            }
+            let ok = (out[k].num as u128) * 4 * (best.n as u128)
+                < (out[k].n as u128) * (5 * best.num as u128 + 4 * best.n as u128);
+            if !ok {
+                for slot in out.iter_mut().skip(k) {
+                    *slot = LagScore::default();
+                }
+                break;
+            }
+        }
+        out
+    }
+
     /// Fold the previous byte's pending observation into the universal lag
     /// scores. Only already-decoded pixels are read; the decoder has written
     /// the pending byte before the next `start_byte`. The number of valid
@@ -804,47 +884,67 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // y >= 1, and the lag loops stay within the rows/columns above and to
         // the left of (x, y).
         let left = unsafe { (*ptr.add(pix - ch) & 0xff) as u32 };
+        let v13 = self.tuning.format_version >= 13;
         let qmax = y.min(REF_LAGS);
-        let row_err = &mut self.row_err[c][1..=qmax];
-        let row_fast = &mut self.row_fast[c][1..=qmax];
-        let mut ri = pix;
-        for (e, f) in row_err.iter_mut().zip(row_fast.iter_mut()) {
-            ri -= stride;
-            let (r, rl) = unsafe {
-                (
-                    (*ptr.add(ri) & 0xff) as u32,
-                    (*ptr.add(ri - ch) & 0xff) as u32,
-                )
-            };
-            let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
-            let mismatch = (actual != pred) as u32;
-            if self.tuning.format_version >= 13 {
-                let c = mismatch * 16;
-                *e += c;
-                *f += c;
-            } else {
-                *e += mismatch;
-            }
-        }
         let pmax = x.min(REF_LAGS);
         let up_idx = pix - stride;
-        let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
-        let col_err = &mut self.col_err[c][1..=pmax];
-        let col_fast = &mut self.col_fast[c][1..=pmax];
-        let mut ci = pix;
-        let mut ui = up_idx;
-        for (e, f) in col_err.iter_mut().zip(col_fast.iter_mut()) {
-            ci -= ch;
-            ui -= ch;
-            let (r, ru) = unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
-            let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
-            let mismatch = (actual != pred) as u32;
-            if self.tuning.format_version >= 13 {
-                let c = mismatch * 16;
-                *e += c;
-                *f += c;
-            } else {
-                *e += mismatch;
+        if v13 {
+            let row_err = &mut self.row_err[c][1..=qmax];
+            let row_fast = &mut self.row_fast[c][1..=qmax];
+            let mut ri = pix;
+            for (e, f) in row_err.iter_mut().zip(row_fast.iter_mut()) {
+                ri -= stride;
+                let (r, rl) = unsafe {
+                    (
+                        (*ptr.add(ri) & 0xff) as u32,
+                        (*ptr.add(ri - ch) & 0xff) as u32,
+                    )
+                };
+                let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
+                let inc = (actual != pred) as u32 * 16;
+                *e += inc;
+                *f += inc;
+            }
+            let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
+            let col_err = &mut self.col_err[c][1..=pmax];
+            let col_fast = &mut self.col_fast[c][1..=pmax];
+            let mut ci = pix;
+            let mut ui = up_idx;
+            for (e, f) in col_err.iter_mut().zip(col_fast.iter_mut()) {
+                ci -= ch;
+                ui -= ch;
+                let (r, ru) =
+                    unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
+                let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
+                let inc = (actual != pred) as u32 * 16;
+                *e += inc;
+                *f += inc;
+            }
+        } else {
+            let row_err = &mut self.row_err[c][1..=qmax];
+            let mut ri = pix;
+            for e in row_err.iter_mut() {
+                ri -= stride;
+                let (r, rl) = unsafe {
+                    (
+                        (*ptr.add(ri) & 0xff) as u32,
+                        (*ptr.add(ri - ch) & 0xff) as u32,
+                    )
+                };
+                let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
+                *e += (actual != pred) as u32;
+            }
+            let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
+            let col_err = &mut self.col_err[c][1..=pmax];
+            let mut ci = pix;
+            let mut ui = up_idx;
+            for e in col_err.iter_mut() {
+                ci -= ch;
+                ui -= ch;
+                let (r, ru) =
+                    unsafe { ((*ptr.add(ci) & 0xff) as u32, (*ptr.add(ui) & 0xff) as u32) };
+                let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
+                *e += (actual != pred) as u32;
             }
         }
     }
@@ -864,8 +964,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.col_err[c][lag] = (self.col_err[c][lag] * 255) >> 8;
                 }
             }
-            self.row_best[c] =
-                Self::pick_lag(&self.row_err[c], &self.row_fast[c], row_fixed, rows_done as u64);
+            self.row_best[c] = Self::pick_row_lags(
+                &self.row_err[c],
+                &self.row_fast[c],
+                row_fixed,
+                rows_done as u64,
+            );
             self.col_best[c] =
                 Self::pick_lag(&self.col_err[c], &self.col_fast[c], col_fixed, w as u64);
         }
@@ -1140,8 +1244,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.preds[17].reset();
                 self.preds[18].reset();
                 self.preds[19].reset();
+                self.preds[20].reset();
+                self.preds[21].reset();
                 self.preds[22].reset();
-                let q = self.row_best[c] as usize;
+                let q = self.row_best[c][0].lag as usize;
                 if q > 0 && y >= q {
                     let r = f.get(xi, yi - q as isize, c) & 0xff;
                     self.ref_byte = r as u8;
@@ -1151,6 +1257,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.preds[17].set((r + latest) & 0xff);
                         let mode = self.dc[c].mode as u32;
                         self.preds[19].set((r + mode) & 0xff);
+                        if self.tuning.format_version >= 13 {
+                            for (k, slot) in [20usize, 21, 22].into_iter().enumerate() {
+                                let qk = self.row_best[c][k + 1].lag as usize;
+                                if qk > 0 && y >= qk {
+                                    let rk = f.get(xi, yi - qk as isize, c) & 0xff;
+                                    let rkl = f.get(xi - 1, yi - qk as isize, c) & 0xff;
+                                    let dk = l.wrapping_sub(rkl) & 0xff;
+                                    self.preds[slot].set((rk + dk) & 0xff);
+                                }
+                            }
+                        }
                     }
                 }
                 let p = self.col_best[c] as usize;
