@@ -288,16 +288,25 @@ pub fn encode_with(
 }
 
 /// `Auto` for 8-bit colour: keep raw RGB(A) when its left/up conditional
-/// entropy is clearly lower than the YCoCg-R one, otherwise keep YCoCg-R.
-/// Both candidates need one pass over the samples; only the YCoCg candidate is
-/// materialised, and the chosen workspace goes straight to the payload coder.
+/// entropy is clearly lower than the YCoCg-R one, otherwise keep YCoCg-R
+/// unless `G / R-G / B-G` is clearly better still. Both candidates need one
+/// pass over the samples; only the chosen workspace is kept, and it goes
+/// straight to the payload coder.
 fn encode_auto(img: &ImageData, suggest_ext: &str, tuning: Tuning) -> Result<Vec<u8>, String> {
     let mut ycocg = img.clone();
     color_forward(&mut ycocg, ColorMode::YCoCg);
     let h_raw = conditional_entropy_total(img);
     let h_ycocg = conditional_entropy_total(&ycocg);
     if 10 * h_raw < 9 * h_ycocg {
-        encode_workspace(img, img, ColorMode::None, suggest_ext, tuning)
+        return encode_workspace(img, img, ColorMode::None, suggest_ext, tuning);
+    }
+    // A deliberately narrow 4% guard: Diff wins on some 4:2:0-sourced photos
+    // but loses badly as a blanket default.
+    let mut diff = img.clone();
+    color_forward(&mut diff, ColorMode::Diff);
+    let h_diff = conditional_entropy_total(&diff);
+    if 25 * h_diff < 24 * h_ycocg {
+        encode_workspace(img, &diff, ColorMode::Diff, suggest_ext, tuning)
     } else {
         encode_workspace(img, &ycocg, ColorMode::YCoCg, suggest_ext, tuning)
     }
