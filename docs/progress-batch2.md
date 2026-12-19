@@ -15,3 +15,7 @@ controls 385,879 B, Kodak 1,515,905 B, kodim05 encode 33.88 G instructions
 | R17 retarget shifts after causal prefix | 738,670 | 672,906 | -65,764 | accepted (switch checkpoint at x=16, strong <=6.25% prefix mismatch; block_shear 22,065->6,277, two_phase 117,000->89,490, multi_period 152,252->130,886; period_switch unchanged) |
 | R18 fold shift quality into contexts 24/25 | 672,906 | 672,906 | 0 | reverted: measured 672,677 (-229; gate -3,200), Kodak +1,476 B, 34.00G > ceiling |
 | R19 causal candidate-switch hysteresis | 672,906 | 639,950 | -32,956 | accepted; Kodak 1,515,904 unchanged, 33.925G; controls 385,858->385,861 (+3 tiny regression, still below baseline); stored-cost incumbent comparison keeps speed under ceiling; diagonal_tile 37,757->7,484, two_phase 89,490->87,391 |
+| R20 deterministic two-phase score subsampling | 639,950 | 639,950 | 0 | reverted: v1 measured adv 640,358 (+408 regression total; two_phase -2,517 but multi_period +2,602, period_switch +837), ctl 385,805, kodak 1,515,903, 33.955G > ceiling; v2 with incumbent validation matched R19 bytes but 34.05G (subsampling/split/validation overhead exceeded SIMD mismatch savings) |
+
+Final accepted state (R11, R17, R19): adv **639,950 B**, controls **385,861 B**,
+Kodak **1,515,904 B**, kodim05 **33.925 G** instructions (ceiling 33.930 G).
