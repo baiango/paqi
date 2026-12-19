@@ -335,6 +335,24 @@ unsafe fn mismatch_count_ptr(ap: *const u8, bp: *const u8, n: usize) -> u32 {
     }
 }
 
+/// Count differing bytes in up to 16 bytes using a byte-lane high-bit mask.
+/// Only the low `n` bytes are compared; the caller provides 16 readable bytes.
+#[inline]
+fn mismatch_count_u128(ap: *const u8, bp: *const u8, n: usize) -> u32 {
+    let a = unsafe { ap.cast::<u128>().read_unaligned() };
+    let b = unsafe { bp.cast::<u128>().read_unaligned() };
+    let x = a ^ b;
+    let lo = x & 0x7f7f_7f7f_7f7f_7f7f_7f7f_7f7f_7f7f_7f7f;
+    let nz = lo.wrapping_add(0x7f7f_7f7f_7f7f_7f7f_7f7f_7f7f_7f7f_7f7f) | x;
+    let hi = nz & 0x8080_8080_8080_8080_8080_8080_8080_8080;
+    let mask = if n >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (n * 8)) - 1
+    };
+    (hi & mask).count_ones()
+}
+
 /// Signed modulo map for a shifted row reference: `(x + s) mod w`.
 #[inline]
 fn shift_x(x: usize, s: i32, w: usize) -> usize {
@@ -1305,6 +1323,106 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_x = x as u32;
             self.cur_y = y as u32;
             self.cur_c = c as u8;
+        }
+        if self.tuning.format_version >= 13
+            && (x == 8 || x == 16)
+            && y >= 1
+        {
+            let w = img.width as usize;
+            let channels = img.channels as usize;
+            let stride = w * channels;
+            let samples = &img.samples;
+            let ptr = samples.as_ptr();
+            let n = x - 1;
+            let mut actual_delta = [0u8; 16];
+            unsafe {
+                let row = ptr.add(y * stride + c);
+                let mut prev = (*row.add(0) & 0xff) as u8;
+                for i in 0..n {
+                    let cur = (*row.add((i + 1) * channels) & 0xff) as u8;
+                    actual_delta[i] = cur.wrapping_sub(prev);
+                    prev = cur;
+                }
+            }
+            let mut best_cost = u32::MAX;
+            let mut best_abs = i32::MAX;
+            let mut best_s = 0i32;
+            let mut best_q = 0u8;
+            let inc_q = self.shift_q[c];
+            let inc_s = self.shift_s[c];
+            let mut inc_cost = u32::MAX;
+            let mut refd = [0u8; 48];
+            let _ = unsafe { ptr.add(0) };
+            for k in 0..4 {
+                let q = self.row_best[c][k].lag as usize;
+                if q == 0 || q > y {
+                    continue;
+                }
+                let ref_row = unsafe { ptr.add((y - q) * stride + c) };
+                let mut vals = [0u8; 49];
+                let mut idx0 = (-16i32).rem_euclid(w as i32) as usize;
+                for v in vals.iter_mut() {
+                    *v = unsafe { (*ref_row.add(idx0 * channels) & 0xff) as u8 };
+                    idx0 += 1;
+                    if idx0 == w {
+                        idx0 = 0;
+                    }
+                }
+                for j in 0..48 {
+                    refd[j] = vals[j + 1].wrapping_sub(vals[j]);
+                }
+                for s in -16i32..=16 {
+                    let cost = mismatch_count_u128(
+                        actual_delta.as_ptr(),
+                        unsafe { refd.as_ptr().add(s as usize + 16) },
+                        n,
+                    );
+                    if q as u8 == inc_q && s == inc_s {
+                        inc_cost = cost;
+                    }
+                    let abs_s = s.abs();
+                    if cost < best_cost
+                        || (cost == best_cost
+                            && (abs_s < best_abs
+                                || (abs_s == best_abs
+                                    && (s < best_s
+                                        || (s == best_s && (q as u8) < best_q)))))
+                    {
+                        best_cost = cost;
+                        best_abs = abs_s;
+                        best_s = s;
+                        best_q = q as u8;
+                    }
+                }
+            }
+            let strong = best_cost * 16 <= n as u32;
+            let improve = if x != 16 {
+                false
+            } else if inc_q == 0 {
+                best_q != 0 && strong
+            } else {
+                best_q != 0
+                    && strong
+                    && best_cost < inc_cost
+                    && best_cost * 8 <= inc_cost * 7
+            };
+            if improve {
+                self.shift_q[c] = best_q;
+                self.shift_s[c] = best_s;
+                self.shift_off[c] = best_s.rem_euclid(w as i32) as usize;
+                let mut last_x = ((x - 1) as i32 + best_s).rem_euclid(w as i32) as usize;
+                let ref_last = unsafe {
+                    (*ptr.add(
+                        (y - best_q as usize) * stride + last_x * channels + c,
+                    ) & 0xff) as u8
+                };
+                let actual_last = unsafe {
+                    (*ptr.add(y * stride + (x - 1) * channels + c) & 0xff) as u8
+                };
+                let _ = &mut last_x;
+                self.dc25_latest[c] = actual_last.wrapping_sub(ref_last);
+                let _ = &mut last_x;
+            }
         }
         if self.config.has(0)
             && self.config.spatial == 1
