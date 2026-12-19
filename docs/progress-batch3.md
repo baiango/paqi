@@ -10,3 +10,4 @@ instructions) = 32,282,383,262; +10% ceiling = 35,580,861,950.
 | R04 | ACCEPTED | 98,011 | 319,240 | 1,488,788 | 32,254,891,310 | -1,124,180 adv (-91.98%); v10 header + minimal local spatial selection overlap |
 | R07 | ACCEPTED | 78,589 | 319,240 | 1,488,788 | 32,245,487,452 | -19,422 adv (-19.82%); direct periodic lag candidate, ties prefer periodic |
 | R08 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | normalized match gave only 76,503 (-2,086, 0.3% of estimate; threshold 390,000) because local R04/R07 spatial+periodic already covers the same adversarial cases |
+| R11 | REVERTED | 78,589 | 319,240 | 1,488,788 | - | prefix-divergence rescue measured 78,933 (+344, threshold -4,000); exact periodic rows leave almost no prefix divergence to rescue |
