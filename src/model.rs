@@ -1343,6 +1343,14 @@ pub struct Model<
     raw_low_pc: u8,
     /// R24: adaptive correctness counters for lane x low bit (2 x 6).
     raw_low_cnt: CounterTable,
+    /// R25: previous-row 32-difference success counts and new-row fresh
+    /// confirmation state per lane.
+    raw_row_mask: [u32; 2],
+    raw_row_nz: [u32; 2],
+    raw_row_cnt: [u8; 2],
+    raw_carry: [bool; 2],
+    raw_fresh_n: [u8; 2],
+    raw_fresh_s: [u8; 2],
     r29_med: Box<[u8; 2048 * 4]>,
     r29_cand: [u8; 2],
     r29_valid: u8,
@@ -1566,6 +1574,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_low_lane: 2,
             raw_low_pc: 0,
             raw_low_cnt: CounterTable::with_limit(4, 31),
+            raw_row_mask: [0; 2],
+            raw_row_nz: [0; 2],
+            raw_row_cnt: [0; 2],
+            raw_carry: [false; 2],
+            raw_fresh_n: [0; 2],
+            raw_fresh_s: [0; 2],
             r29_med: Box::new([0; 2048 * 4]),
             r29_cand: [0; 2],
             r29_valid: 0,
@@ -2957,9 +2971,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_low_lane = lane as u8;
             self.raw_low_pc = pc_cur as u8;
             if x == 0 {
+                let prev_ok = self.raw_row_cnt[lane] == 32
+                    && self.raw_row_mask[lane].count_ones() >= 31
+                    && self.raw_row_nz[lane] != 0;
+                self.raw_carry[lane] = prev_ok;
+                self.raw_fresh_n[lane] = 0;
+                self.raw_fresh_s[lane] = 0;
+                self.raw_row_mask[lane] = 0;
+                self.raw_row_nz[lane] = 0;
+                self.raw_row_cnt[lane] = 0;
                 self.raw_low_mask[lane] = 0;
                 self.raw_low_nz[lane] = 0;
-            } else if self.raw_low_mask[lane] == 0xff && (self.raw_low_nz[lane] & 0x7f) != 0 {
+            } else if (self.raw_low_mask[lane] == 0xff
+                && (self.raw_low_nz[lane] & 0x7f) != 0)
+                || (self.raw_carry[lane] && self.raw_fresh_n[lane] >= 2)
+            {
                 self.raw_low_pred =
                     (self.raw_low_prev[lane] as u32).wrapping_sub(pc_cur) as u8;
                 self.raw_low_armed = true;
@@ -3759,10 +3785,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.raw_low_prev[lane] = s;
                 } else {
                     let d = s.wrapping_sub(self.raw_low_prev[lane]);
+                    let success = d & 0x3f == 0;
                     self.raw_low_mask[lane] =
-                        (self.raw_low_mask[lane] << 1) | ((d & 0x3f == 0) as u8);
+                        (self.raw_low_mask[lane] << 1) | (success as u8);
                     self.raw_low_nz[lane] =
                         (self.raw_low_nz[lane] << 1) | ((d != 0) as u8);
+                    self.raw_row_mask[lane] =
+                        (self.raw_row_mask[lane] << 1) | (success as u32);
+                    self.raw_row_nz[lane] =
+                        (self.raw_row_nz[lane] << 1) | ((d != 0) as u32);
+                    if self.raw_row_cnt[lane] < 32 {
+                        self.raw_row_cnt[lane] += 1;
+                    }
+                    if self.raw_carry[lane] {
+                        if success {
+                            if self.raw_fresh_n[lane] == 0 {
+                                self.raw_fresh_s[lane] = s;
+                                self.raw_fresh_n[lane] = 1;
+                            } else if self.raw_fresh_n[lane] == 1
+                                && s != self.raw_fresh_s[lane]
+                            {
+                                self.raw_fresh_n[lane] = 2;
+                            }
+                        } else {
+                            self.raw_carry[lane] = false;
+                            self.raw_fresh_n[lane] = 0;
+                        }
+                    }
                     self.raw_low_prev[lane] = s;
                 }
                 self.raw_low_lane = 2;
