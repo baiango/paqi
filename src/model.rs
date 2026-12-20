@@ -1475,6 +1475,9 @@ pub struct Model<
     raw_2r_trials: [u8; 2],
     raw_2r_pred: u8,
     raw_2r_lane: u8,
+    /// R25 v17: per-lane T-error histograms (-1, 0, +1, other) for the
+    /// small-residual distribution bias.
+    raw_sr_hist: [[u16; 4]; 2],
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1785,6 +1788,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_2r_trials: [0; 2],
             raw_2r_pred: 0,
             raw_2r_lane: 2,
+            raw_sr_hist: [[0; 4]; 2],
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -4920,6 +4924,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 bias -= 896;
             }
         }
+        if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
+            let lane = self.raw_h_lane as usize;
+            let h = &self.raw_sr_hist[lane];
+            let total: u32 = h.iter().map(|&v| v as u32).sum();
+            if total >= 32
+                && (h[3] as u32) * 32 <= total
+                && self.raw_h_med[lane].count_ones() <= 6
+            {
+                let center = self.raw_h_raw[lane].wrapping_sub(self.raw_h_pc[lane]);
+                let bitpos = self.bitpos;
+                let mut m0 = 0u32;
+                let mut m1 = 0u32;
+                for k in 0..3usize {
+                    let cnt = h[k] as u32;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let cand = center
+                        .wrapping_add(k as u8)
+                        .wrapping_sub(1) as u32;
+                    let expected = (1u32 << bitpos) | (cand >> (8 - bitpos));
+                    if self.prefix == expected {
+                        if (cand >> (7 - bitpos)) & 1 != 0 {
+                            m1 += cnt;
+                        } else {
+                            m0 += cnt;
+                        }
+                    }
+                }
+                if m0 + m1 != 0 {
+                    let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095);
+                    let add = (self.stretch_p(p as i32) / 2).clamp(-1024, 1024);
+                    bias += add;
+                }
+            }
+        }
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -5033,6 +5073,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let med_hit = self.med_cur == byte;
                 self.raw_h_mask[lane] = (self.raw_h_mask[lane] << 1) | hit as u16;
                 self.raw_h_med[lane] = (self.raw_h_med[lane] << 1) | med_hit as u16;
+                let err = actual_raw.wrapping_sub(self.raw_h_raw[lane]);
+                let bin = match err {
+                    0 => 1,
+                    1 => 2,
+                    255 => 0,
+                    _ => 3,
+                };
+                let h = &mut self.raw_sr_hist[lane];
+                h[bin] += 1;
+                if h.iter().map(|&v| v as u32).sum::<u32>() >= 128 {
+                    for v in h.iter_mut() {
+                        *v >>= 1;
+                    }
+                }
                 self.raw_h_lane = 2;
             }
             if self.tuning.format_version >= 17 && self.raw_2r_lane < 2 {

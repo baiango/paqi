@@ -6,3 +6,4 @@ Base 3268f2c: adv=918,087 ctl=383,886 kodak=1,514,567 instr=31.333G
 - R22 REVERTED adv=768,033 (trial -2,585 vs parent) ctl=383,758 kodak=1,514,589 (+22 vs base) instr=31.4G (below half-estimate -9,500; C/K gate fails; R21 lanes already near-free)
 - R23 REVERTED adv=769,377 (trial -1,241 vs parent) ctl=383,870 kodak=1,514,567 instr=~31.4G (below half-estimate -3,250; set_pooled(pred,c) for certified R21 in slot 27)
 - R24 ACCEPTED adv=741,343 ctl=383,805 kodak=1,514,561 instr=31.615G (two-row raw gradient in slot 26, both lanes, set() unpooled, last-trial exact guard; #12 103,916->93,240; -29,275 vs parent)
+- R25 ACCEPTED adv=735,022 ctl=383,649 kodak=1,514,561 instr=31.823G (T-error hist -1/0/+1/other per lane, half-stretch Laplace prefix bias capped 1024; -6,321 vs parent)
