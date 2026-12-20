@@ -813,6 +813,39 @@ impl Cert16 {
     }
 }
 
+/// Thresholded 16-byte certificate for the v15 source proposals: arms after
+/// 16 eligible trials with at least 14 candidate hits and 4 more hits than
+/// MED, and disarms as soon as either condition fails.
+#[derive(Clone, Copy, Default)]
+struct SourceCert {
+    cand: u16,
+    med: u16,
+    n: u8,
+    armed: bool,
+}
+
+impl SourceCert {
+    #[inline]
+    fn observe(&mut self, cand_ok: bool, med_ok: bool) {
+        self.cand = (self.cand << 1) | cand_ok as u16;
+        self.med = (self.med << 1) | med_ok as u16;
+        if self.n < 16 {
+            self.n += 1;
+        }
+        if self.n == 16 {
+            let cm = self.cand.count_ones();
+            let mm = self.med.count_ones();
+            if self.armed {
+                if cm < 14 || cm < mm + 4 {
+                    self.armed = false;
+                }
+            } else if cm >= 14 && cm >= mm + 4 {
+                self.armed = true;
+            }
+        }
+    }
+}
+
 /// Causal modular reference state for one channel of the current row.
 ///
 /// The last eight decoded deltas `(byte - reference) & 255` are kept with a
@@ -1212,6 +1245,11 @@ pub struct Model<
     v31_cert: [Cert16; 4],
     v31_cur: u8,
     v31_cur_ok: bool,
+    /// v15 source-proposal (slots 26/27) independent per-channel
+    /// certificates and the current proposal used by `end_byte`.
+    src_cert: [SourceCert; 4],
+    src_cur: u8,
+    src_cur_ok: bool,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1402,6 +1440,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v31_cert: [Cert16::default(); 4],
             v31_cur: 0,
             v31_cur_ok: false,
+            src_cert: [SourceCert::default(); 4],
+            src_cur: 0,
+            src_cur_ok: false,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3033,6 +3074,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.hashes[25] = 0;
         }
 
+        if self.tuning.format_version >= 15 {
+            // R01: vertical raw reconstruction in slot 26. At c=1 the stored
+            // byte is G and the previous channel is A=R-G, so raw R_U minus
+            // A_now predicts G; at c=2 stored is B-G and pc_cur is G, so raw
+            // B_U minus G_now predicts B-G. Both channels certify against MED
+            // independently.
+            self.preds[26].reset();
+            self.src_cur_ok = false;
+            if !self.channel_planar && img.channels >= 3 && y > 0 && (c == 1 || c == 2) {
+                let s = if c == 1 {
+                    self.src_cache.u & 0xff
+                } else {
+                    (self.src_cache.u >> 16) & 0xff
+                };
+                let pred = s.wrapping_sub(pc_cur) & 0xff;
+                self.src_cur = pred as u8;
+                self.src_cur_ok = true;
+                if self.src_cert[c].armed {
+                    self.preds[26].set(pred);
+                }
+            }
+        }
+
         // Maintain the list of predictor experts that are valid for this
         // byte; inactive experts stay at a zero mixer input without paying a
         // per-bit scan over every reserved slot.
@@ -3241,6 +3305,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if self.tuning.format_version >= 14 {
                 let c = self.ch;
                 self.cert[c].push(byte == self.cert_pred, byte == self.cert_med);
+            }
+            if self.tuning.format_version >= 15 && self.src_cur_ok {
+                let c = self.ch;
+                let med_match = self.med_cur == byte;
+                self.src_cert[c].observe(self.src_cur == byte, med_match);
             }
         } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
@@ -3507,6 +3576,40 @@ mod tests {
         assert!(c.armed, "six matches stay armed");
         c.push(false, false);
         assert!(!c.armed, "five matches disarm");
+    }
+
+    #[test]
+    fn source_cert_arms_after_16_with_14_hits_and_4_over_med() {
+        let mut c = SourceCert::default();
+        for _ in 0..15 {
+            c.observe(true, false);
+        }
+        assert!(!c.armed, "needs all 16 eligible trials");
+        c.observe(true, false);
+        assert!(c.armed);
+        c.observe(false, false);
+        c.observe(false, false);
+        assert!(c.armed, "14 hits still armed");
+        c.observe(false, false);
+        assert!(!c.armed, "13 hits disarms");
+        let mut d = SourceCert::default();
+        for _ in 0..16 {
+            d.observe(true, true);
+        }
+        assert!(!d.armed, "equal to MED does not arm");
+        let mut e = SourceCert::default();
+        for _ in 0..16 {
+            e.observe(true, false);
+        }
+        assert!(e.armed);
+        // Candidate stays at 16 hits while MED reaches 12: margin 4 armed.
+        for _ in 0..12 {
+            e.observe(true, true);
+        }
+        assert!(e.armed);
+        // MED reaches 13: only 3 fewer misses than MED, disarm.
+        e.observe(true, true);
+        assert!(!e.armed);
     }
 
 }
