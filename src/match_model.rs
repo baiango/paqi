@@ -247,7 +247,7 @@ impl MatchModel {
             len: 0,
             pred: 0,
             valid: false,
-            sm: CounterTable::new(8),
+            sm: CounterTable::new(if v15 { 10 } else { 8 }),
             sm_idx: 0,
             pbit: 0,
             bit_valid: false,
@@ -954,7 +954,12 @@ impl MatchModel {
             return None;
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
-        let idx = (self.len.min(15) as usize) * 8 + bitpos as usize;
+        let base = (self.len.min(15) as usize) * 8 + bitpos as usize;
+        let idx = if self.v15 && self.origin == 5 {
+            5 * 128 + base
+        } else {
+            base
+        };
         let pc = self.sm.p(idx);
         self.sm_idx = idx;
         self.pbit = pbit as u8;
@@ -1727,6 +1732,33 @@ mod tests {
         }
         assert_eq!(m.pv_trials[0], 16);
         assert_eq!(m.pv_mask[0].count_ones(), 15);
+    }
+
+    #[test]
+    fn v15_match_calibration_separates_domains_and_max_index() {
+        let mut m = MatchModel::new(1024, 15);
+        m.sm = CounterTable::new(10);
+        m.valid = true;
+        m.pred = 0xa5;
+        m.len = 15;
+        let prefix7 = (1u32 << 7) | (0xa5u32 >> 1);
+        for origin in 0..=4u8 {
+            m.origin = origin;
+            assert!(m.predict_bit(7, prefix7).is_some());
+            assert_eq!(m.sm_idx, 15 * 8 + 7);
+            m.update_bit(1);
+        }
+        m.origin = 5;
+        assert!(m.predict_bit(7, prefix7).is_some());
+        assert_eq!(m.sm_idx, 5 * 128 + 15 * 8 + 7);
+        assert_eq!(m.sm_idx, 767);
+        m.update_bit(1);
+        // Prefix mismatch still abstains and disables update.
+        m.origin = 5;
+        let before = m.sm_idx;
+        assert!(m.predict_bit(0, 2).is_none());
+        m.update_bit(1);
+        assert_eq!(m.sm_idx, before);
     }
 
     #[test]
