@@ -1169,6 +1169,15 @@ struct SegEntry {
     src: u32,
 }
 
+/// R35 tagged prior-row-tag -> successor-tag transition with saturating count.
+#[derive(Clone, Copy, Default)]
+struct TransEntry {
+    key: u32,
+    succ_tag: u32,
+    succ_ptr: u32,
+    support: u8,
+}
+
 #[inline(always)]
 fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1476,6 +1485,19 @@ pub struct Model<
     g_ptr_src: u32,
     r34_ok: bool,
     r34_low6: u8,
+    /// R35 previous-row three-H tags per (16-span, channel), transition map
+    /// and early local 1..3 continuation state.
+    trans_entry: Box<[TransEntry; 2048]>,
+    prev_tag: Vec<u32>,
+    trans_active: [bool; 4],
+    trans_src: [u32; 4],
+    trans_pred: u8,
+    trans_pred_ok: bool,
+    trans_ins_ok: bool,
+    trans_old_tag: u32,
+    trans_new_tag: u32,
+    trans_abs: u32,
+    trans_prev_idx: usize,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1748,6 +1770,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             g_ptr_src: 0,
             r34_ok: false,
             r34_low6: 0,
+            trans_entry: Box::new([TransEntry::default(); 2048]),
+            prev_tag: Vec::new(),
+            trans_active: [false; 4],
+            trans_src: [0; 4],
+            trans_pred: 0,
+            trans_pred_ok: false,
+            trans_ins_ok: false,
+            trans_old_tag: 0,
+            trans_new_tag: 0,
+            trans_abs: 0,
+            trans_prev_idx: 0,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3893,18 +3926,58 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.seg_ins_ok = false;
             self.short_pred_ok = false;
             self.short_ins_ok = false;
+            self.trans_pred_ok = false;
+            self.trans_ins_ok = false;
             let w = img.width as usize;
             let local = x & 15;
             let span0 = x & !15;
+            let n_spans = (w + 15) / 16;
+            if self.prev_tag.len() < n_spans * 4 {
+                self.prev_tag.resize(n_spans * 4, 0);
+            }
+            let sp_index = (span0 >> 4) * 4 + c;
             let full = span0 + 16 <= w && y < img.height as usize;
             if local == 0 {
                 self.seg_active[c] = false;
+            }
+            if local == 0 || local == 4 {
+                self.trans_active[c] = false;
             }
             if full {
                 let channels = img.channels as usize;
                 let stride = w * channels;
                 let samples = &img.samples;
                 let cur_abs = y * w + span0;
+                if local >= 1 && local <= 3 {
+                    if local == 1 {
+                        self.trans_active[c] = false;
+                        let pt = self.prev_tag[sp_index];
+                        if pt != 0 {
+                            let bin =
+                                (pt.wrapping_mul(0x9e37_79b1) >> 21) as usize;
+                            let e = self.trans_entry[bin];
+                            if e.key == pt && e.support >= 3 {
+                                let src_abs = e.succ_ptr as usize;
+                                if src_abs + 15 < cur_abs {
+                                    self.trans_active[c] = true;
+                                    self.trans_src[c] = e.succ_ptr;
+                                }
+                            }
+                        }
+                    }
+                    if self.trans_active[c] {
+                        let src = self.trans_src[c] as usize;
+                        let a = (samples[(src + local) * channels + c] & 0xff)
+                            as u32;
+                        let b = (samples[(src + local - 1) * channels + c]
+                            & 0xff) as u32;
+                        let pred =
+                            l.wrapping_add(a.wrapping_sub(b) & 0xff) & 255;
+                        self.trans_pred = pred as u8;
+                        self.trans_pred_ok = true;
+                        self.preds[29].set(pred);
+                    }
+                }
                 if local == 3 || local == 4 || local == 15 {
                     let p = y * stride + span0 * channels + c;
                     let s0 = (samples[p] & 0xff) as u32;
@@ -3933,6 +4006,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         self.short_pred_ok = true;
                                         if self.short_trials[c] >= 32
                                             && self.short_hits[c].count_ones() >= 30
+                                            && !self.trans_pred_ok
                                         {
                                             self.preds[29].set(pred);
                                         }
@@ -3968,7 +4042,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 self.seg_ins_ok = true;
                                 self.seg_ins_tag = tag;
                                 self.seg_abs = cur_abs as u32;
+                                self.trans_ins_ok = true;
+                                self.trans_old_tag = self.prev_tag[sp_index];
+                                self.trans_new_tag = tag;
+                                self.trans_abs = cur_abs as u32;
+                                self.trans_prev_idx = sp_index;
                             }
+                        } else if local == 15 {
+                            self.prev_tag[sp_index] = 0;
                         }
                     }
                 }
@@ -4841,6 +4922,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.seg_pred_ok = false;
                 } else if self.ch.min(3) == 1 {
                     self.g_ptr_valid = false;
+                }
+                if self.trans_pred_ok {
+                    let c = self.ch.min(3);
+                    if self.trans_pred != byte {
+                        self.trans_active[c] = false;
+                    }
+                    self.trans_pred_ok = false;
+                }
+                if self.trans_ins_ok {
+                    let old = self.trans_old_tag;
+                    let new = self.trans_new_tag;
+                    if old != 0 && new != 0 {
+                        let bin = (old.wrapping_mul(0x9e37_79b1) >> 21) as usize;
+                        let e = &mut self.trans_entry[bin];
+                        if e.key == old {
+                            if e.succ_tag == new {
+                                e.support = (e.support + 1).min(3);
+                                e.succ_ptr = self.trans_abs;
+                            } else {
+                                e.succ_tag = new;
+                                e.succ_ptr = self.trans_abs;
+                                e.support = 1;
+                            }
+                        } else {
+                            *e = TransEntry {
+                                key: old,
+                                succ_tag: new,
+                                succ_ptr: self.trans_abs,
+                                support: 1,
+                            };
+                        }
+                    }
+                    if self.trans_prev_idx < self.prev_tag.len() {
+                        self.prev_tag[self.trans_prev_idx] = new;
+                    }
+                    self.trans_ins_ok = false;
                 }
                 if self.seg_ins_ok {
                     let tag = self.seg_ins_tag;
