@@ -67,6 +67,21 @@ impl Mixer {
         self.pr
     }
 
+    /// Dot-product prediction with an extra logit-domain bias added before
+    /// the single squash; the resulting probability is what `update_with`
+    /// trains against. A zero bias is bit-identical to `predict_with`.
+    #[inline]
+    pub fn predict_with_bias(&mut self, inputs: &[i32], bias: i32) -> i32 {
+        let base = self.sel * self.n;
+        let ws = &self.w[base..base + self.n];
+        let mut dot: i64 = 0;
+        for (&w, &x) in ws.iter().zip(inputs.iter()) {
+            dot += (w as i64) * (x as i64);
+        }
+        self.pr = self.squash_logit((dot >> 16) as i32 + bias);
+        self.pr
+    }
+
     /// Weight update using the same borrowed inputs as [`Mixer::predict_with`].
     #[inline]
     pub fn update_with(&mut self, bit: u32, inputs: &[i32]) {
@@ -116,6 +131,28 @@ mod tests {
         }
         m.set_inputs(&[512, -512]);
         assert!(m.predict() > 3000);
+    }
+
+    #[test]
+    fn zero_bias_matches_unbiased_and_bias_shifts_logit() {
+        let mut a = Mixer::with_lr(8, 4, 4);
+        let mut b = Mixer::with_lr(8, 4, 4);
+        let inputs = [0i32, 200, -300, 512, -64, 700, -20, 256];
+        for step in 0..32u32 {
+            a.sel = step as usize & 3;
+            b.sel = a.sel;
+            assert_eq!(a.predict_with(&inputs), b.predict_with_bias(&inputs, 0));
+        }
+        for bias in [512, -512, 1280, -1280] {
+            let mut m = Mixer::with_lr(8, 4, 1);
+            let p0 = m.predict_with_bias(&inputs, 0);
+            let p1 = m.predict_with_bias(&inputs, bias);
+            if bias > 0 {
+                assert!(p1 > p0, "positive bias {bias}: {p0} -> {p1}");
+            } else {
+                assert!(p1 < p0, "negative bias {bias}: {p0} -> {p1}");
+            }
+        }
     }
 
     #[test]

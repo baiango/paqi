@@ -22,7 +22,9 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 14 extends the fixed model geometry with four certified expert slots
 /// and the round-5 match domains behind the same all-zero feature header.
 /// version 15 keeps the fixed v14 geometry with causal local-shift predictors.
-pub(crate) const VERSION: u8 = 15;
+/// version 16 adds fixed-lift raw low-bit colour evidence behind the same
+/// all-zero feature header.
+pub(crate) const VERSION: u8 = 16;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -409,7 +411,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 15 && v10.is_zero() && !v10.needs_v11() {
+    if tuning.format_version >= 16 && v10.is_zero() && !v10.needs_v11() {
+        16
+    } else if tuning.format_version >= 15 && v10.is_zero() && !v10.needs_v11() {
         15
     } else if tuning.format_version >= 14 && v10.is_zero() && !v10.needs_v11() {
         14
@@ -718,19 +722,20 @@ fn encode_workspace(
         && (9..12).contains(&emitted_version)
         && v10.variant & 1 == 0;
 
+    let lifted_rgb = work.bits == 8 && color == ColorMode::Diff && work.channels >= 3;
     let (planar, split_len, payload) = if work.bits == 8 {
         (
             false,
             0u32,
-            encode_payload(work, eff_tuning, channel_planar, &v10)?,
+            encode_payload(work, eff_tuning, channel_planar, lifted_rgb, &v10)?,
         )
     } else {
         // Static 16-bit layout: code the high-byte and low-byte planes as two
         // ordinary 8-bit images. No adaptive cross-plane modelling.
         let hi = byte_plane(work, 8);
         let lo = byte_plane(work, 0);
-        let hi_payload = encode_payload(&hi, eff_tuning, false, &V10Header::default())?;
-        let lo_payload = encode_payload(&lo, eff_tuning, false, &V10Header::default())?;
+        let hi_payload = encode_payload(&hi, eff_tuning, false, false, &V10Header::default())?;
+        let lo_payload = encode_payload(&lo, eff_tuning, false, false, &V10Header::default())?;
         let split = hi_payload.len() as u32;
         let mut payload = hi_payload;
         payload.extend_from_slice(&lo_payload);
@@ -767,8 +772,9 @@ fn byte_plane(img: &ImageData, shift: u32) -> ImageData {
     }
 }
 
-fn model_config(v10: &V10Header, channel_planar: bool) -> ModelConfig {
+fn model_config(v10: &V10Header, channel_planar: bool, lifted_rgb: bool) -> ModelConfig {
     ModelConfig {
+        lifted_rgb,
         features: v10.features,
         spatial: v10.spatial,
         period_y: v10.period_y,
@@ -789,12 +795,13 @@ fn encode_payload(
     img: &ImageData,
     tuning: Tuning,
     channel_planar: bool,
+    lifted_rgb: bool,
     v10: &V10Header,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let config = model_config(v10, channel_planar);
+    let config = model_config(v10, channel_planar, lifted_rgb);
     if tuning.format_version >= 14 {
         encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(img, tuning, config)
     } else if tuning.format_version >= 11 {
@@ -907,6 +914,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             &payload[..split],
             false,
+            false,
             &V10Header::default(),
         )?;
         let lo = decode_payload(
@@ -916,6 +924,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             &payload[split..],
             false,
+            false,
             &V10Header::default(),
         )?;
         hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
@@ -923,6 +932,10 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         if header.bits != 8 {
             return Err("16-bit container must use the planar layout".into());
         }
+        let lifted_rgb = header.bits == 8
+            && header.color == ColorMode::Diff
+            && header.channels >= 3
+            && !header.planar;
         decode_payload(
             header.width,
             header.height,
@@ -930,6 +943,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.tuning,
             payload,
             header.channel_planar,
+            lifted_rgb,
             &header.v10,
         )?
     };
@@ -978,6 +992,7 @@ fn decode_payload(
     tuning: Tuning,
     payload: &[u8],
     channel_planar: bool,
+    lifted_rgb: bool,
     v10: &V10Header,
 ) -> Result<Vec<u16>, String> {
     let w = width as usize;
@@ -994,7 +1009,7 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let config = model_config(v10, channel_planar);
+    let config = model_config(v10, channel_planar, lifted_rgb);
     if tuning.format_version >= 14 {
         decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
             &mut img, payload, tuning, config,
@@ -1146,7 +1161,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 15, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 16, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1156,7 +1171,7 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 15);
+            assert_eq!(hdr.tuning.format_version, 16);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
@@ -1610,13 +1625,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v8_to_v13_fixtures_decode_and_reencode_unchanged() {
+    fn legacy_v8_to_v15_fixtures_decode_and_reencode_unchanged() {
         let rgb = fixture_rgb(24, 20);
         for (v, bytes) in [
             (8u8, &include_bytes!("../tests/data/fixtures/v8.paq")[..]),
             (9, &include_bytes!("../tests/data/fixtures/v9.paq")[..]),
             (12, &include_bytes!("../tests/data/fixtures/v12.paq")[..]),
             (13, &include_bytes!("../tests/data/fixtures/v13.paq")[..]),
+            (15, &include_bytes!("../tests/data/fixtures/v15.paq")[..]),
         ] {
             let (back, _) = decode(bytes).unwrap();
             assert_eq!(back, rgb, "v{v} decode");

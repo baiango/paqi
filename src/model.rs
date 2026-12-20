@@ -46,8 +46,9 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// 13 fences DC-normalized match semantics behind the same fixed header;
 /// version 14 keeps that header and adds four certified predictor slots plus
 /// the round-5 match domains. Version 15 keeps the same header and geometry
-/// with causal local-shift predictors. v8..v14 decode behaviour stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 15;
+/// with causal local-shift predictors. Version 16 adds fixed-lift raw low-bit
+/// colour evidence. v8..v15 decode behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 16;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +77,8 @@ pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
 /// Parsed self-describing v10/v11 feature state handed to the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModelConfig {
+    /// 8-bit >=3-channel stream after the fixed G / R-G / B-G lift.
+    pub lifted_rgb: bool,
     pub features: u32,
     pub spatial: u8,
     pub period_y: u8,
@@ -1329,6 +1332,15 @@ pub struct Model<
     r21_cand: [u8; 2],
     r21_idx: u32,
     r21_valid: bool,
+    /// R21: per-lane (raw R, raw B) rolling 8-sample horizontal-difference
+    /// masks (low six bits zero / nonzero) and last decoded raw sample.
+    raw_low_mask: [u8; 2],
+    raw_low_nz: [u8; 2],
+    raw_low_prev: [u8; 2],
+    raw_low_pred: u8,
+    raw_low_armed: bool,
+    raw_low_lane: u8,
+    raw_low_pc: u8,
     r29_med: Box<[u8; 2048 * 4]>,
     r29_cand: [u8; 2],
     r29_valid: u8,
@@ -1544,6 +1556,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r21_cand: [0; 2],
             r21_idx: 0,
             r21_valid: false,
+            raw_low_mask: [0; 2],
+            raw_low_nz: [0; 2],
+            raw_low_prev: [0; 2],
+            raw_low_pred: 0,
+            raw_low_armed: false,
+            raw_low_lane: 2,
+            raw_low_pc: 0,
             r29_med: Box::new([0; 2048 * 4]),
             r29_cand: [0; 2],
             r29_valid: 0,
@@ -2574,6 +2593,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_y = y as u32;
             self.cur_c = c as u8;
         }
+        if self.tuning.format_version >= 16 {
+            self.raw_low_armed = false;
+            self.raw_low_lane = 2;
+        }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 13
             && ((x == 8 && self.tuning.format_version < 14) || x == 16)
@@ -2922,6 +2945,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (l, ul)
         };
+        if self.tuning.format_version >= 16
+            && self.config.lifted_rgb
+            && !self.channel_planar
+            && (c == 1 || c == 2)
+        {
+            let lane = c - 1;
+            self.raw_low_lane = lane as u8;
+            self.raw_low_pc = pc_cur as u8;
+            if x == 0 {
+                self.raw_low_mask[lane] = 0;
+                self.raw_low_nz[lane] = 0;
+            } else if self.raw_low_mask[lane] == 0xff && (self.raw_low_nz[lane] & 0x7f) != 0 {
+                self.raw_low_pred =
+                    (self.raw_low_prev[lane] as u32).wrapping_sub(pc_cur) as u8;
+                self.raw_low_armed = true;
+            }
+        }
         self.hashes[0] = mix2(salt, 0x01);
         self.hashes[1] = mix2(mix2(salt, l), 0x02);
         self.hashes[2] = mix2(mix2(mix2(salt, ll), l), 0x03);
@@ -3615,9 +3655,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
-        self.mixer
-            .predict_with(&self.inputs[..self.mix_n])
-            .clamp(1, 4095)
+        let bias = if self.tuning.format_version >= 16
+            && self.raw_low_armed
+            && self.bitpos >= 2
+        {
+            if (self.raw_low_pred >> (7 - self.bitpos)) & 1 != 0 {
+                1280
+            } else {
+                -1280
+            }
+        } else {
+            0
+        };
+        let pr = if bias == 0 {
+            self.mixer.predict_with(&self.inputs[..self.mix_n])
+        } else {
+            self.mixer
+                .predict_with_bias(&self.inputs[..self.mix_n], bias)
+        };
+        pr.clamp(1, 4095)
     }
 
     #[inline]
@@ -3683,6 +3739,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let cand33_match = self.v33_cur == byte;
                     self.v33_cert[c].observe(cand33_match, med_match);
                 }
+            }
+            if self.tuning.format_version >= 16 && self.raw_low_lane < 2 {
+                let lane = self.raw_low_lane as usize;
+                let s = byte.wrapping_add(self.raw_low_pc);
+                if self.cur_x == 0 {
+                    self.raw_low_mask[lane] = 0;
+                    self.raw_low_nz[lane] = 0;
+                    self.raw_low_prev[lane] = s;
+                } else {
+                    let d = s.wrapping_sub(self.raw_low_prev[lane]);
+                    self.raw_low_mask[lane] =
+                        (self.raw_low_mask[lane] << 1) | ((d & 0x3f == 0) as u8);
+                    self.raw_low_nz[lane] =
+                        (self.raw_low_nz[lane] << 1) | ((d != 0) as u8);
+                    self.raw_low_prev[lane] = s;
+                }
+                self.raw_low_lane = 2;
+                self.raw_low_armed = false;
             }
             self.pending_byte = byte;
             self.pending_x = self.cur_x;
