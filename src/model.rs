@@ -1402,6 +1402,16 @@ pub struct Model<
     dir_mask: [u8; 4],
     dir_cur: u8,
     dir_cur_ok: bool,
+    /// v17 R01 delayed joint row directory: 1024 buckets x 2 ways keyed by
+    /// stored H at x=5..12 across lanes, with row-local offer/miss state.
+    row_dir2: Box<[RowDirEntry; 2048]>,
+    dir2_q: u8,
+    dir2_active: bool,
+    dir2_miss: u8,
+    dir2_cur: u8,
+    dir2_cur_ok: bool,
+    dir2_col_miss: bool,
+    layout_channels: u8,
     /// v16 R08 lag promoted second from the completed strong row, if any.
     strong_q: u8,
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
@@ -1783,6 +1793,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             dir_mask: [0; 4],
             dir_cur: 0,
             dir_cur_ok: false,
+            row_dir2: Box::new([RowDirEntry::default(); 2048]),
+            dir2_q: 0,
+            dir2_active: false,
+            dir2_miss: 0,
+            dir2_cur: 0,
+            dir2_cur_ok: false,
+            dir2_col_miss: false,
+            layout_channels: 0,
             strong_q: 0,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
@@ -2329,6 +2347,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     /// v16 R03: probe and insert the normalized row fingerprint at x=4,c=0.
+    /// v17 R01 adds a separate delayed 1024-bucket two-way directory keyed by
+    /// the joint stored H at x=5..12 and queried at x=13,c=0.
     fn row_dir_probe(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
         if self.tuning.format_version < 16 || c != 0 {
             return;
@@ -2338,9 +2358,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.dir_enabled = [false; 4];
             self.dir_mask = [0; 4];
             self.dir_cur_ok = false;
+            if self.tuning.format_version >= 17 {
+                self.dir2_q = 0;
+                self.dir2_active = false;
+                self.dir2_miss = 0;
+                self.dir2_cur_ok = false;
+                self.dir2_col_miss = false;
+            }
             return;
         }
-        if x != 4 || self.channel_planar {
+        if (x != 4 && x != 13) || self.channel_planar {
             return;
         }
         let ch = img.channels as usize;
@@ -2351,6 +2378,85 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let stride = img.width as usize * ch;
         let samples = &img.samples;
         if samples.len() < (y + 1) * stride {
+            return;
+        }
+        if x == 13 && self.tuning.format_version >= 17 && img.width >= 14 {
+            let mut tag = 0x811c_9dc5u32;
+            for xi in 5..=12usize {
+                for cc in 0..nch {
+                    let cur = (samples[y * stride + xi * ch + cc] & 0xff) as u8;
+                    let left = (samples[y * stride + (xi - 1) * ch + cc] & 0xff) as u8;
+                    tag = (tag ^ cur.wrapping_sub(left) as u32).wrapping_mul(0x0100_0193);
+                }
+            }
+            let h = tag.wrapping_mul(0x9E37_79B1);
+            let bin = (((h ^ (h >> 16)) as usize) & 1023) * 2;
+            let mut best_row = 0usize;
+            let mut best_age = u32::MAX;
+            for way in 0..2usize {
+                let e = self.row_dir2[bin + way];
+                if e.row == 0 || e.tag != tag {
+                    continue;
+                }
+                let row = (e.row - 1) as usize;
+                if row >= y {
+                    continue;
+                }
+                let age = y - row;
+                if age < 1 || age > 128 || age as u32 >= best_age {
+                    continue;
+                }
+                let mut ok = true;
+                'verify: for xi in 5..=12usize {
+                    for cc in 0..nch {
+                        let cur = (samples[y * stride + xi * ch + cc] & 0xff) as u8;
+                        let left =
+                            (samples[y * stride + (xi - 1) * ch + cc] & 0xff) as u8;
+                        let r = (samples[row * stride + xi * ch + cc] & 0xff) as u8;
+                        let rl = (samples[row * stride + (xi - 1) * ch + cc] & 0xff)
+                            as u8;
+                        if cur.wrapping_sub(left) != r.wrapping_sub(rl) {
+                            ok = false;
+                            break 'verify;
+                        }
+                    }
+                }
+                if ok {
+                    best_row = row;
+                    best_age = age as u32;
+                }
+            }
+            if best_row != 0 || (best_row == 0 && best_age != u32::MAX) {
+                self.dir2_q = best_age as u8;
+                self.dir2_active = true;
+                self.dir2_miss = 0;
+                self.dir2_col_miss = false;
+            } else {
+                self.dir2_q = 0;
+                self.dir2_active = false;
+                self.dir2_miss = 0;
+                self.dir2_col_miss = false;
+            }
+            let entry = RowDirEntry {
+                tag,
+                row: (y as u32).wrapping_add(1),
+            };
+            let w0 = self.row_dir2[bin];
+            let w1 = self.row_dir2[bin + 1];
+            if w0.row != 0 && w0.tag == tag {
+                self.row_dir2[bin] = entry;
+            } else if w1.row != 0 && w1.tag == tag {
+                self.row_dir2[bin + 1] = entry;
+            } else if w1.row == 0 {
+                self.row_dir2[bin + 1] = entry;
+            } else if w0.row == 0 || w0.row <= w1.row {
+                self.row_dir2[bin] = entry;
+            } else {
+                self.row_dir2[bin + 1] = entry;
+            }
+            return;
+        }
+        if x != 4 {
             return;
         }
         let mut hcur = [[0u8; 3]; 4];
@@ -3287,6 +3393,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     /// Configure raster layout state for the version-13 match domains.
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
+        self.layout_channels = channels as u8;
         self.matchm.configure(width, channels, channel_planar);
         if self.tuning.format_version >= 16 {
             let cap = width.checked_mul(4).unwrap_or(0);
@@ -3328,6 +3435,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
             self.dir_cur_ok = false;
+            if self.tuning.format_version >= 17 {
+                self.dir2_cur_ok = false;
+            }
             self.row_dir_probe(img, x, y, c);
         }
         if self.tuning.format_version >= 13
@@ -4550,6 +4660,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.dir_cur_ok = true;
             }
         }
+        if self.tuning.format_version >= 17 && self.dir2_active && x >= 13 {
+            let q = self.dir2_q as usize;
+            if q > 0 && y >= q {
+                let r = f.get(xi, yi - q as isize, c) & 0xff;
+                let rl = f.get(xi - 1, yi - q as isize, c) & 0xff;
+                let pred = l.wrapping_add(r).wrapping_sub(rl) & 0xff;
+                self.preds[22].set(pred);
+                self.dir2_cur = pred as u8;
+                self.dir2_cur_ok = true;
+            }
+        }
 
         if NM > N_MODELS_V10 {
             // v11 contexts: 20 phase, 21 reference confidence, 22 wrapped
@@ -5638,6 +5759,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.dir_enabled[ci] = false;
                 }
                 self.dir_cur_ok = false;
+            }
+            if self.tuning.format_version >= 17 && self.dir2_cur_ok {
+                if self.dir2_cur != byte {
+                    self.dir2_col_miss = true;
+                }
+                self.dir2_cur_ok = false;
+                let nch = self.layout_channels as usize;
+                if nch > 0 && self.cur_c as usize + 1 == nch {
+                    if self.dir2_col_miss {
+                        self.dir2_miss = self.dir2_miss.saturating_add(1);
+                        if self.dir2_miss >= 3 {
+                            self.dir2_active = false;
+                        }
+                    } else {
+                        self.dir2_miss = 0;
+                    }
+                    self.dir2_col_miss = false;
+                }
             }
             if self.tuning.format_version >= 16 {
                 if self.seg_pred_ok {
@@ -6950,6 +7089,68 @@ mod tests {
         // MED reaches 13: only 3 fewer misses than MED, disarm.
         e.observe(true, true);
         assert!(!e.armed);
+    }
+
+    #[test]
+    fn r01_delayed_joint_row_directory_resets_and_short_widths() {
+        let (w, h, ch) = (14usize, 3usize, 3usize);
+        let mut samples = vec![0u16; w * h * ch];
+        for x in 0..w {
+            for c in 0..ch {
+                samples[x * ch + c] = ((x * 7 + c * 31 + x * x * 3) & 0xff) as u16;
+                samples[(w + x) * ch + c] = ((x * 11 + c * 17 + 5) & 0xff) as u16;
+                // Row 2 repeats row 0's stored H with a per-lane DC offset.
+                samples[(2 * w + x) * ch + c] =
+                    ((samples[x * ch + c] as u32 + 13 + c as u32 * 9) & 0xff) as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: ch as u8,
+            bits: 8,
+            samples,
+        };
+        let tuning = Tuning {
+            format_version: 17,
+            ..Tuning::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        m.configure_layout(w, ch, false);
+        m.start_byte(&img, 13, 0, 0, 0);
+        m.start_byte(&img, 13, 2, 0, 0);
+        assert!(m.dir2_active, "row 2 should match row 0");
+        assert_eq!(m.dir2_q, 2);
+        assert!(m.preds[22].valid);
+        let l = (img.samples[(2 * w + 12) * ch] & 0xff) as u32;
+        let r = (img.samples[13 * ch] & 0xff) as u32;
+        let rl = (img.samples[12 * ch] & 0xff) as u32;
+        assert_eq!(m.preds[22].pred as u32, l.wrapping_add(r).wrapping_sub(rl) & 0xff);
+        // Row reset clears the directory offer at x = 0.
+        m.start_byte(&img, 0, 2, 0, 0);
+        assert!(!m.dir2_active);
+        assert_eq!(m.dir2_q, 0);
+
+        // Width 13 never reaches the x = 13 probe and must not read past rows.
+        let short = ImageData {
+            width: 13,
+            height: 2,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 13 * 2 * 3],
+        };
+        let mut ms = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            short.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        ms.configure_layout(13, 3, false);
+        ms.row_dir_probe(&short, 13, 1, 0);
+        assert!(!ms.dir2_active);
     }
 
 }
