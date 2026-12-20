@@ -28,6 +28,9 @@ pub struct MatchModel {
     /// Version-13 normalized (horizontal modular delta) match table and state.
     norm_table: Vec<u32>,
     norm_mask: usize,
+    /// Version-14 contiguous horizontal delta buffer (old-v13 path keeps
+    /// `norm_d_at` unchanged).
+    dbuf: Vec<u8>,
     nlen: u32,
     nptr: usize,
     nptr_off: usize,
@@ -119,6 +122,7 @@ impl MatchModel {
             hash_len,
             norm_table,
             norm_mask: if norm_enabled { (1usize << norm_bits) - 1 } else { 0 },
+            dbuf: Vec::with_capacity(if v14 { total_bytes.max(16) } else { 0 }),
             nlen: 0,
             nptr: 0,
             nptr_off: 0,
@@ -286,6 +290,10 @@ impl MatchModel {
     #[inline(always)]
     pub fn begin_byte(&mut self) {
         let pos = self.buf.len();
+        if self.v14 && self.row_bytes != 0 {
+            debug_assert_eq!(self.dbuf.len(), self.buf.len());
+            debug_assert_eq!(pos % self.row_bytes, self.row_off);
+        }
         if self.hlen > 0 {
             if self.ptr < pos && self.buf[self.ptr] == self.buf[pos - 1] {
                 self.hlen += 1;
@@ -361,9 +369,16 @@ impl MatchModel {
                 unsafe { *self.buf.get_unchecked(pos - self.row_stride) }
             };
             if self.nlen > 0 {
-                if self.nptr < pos
-                    && self.norm_d_at(self.nptr, self.nptr_off) == self.last_d
-                {
+                let next_d = if self.nptr < pos {
+                    if self.v14 {
+                        unsafe { *self.dbuf.get_unchecked(self.nptr) }
+                    } else {
+                        self.norm_d_at(self.nptr, self.nptr_off)
+                    }
+                } else {
+                    0xff
+                };
+                if self.nptr < pos && next_d == self.last_d {
                     self.nlen += 1;
                     self.nptr += 1;
                     self.nptr_off += 1;
@@ -383,45 +398,79 @@ impl MatchModel {
                 }
                 if self.nlen == 0 && cand > 0 && cand < pos {
                     let max_back = cand.min(64);
-                    let mut k = 0usize;
-                    let mut a_off = if self.row_off == 0 {
-                        self.row_bytes - 1
-                    } else {
-                        self.row_off - 1
-                    };
                     let cand_off = cand % self.row_bytes;
-                    let mut c_off = if cand_off == 0 {
-                        self.row_bytes - 1
-                    } else {
-                        cand_off - 1
-                    };
-                    while k < max_back {
-                        let a = self.norm_d_at(pos - 1 - k, a_off);
-                        let c = self.norm_d_at(cand - 1 - k, c_off);
-                        if a != c {
-                            break;
+                    if self.v14 {
+                        let mut k = 0usize;
+                        let dp = self.dbuf.as_ptr();
+                        while k + 8 <= max_back {
+                            let a = unsafe {
+                                (dp.add(pos - 8 - k) as *const u64).read_unaligned()
+                            };
+                            let b = unsafe {
+                                (dp.add(cand - 8 - k) as *const u64).read_unaligned()
+                            };
+                            let diff = u64::from_le(a) ^ u64::from_le(b);
+                            if diff == 0 {
+                                k += 8;
+                            } else {
+                                k += (diff.leading_zeros() >> 3) as usize;
+                                break;
+                            }
                         }
-                        k += 1;
-                        a_off = if a_off == 0 {
+                        while k < max_back
+                            && unsafe { *dp.add(pos - 1 - k) == *dp.add(cand - 1 - k) }
+                        {
+                            k += 1;
+                        }
+                        if k >= NORM_MIN_MATCH {
+                            self.nlen = k as u32;
+                            self.nptr = cand;
+                            self.nptr_off = cand_off;
+                        }
+                    } else {
+                        let mut k = 0usize;
+                        let mut a_off = if self.row_off == 0 {
                             self.row_bytes - 1
                         } else {
-                            a_off - 1
+                            self.row_off - 1
                         };
-                        c_off = if c_off == 0 {
+                        let mut c_off = if cand_off == 0 {
                             self.row_bytes - 1
                         } else {
-                            c_off - 1
+                            cand_off - 1
                         };
-                    }
-                    if k >= NORM_MIN_MATCH {
-                        self.nlen = k as u32;
-                        self.nptr = cand;
-                        self.nptr_off = cand_off;
+                        while k < max_back {
+                            let a = self.norm_d_at(pos - 1 - k, a_off);
+                            let c = self.norm_d_at(cand - 1 - k, c_off);
+                            if a != c {
+                                break;
+                            }
+                            k += 1;
+                            a_off = if a_off == 0 {
+                                self.row_bytes - 1
+                            } else {
+                                a_off - 1
+                            };
+                            c_off = if c_off == 0 {
+                                self.row_bytes - 1
+                            } else {
+                                c_off - 1
+                            };
+                        }
+                        if k >= NORM_MIN_MATCH {
+                            self.nlen = k as u32;
+                            self.nptr = cand;
+                            self.nptr_off = cand_off;
+                        }
                     }
                 }
             }
             if self.nlen > 0 && self.nptr < pos {
-                let d_pred = self.norm_d_at(self.nptr, self.nptr_off);
+                let d_pred = if self.v14 {
+                    unsafe { *self.dbuf.get_unchecked(self.nptr) }
+                } else {
+                    self.norm_d_at(self.nptr, self.nptr_off)
+                };
                 let pred = d_pred.wrapping_add(self.cur_left);
                 let nl = self.nlen;
                 if self.v14 || nl > best_len {
@@ -639,6 +688,9 @@ impl MatchModel {
             self.dwindow = (self.dwindow << 8) | d as u64;
             self.last_d = d;
             if self.v14 {
+                self.dbuf.push(d);
+            }
+            if self.v14 {
                 let idx = self.buf.len();
                 let v = if idx < self.row_bytes {
                     byte
@@ -669,6 +721,7 @@ impl MatchModel {
         }
         self.buf.push(byte);
         if self.v14 && self.row_bytes != 0 {
+            debug_assert_eq!(self.dbuf.len(), self.buf.len());
             debug_assert_eq!(self.vbuf.len(), self.buf.len());
             debug_assert_eq!(self.zbuf.len(), self.buf.len());
         }
@@ -947,6 +1000,37 @@ mod tests {
         }
         assert!(saw_origin4, "Z domain never selected");
         assert!(matched > 0, "Z domain never predicted correctly");
+    }
+
+    #[test]
+    fn v14_materialized_delta_buffer_matches_row_state() {
+        for &ch in &[1usize, 2, 3, 4] {
+            for &w in &[1usize, 2, 3, 17, 255] {
+                let mut m = MatchModel::new(w * ch * 6, 14);
+                m.configure(w, ch, false);
+                let mut seed = 0x1234_5678u32;
+                for y in 0..6 {
+                    for x in 0..w {
+                        for c in 0..ch {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            let b = (seed >> 24) as u8;
+                            m.begin_byte();
+                            assert_eq!(m.dbuf.len(), m.buf.len());
+                            assert_eq!(m.buf.len() % m.row_bytes, m.row_off);
+                            m.end_byte(b);
+                            assert_eq!(m.dbuf.len(), m.buf.len());
+                        }
+                    }
+                    assert_eq!(m.row_off, 0);
+                    assert_eq!(m.buf.len(), (y + 1) * w * ch);
+                }
+                // dbuf entries equal the old norm_d_at definition.
+                for idx in 0..m.buf.len() {
+                    let off = idx % m.row_bytes;
+                    assert_eq!(m.dbuf[idx], m.norm_d_at(idx, off));
+                }
+            }
+        }
     }
 
     #[test]
