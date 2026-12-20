@@ -1,19 +1,9 @@
-# Batch 5 progress (round 4)
+# Round-6 batch 5 progress (output-identical instruction savings)
 
-Base `745c324` (batch 4 snapshot, accepted R01–R37; R38–R40 not present).
-Baselines: adversarial 15 = 494,675 B, controls 5 = 385,399 B, Kodak K4 =
-1,515,599 B, kodim05 encode = 33,793,459,889 instructions (ceiling
-33,930,094,955; 33.84G reference), peak RSS = 115,867,648 B.
+Base `3eed60a`. Baselines: adversarial 15 = 995,659 B, controls 5 = 385,194 B,
+Kodak K4 = 1,515,065 B. Ceiling 33,930,094,955 instructions on kodim05
+(encode-only, `/usr/bin/time -l`); base binary measured ~33.53-33.83 G under
+parallel load, paired medians below compare candidate and saved base binary
+interleaved.
 
-| item | before adv | after adv | delta | status |
-| --- | ---: | ---: | ---: | --- |
-| R41 real tables only for active slots | 494,675 | 494,675 | 0 | accepted: byte-identical adv/ctl/Kodak; RSS 115,867,648 -> 85,032,960 B (-30.83 MB); instr 33,774,949,366 |
-| R42 DC-normalized second match domain | 494,675 | 319,339 | -175,336 | accepted: [[rowbase_shift3 3486->2564, two_phase 87084->4693, block_permute 42814->9813, per_channel_lut 61350->27898, diagonal_tile 7037->2748]]; ctl 385,399->385,395 (-4), Kodak 1,515,599->1,515,581 (-18); instr 33,909,745,937; RSS 87,146,496 B (+2.11 MB over R41). Six-byte D hash domain with 8-byte confirmation and raw hash length on large images to keep Kodak/controls non-regressing. |
-| R43 two-probe raw/normalized match lookup | 319,339 | 317,626 | -1,713 | reverted: trial adv 317,626 (gain 1,713 below half-estimate gate 3,200); controls 385,395->385,409 (+14 regression); Kodak 1,515,581->1,515,324 (-257); instr 34,012,231,476 > 33,930,094,955 ceiling (+82M); always-select variant adv 317,731/ctl 385,409 |
-| R44 arm periodic matcher from causal (q,s) | 319,339 | 319,339 | 0 | reverted: trial adv 319,339 (no adversarial drop; R42 normalized matching already covers shifted cases), controls 385,395 unchanged, Kodak 1,515,581->1,515,796 (+215 regression), instr 34,103,214,018 > ceiling (+193M) |
-| R45 match-origin/normalized-run confidence | 319,339 | 319,426 | +87 | reverted: origin-indexed 9-bit confidence table alone adv 319,426 (+87), ctl 385,395, Kodak 1,515,606 (+25), instr 33,912,984,741; with v13 idle-state origin/normalized-run mixer code (no new sets) adv 323,953 (+4,614), ctl 385,419, Kodak 1,517,812 |
-| R46 two values per indirect entry in 32 bits | 319,339 | 319,339 | 0 | reverted: implemented v13 packed v0[8]/c0[6]/v1[8]/c1[6]/a0[2]/a1[2] table with saturation rescale and tests pass, but fixed CLI preset keeps use_indirect=false so output is byte-identical (0 gain, below half-estimate gate 3,200); instr 34,034,282,903 > ceiling |
-| R47 four-lane mixer dot/update | 319,339 | 319,339 | 0 | reverted: byte-identical adv/ctl/Kodak and scalar-equality tests passed, but explicit four-lane scalar loops defeat LLVM NEON auto-vectorization on arm64: safe chunks 35,079,361,082 instr (+1.17G), raw-pointer 35,705,489,152 (+1.80G), predict-only 34,297,195,597 (+391M); all > 33,930,094,955 ceiling; best was original 33,905,515,136 |
-| R48 move table capacity to live reference contexts | 319,339 | 319,340 | +1 | reverted: new v13 table-bits array sets slots 21/24/25 base 20; cap at table_delta=-1 is 2^18 on 256x256 so 21/24 unchanged and only slot25 16->18 changes; adv +1 (319,340), controls 385,395->385,397 (+2 regression), Kodak 1,515,581->1,514,100 (-1,481) but adversarial gate missed; instr 33,916,937,195; RSS 87.1->97.7 MB on kodim05 |
-| R49 faster reference-expert confidence adaptation | 319,339 | 321,391 | +2,052 | reverted: v13 reference slots 17..29 conf limit 15 gave adv 321,391 (+2,052), ctl 385,522 (+127), Kodak 1,517,437 (+1,856); predeclared fallback limit 31 gave adv 319,784 (+445), ctl 385,443 (+48), Kodak 1,516,236 (+655); both regress |
-| R50 arithmetic hot path and output reservation | 319,339 | 319,339 | 0 | accepted: byte-identical outputs on all 24 files (incl. four-byte flush), cargo test --release all pass, legacy v8-v12 fixtures unchanged; Encoder::with_capacity reserves max(64, samples/2+16) bytes; encode/decode inline(always); decoder next_byte split in-bounds load + cold zero tail; 9-pair median instr 33,910,469,883->33,910,227,948 (-2.4M, within run noise) and single run <= ceiling; RSS 87.1->86.9 MB |
+R41 ACCEPTED adv=995659 ctl=385194 kodak=1515065 instr=32.718G

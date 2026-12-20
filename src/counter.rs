@@ -86,10 +86,11 @@ impl CounterTable {
         // SAFETY: `limit` is clamped to 255 and `n` starts at zero and is
         // capped at `limit`, so `n` is always in 0..=255.
         let shift = unsafe { *SHIFT_FOR.get_unchecked(n as usize) } as i32;
-        let np = p + ((target - p) >> shift);
-        let nn = (n + 1).min(self.limit);
+        let d = (target - p) >> shift;
+        let carry = ((n < self.limit) as u32) << 16;
         unsafe {
-            *self.slots.get_unchecked_mut(idx) = (np as u32 & 0xffff) | (nn << 16);
+            *self.slots.get_unchecked_mut(idx) =
+                s.wrapping_add(d as u32).wrapping_add(carry);
         }
     }
 }
@@ -147,6 +148,26 @@ mod tests {
                 c.update(0, 1);
             }
             assert!(c.p(0) > 3900);
+        }
+    }
+
+    #[test]
+    fn additive_update_matches_reference() {
+        let limit = 255u32;
+        let mut c = CounterTable::with_limit(4, limit);
+        for p in 0..=65535u32 {
+            for bit in 0..=1u32 {
+                for n in [0u32, 1, 14, 15, 63, 254, 255] {
+                    c.slots[0] = (n << 16) | p;
+                    c.update_premasked(0, bit);
+                    let target = (bit as i32) * 65535;
+                    let shift = SHIFT_FOR[n as usize] as i32;
+                    let np = (p as i32) + ((target - p as i32) >> shift);
+                    let nn = (n + 1).min(limit);
+                    let want = (np as u32 & 0xffff) | (nn << 16);
+                    assert_eq!(c.slots[0], want, "p={p} bit={bit} n={n}");
+                }
+            }
         }
     }
 }
