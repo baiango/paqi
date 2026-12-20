@@ -1272,14 +1272,17 @@ pub struct Model<
     slope_cert: [SourceCert; 4],
     slope_cur: u8,
     slope_cur_ok: bool,
-    /// R21: per-(x mod 2048, channel, diagonal sign) rolling 8-sample hit
-    /// masks and the matching MED hit mask, plus the current-sample
-    /// candidates proposed to slot 28.
-    r21_mask: Box<[u8; 2048 * 4 * 2]>,
+    /// R21/R29: per-(x mod 2048, channel) rolling 8-sample hit masks for
+    /// H-,H+,V-,V+ candidates (four lanes), separate H/V MED hit masks, and
+    /// the current-sample candidates.
+    r21_mask: Box<[u8; 2048 * 4 * 4]>,
     r21_med: Box<[u8; 2048 * 4]>,
     r21_cand: [u8; 2],
     r21_idx: u32,
     r21_valid: bool,
+    r29_med: Box<[u8; 2048 * 4]>,
+    r29_cand: [u8; 2],
+    r29_valid: u8,
     /// R24: per-row cyclic tile rotation per (channel, 64-column span),
     /// signed i8 offset or i8::MIN when abstaining, plus circular H of the
     /// previous row per channel for prediction.
@@ -1482,11 +1485,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             slope_cert: [SourceCert::default(); 4],
             slope_cur: 0,
             slope_cur_ok: false,
-            r21_mask: Box::new([0; 2048 * 4 * 2]),
+            r21_mask: Box::new([0; 2048 * 4 * 4]),
             r21_med: Box::new([0; 2048 * 4]),
             r21_cand: [0; 2],
             r21_idx: 0,
             r21_valid: false,
+            r29_med: Box::new([0; 2048 * 4]),
+            r29_cand: [0; 2],
+            r29_valid: 0,
             tile_rot: Vec::new(),
             tile_hprev: Vec::new(),
             med_cur: 0,
@@ -3004,36 +3010,72 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let dr = 2 * ur as i32 - uur as i32;
         self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
 
-        // R21: per-column diagonal H continuation candidates for slot 28.
+        // R21/R29: per-column diagonal H and vertical Up-V candidates for
+        // slot 28, ranked by hits with ties H-, H+, V-, V+.
         if self.tuning.format_version >= 15 {
             self.preds[28].reset();
             self.r21_valid = false;
-            if x >= 2 && x + 1 < img.width as usize && y >= 1 && c < 4 {
-                let cand = [
-                    (l.wrapping_add(ul).wrapping_sub(lul) & 255) as u8,
-                    (l.wrapping_add(ur).wrapping_sub(u) & 255) as u8,
-                ];
-                self.r21_cand = cand;
+            self.r29_valid = 0;
+            if c < 4 {
                 let idx = ((x & 2047) * 4 + c) as u32;
-                self.r21_idx = idx;
-                self.r21_valid = true;
-                let base = idx as usize * 2;
-                let m_neg = self.r21_mask[base].count_ones();
-                let m_pos = self.r21_mask[base + 1].count_ones();
-                let med_hits = self.r21_med[idx as usize].count_ones();
-                if med_hits <= 2 {
-                    let winner = if m_neg >= 7 && m_pos >= 7 {
-                        Some((m_pos > m_neg) as usize)
-                    } else if m_neg >= 7 {
-                        Some(0)
-                    } else if m_pos >= 7 {
-                        Some(1)
-                    } else {
-                        None
-                    };
-                    if let Some(k) = winner {
-                        self.preds[28].set(cand[k] as u32);
+                let base = idx as usize * 4;
+                let mut h_cand = [0u8; 2];
+                if x >= 2 && x + 1 < img.width as usize && y >= 1 {
+                    h_cand = [
+                        (l.wrapping_add(ul).wrapping_sub(lul) & 255) as u8,
+                        (l.wrapping_add(ur).wrapping_sub(u) & 255) as u8,
+                    ];
+                    self.r21_cand = h_cand;
+                    self.r21_idx = idx;
+                    self.r21_valid = true;
+                }
+                let mut v_cand = [0u8; 2];
+                let mut v_valid = 0u8;
+                if y >= 2 {
+                    if x >= 1 {
+                        v_cand[0] =
+                            (u.wrapping_add(ul).wrapping_sub(uul) & 255) as u8;
+                        v_valid |= 1;
                     }
+                    if x + 1 < img.width as usize {
+                        v_cand[1] =
+                            (u.wrapping_add(ur).wrapping_sub(nne) & 255) as u8;
+                        v_valid |= 2;
+                    }
+                }
+                if v_valid != 0 {
+                    self.r29_cand = v_cand;
+                    self.r29_valid = v_valid;
+                    self.r21_idx = idx;
+                }
+                let mut best_hits = 0u32;
+                let mut best_pred = 0u8;
+                let mut have = false;
+                if self.r21_valid && self.r21_med[idx as usize].count_ones() <= 2 {
+                    for (s, &cand) in h_cand.iter().enumerate() {
+                        let hits = self.r21_mask[base + s].count_ones();
+                        if hits >= 7 && (!have || hits > best_hits) {
+                            best_hits = hits;
+                            best_pred = cand;
+                            have = true;
+                        }
+                    }
+                }
+                if v_valid != 0 && self.r29_med[idx as usize].count_ones() <= 2 {
+                    for s in 0..2usize {
+                        if v_valid & (1 << s) == 0 {
+                            continue;
+                        }
+                        let hits = self.r21_mask[base + 2 + s].count_ones();
+                        if hits >= 7 && (!have || hits > best_hits) {
+                            best_hits = hits;
+                            best_pred = v_cand[s];
+                            have = true;
+                        }
+                    }
+                }
+                if have {
+                    self.preds[28].set(best_pred as u32);
                 }
             }
         }
@@ -3555,17 +3597,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.slope_cert[c].observe(self.slope_cur == byte, med_match);
                 }
             }
-            if self.tuning.format_version >= 15 && self.r21_valid {
+            if self.tuning.format_version >= 15 && (self.r21_valid || self.r29_valid != 0) {
                 let idx = self.r21_idx as usize;
-                let base = idx * 2;
+                let base = idx * 4;
                 let actual = byte;
-                self.r21_mask[base] =
-                    (self.r21_mask[base] << 1) | (self.r21_cand[0] == actual) as u8;
-                self.r21_mask[base + 1] =
-                    (self.r21_mask[base + 1] << 1) | (self.r21_cand[1] == actual) as u8;
-                self.r21_med[idx] =
-                    (self.r21_med[idx] << 1) | (self.med_cur == actual) as u8;
-                self.r21_valid = false;
+                if self.r21_valid {
+                    self.r21_mask[base] =
+                        (self.r21_mask[base] << 1) | (self.r21_cand[0] == actual) as u8;
+                    self.r21_mask[base + 1] = (self.r21_mask[base + 1] << 1)
+                        | (self.r21_cand[1] == actual) as u8;
+                    self.r21_med[idx] =
+                        (self.r21_med[idx] << 1) | (self.med_cur == actual) as u8;
+                    self.r21_valid = false;
+                }
+                if self.r29_valid != 0 {
+                    if self.r29_valid & 1 != 0 {
+                        self.r21_mask[base + 2] = (self.r21_mask[base + 2] << 1)
+                            | (self.r29_cand[0] == actual) as u8;
+                    }
+                    if self.r29_valid & 2 != 0 {
+                        self.r21_mask[base + 3] = (self.r21_mask[base + 3] << 1)
+                            | (self.r29_cand[1] == actual) as u8;
+                    }
+                    self.r29_med[idx] =
+                        (self.r29_med[idx] << 1) | (self.med_cur == actual) as u8;
+                    self.r29_valid = 0;
+                }
             }
         } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
@@ -3612,7 +3669,7 @@ mod tests {
         );
         m.configure_layout(8, 3, false);
         let idx = ((3 & 2047) * 4 + 1) as usize;
-        let base = idx * 2;
+        let base = idx * 4;
         // Both signs have 7/8 hits; ties prefer the negative sign: 10+20-5=25.
         m.r21_mask[base] = 0b0111_1111;
         m.r21_mask[base + 1] = 0b0111_1111;
@@ -3651,6 +3708,76 @@ mod tests {
         assert_eq!(m.r21_mask[base + 1], 1);
         // MED at (3,2): l=10,u=7,ul=20 -> min(l,u)=7 (not 12).
         assert_eq!(m.r21_med[idx], 0);
+    }
+
+    #[test]
+    fn r29_vertical_up_candidates_and_borders() {
+        let mut img = ImageData {
+            width: 8,
+            height: 4,
+            channels: 3,
+            bits: 8,
+            samples: vec![0; 8 * 4 * 3],
+        };
+        fn set(img: &mut ImageData, x: usize, y: usize, c: usize, v: u16) {
+            img.samples[(y * 8 + x) * 3 + c] = v;
+        }
+        // Current (3,2) c=1: U=7, ul=20, uul=5 -> V- = 22; ur=9, nne=3 -> V+ = 13.
+        set(&mut img, 3, 1, 1, 7);
+        set(&mut img, 2, 1, 1, 20);
+        set(&mut img, 2, 0, 1, 5);
+        set(&mut img, 4, 1, 1, 9);
+        set(&mut img, 4, 0, 1, 3);
+        let tuning = Tuning {
+            format_version: 15,
+            ..Tuning::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        m.configure_layout(8, 3, false);
+        let idx = ((3 & 2047) * 4 + 1) as usize;
+        // Both V signs 8/8; tie prefers negative: U + V- = 22.
+        m.r21_mask[idx * 4 + 2] = 0xff;
+        m.r21_mask[idx * 4 + 3] = 0xff;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, 22);
+        // Positive with more hits wins: 13.
+        m.r21_mask[idx * 4 + 2] = 0x7f;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, 13);
+        // Three MED hits disqualify V; zero H masks leave slot 28 invalid.
+        m.r29_med[idx] = 0b0000_0111;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(!m.preds[28].valid);
+        // Border x=0: only V+ is valid (no wrap).
+        m.r29_med[idx] = 0;
+        let idx0 = 1usize; // x=0, c=1
+        set(&mut img, 0, 1, 1, 4);
+        set(&mut img, 1, 1, 1, 6);
+        set(&mut img, 1, 0, 1, 2);
+        m.r21_mask[idx0 * 4 + 2] = 0xff;
+        m.r21_mask[idx0 * 4 + 3] = 0xff;
+        m.start_byte(&img, 0, 2, 1, 0);
+        assert_eq!(m.r21_mask[idx0 * 4 + 2].count_ones(), 8);
+        // Only plus lane is proposed; after end_byte only plus shifts.
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, (4 + 6 - 2) & 0xff);
+        // Border x=7: only V- valid.
+        let idx7 = (7 * 4 + 1) as usize;
+        set(&mut img, 6, 1, 1, 9);
+        set(&mut img, 6, 0, 1, 1);
+        set(&mut img, 7, 1, 1, 3);
+        m.r21_mask[idx7 * 4 + 2] = 0xff;
+        m.r21_mask[idx7 * 4 + 3] = 0xff;
+        m.start_byte(&img, 7, 2, 1, 0);
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, (3 + 9 - 1) & 0xff);
+        assert_eq!(m.r21_mask[idx7 * 4 + 3].count_ones(), 8);
     }
 
     #[test]
