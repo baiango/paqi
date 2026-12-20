@@ -5607,6 +5607,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         bias += r8_bias.clamp(-1536, 1536);
+        if self.tuning.format_version >= 17 && self.dir2_cur_ok {
+            let mag = self.r08_bias[self.ch.min(3)] as i32;
+            if mag != 0 {
+                let bitpos = self.bitpos;
+                let pred = self.dir2_cur as u32;
+                let prefix_low = self.prefix ^ (1u32 << bitpos);
+                if (pred >> (8 - bitpos)) == prefix_low {
+                    if (pred >> (7 - bitpos)) & 1 != 0 {
+                        bias += mag;
+                    } else {
+                        bias -= mag;
+                    }
+                    bias = bias.clamp(-1536, 1536);
+                }
+            }
+        }
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -6010,7 +6026,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if self.tuning.format_version >= 17 && self.dir2_cur_ok {
-                if self.dir2_cur != byte {
+                let hit = self.dir2_cur == byte;
+                if !hit {
                     self.dir2_col_miss = true;
                 }
                 let ci = self.ch.min(3);
