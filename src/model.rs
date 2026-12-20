@@ -1844,6 +1844,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.preds[15].set(b_left);
     }
 
+    /// Configure raster layout state for the version-13 match domains.
+    pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
+        self.matchm.configure(width, channels, channel_planar);
+    }
+
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.

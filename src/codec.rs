@@ -802,6 +802,11 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     config: ModelConfig,
 ) -> Result<Vec<u8>, String> {
     let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
+    model.configure_layout(
+        img.width as usize,
+        img.channels as usize,
+        config.channel_planar,
+    );
     let mut enc = Encoder::new();
     let (w, h, ch) = (
         img.width as usize,
@@ -1002,6 +1007,11 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
     let h = img.height as usize;
     let ch = img.channels as usize;
     let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
+    model.configure_layout(
+        img.width as usize,
+        img.channels as usize,
+        config.channel_planar,
+    );
     let mut dec = Decoder::new(payload);
     let mut idx;
     if config.channel_planar {

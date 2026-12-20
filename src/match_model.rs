@@ -14,6 +14,10 @@ const HASH_LEN: usize = 8;
 /// repeats are common in quantised or permuted planes, while on photos the
 /// extra short matches are mostly noise and cost table space.
 const SMALL_STREAM: usize = 262_144;
+/// Version-13 DC-normalized match domain: horizontal modular deltas hash in
+/// the same context length as the raw domain; confirmation requires eight
+/// matching delta bytes to keep short noise out of the normalized candidate.
+const NORM_MIN_MATCH: usize = 8;
 
 pub struct MatchModel {
     buf: Vec<u8>,
@@ -21,6 +25,25 @@ pub struct MatchModel {
     mask: usize,
     min_match: usize,
     hash_len: usize,
+    /// Version-13 normalized (horizontal modular delta) match table and state.
+    norm_table: Vec<u32>,
+    norm_mask: usize,
+    nlen: u32,
+    nptr: usize,
+    nptr_off: usize,
+    dwindow: u64,
+    last_d: u8,
+    /// Current byte's normalized context.
+    norm_enabled: bool,
+    row_bytes: usize,
+    row_channels: usize,
+    row_stride: usize,
+    row_planar: bool,
+    row_off: usize,
+    cur_left: u8,
+    cur_row_start: bool,
+    /// Origin of the chosen match: 0 = raw hash, 1 = periodic, 2 = normalized.
+    origin: u8,
     /// Hash-candidate continuation pointer and length.
     ptr: usize,
     hlen: u32,
@@ -51,12 +74,35 @@ impl MatchModel {
         let size = 1usize << bits;
         let small = format_version >= 9 && total_bytes <= SMALL_STREAM;
         let (min_match, hash_len) = if small { (6, 6) } else { (MIN_MATCH, HASH_LEN) };
+        let norm_enabled = format_version >= 13;
+        let norm_bits = bits.saturating_sub(2).max(12);
+        let norm_table = if norm_enabled {
+            vec![0u32; 1usize << norm_bits]
+        } else {
+            Vec::new()
+        };
         Self {
             buf: Vec::with_capacity(total_bytes.max(16)),
             table: vec![0u32; size],
             mask: size - 1,
             min_match,
             hash_len,
+            norm_table,
+            norm_mask: if norm_enabled { (1usize << norm_bits) - 1 } else { 0 },
+            nlen: 0,
+            nptr: 0,
+            nptr_off: 0,
+            dwindow: 0,
+            last_d: 0,
+            norm_enabled,
+            row_bytes: 0,
+            row_channels: 0,
+            row_stride: 0,
+            row_planar: false,
+            row_off: 0,
+            cur_left: 0,
+            cur_row_start: false,
+            origin: 0,
             ptr: 0,
             hlen: 0,
             plen: 0,
@@ -118,6 +164,47 @@ impl MatchModel {
         h ^= h >> 16;
         h = h.wrapping_mul(0x9E37_79B1);
         (h ^ (h >> 15)) as usize
+    }
+
+    /// Configure the raster layout used by the version-13 normalized match
+    /// domain. Called once from the model on the first byte.
+    #[inline]
+    pub fn configure(&mut self, width: usize, channels: usize, channel_planar: bool) {
+        if !self.norm_enabled || self.row_bytes != 0 {
+            return;
+        }
+        let width = width.max(1);
+        self.row_channels = channels.max(1);
+        if channel_planar {
+            self.row_stride = 1;
+            self.row_planar = true;
+            self.row_bytes = width;
+        } else {
+            self.row_stride = self.row_channels;
+            self.row_planar = false;
+            self.row_bytes = width.saturating_mul(self.row_channels);
+        }
+    }
+
+    #[inline(always)]
+    fn is_row_start_off(&self, off: usize) -> bool {
+        if self.row_planar {
+            off == 0
+        } else {
+            off < self.row_channels
+        }
+    }
+
+    #[inline(always)]
+    fn norm_d_at(&self, idx: usize, off: usize) -> u8 {
+        // SAFETY: callers only pass decoded positions `idx < buf.len()`, and
+        // positions that are not row starts have `idx >= row_stride`.
+        let b = unsafe { *self.buf.get_unchecked(idx) };
+        if self.is_row_start_off(off) {
+            b
+        } else {
+            b.wrapping_sub(unsafe { *self.buf.get_unchecked(idx - self.row_stride) })
+        }
     }
 
     /// Lag in coded bytes of the previous periodic row. Planar streams code
@@ -189,6 +276,7 @@ impl MatchModel {
             0
         };
         let mut best_ptr = self.ptr;
+        let mut origin = 0u8;
         if self.lag > 0 && pos >= self.lag {
             let cand = pos - self.lag;
             if self.plen > 0 && cand > 0 && self.buf[cand - 1] == self.buf[pos - 1] {
@@ -211,16 +299,106 @@ impl MatchModel {
                 if best_len == 0 || p_len >= best_len {
                     best_len = p_len;
                     best_ptr = cand;
+                    origin = 1;
                 }
             }
         }
-        if best_len > 0 && best_ptr < pos {
+        // Version-13 DC-normalized candidate operates on horizontal modular
+        // deltas D[pos] = byte[pos] - byte[pos-stride] (row start: byte).
+        let mut norm_cand: Option<(u32, u8)> = None;
+        if self.norm_enabled && self.row_bytes != 0 {
+            self.cur_row_start = self.is_row_start_off(self.row_off);
+            self.cur_left = if self.cur_row_start {
+                0
+            } else {
+                // SAFETY: a non-row-start byte has at least one earlier
+                // channel-stride byte in the current row.
+                unsafe { *self.buf.get_unchecked(pos - self.row_stride) }
+            };
+            if self.nlen > 0 {
+                if self.nptr < pos
+                    && self.norm_d_at(self.nptr, self.nptr_off) == self.last_d
+                {
+                    self.nlen += 1;
+                    self.nptr += 1;
+                    self.nptr_off += 1;
+                    if self.nptr_off == self.row_bytes {
+                        self.nptr_off = 0;
+                    }
+                } else {
+                    self.nlen = 0;
+                }
+            }
+            if pos >= self.hash_len {
+                let h = Self::hash_window(self.dwindow, self.hash_len) & self.norm_mask;
+                // SAFETY: `norm_mask` matches the allocated table length.
+                let cand = unsafe { *self.norm_table.get_unchecked(h) } as usize;
+                unsafe {
+                    *self.norm_table.get_unchecked_mut(h) = pos as u32;
+                }
+                if self.nlen == 0 && cand > 0 && cand < pos {
+                    let max_back = cand.min(64);
+                    let mut k = 0usize;
+                    let mut a_off = if self.row_off == 0 {
+                        self.row_bytes - 1
+                    } else {
+                        self.row_off - 1
+                    };
+                    let cand_off = cand % self.row_bytes;
+                    let mut c_off = if cand_off == 0 {
+                        self.row_bytes - 1
+                    } else {
+                        cand_off - 1
+                    };
+                    while k < max_back {
+                        let a = self.norm_d_at(pos - 1 - k, a_off);
+                        let c = self.norm_d_at(cand - 1 - k, c_off);
+                        if a != c {
+                            break;
+                        }
+                        k += 1;
+                        a_off = if a_off == 0 {
+                            self.row_bytes - 1
+                        } else {
+                            a_off - 1
+                        };
+                        c_off = if c_off == 0 {
+                            self.row_bytes - 1
+                        } else {
+                            c_off - 1
+                        };
+                    }
+                    if k >= NORM_MIN_MATCH {
+                        self.nlen = k as u32;
+                        self.nptr = cand;
+                        self.nptr_off = cand_off;
+                    }
+                }
+            }
+            if self.nlen > 0 && self.nptr < pos {
+                let d_pred = self.norm_d_at(self.nptr, self.nptr_off);
+                let pred = d_pred.wrapping_add(self.cur_left);
+                let nl = self.nlen;
+                if nl > best_len {
+                    best_len = nl;
+                    norm_cand = Some((nl, pred));
+                }
+            }
+        }
+        if let Some((_, pred)) = norm_cand {
+            self.valid = true;
+            self.len = best_len;
+            self.pred = pred;
+            self.origin = 2;
+        } else if best_len > 0 && best_ptr < pos {
             self.valid = true;
             self.len = best_len;
             self.pred = self.buf[best_ptr];
+            self.origin = origin;
         } else {
             self.valid = false;
             self.len = 0;
+            self.origin = 0;
         }
     }
 
@@ -271,6 +449,19 @@ impl MatchModel {
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
         self.window = (self.window << 8) | byte as u64;
+        if self.norm_enabled && self.row_bytes != 0 {
+            let d = if self.cur_row_start {
+                byte
+            } else {
+                byte.wrapping_sub(self.cur_left)
+            };
+            self.dwindow = (self.dwindow << 8) | d as u64;
+            self.last_d = d;
+            self.row_off += 1;
+            if self.row_off == self.row_bytes {
+                self.row_off = 0;
+            }
+        }
         self.buf.push(byte);
     }
 }
