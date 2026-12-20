@@ -93,6 +93,11 @@ pub struct MatchModel {
     norm_probe_mask: [u32; 4],
     norm_probe_trials: [u8; 4],
     norm_probe_state: u64,
+    /// Version-15 six-byte vertical reseed provisional evidence.
+    pv_mask: [u32; 4],
+    pv_trials: [u8; 4],
+    pv_probe_state: u64,
+    v_low: bool,
     ch_tag: usize,
     /// Current byte's normalized context.
     norm_enabled: bool,
@@ -221,6 +226,10 @@ impl MatchModel {
             norm_probe_mask: [0; 4],
             norm_probe_trials: [0; 4],
             norm_probe_state: 0,
+            pv_mask: [0; 4],
+            pv_trials: [0; 4],
+            pv_probe_state: 0,
+            v_low: false,
             ch_tag: 0,
             norm_enabled,
             row_bytes: 0,
@@ -588,8 +597,12 @@ impl MatchModel {
                 {
                     self.vlen += 1;
                     self.vptr += 1;
+                    if self.v_low && self.vlen >= 10 {
+                        self.v_low = false;
+                    }
                 } else {
                     self.vlen = 0;
+                    self.v_low = false;
                 }
             }
             if pos >= self.hash_len {
@@ -598,7 +611,8 @@ impl MatchModel {
                 let cand = unsafe { *self.v_table.get_unchecked(h) } as usize;
                 unsafe {
                     *self.v_table.get_unchecked_mut(h) = pos as u32;
-                }
+                };
+                let mut confirmed = false;
                 if self.vlen == 0 && cand >= NORM_MIN_MATCH && cand < pos
                     && pos >= NORM_MIN_MATCH
                 {
@@ -613,6 +627,33 @@ impl MatchModel {
                     if u64::from_le(a) == u64::from_le(b) {
                         self.vlen = NORM_MIN_MATCH as u32;
                         self.vptr = cand;
+                        confirmed = true;
+                    }
+                }
+                if !confirmed && self.v15 && self.vlen == 0 && cand >= 6 && cand < pos
+                    && pos >= 6
+                {
+                    let vp = self.vbuf.as_ptr();
+                    let same6 = unsafe {
+                        (vp.add(pos - 6) as *const u32).read_unaligned()
+                            == (vp.add(cand - 6) as *const u32).read_unaligned()
+                            && (vp.add(pos - 2) as *const u16).read_unaligned()
+                                == (vp.add(cand - 2) as *const u16).read_unaligned()
+                    };
+                    if same6 {
+                        let pred_v = unsafe { *vp.add(cand) };
+                        if pred_v.wrapping_sub(9) < 239 {
+                            let c = self.ch_tag;
+                            self.pv_probe_state =
+                                1 | ((pred_v as u64) << 1) | ((c as u64) << 9);
+                            if self.pv_trials[c] >= 16
+                                && self.pv_mask[c].count_ones() >= 15
+                            {
+                                self.vlen = 6;
+                                self.vptr = cand;
+                                self.v_low = true;
+                            }
+                        }
                     }
                 }
             }
@@ -815,8 +856,9 @@ impl MatchModel {
                 let evidence = self.v15
                     && self.vert_ev_trials[self.ch_tag] >= 16
                     && self.vert_ev_mask[self.ch_tag].count_ones() >= 15;
+                let low_ok = self.v15 && self.v_low && vl >= 6;
                 if vl > chosen_len
-                    && (self.hash_len != 6 || vl >= 10 || evidence)
+                    && (self.hash_len != 6 || vl >= 10 || evidence || low_ok)
                 {
                     chosen_len = vl;
                     chosen_pred = Some(vp);
@@ -953,6 +995,17 @@ impl MatchModel {
                 self.vwindow = (self.vwindow << 8) | v as u64;
                 self.last_v = v;
                 self.vbuf.push(v);
+                if self.pv_probe_state != 0 {
+                    let ev = self.pv_probe_state;
+                    self.pv_probe_state = 0;
+                    let c = ((ev >> 9) & 3) as usize;
+                    let pred_v = ((ev >> 1) & 0xff) as u8;
+                    let hit = (pred_v == v) as u32;
+                    self.pv_mask[c] = ((self.pv_mask[c] << 1) | hit) & 0xffff;
+                    if self.pv_trials[c] < 16 {
+                        self.pv_trials[c] += 1;
+                    }
+                }
                 let ts = self.tri_state;
                 let ss = self.short_state;
                 let qs = self.quad_state;
@@ -1657,6 +1710,23 @@ mod tests {
         }
         assert_eq!(m.norm_probe_trials[0], 16);
         assert_eq!(m.norm_probe_mask[0].count_ones(), 15);
+    }
+
+    #[test]
+    fn v15_vertical_six_byte_reseed_probe_evidence_tracks_hits() {
+        let w = 8usize;
+        let mut m = MatchModel::new(w * 2, 15);
+        m.configure(w, 1, false);
+        assert_eq!(m.hash_len, 6);
+        for i in 0..16usize {
+            let byte = if i < w { 20u8 } else { 40u8 };
+            m.begin_byte();
+            let pred_v = if i == 15 { 21u8 } else { 20u8 };
+            m.pv_probe_state = 1 | ((pred_v as u64) << 1);
+            m.end_byte(byte);
+        }
+        assert_eq!(m.pv_trials[0], 16);
+        assert_eq!(m.pv_mask[0].count_ones(), 15);
     }
 
     #[test]
