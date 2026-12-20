@@ -500,3 +500,32 @@ fn unknown_container_version_is_rejected() {
         assert!(err.contains("version"), "unexpected error: {err}");
     }
 }
+
+#[test]
+fn frozen_v15_fixture_decodes_on_legacy_path() {
+    let img = make_image(24, 20, 3, 8, |x, y, c| {
+        // Matches the frozen fixture generator (src/codec.rs fixture_rgb).
+        let idx = y * 24 + x;
+        let mut seed = 0x51f1_2026u32;
+        // Reproduce the sequential PRNG across pixels.
+        for _ in 0..=idx {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1013904223);
+        }
+        let n = ((seed >> 24) & 7) as u32;
+        match c {
+            0 => ((x as u32 * 9 + y as u32 * 3 + n) & 0xff) as u16,
+            1 => ((x as u32 * 4 + y as u32 * 7 + (n >> 1)) & 0xff) as u16,
+            _ => (((x ^ y) as u32 * 5 + n) & 0xff) as u16,
+        }
+    });
+    let bytes = include_bytes!("data/fixtures/v15.paq");
+    let (back, header) = codec::decode(bytes).unwrap();
+    assert_eq!(header.tuning.format_version, 15);
+    assert_eq!(back, img, "frozen v15 decode");
+    let tuning = Tuning {
+        format_version: 15,
+        ..Tuning::default()
+    };
+    let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(coded, bytes, "frozen v15 re-encode");
+}
