@@ -1673,6 +1673,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pmax = x.min(REF_LAGS);
         let up_idx = pix - stride;
         if v13 {
+            let left_diff = actual.wrapping_sub(left) & 0xff;
             let row_prefix = &mut self.row_prefix[c][1..=qmax];
             let mut rp = row_prefix.as_mut_ptr();
             let mut ri = pix;
@@ -1687,8 +1688,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             (*ptr.add(ri - ch) & 0xff) as u32,
                         )
                     };
-                    let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
-                    let inc = (actual != pred) as u32 * 16;
+                    let pred = r.wrapping_sub(rl) & 0xff;
+                    let inc = (left_diff != pred) as u32 * 16;
                     unsafe {
                         *$ep += inc;
                     }
@@ -1714,6 +1715,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 done += 1;
             }
             let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
+            let up_diff = actual.wrapping_sub(up) & 0xff;
             let col_err = &mut self.col_err[c][1..=pmax];
             let col_fast = &mut self.col_fast[c][1..=pmax];
             let mut ce = col_err.as_mut_ptr();
@@ -1729,8 +1731,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             (*ptr.add($ui) & 0xff) as u32,
                         )
                     };
-                    let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
-                    let inc = (actual != pred) as u32 * 16;
+                    let pred = r.wrapping_sub(ru) & 0xff;
+                    let inc = (up_diff != pred) as u32 * 16;
                     unsafe {
                         *$ep += inc;
                         *$fp += inc;
@@ -4383,6 +4385,87 @@ mod tests {
             }
             m.update(0);
             m.end_byte(img.samples[y * w + x] as u8);
+        }
+    }
+
+    #[test]
+    fn observe_pending_hoisted_differences_match_reference() {
+        let w = 66usize;
+        let h = 66usize;
+        for ch in 1..=4usize {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut samples = Vec::with_capacity(w * h * ch);
+            for _ in 0..w * h * ch {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                samples.push(((seed >> 33) & 0xff) as u16);
+            }
+            let img = ImageData {
+                width: w as u32,
+                height: h as u32,
+                channels: ch as u8,
+                bits: 8,
+                samples,
+            };
+            let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+                1024,
+                Tuning::level(2),
+                ModelConfig::default(),
+            );
+            let mut ref_row = [[0u32; REF_LAGS + 1]; 4];
+            let mut ref_col = [[0u32; REF_LAGS + 1]; 4];
+            let mut ref_fast = [[0u32; REF_LAGS + 1]; 4];
+            for y in 1..=65usize {
+                for x in 1..w {
+                    for c in 0..ch {
+                        let idx = y * w * ch + x * ch + c;
+                        let actual = img.samples[idx] as u32;
+                        let left = img.samples[idx - ch] as u32;
+                        let up = img.samples[idx - w * ch] as u32;
+                        for q in 1..=y.min(REF_LAGS) {
+                            let ri = (y - q) * w * ch + x * ch + c;
+                            let r = img.samples[ri] as u32;
+                            let rl = img.samples[ri - ch] as u32;
+                            let pred = (r.wrapping_add(left).wrapping_sub(rl)) & 0xff;
+                            ref_row[c][q] += (actual != pred) as u32 * 16;
+                        }
+                        for p in 1..=x.min(REF_LAGS) {
+                            let ci = y * w * ch + (x - p) * ch + c;
+                            let ui = (y - 1) * w * ch + (x - p) * ch + c;
+                            let r = img.samples[ci] as u32;
+                            let ru = img.samples[ui] as u32;
+                            let pred = (r.wrapping_add(up).wrapping_sub(ru)) & 0xff;
+                            let inc = (actual != pred) as u32 * 16;
+                            ref_col[c][p] += inc;
+                            ref_fast[c][p] += inc;
+                        }
+                        m.pending_byte = actual as u8;
+                        m.pending_x = x as u32;
+                        m.pending_y = y as u32;
+                        m.pending_c = c as u8;
+                        m.has_pending = true;
+                        m.observe_pending(&img);
+                    }
+                }
+                for c in 0..ch {
+                    assert_eq!(
+                        &m.row_prefix[c][1..=REF_LAGS],
+                        &ref_row[c][1..=REF_LAGS],
+                        "row_prefix ch={ch} y={y} c={c}"
+                    );
+                    assert_eq!(
+                        &m.col_err[c][1..=REF_LAGS],
+                        &ref_col[c][1..=REF_LAGS],
+                        "col_err ch={ch} y={y} c={c}"
+                    );
+                    assert_eq!(
+                        &m.col_fast[c][1..=REF_LAGS],
+                        &ref_fast[c][1..=REF_LAGS],
+                        "col_fast ch={ch} y={y} c={c}"
+                    );
+                }
+            }
         }
     }
 
