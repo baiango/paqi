@@ -1640,6 +1640,11 @@ pub struct Model<
     r18_cur_stored: u8,
     /// v17 R20 per-column-lane consecutive full-copy hit mask.
     r20_mask: Vec<u16>,
+    /// v17 R17 majority-vs-R11 shared trial masks per column and lane.
+    r17_maj_mask: Vec<u16>,
+    r17_copy_mask: Vec<u16>,
+    r17_cur_ok: bool,
+    r17_cur_maj: u8,
     /// v17 R16 per-lane 256-bin ring histogram of last 32 signed V.
     r16_ring: Vec<u8>,
     r16_cnt: Box<[[u16; 256]; 4]>,
@@ -2040,6 +2045,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r18_cur_pc: 0,
             r18_cur_stored: 0,
             r20_mask: Vec::new(),
+            r17_maj_mask: Vec::new(),
+            r17_copy_mask: Vec::new(),
+            r17_cur_ok: false,
+            r17_cur_maj: 0,
             r16_ring: Vec::new(),
             r16_cnt: Box::new([[0u16; 256]; 4]),
             r16_last: Box::new([[0u32; 256]; 4]),
@@ -3677,6 +3686,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r18_win_mask.resize(width.saturating_mul(2), 0);
             self.r20_mask.clear();
             self.r20_mask.resize(width.saturating_mul(4), 0);
+            self.r17_maj_mask.clear();
+            self.r17_maj_mask.resize(width.saturating_mul(4), 0);
+            self.r17_copy_mask.clear();
+            self.r17_copy_mask.resize(width.saturating_mul(4), 0);
             self.r16_ring.clear();
             self.r16_ring.resize(4 * 32, 0);
         }
@@ -3708,6 +3721,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r30_ok = false;
             self.r11_cur_ok = false;
             self.r18_cur_ok = false;
+            self.r17_cur_ok = false;
             self.r16_cur_ok = false;
             self.r16_offer = false;
             if c == 0 {
@@ -3737,6 +3751,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *v = 0;
                 }
                 for v in self.r20_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r17_maj_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r17_copy_mask.iter_mut() {
                     *v = 0;
                 }
                 for v in self.r16_ring.iter_mut() {
@@ -3829,6 +3849,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 *m = 0;
                             }
                             if let Some(m) = self.r18_win_mask.get_mut(x * 2 + k) {
+                                *m = 0;
+                            }
+                        }
+                        for k in 0..4 {
+                            if let Some(m) = self.r20_mask.get_mut(x * 4 + k) {
+                                *m = 0;
+                            }
+                            if let Some(m) = self.r17_maj_mask.get_mut(x * 4 + k) {
+                                *m = 0;
+                            }
+                            if let Some(m) = self.r17_copy_mask.get_mut(x * 4 + k) {
                                 *m = 0;
                             }
                         }
@@ -4942,6 +4973,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         >= 7
                     {
                         self.preds[32].set(pred);
+                    }
+                    if y >= 3 * q + 1 {
+                        let s3 = (img.samples[base - 2 * q * stride] & 0xff) as u32;
+                        let s4 =
+                            (img.samples[base - (2 * q + 1) * stride] & 0xff) as u32;
+                        let s5 = (img.samples[base - 3 * q * stride] & 0xff) as u32;
+                        let s6 =
+                            (img.samples[base - (3 * q + 1) * stride] & 0xff) as u32;
+                        let v1 = s1.wrapping_sub(s2) & 0xff;
+                        let v2 = s3.wrapping_sub(s4) & 0xff;
+                        let v3 = s5.wrapping_sub(s6) & 0xff;
+                        let maj = if v1 == v2 || v1 == v3 {
+                            Some(v1)
+                        } else if v2 == v3 {
+                            Some(v2)
+                        } else {
+                            None
+                        };
+                        if let Some(vm) = maj {
+                            let mp = uu_v.wrapping_add(vm) & 0xff;
+                            self.r17_cur_maj = mp as u8;
+                            self.r17_cur_ok = true;
+                            let mh = self
+                                .r17_maj_mask
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(0)
+                                .count_ones();
+                            let ch = self
+                                .r17_copy_mask
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(0)
+                                .count_ones();
+                            if mh >= ch {
+                                self.preds[32].set(mp);
+                            }
+                        }
                     }
                     if !self.r16_ring.is_empty() && self.r16_n[c.min(3)] >= 32 {
                         let lane = c.min(3);
@@ -6140,6 +6209,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *m = 0;
                         }
                     }
+                    for k in 0..4 {
+                        if let Some(m) = self.r20_mask.get_mut(cx * 4 + k) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.r17_maj_mask.get_mut(cx * 4 + k) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.r17_copy_mask.get_mut(cx * 4 + k) {
+                            *m = 0;
+                        }
+                    }
+                }
+            }
+            if self.r17_cur_ok && self.r11_cur_ok {
+                let cx = self.cur_x as usize;
+                let cc = (self.cur_c as usize).min(3);
+                let idx = cx * 4 + cc;
+                let mh = (self.r17_cur_maj == byte) as u16;
+                let ch = (self.r11_cur_pred == byte) as u16;
+                if let Some(m) = self.r17_maj_mask.get_mut(idx) {
+                    *m = (*m << 1) | mh;
+                }
+                if let Some(m) = self.r17_copy_mask.get_mut(idx) {
+                    *m = (*m << 1) | ch;
                 }
             }
             if self.r18_cur_ok {
