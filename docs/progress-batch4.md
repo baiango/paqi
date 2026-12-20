@@ -1,14 +1,9 @@
-# Batch 4 progress
+# Batch 4 progress (round 4)
 
-Baseline: T15 1,672,815 / T15_NONE 758,015 / K4 1,526,676.
+Base `6c9048b` (batch 3 on `7f71f9b`), branch `r3/batch2`. Baselines:
+adversarial 15 = 499,734 B, controls 5 = 385,861 B, Kodak K4 = 1,515,904 B,
+kodim05 encode = ~33.71–33.74 G instructions (ceiling 33.930 G, ~190–215 M headroom).
 
-- R31 REVERTED adv=1689935 kodak=1596507 (raw +117 only, Kodak regression)
-- R32 REVERTED adv=1681250 kodak=1574630 (raw +137, Kodak regression)
-- R33 REVERTED adv=1671116 kodak=1525093 (raw -53, below half estimate)
-- R34 REVERTED adv=1670847 kodak=1524906 (raw -1961, below half estimate)
-- R35 REVERTED adv=1669786 kodak=1524953 (raw -2640, below half estimate)
-- R36 REVERTED adv=1672771 kodak=1526888 (raw -5, Kodak increase)
-- R37 ACCEPTED adv=1623002 kodak=1491185
-- R38 REVERTED adv=1619565 kodak=1491287 (Kodak +102, raw -1429)
-- R39 REVERTED adv=1622038 kodak=1491086 (raw -1332, below half estimate)
-- R40 REVERTED adv=1623029 kodak=1491452 (raw +27, below half estimate)
+| item | before adv | after adv | delta | status |
+| --- | ---: | ---: | ---: | --- |
+| R31 source-RGB spatial prediction mapped through fixed lift | 499,734 | 499,794 | +60 | reverted: slot29 raw MED added as always-live predictor regressed adv +60 (controls +43, Kodak +658) and raised kodim05 to 34.624G > 33.930G ceiling; raw reconstruction/MED verified on c0..3, no gain over existing MED/mixer inputs |
