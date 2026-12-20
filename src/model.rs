@@ -1275,7 +1275,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_direct_ctx,
             mixer: Mixer::with_lr_scaled(
                 mix_n,
-                n_inputs,
+                if tuning.format_version >= 14 {
+                    mix_n
+                } else {
+                    n_inputs
+                },
                 4 * 4 * 4 * 16 * 8,
                 tuning.lr_shift,
             ),
@@ -1956,13 +1960,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.vert_ref[x] = d;
                         self.vert_ref[x + w] = d;
                     }
+                    if w >= 16 {
+                        for x in 0..16 {
+                            self.vert_ref[2 * w + x] = self.vert_ref[x % w];
+                        }
+                    }
                     let aptr = self.vert_prev.as_ptr();
                     let bptr = self.vert_ref.as_ptr();
                     for (idx, &start) in starts.iter().enumerate() {
                         let dx = idx as i32 - 16;
+                        let is_inc = q == inc_q && dx == inc_dx;
+                        if w >= 16 && !is_inc {
+                            let m = prefix_matches16(aptr, unsafe { bptr.add(start) });
+                            if m < 8 {
+                                continue;
+                            }
+                        }
                         let cost =
                             unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
-                        if q == inc_q && dx == inc_dx {
+                        if is_inc {
                             inc_cost = cost;
                         }
                         let abs_s = dx.abs();
@@ -1994,7 +2010,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         chosen_cost = inc_cost;
                     }
                 }
-                if chosen_q != 0 && (chosen_cost as u64) * 16 <= w as u64 {
+                if chosen_q != 0 && (chosen_cost as u64) * 4 <= w as u64 {
                     self.v30_q[c] = chosen_q;
                     self.v30_dx[c] = chosen_dx;
                     self.v30_off[c] = chosen_dx.rem_euclid(w as i32) as usize;
@@ -2131,7 +2147,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         chosen_cost = inc_cost;
                     }
                 }
-                if chosen_q != 0 && (chosen_cost as u64) * 16 <= w as u64 {
+                if chosen_q != 0 && (chosen_cost as u64) * 4 <= w as u64 {
                     self.v31_q[c] = chosen_q;
                     self.v31_s[c] = chosen_s;
                     self.v31_off[c] = chosen_s.rem_euclid(w as i32) as usize;
