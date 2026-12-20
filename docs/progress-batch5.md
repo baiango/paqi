@@ -7,3 +7,7 @@ parallel load, paired medians below compare candidate and saved base binary
 interleaved.
 
 R41 ACCEPTED adv=995659 ctl=385194 kodak=1515065 instr=32.718G
+R42 REVERTED adv=995659 ctl=385194 kodak=1515065 instr=33.056G (standalone paired delta -0.562G vs base, but direct A/B shows R41 faster by 0.267G; byte-identical, dominated alternative)
+R43 REVERTED adv=995659 ctl=385194 kodak=1515065 instr=33.854G (standalone paired delta +0.278G vs base regression; +1.059G slower than R41; packed meta shift load dependency loses; unit tests passed)
+R44 REVERTED adv=995659 ctl=385194 kodak=1515065 instr=32.861G (R41 parent; no verify run since branchless masks regressed: 9-pair direct A/B median +0.086G vs R41, unit stream-equivalence tests passed; compiler selects already optimal)
+R45 ACCEPTED adv=995659 ctl=385194 kodak=1515065 instr=32.929G (v14 byte-identical all 24 files; paired A/B vs R41 median -0.044G, all 5 pairs negative; fused v30/v31 vertical residual row loop, widths 15/16/4096/4097 unit test)

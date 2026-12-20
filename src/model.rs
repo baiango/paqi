@@ -2206,9 +2206,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let y = rows_done;
             for c in 0..channels.min(4) {
-                let inc_q = self.v30_inc_q[c];
-                let inc_dx = self.v30_inc_dx[c];
-                let mut inc_cost = u32::MAX;
                 // Vertical residual row y-1: P(y-1,x) - P(y-2,x).
                 let row_a = unsafe { ptr.add((y - 1) * stride + c) };
                 let row_b = unsafe { ptr.add((y - 2) * stride + c) };
@@ -2217,6 +2214,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let up = unsafe { (*row_b.add(x * channels) & 0xff) as u8 };
                     self.vert_prev[x] = cur.wrapping_sub(up);
                 }
+                let inc_q = self.v30_inc_q[c];
+                let inc_dx = self.v30_inc_dx[c];
+                let mut inc_cost = u32::MAX;
                 let mut best_cost = u32::MAX;
                 let mut best_abs = i32::MAX;
                 let mut best_dx = 0i32;
@@ -2300,23 +2300,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.v30_inc_dx[c] = 0;
                     self.v30_inc_cost[c] = 0;
                 }
-            }
-            // R03: full-width shifted-Up residual reference for slot 31,
-            // ranked on the top-four row lags with exact row mismatch cost.
-            if self.vert_ref.len() < 2 * w + 16 {
-                self.vert_ref.resize(2 * w + 16, 0);
-            }
-            for c in 0..channels.min(4) {
+                // R03: full-width shifted-Up residual reference for slot 31,
+                // ranked on the top-four row lags with exact row mismatch cost.
                 let inc_q = self.v31_inc_q[c];
                 let inc_s = self.v31_inc_s[c];
                 let mut inc_cost = u32::MAX;
-                let row_a = unsafe { ptr.add((y - 1) * stride + c) };
-                let row_b = unsafe { ptr.add((y - 2) * stride + c) };
-                for x in 0..w {
-                    let cur = unsafe { (*row_a.add(x * channels) & 0xff) as u8 };
-                    let up = unsafe { (*row_b.add(x * channels) & 0xff) as u8 };
-                    self.vert_prev[x] = cur.wrapping_sub(up);
-                }
                 let mut best_cost = u32::MAX;
                 let mut best_abs = i32::MAX;
                 let mut best_s = 0i32;
@@ -4237,6 +4225,69 @@ mod tests {
         }
         assert_eq!((2 * 0 - 255) & 255, 1);
         assert_eq!((2 * 255 - 0) & 255, 254);
+    }
+
+    #[test]
+    fn shift_reference_fused_matches_expected_rows() {
+        for &w in &[15usize, 16, 4096, 4097] {
+            let h = 8usize;
+            let ch = 4usize;
+            let mut samples = vec![0u16; w * h * ch];
+            for c in 0..ch {
+                let mut seed = 0x1234_5678u32.wrapping_add((c as u32).wrapping_mul(0x9e37_79b9));
+                let mut pattern = vec![0u8; w];
+                for p in pattern.iter_mut() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    *p = seed as u8;
+                }
+                for y in 1..h {
+                    for x in 0..w {
+                        let idx = (y * w + x) * ch + c;
+                        let prev = ((y - 1) * w + x) * ch + c;
+                        let add = pattern[(x + y) % w] as u16;
+                        samples[idx] = samples[prev].wrapping_add(add) & 0xff;
+                    }
+                }
+            }
+            let img = ImageData {
+                width: w as u32,
+                height: h as u32,
+                channels: ch as u8,
+                bits: 8,
+                samples,
+            };
+            let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+                1024,
+                Tuning::level(2),
+                ModelConfig::default(),
+            );
+            for c in 0..ch {
+                for k in 0..4 {
+                    m.row_best[c][k] = LagScore {
+                        lag: k as u8 + 1,
+                        num: 1,
+                        n: 1,
+                    };
+                }
+            }
+            m.search_shift_reference(&img, w, 7);
+            for c in 0..ch {
+                assert_eq!(m.v30_q[c], 1, "w={w} c={c}");
+                assert_eq!(m.v30_dx[c], 1, "w={w} c={c}");
+                assert_eq!(m.v30_off[c], 1, "w={w} c={c}");
+                assert_eq!(m.v30_inc_q[c], 1, "w={w} c={c}");
+                assert_eq!(m.v30_inc_dx[c], 1, "w={w} c={c}");
+                assert_eq!(m.v30_inc_cost[c], 0, "w={w} c={c}");
+                assert_eq!(m.v31_q[c], 1, "w={w} c={c}");
+                assert_eq!(m.v31_s[c], 1, "w={w} c={c}");
+                assert_eq!(m.v31_off[c], 1, "w={w} c={c}");
+                assert_eq!(m.v31_inc_q[c], 1, "w={w} c={c}");
+                assert_eq!(m.v31_inc_s[c], 1, "w={w} c={c}");
+                assert_eq!(m.v31_inc_cost[c], 0, "w={w} c={c}");
+            }
+        }
     }
 
     #[test]
