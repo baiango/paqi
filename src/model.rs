@@ -3634,10 +3634,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.mixer.update_with(bit, &self.inputs[..self.mix_n]);
         {
-            let live = &self.live_preds;
+            let live = &self.live_preds[..self.n_live_preds];
             let preds = &mut self.preds;
-            for a in 0..self.n_live_preds {
-                let e = unsafe { *live.get_unchecked(a) } as usize;
+            let mut chunks = live.chunks_exact(4);
+            for chunk in &mut chunks {
+                let e0 = chunk[0] as usize;
+                let e1 = chunk[1] as usize;
+                let e2 = chunk[2] as usize;
+                let e3 = chunk[3] as usize;
+                unsafe {
+                    preds.get_unchecked_mut(e0).update(bit);
+                    preds.get_unchecked_mut(e1).update(bit);
+                    preds.get_unchecked_mut(e2).update(bit);
+                    preds.get_unchecked_mut(e3).update(bit);
+                }
+            }
+            for &e in chunks.remainder() {
+                let e = e as usize;
                 unsafe { preds.get_unchecked_mut(e) }.update(bit);
             }
         }
@@ -4465,6 +4478,59 @@ mod tests {
                         "col_fast ch={ch} y={y} c={c}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn unrolled_expert_update_matches_reference_for_all_live_counts() {
+        type TestModel = Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>;
+        fn seed(m: &mut TestModel) {
+            for e in 0..m.n_preds {
+                let pred = &mut m.preds[e];
+                pred.set((e * 7 + 3) as u32);
+                pred.mode = 1;
+                pred.idx = (e * 17 + 1) & pred.conf.mask();
+                pred.pbit = (e & 1) as u8;
+                pred.rescue_idx = (e * 19 + 2) & pred.rescue.mask();
+            }
+        }
+        for n in 0..=34usize {
+            let mut a = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+            let mut b = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+            seed(&mut a);
+            seed(&mut b);
+            let mut live = [0u8; 34];
+            for (i, slot) in live.iter_mut().take(n).enumerate() {
+                *slot = i as u8;
+                if i % 2 == 1 {
+                    a.preds[i].mode = 2;
+                    b.preds[i].mode = 2;
+                }
+            }
+            a.n_live_preds = n;
+            a.live_preds[..n].copy_from_slice(&live[..n]);
+            let bit = (n & 1) as u32;
+            a.update(bit);
+            for i in 0..n {
+                b.preds[i].update(bit);
+            }
+            for e in 0..a.n_preds {
+                let pa = &a.preds[e];
+                let pb = &b.preds[e];
+                assert_eq!(pa.mode, pb.mode, "n={n} e={e} mode");
+                assert_eq!(pa.idx, pb.idx, "n={n} e={e} idx");
+                assert_eq!(pa.rescue_idx, pb.rescue_idx, "n={n} e={e} rescue_idx");
+                assert_eq!(
+                    pa.conf.p(pa.idx),
+                    pb.conf.p(pb.idx),
+                    "n={n} e={e} conf probability mismatch"
+                );
+                assert_eq!(
+                    pa.rescue.p(pa.rescue_idx),
+                    pb.rescue.p(pb.rescue_idx),
+                    "n={n} e={e} rescue probability mismatch"
+                );
             }
         }
     }
