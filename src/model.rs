@@ -788,9 +788,11 @@ impl PredExpert {
     #[inline(always)]
     fn predict_rescue(&mut self, bitpos: u32, prefix: u32) -> i32 {
         let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+        let prefix_low = prefix ^ (1u32 << bitpos);
         self.predict_rescue_hashed(
             bitpos,
-            prefix,
+            prefix_low,
+            8 - bitpos,
             rescue_b,
             bitpos.wrapping_mul(0x9E37_79B1),
         )
@@ -800,12 +802,12 @@ impl PredExpert {
     fn predict_rescue_hashed(
         &mut self,
         bitpos: u32,
-        prefix: u32,
+        prefix_low: u32,
+        shift: u32,
         rescue_b: u32,
         bit_mul: u32,
     ) -> i32 {
-        let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
-        if prefix != expected {
+        if (self.pred as u32) >> shift != prefix_low {
             let mut h = self.pred_mul9.wrapping_add(bit_mul) ^ rescue_b;
             h ^= h >> 15;
             h = h.wrapping_mul(0x2545_F491);
@@ -814,7 +816,7 @@ impl PredExpert {
             self.mode = 2;
             return self.rescue.p_premasked(idx);
         }
-        let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
+        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
         let idx = (bitpos as usize * 256) + self.conf_lo as usize;
         let pc = self.conf.p_premasked(idx);
         self.idx = idx;
@@ -4689,18 +4691,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let pred_base = self.pred_base;
         if self.tuning.format_version >= 9 {
-            let rescue_b = self
-                .prefix
-                .wrapping_mul(257)
-                .wrapping_mul(0x85EB_CA77);
-            let bit_mul = self.bitpos.wrapping_mul(0x9E37_79B1);
+            let bitpos = self.bitpos;
+            let prefix = self.prefix;
+            let prefix_low = prefix ^ (1u32 << bitpos);
+            let shift = 8 - bitpos;
+            let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+            let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
             let live = &self.live_preds;
+            let live = &live[..self.n_live_preds];
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
-            let live = &live[..self.n_live_preds];
-            let bitpos = self.bitpos;
-            let prefix = self.prefix;
             let mut chunks = live.chunks_exact(4);
             for chunk in &mut chunks {
                 let e0 = chunk[0] as usize;
@@ -4709,22 +4710,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e3 = chunk[3] as usize;
                 let p0 = unsafe {
                     preds.get_unchecked_mut(e0).predict_rescue_hashed(
-                        bitpos, prefix, rescue_b, bit_mul,
+                        bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
                 let p1 = unsafe {
                     preds.get_unchecked_mut(e1).predict_rescue_hashed(
-                        bitpos, prefix, rescue_b, bit_mul,
+                        bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
                 let p2 = unsafe {
                     preds.get_unchecked_mut(e2).predict_rescue_hashed(
-                        bitpos, prefix, rescue_b, bit_mul,
+                        bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
                 let p3 = unsafe {
                     preds.get_unchecked_mut(e3).predict_rescue_hashed(
-                        bitpos, prefix, rescue_b, bit_mul,
+                        bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
                 // SAFETY: probabilities are 12-bit values in 0..4096.
@@ -4743,7 +4744,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e = e as usize;
                 let p = unsafe {
                     preds.get_unchecked_mut(e).predict_rescue_hashed(
-                        bitpos, prefix, rescue_b, bit_mul,
+                        bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
                 // SAFETY: probabilities are 12-bit values in 0..4096.
@@ -5786,7 +5787,8 @@ mod tests {
                         .wrapping_mul(0x85EB_CA77);
                     let got = new.predict_rescue_hashed(
                         bitpos,
-                        prefix,
+                        prefix ^ (1u32 << bitpos),
+                        8 - bitpos,
                         rescue_b,
                         bitpos.wrapping_mul(0x9E37_79B1),
                     );
@@ -5870,7 +5872,8 @@ mod tests {
                 if m.preds[e].valid {
                     let p = m.preds[e].predict_rescue_hashed(
                         bitpos,
-                        prefix,
+                        prefix ^ (1u32 << bitpos),
+                        8 - bitpos,
                         rescue_b,
                         bitpos.wrapping_mul(0x9E37_79B1),
                     );
@@ -5921,7 +5924,11 @@ mod tests {
             for &e in chosen {
                 let e = e as usize;
                 let p = b.preds[e].predict_rescue_hashed(
-                    bitpos, prefix, rescue_b, bit_mul,
+                    bitpos,
+                    prefix ^ (1u32 << bitpos),
+                    8 - bitpos,
+                    rescue_b,
+                    bit_mul,
                 );
                 b.inputs[b.pred_base + e] = b.stretch_tbl[p as usize] as i32;
             }
