@@ -9,3 +9,5 @@ R32 SKIPPED alternative to accepted R31 (both claim slot 29; R31 measured -31464
 R33 ACCEPTED adv=1308339 ctl=384725 kodak=1514643 instr=33.376G (delta -2477 vs parent; estimate -2700; ctl +1 vs parent but equal frozen baseline, Kodak 0)
 R34 ACCEPTED adv=1257132 ctl=384725 kodak=1514643 instr=33.336G (delta -51207 vs parent; estimate -25000; ctl 0, Kodak 0)
 R35 ACCEPTED adv=1254611 ctl=384725 kodak=1514643 instr=33.528G (delta -2521 vs parent; estimate -4100, half -2050 met; ctl 0, Kodak 0)
+R36 SKIPPED alternative to accepted R34 (R34 measured -51207 vs R36 estimate -19200; both target low-bit logit on bits 2..7).
+R37 ACCEPTED adv=1235982 ctl=383989 kodak=1514588 instr=33.631G (delta -18629 vs parent; estimate -20500; ctl -736, Kodak -55; RSS 96.06MB vs 95.09MB)

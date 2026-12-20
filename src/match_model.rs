@@ -19,6 +19,17 @@ const SMALL_STREAM: usize = 262_144;
 /// matching delta bytes to keep short noise out of the normalized candidate.
 const NORM_MIN_MATCH: usize = 8;
 
+/// R37 per-column long same-column recurrence state.
+#[derive(Clone, Copy, Default)]
+struct Rec37State {
+    q: u8,
+    pred: u8,
+    pred_ok: bool,
+    locked: bool,
+    hist: u8,
+    filled: u8,
+}
+
 pub struct MatchModel {
     buf: Vec<u8>,
     table: Vec<u32>,
@@ -131,6 +142,11 @@ pub struct MatchModel {
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
+    /// Version-16 long same-column recurrence by exact four-V tags.
+    v16: bool,
+    rec_tag: Vec<u64>,
+    rec_y: Vec<u32>,
+    rec_state: Vec<Rec37State>,
     pub input: i32,
 }
 
@@ -160,6 +176,9 @@ impl MatchModel {
             Vec::new()
         };
         let v15 = format_version >= 15;
+        let v16 = format_version >= 16;
+        let rec_tag = if v16 { vec![0u64; 65536] } else { Vec::new() };
+        let rec_y = if v16 { vec![0u32; 65536] } else { Vec::new() };
         let tri_table = if v15 {
             vec![0u64; 1usize << 16]
         } else {
@@ -253,6 +272,10 @@ impl MatchModel {
             bit_valid: false,
             window: 0,
             v9: format_version >= 9,
+            v16,
+            rec_tag,
+            rec_y,
+            rec_state: Vec::new(),
             input: 0,
         }
     }
@@ -840,6 +863,96 @@ impl MatchModel {
                 }
             }
         }
+        // R37: long same-column recurrence from the exact tag of the last
+        // four same-column V values. Look up before inserting the current row;
+        // cache a confirmed period q, shadow-score the prediction and only
+        // present it as origin 6 when locked and strictly longer.
+        let mut rec_cand: Option<(u32, u8)> = None;
+        if self.v16 && self.row_bytes != 0 {
+            let rb = self.row_bytes;
+            if self.rec_state.len() < rb {
+                self.rec_state.resize(rb, Rec37State::default());
+            }
+            let off = self.row_off;
+            self.rec_state[off].pred_ok = false;
+            let y = pos / rb;
+            if y >= 5 {
+                let vp = self.vbuf.as_ptr();
+                let v1 = unsafe { *vp.add(pos - rb) };
+                let v2 = unsafe { *vp.add(pos - 2 * rb) };
+                let v3 = unsafe { *vp.add(pos - 3 * rb) };
+                let v4 = unsafe { *vp.add(pos - 4 * rb) };
+                let key4 = (v1 as u32)
+                    | ((v2 as u32) << 8)
+                    | ((v3 as u32) << 16)
+                    | ((v4 as u32) << 24);
+                let (rx, rc) = if self.row_planar {
+                    (off as u32, 0u32)
+                } else {
+                    let chs = self.row_channels as usize;
+                    ((off / chs) as u32, (off % chs) as u32)
+                };
+                let tag = (key4 as u64) | ((rx as u64) << 32) | ((rc as u64) << 62);
+                let h = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let slot = ((h ^ (h >> 32)) as usize) & 65535;
+                let old_y = self.rec_y[slot];
+                let old_tag = self.rec_tag[slot];
+                if !(v1 == v2 && v2 == v3 && v3 == v4)
+                    && old_y != 0
+                    && old_tag == tag
+                {
+                    let yp = old_y as usize;
+                    if y > yp {
+                        let q = y - yp;
+                        if q <= 96 && y >= q + 5 {
+                            let mut ok = true;
+                            for k in 1..=4usize {
+                                let a = unsafe { *vp.add(pos - k * rb) };
+                                let b = unsafe { *vp.add(pos - (q + k) * rb) };
+                                if a != b {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let st = &mut self.rec_state[off];
+                                if st.q != q as u8 {
+                                    st.q = q as u8;
+                                    st.hist = 0;
+                                    st.filled = 0;
+                                    st.locked = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.rec_tag[slot] = tag;
+                self.rec_y[slot] = y as u32;
+            }
+            let st = &mut self.rec_state[off];
+            let q = st.q as usize;
+            if q > 0 && y >= q + 5 {
+                let mut ok = true;
+                for k in 1..=4usize {
+                    let a = unsafe { *self.vbuf.get_unchecked(pos - k * rb) };
+                    let b = unsafe { *self.vbuf.get_unchecked(pos - (q + k) * rb) };
+                    if a != b {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let vsrc = unsafe { *self.vbuf.get_unchecked(pos - q * rb) };
+                    let above = unsafe { *self.buf.get_unchecked(pos - rb) };
+                    let pred = above.wrapping_add(vsrc);
+                    st.pred = pred;
+                    st.pred_ok = true;
+                    if st.locked {
+                        rec_cand = Some((12, pred));
+                    }
+                }
+            }
+        }
         if self.v14 {
             let mut chosen_len = if best_len > 0 && best_ptr < pos {
                 best_len
@@ -900,6 +1013,13 @@ impl MatchModel {
                     chosen_origin = 5;
                 }
             }
+            if let Some((rl, rp)) = rec_cand {
+                if rl > chosen_len {
+                    chosen_len = rl;
+                    chosen_pred = Some(rp);
+                    chosen_origin = 6;
+                }
+            }
             if let Some(pred) = chosen_pred {
                 self.valid = true;
                 self.len = chosen_len;
@@ -955,7 +1075,9 @@ impl MatchModel {
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
         let base = (self.len.min(15) as usize) * 8 + bitpos as usize;
-        let idx = if self.v15 && self.origin == 5 {
+        let idx = if self.v16 && self.origin == 6 {
+            6 * 128 + base
+        } else if self.v15 && self.origin == 5 {
             5 * 128 + base
         } else {
             base
@@ -1135,6 +1257,28 @@ impl MatchModel {
                 self.zwindow = (self.zwindow << 8) | z as u64;
                 self.last_z = z;
                 self.zbuf.push(z);
+            }
+            if self.v16 && !self.rec_state.is_empty() {
+                let st = &mut self.rec_state[self.row_off];
+                if st.pred_ok {
+                    let hit = st.pred == byte;
+                    st.pred_ok = false;
+                    st.hist = ((st.hist << 1) | hit as u8) & 0x0f;
+                    if st.locked {
+                        if st.hist.count_ones() <= 2 {
+                            st.locked = false;
+                            st.hist = 0;
+                            st.filled = 0;
+                        }
+                    } else {
+                        if st.filled < 4 {
+                            st.filled += 1;
+                        }
+                        if st.filled == 4 && st.hist == 0x0f {
+                            st.locked = true;
+                        }
+                    }
+                }
             }
             self.row_off += 1;
             if self.row_off == self.row_bytes {
