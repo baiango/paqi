@@ -8,3 +8,4 @@ Base 3268f2c: adv=918,087 ctl=383,886 kodak=1,514,567 instr=31.333G
 - R24 ACCEPTED adv=741,343 ctl=383,805 kodak=1,514,561 instr=31.615G (two-row raw gradient in slot 26, both lanes, set() unpooled, last-trial exact guard; #12 103,916->93,240; -29,275 vs parent)
 - R25 ACCEPTED adv=735,022 ctl=383,649 kodak=1,514,561 instr=31.823G (T-error hist -1/0/+1/other per lane, half-stretch Laplace prefix bias capped 1024; -6,321 vs parent)
 - R26 ACCEPTED adv=730,742 ctl=383,649 kodak=1,514,561 instr=31.852G (c0 suffix bias 768 from confirmed G-step residue mod4 + T_R geometry; -4,280 vs parent; causal guards: 128-step persistence, last step nonzero, reset suffix history, bit7 consistency)
+- R27 ACCEPTED adv=727,056 ctl=383,626 kodak=1,514,561 instr=31.979G (per-lane/parity raw H mod4 run>=16 nonzero residue, 896 suffix bias bits6/7 at c1/c2; combined r8 bias clipped 1536; -3,686 vs parent)

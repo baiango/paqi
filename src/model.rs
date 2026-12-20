@@ -1487,6 +1487,12 @@ pub struct Model<
     g_suf_trials: u8,
     r26_pred: u8,
     r26_ok: bool,
+    /// R27 v17: last raw horizontal step residue mod 4 and run length per
+    /// lane (R/B) and column parity, plus the pending c1/c2 suffix prediction.
+    lowstep_res: [[u8; 2]; 2],
+    lowstep_run: [[u8; 2]; 2],
+    r27_pred: u8,
+    r27_ok: bool,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1805,6 +1811,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             g_suf_trials: 0,
             r26_pred: 0,
             r26_ok: false,
+            lowstep_res: [[0; 2]; 2],
+            lowstep_run: [[0; 2]; 2],
+            r27_pred: 0,
+            r27_ok: false,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3225,6 +3235,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_h_lane = 2;
             self.raw_2r_lane = 2;
             self.r26_ok = false;
+            self.r27_ok = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4705,6 +4716,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.preds[27].set(pred);
                     }
                 }
+                // R27 (v17): transfer a confirmed nonzero raw horizontal step
+                // residue mod 4 for this lane and column parity.
+                let parity = x & 1;
+                let res = self.lowstep_res[lane][parity];
+                if self.lowstep_run[lane][parity] >= 16 && res != 0 {
+                    self.r27_pred = s_l
+                        .wrapping_add(res as u32)
+                        .wrapping_sub(pc_cur) as u8
+                        & 3;
+                    self.r27_ok = true;
+                }
             }
             // R26 (v17): infer the low two bits of leading A from the raw R
             // horizontal gradient and a confirmed raw-G step residue mod 4.
@@ -4942,6 +4964,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
         let mut bias = 0;
+        let mut r8_bias = 0i32;
         if self.tuning.format_version >= 16
             && self.raw_low_armed
             && self.bitpos >= 2
@@ -4977,10 +5000,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 || ((self.prefix & 1) as u8) == ((self.r26_pred >> 1) & 1);
             if consistent {
                 if bit != 0 {
-                    bias += 768;
+                    r8_bias += 768;
                 } else {
-                    bias -= 768;
+                    r8_bias -= 768;
                 }
+            }
+        }
+        if self.tuning.format_version >= 17 && self.r27_ok && self.bitpos >= 6 {
+            let bit = if self.bitpos == 6 {
+                (self.r27_pred >> 1) & 1
+            } else {
+                self.r27_pred & 1
+            };
+            if bit != 0 {
+                r8_bias += 896;
+            } else {
+                r8_bias -= 896;
             }
         }
         if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
@@ -5015,10 +5050,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if m0 + m1 != 0 {
                     let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095);
                     let add = (self.stretch_p(p as i32) / 2).clamp(-1024, 1024);
-                    bias += add;
+                    r8_bias += add;
                 }
             }
         }
+        bias += r8_bias.clamp(-1536, 1536);
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -5145,6 +5181,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     for v in h.iter_mut() {
                         *v >>= 1;
                     }
+                }
+                let shift = if lane == 0 { 0 } else { 16 };
+                let s_l = ((self.src_cache.l >> shift) & 0xff) as u8;
+                let step = actual_raw.wrapping_sub(s_l) & 3;
+                let parity = (self.cur_x & 1) as usize;
+                if step == self.lowstep_res[lane][parity]
+                    && self.lowstep_run[lane][parity] > 0
+                {
+                    if self.lowstep_run[lane][parity] < 16 {
+                        self.lowstep_run[lane][parity] += 1;
+                    }
+                } else {
+                    self.lowstep_res[lane][parity] = step as u8;
+                    self.lowstep_run[lane][parity] = 1;
                 }
                 self.raw_h_lane = 2;
             }
