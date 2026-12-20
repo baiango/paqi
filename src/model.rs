@@ -1280,6 +1280,11 @@ pub struct Model<
     r21_cand: [u8; 2],
     r21_idx: u32,
     r21_valid: bool,
+    /// R24: per-row cyclic tile rotation per (channel, 64-column span),
+    /// signed i8 offset or i8::MIN when abstaining, plus circular H of the
+    /// previous row per channel for prediction.
+    tile_rot: Vec<i8>,
+    tile_hprev: Vec<u8>,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1482,6 +1487,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r21_cand: [0; 2],
             r21_idx: 0,
             r21_valid: false,
+            tile_rot: Vec::new(),
+            tile_hprev: Vec::new(),
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -1935,6 +1942,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.v31_off[c] = 0;
             }
         }
+        let n_spans = (w + 63) / 64;
+        if self.tuning.format_version >= 15 && n_spans > 0 {
+            if self.tile_rot.len() < 4 * n_spans {
+                self.tile_rot.resize(4 * n_spans, i8::MIN);
+            }
+            self.tile_rot[..4 * n_spans].fill(i8::MIN);
+        }
         if w == 0 || rows_done < 2 {
             return;
         }
@@ -1947,6 +1961,96 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let samples = &img.samples;
         let ptr = samples.as_ptr();
+        if self.tuning.format_version >= 15 {
+            let nch = channels.min(4);
+            if self.tile_hprev.len() < nch * w {
+                self.tile_hprev.resize(nch * w, 0);
+            }
+            for c in 0..nch {
+                for span in 0..n_spans {
+                    let s0 = span * 64;
+                    let t = (w - s0).min(64);
+                    let idx_sp = c * n_spans + span;
+                    if t < 8 {
+                        continue;
+                    }
+                    let mut h2 = [0u8; 128];
+                    let mut any_diff = false;
+                    unsafe {
+                        let row1 = ptr.add((y - 1) * stride + c);
+                        let row2 = ptr.add((y - 2) * stride + c);
+                        let mut last1 = (*row1.add((s0 + t - 1) * channels) & 0xff) as u8;
+                        let mut last2 = (*row2.add((s0 + t - 1) * channels) & 0xff) as u8;
+                        let hp = self.tile_hprev.as_mut_ptr().add(c * w + s0);
+                        for i in 0..t {
+                            let p1 = (*row1.add((s0 + i) * channels) & 0xff) as u8;
+                            let p2 = (*row2.add((s0 + i) * channels) & 0xff) as u8;
+                            let d1 = p1.wrapping_sub(last1);
+                            let d2 = p2.wrapping_sub(last2);
+                            *hp.add(i) = d1;
+                            h2[i] = d2;
+                            any_diff |= d1 != 0 || d2 != 0;
+                            last1 = p1;
+                            last2 = p2;
+                        }
+                        for i in 0..t {
+                            h2[t + i] = h2[i];
+                        }
+                    }
+                    if !any_diff {
+                        continue;
+                    }
+                    let hp = &self.tile_hprev[c * w + s0..c * w + s0 + t];
+                    let hp8 = unsafe {
+                        (hp.as_ptr() as *const u64).read_unaligned()
+                    };
+                    let mut found = false;
+                    let mut best_err = u32::MAX;
+                    let mut best_abs = i32::MAX;
+                    let mut best_s = 0i32;
+                    for r in 0..t {
+                        // Fast 7/8 exact check on the first eight first
+                        // differences using packed little-endian bytes.
+                        let b = unsafe {
+                            (h2.as_ptr().add(r) as *const u64).read_unaligned()
+                        };
+                        let x = hp8 ^ b;
+                        let nz = (((x & 0x7f7f_7f7f_7f7f_7f7f)
+                            .wrapping_add(0x7f7f_7f7f_7f7f_7f7f))
+                            | x)
+                            & 0x8080_8080_8080_8080;
+                        if nz.count_ones() > 1 {
+                            continue;
+                        }
+                        let err = unsafe {
+                            mismatch_count_ptr(hp.as_ptr(), h2.as_ptr().add(r), t)
+                        };
+                        if err * 8 > t as u32 {
+                            continue;
+                        }
+                        let s = if r <= t / 2 {
+                            r as i32
+                        } else {
+                            r as i32 - t as i32
+                        };
+                        let abs_s = s.abs();
+                        if !found
+                            || err < best_err
+                            || (err == best_err
+                                && (abs_s < best_abs || (abs_s == best_abs && s < best_s)))
+                        {
+                            found = true;
+                            best_err = err;
+                            best_abs = abs_s;
+                            best_s = s;
+                        }
+                    }
+                    if found {
+                        self.tile_rot[idx_sp] = best_s as i8;
+                    }
+                }
+            }
+        }
         let mut starts = [0usize; 33];
         for (idx, start) in starts.iter_mut().enumerate() {
             let s = idx as i32 - 16;
@@ -2934,6 +3038,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        // R24: cyclic 64-column tile rotation fallback for slot 28 when the
+        // per-column diagonal certification did not propose a byte.
+        if self.tuning.format_version >= 15
+            && !self.preds[28].valid
+            && x & 63 != 0
+            && y >= 2
+            && c < 4
+        {
+            let w = img.width as usize;
+            let n_spans = (w + 63) / 64;
+            let span = x >> 6;
+            if span < n_spans && n_spans > 0 && self.tile_rot.len() >= 4 * n_spans {
+                let s = self.tile_rot[c * n_spans + span];
+                if s != i8::MIN {
+                    let s0 = span * 64;
+                    let t = (w - s0).min(64);
+                    let local = x - s0;
+                    let mut j = local as i32 + s as i32;
+                    if j < 0 {
+                        j += t as i32;
+                    } else if j >= t as i32 {
+                        j -= t as i32;
+                    }
+                    let h = self.tile_hprev[c * w + s0 + j as usize];
+                    self.preds[28].set(l.wrapping_add(h as u32) & 255);
+                }
+            }
+        }
+
         if self.tuning.format_version >= 14 {
             let vpred = (2 * u as i32 - uu as i32) & 255;
             self.cert_pred = vpred as u8;
@@ -3518,6 +3651,70 @@ mod tests {
         assert_eq!(m.r21_mask[base + 1], 1);
         // MED at (3,2): l=10,u=7,ul=20 -> min(l,u)=7 (not 12).
         assert_eq!(m.r21_med[idx], 0);
+    }
+
+    #[test]
+    fn r24_tile_rotation_both_signs_and_partial_span() {
+        let (w, h, ch) = (70usize, 3usize, 2usize);
+        let mut img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: ch as u8,
+            bits: 8,
+            samples: vec![0; w * h * ch],
+        };
+        let mut set = |x: usize, y: usize, c: usize, v: u8| {
+            img.samples[(y * w + x) * ch + c] = v as u16;
+        };
+        // Span 0 (64 samples): row0 arbitrary; row1 uses a +19 rotated H for
+        // channel 0 and a -19 (45) rotated H for channel 1.
+        let mut row0 = [0u8; 64];
+        for i in 0..64 {
+            row0[i] = ((i * 7 + 13) % 97) as u8;
+        }
+        let mut h = [0u8; 64];
+        let mut last = row0[63];
+        for i in 0..64 {
+            h[i] = row0[i].wrapping_sub(last);
+            last = row0[i];
+        }
+        for c in 0..2usize {
+            for i in 0..64 {
+                set(i, 0, c, row0[i]);
+            }
+            let shift = if c == 0 { 19usize } else { 45usize };
+            let mut row1 = [0u8; 64];
+            row1[0] = 5;
+            for i in 1..64 {
+                let hi = h[(i + shift) % 64];
+                row1[i] = row1[i - 1].wrapping_add(hi);
+            }
+            for i in 0..64 {
+                set(i, 1, c, row1[i]);
+            }
+        }
+        // Partial final span (length 6 < 8) must abstain.
+        for c in 0..2usize {
+            for x in 64..70 {
+                set(x, 0, c, (x as u8).wrapping_mul(3));
+                set(x, 1, c, (x as u8).wrapping_mul(5));
+            }
+        }
+        let tuning = Tuning {
+            format_version: 15,
+            ..Tuning::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        m.configure_layout(w, ch, false);
+        m.search_shift_reference(&img, w, 2);
+        assert_eq!(m.tile_rot[0 * 2 + 0], 19);
+        assert_eq!(m.tile_rot[1 * 2 + 0], -19);
+        assert_eq!(m.tile_rot[0 * 2 + 1], i8::MIN);
+        assert_eq!(m.tile_rot[1 * 2 + 1], i8::MIN);
     }
 
     #[test]
