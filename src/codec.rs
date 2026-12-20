@@ -21,7 +21,7 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 13 fences new model semantics behind the same fixed header;
 /// version 14 extends the fixed model geometry with four certified expert slots
 /// and the round-5 match domains behind the same all-zero feature header.
-pub(crate) const VERSION: u8 = 14;
+pub(crate) const VERSION: u8 = 15;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -408,6 +408,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
+    if tuning.format_version >= 15 && v10.is_zero() && !v10.needs_v11() {
+        return 15;
+    }
     if tuning.format_version >= 14 && v10.is_zero() && !v10.needs_v11() {
         14
     } else if tuning.format_version >= 11 {
@@ -1143,7 +1146,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 14, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 15, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1153,7 +1156,7 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 14);
+            assert_eq!(hdr.tuning.format_version, 15);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }

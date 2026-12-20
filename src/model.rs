@@ -46,7 +46,7 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// 13 fences DC-normalized match semantics behind the same fixed header;
 /// version 14 keeps that header and adds four certified predictor slots plus
 /// the round-5 match domains. v8..v13 decode behaviour stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 14;
+pub const CURRENT_FORMAT_VERSION: u8 = 15;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
