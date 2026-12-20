@@ -1341,6 +1341,8 @@ pub struct Model<
     raw_low_armed: bool,
     raw_low_lane: u8,
     raw_low_pc: u8,
+    /// R24: adaptive correctness counters for lane x low bit (2 x 6).
+    raw_low_cnt: CounterTable,
     r29_med: Box<[u8; 2048 * 4]>,
     r29_cand: [u8; 2],
     r29_valid: u8,
@@ -1563,6 +1565,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_low_armed: false,
             raw_low_lane: 2,
             raw_low_pc: 0,
+            raw_low_cnt: CounterTable::with_limit(4, 31),
             r29_med: Box::new([0; 2048 * 4]),
             r29_cand: [0; 2],
             r29_valid: 0,
@@ -3659,10 +3662,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && self.raw_low_armed
             && self.bitpos >= 2
         {
+            let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
+            let s = self.stretch_p(self.raw_low_cnt.p(idx)).clamp(-1856, 1856);
             if (self.raw_low_pred >> (7 - self.bitpos)) & 1 != 0 {
-                1280
+                s
             } else {
-                -1280
+                -s
             }
         } else {
             0
@@ -3713,6 +3718,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e = e as usize;
                 unsafe { preds.get_unchecked_mut(e) }.update(bit);
             }
+        }
+        if self.tuning.format_version >= 16 && self.raw_low_armed && self.bitpos >= 2 {
+            let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
+            let pred_bit = ((self.raw_low_pred >> (7 - self.bitpos)) & 1) as u32;
+            self.raw_low_cnt.update(idx, (pred_bit == bit) as u32);
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
