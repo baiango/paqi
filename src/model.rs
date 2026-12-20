@@ -1370,6 +1370,8 @@ pub struct Model<
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
+    /// R43: active context hashes packed by dense active ordinal.
+    dense_hashes: [u32; NM],
     mixer: Mixer,
     matchm: MatchModel,
     indirect: IndirectModel,
@@ -1805,21 +1807,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // streams reproduce their original collisions.
             table_bits[1] = 13;
         }
-        let counters = table_bits
-            .iter()
-            .enumerate()
-            .take(NM)
-            .map(|(i, &b)| {
-                if tuning.format_version >= 13 && !tuning.is_enabled(i) {
-                    // Inactive slots stay addressable at their vector index but
-                    // only need a tiny dummy table; active slots keep their
-                    // full allocated sizes.
-                    CounterTable::with_limit(4, tuning.limit)
-                } else {
-                    CounterTable::with_limit(b.min(cap), tuning.limit)
-                }
-            })
-            .collect();
         let n_preds = NP;
         let n_inputs = NI;
         let mixer_base_n = if NP > N_PRED_EXPERTS_V11 {
@@ -1830,8 +1817,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut active_ctx = [0u8; NM];
         let mut n_active_ctx = 0usize;
         let mut n_direct_ctx = 0usize;
-        for i in 0..NM {
+        let mut counters = Vec::with_capacity(NM);
+        for (i, &b) in table_bits.iter().enumerate().take(NM) {
             if tuning.is_enabled(i) {
+                counters.push(CounterTable::with_limit(b.min(cap), tuning.limit));
                 active_ctx[n_active_ctx] = i as u8;
                 n_active_ctx += 1;
                 if i < 2 && tuning.format_version >= 9 {
@@ -1839,6 +1828,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        counters.shrink_to_fit();
         let indirect_on = config.has(6) || tuning.use_indirect;
         let match_pos = n_active_ctx;
         let indirect_pos = match_pos + tuning.use_match as usize;
@@ -1850,6 +1840,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
+            dense_hashes: [0; NM],
             mixer: Mixer::with_lr_scaled(
                 mix_n,
                 if tuning.format_version >= 14 {
@@ -6000,6 +5991,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        for a in 0..self.n_active_ctx {
+            let slot = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
+            unsafe {
+                *self.dense_hashes.get_unchecked_mut(a) =
+                    *self.hashes.get_unchecked(slot);
+            }
+        }
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -6035,11 +6033,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let direct = self.direct_index;
         let ch = self.ch as u32;
         let left_byte = self.left_byte as u32;
-        // SAFETY: `active_ctx` holds distinct indices in `0..NM` in ascending
-        // order; the first `n_direct_ctx` are contexts 0 and/or 1.
+        // SAFETY: `active_ctx` maps dense ordinals to original slots in
+        // ascending order; `counters`, `idx`, `dense_hashes` and `inputs` are
+        // indexed by the dense ordinal.
         for a in 0..self.n_direct_ctx {
             let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
-            let counter = unsafe { self.counters.get_unchecked(i) };
+            let counter = unsafe { self.counters.get_unchecked(a) };
             let idx = if direct {
                 let raw = if i == 0 {
                     (ch << 8) | prefix_byte
@@ -6048,21 +6047,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 raw as usize & counter.mask()
             } else {
-                (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask()
+                (unsafe { *self.dense_hashes.get_unchecked(a) } ^ ps) as usize
+                    & counter.mask()
             };
             let p = counter.p_premasked(idx);
             unsafe {
-                *self.idx.get_unchecked_mut(i) = idx;
+                *self.idx.get_unchecked_mut(a) = idx;
                 *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
             }
         }
         for a in self.n_direct_ctx..self.n_active_ctx {
-            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
-            let counter = unsafe { self.counters.get_unchecked(i) };
-            let idx = (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask();
+            let counter = unsafe { self.counters.get_unchecked(a) };
+            let idx = (unsafe { *self.dense_hashes.get_unchecked(a) } ^ ps) as usize
+                & counter.mask();
             let p = counter.p_premasked(idx);
             unsafe {
-                *self.idx.get_unchecked_mut(i) = idx;
+                *self.idx.get_unchecked_mut(a) = idx;
                 *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
             }
         }
@@ -6426,15 +6426,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
-        for a in 0..self.n_active_ctx {
-            // SAFETY: same invariant as the context prediction loop.
-            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
-            let idx = unsafe { *self.idx.get_unchecked(i) };
-            unsafe {
-                self.counters
-                    .get_unchecked_mut(i)
-                    .update_premasked(idx, bit);
-            }
+        for (counter, &idx) in self.counters.iter_mut().zip(self.idx[..self.n_active_ctx].iter()) {
+            counter.update_premasked(idx, bit);
         }
         self.matchm.update_bit(bit);
         if self.indirect_on() {
