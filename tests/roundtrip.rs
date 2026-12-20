@@ -270,10 +270,10 @@ fn version_eight_streams_decode_on_the_legacy_path() {
     assert_eq!(header.tuning.format_version, 8);
 
     let current = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
-    assert_eq!(current[5], 13);
+    assert_eq!(current[5], 14);
     assert_ne!(
         current, coded,
-        "v13 model semantics must change the payload"
+        "v14 model semantics must change the payload"
     );
 }
 
@@ -470,7 +470,7 @@ fn default_encoding_never_selects_aligned_colour() {
     assert_eq!(find_horizontal_shift(&img, 2), 6);
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let h = codec::read_header(&coded).unwrap();
-    assert_eq!(coded[5], 13);
+    assert_eq!(coded[5], 14);
     assert_eq!(h.color, ColorMode::Diff);
     assert_eq!(h.align, None);
     let (back, _) = codec::decode(&coded).unwrap();
@@ -493,7 +493,7 @@ fn malformed_layout_flags_are_rejected() {
 #[test]
 fn unknown_container_version_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
-    for v in [7u8, 14] {
+    for v in [7u8, 15] {
         let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
         coded[5] = v;
         let err = codec::decode(&coded).unwrap_err();

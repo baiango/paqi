@@ -21,10 +21,17 @@ impl Mixer {
     }
 
     pub fn with_lr(n: usize, n_sets: usize, lr_shift: u32) -> Self {
+        Self::with_lr_init(n, n_sets, lr_shift, n)
+    }
+
+    /// Like `with_lr`, but initialises each weight using `init_n` active
+    /// inputs. Version 14 keeps its base 59-input scale while four extra
+    /// expert slots sit unarmed after the bias.
+    pub fn with_lr_init(n: usize, n_sets: usize, lr_shift: u32, init_n: usize) -> Self {
         Self {
             n,
             n_sets,
-            w: vec![(65536 / n as i32).max(1); n * n_sets],
+            w: vec![(65536 / init_n.max(1) as i32).max(1); n * n_sets],
             inputs: vec![0; n],
             squash_tbl: std::sync::LazyLock::force(&crate::tables::SQUASH),
             sel: 0,

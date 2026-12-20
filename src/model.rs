@@ -28,6 +28,7 @@ pub const N_MODELS_V11: usize = 26;
 pub const N_PRED_EXPERTS: usize = 17;
 pub const N_PRED_EXPERTS_V10: usize = 24;
 pub const N_PRED_EXPERTS_V11: usize = 30;
+pub const N_PRED_EXPERTS_V14: usize = 34;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
 const REF_LAGS: usize = 64;
@@ -36,14 +37,16 @@ const REF_MIN_SAMPLES: u32 = 16;
 pub const N_INPUTS: usize = N_MODELS + 2 + N_PRED_EXPERTS + 1; // contexts + match + indirect + predictors + bias
 pub const N_INPUTS_V10: usize = N_MODELS_V10 + 2 + N_PRED_EXPERTS_V10 + 1;
 pub const N_INPUTS_V11: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V11 + 1;
+pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 
 /// Container format version written by new encoders. Version 10 adds the
 /// self-describing feature header; version 11 widens periods, adds reference
 /// modes and the 26-context/30-predictor model; version 12 fixes the default
 /// path to that geometry with universal causal reference predictors. Version
-/// 13 fences new model semantics behind the same fixed header; v8..v12
-/// decode behaviour stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 13;
+/// 13 fences DC-normalized match semantics behind the same fixed header;
+/// version 14 keeps that header and adds four certified predictor slots plus
+/// the round-5 match domains. v8..v13 decode behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 14;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -981,6 +984,7 @@ pub struct Model<
     counters: Vec<CounterTable>,
     active_ctx: [u8; NM],
     n_active_ctx: usize,
+    n_direct_ctx: usize,
     mixer: Mixer,
     matchm: MatchModel,
     indirect: IndirectModel,
@@ -1058,9 +1062,16 @@ pub struct Model<
     pending_c: u8,
     has_pending: bool,
     live_preds: [u8; NP],
+    n_base_live: usize,
     n_live_preds: usize,
     n_preds: usize,
     n_inputs: usize,
+    bias_idx: usize,
+    mix_len: usize,
+    /// v14 keeps the four new expert slots after the bias in the mixer input
+    /// buffer so the base 59-input geometry can be evaluated without touching
+    /// the extra slots while they are unarmed.
+    mixer_base_n: usize,
     config: ModelConfig,
 }
 
@@ -1108,12 +1119,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             .collect();
         let n_preds = NP;
         let n_inputs = NI;
+        let mixer_base_n = if NP > N_PRED_EXPERTS_V11 {
+            NM + 2 + N_PRED_EXPERTS_V11 + 1
+        } else {
+            n_inputs
+        };
         let mut active_ctx = [0u8; NM];
         let mut n_active_ctx = 0usize;
+        let mut n_direct_ctx = 0usize;
         for i in 0..NM {
             if tuning.is_enabled(i) {
                 active_ctx[n_active_ctx] = i as u8;
                 n_active_ctx += 1;
+                if i < 2 && tuning.format_version >= 9 {
+                    n_direct_ctx += 1;
+                }
             }
         }
         let indirect_on = config.has(6) || tuning.use_indirect;
@@ -1121,7 +1141,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             counters,
             active_ctx,
             n_active_ctx,
-            mixer: Mixer::with_lr(n_inputs, 4 * 4 * 4 * 16 * 8, tuning.lr_shift),
+            n_direct_ctx,
+            mixer: Mixer::with_lr_init(
+                n_inputs,
+                4 * 4 * 4 * 16 * 8,
+                tuning.lr_shift,
+                mixer_base_n,
+            ),
             matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: if config.has(6) {
                 IndirectModel::new_v2(total_bytes)
@@ -1192,9 +1218,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pending_c: 0,
             has_pending: false,
             live_preds: [0; NP],
+            n_base_live: 0,
             n_live_preds: 0,
             n_preds,
             n_inputs,
+            bias_idx: NM + 2 + n_preds.min(N_PRED_EXPERTS_V11),
+            mix_len: mixer_base_n,
+            mixer_base_n,
             config,
         }
     }
@@ -2402,19 +2432,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // Maintain the list of predictor experts that are valid for this
         // byte; inactive experts stay at a zero mixer input without paying a
         // per-bit scan over every reserved slot.
-        for a in 0..self.n_live_preds {
+        for a in 0..self.n_base_live {
             let e = self.live_preds[a] as usize;
             self.inputs[NM + 2 + e] = 0;
         }
+        for a in self.n_base_live..self.n_live_preds {
+            let e = self.live_preds[a] as usize;
+            self.inputs[NM + 3 + e] = 0;
+        }
         self.n_live_preds = 0;
+        self.n_base_live = 0;
+        let base_preds = self.n_preds.min(N_PRED_EXPERTS_V11);
+        let mut extra_active = false;
         if self.tuning.pred_experts {
-            for e in 0..self.n_preds {
+            for e in 0..base_preds {
                 if self.preds[e].valid {
                     self.live_preds[self.n_live_preds] = e as u8;
                     self.n_live_preds += 1;
+                    self.n_base_live += 1;
+                }
+            }
+            for e in base_preds..self.n_preds {
+                if self.preds[e].valid {
+                    self.live_preds[self.n_live_preds] = e as u8;
+                    self.n_live_preds += 1;
+                    extra_active = true;
                 }
             }
         }
+        self.mix_len = if extra_active {
+            self.n_inputs
+        } else {
+            self.mixer_base_n
+        };
 
         self.prefix = 1;
         self.bitpos = 0;
@@ -2445,26 +2495,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Probability (12 bit) that the next bit is 1.
     #[inline]
     pub fn predict(&mut self) -> i32 {
-        let ps = self.salts[(self.prefix & 0xff) as usize];
-        for a in 0..self.n_active_ctx {
-            // SAFETY: `active_ctx[..n_active_ctx]` holds distinct indices in
-            // `0..NM`; `counter`, `idx`, `hashes` and `inputs` all have NM
-            // entries.
+        let prefix_byte = self.prefix & 255;
+        let ps = self.salts[prefix_byte as usize];
+        let tbl = self.stretch_tbl;
+        let direct = self.direct_index;
+        let ch = self.ch as u32;
+        let left_byte = self.left_byte as u32;
+        // SAFETY: `active_ctx` holds distinct indices in `0..NM` in ascending
+        // order; the first `n_direct_ctx` are contexts 0 and/or 1.
+        for a in 0..self.n_direct_ctx {
             let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
             let counter = unsafe { self.counters.get_unchecked(i) };
-            let idx = if self.tuning.format_version >= 9 && self.direct_index && i < 2 {
+            let idx = if direct {
                 let raw = if i == 0 {
-                    ((self.ch as u32) << 8) | (self.prefix & 255)
+                    (ch << 8) | prefix_byte
                 } else {
-                    ((self.ch as u32) << 16) | ((self.prefix & 255) << 8) | self.left_byte as u32
+                    (ch << 16) | (prefix_byte << 8) | left_byte
                 };
                 raw as usize & counter.mask()
             } else {
                 (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask()
             };
+            let p = counter.p_premasked(idx);
             unsafe {
                 *self.idx.get_unchecked_mut(i) = idx;
-                *self.inputs.get_unchecked_mut(i) = self.stretch_p(counter.p_premasked(idx));
+                *self.inputs.get_unchecked_mut(i) =
+                    *tbl.get_unchecked(p as usize) as i32;
+            }
+        }
+        for a in self.n_direct_ctx..self.n_active_ctx {
+            // SAFETY: same invariants as the direct loop.
+            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
+            let counter = unsafe { self.counters.get_unchecked(i) };
+            let idx = (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask();
+            let p = counter.p_premasked(idx);
+            unsafe {
+                *self.idx.get_unchecked_mut(i) = idx;
+                *self.inputs.get_unchecked_mut(i) =
+                    *tbl.get_unchecked(p as usize) as i32;
             }
         }
         self.inputs[NM] = if self.tuning.use_match {
@@ -2485,7 +2553,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
-            for a in 0..self.n_live_preds {
+            for a in 0..self.n_base_live {
                 let e = unsafe { *live.get_unchecked(a) } as usize;
                 let p =
                     unsafe { preds.get_unchecked_mut(e) }.predict_rescue(self.bitpos, self.prefix);
@@ -2495,6 +2563,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inputs.get_unchecked_mut(NM + 2 + e) = s;
                 }
             }
+            if self.n_live_preds > self.n_base_live {
+                for a in self.n_base_live..self.n_live_preds {
+                    let e = unsafe { *live.get_unchecked(a) } as usize;
+                    let p = unsafe { preds.get_unchecked_mut(e) }
+                        .predict_rescue(self.bitpos, self.prefix);
+                    let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
+                    unsafe {
+                        *inputs.get_unchecked_mut(NM + 3 + e) = s;
+                    }
+                }
+            }
         } else {
             for a in 0..self.n_live_preds {
                 let e = self.live_preds[a] as usize;
@@ -2502,7 +2581,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.inputs[NM + 2 + e] = p.map_or(0, |v| self.stretch_p(v));
             }
         }
-        self.inputs[NM + 2 + self.n_preds] = 256; // bias
+        self.inputs[self.bias_idx] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
@@ -2510,8 +2589,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
+        let mix_len = self.mix_len;
         self.mixer
-            .predict_with(&self.inputs[..self.n_inputs])
+            .predict_with(&self.inputs[..mix_len])
             .clamp(1, 4095)
     }
 
@@ -2531,7 +2611,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.indirect_on() {
             self.indirect.update_bit(bit);
         }
-        self.mixer.update_with(bit, &self.inputs[..self.n_inputs]);
+        let mix_len = self.mix_len;
+        self.mixer.update_with(bit, &self.inputs[..mix_len]);
         {
             let live = &self.live_preds;
             let preds = &mut self.preds;

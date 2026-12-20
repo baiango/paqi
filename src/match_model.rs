@@ -33,6 +33,15 @@ pub struct MatchModel {
     nptr_off: usize,
     dwindow: u64,
     last_d: u8,
+    /// Version-14 vertical-Up normalized (vertical modular delta) domain.
+    v14: bool,
+    v_table: Vec<u32>,
+    v_mask: usize,
+    vbuf: Vec<u8>,
+    vlen: u32,
+    vptr: usize,
+    vwindow: u64,
+    last_v: u8,
     /// Current byte's normalized context.
     norm_enabled: bool,
     row_bytes: usize,
@@ -75,8 +84,14 @@ impl MatchModel {
         let small = format_version >= 9 && total_bytes <= SMALL_STREAM;
         let (min_match, hash_len) = if small { (6, 6) } else { (MIN_MATCH, HASH_LEN) };
         let norm_enabled = format_version >= 13;
+        let v14 = format_version >= 14;
         let norm_bits = bits.saturating_sub(2).max(12);
         let norm_table = if norm_enabled {
+            vec![0u32; 1usize << norm_bits]
+        } else {
+            Vec::new()
+        };
+        let v_table = if v14 {
             vec![0u32; 1usize << norm_bits]
         } else {
             Vec::new()
@@ -94,6 +109,14 @@ impl MatchModel {
             nptr_off: 0,
             dwindow: 0,
             last_d: 0,
+            v14,
+            v_table,
+            v_mask: if v14 { (1usize << norm_bits) - 1 } else { 0 },
+            vbuf: Vec::with_capacity(if v14 { total_bytes.max(16) } else { 0 }),
+            vlen: 0,
+            vptr: 0,
+            vwindow: 0,
+            last_v: 0,
             norm_enabled,
             row_bytes: 0,
             row_channels: 0,
@@ -379,15 +402,98 @@ impl MatchModel {
                 let d_pred = self.norm_d_at(self.nptr, self.nptr_off);
                 let pred = d_pred.wrapping_add(self.cur_left);
                 let nl = self.nlen;
-                if nl > best_len {
-                    best_len = nl;
+                if self.v14 || nl > best_len {
                     norm_cand = Some((nl, pred));
                 }
             }
         }
-        if let Some((_, pred)) = norm_cand {
+        // Version-14 vertical-Up normalized candidate: V[pos] = byte[pos] -
+        // byte[pos - row_bytes] after row 0 (row 0 stores raw bytes). Ties
+        // prefer raw, then vertical, then horizontal.
+        let mut vert_cand: Option<(u32, u8)> = None;
+        if self.v14 && self.row_bytes != 0 {
+            if self.vlen > 0 {
+                if self.vptr < pos
+                    && unsafe { *self.vbuf.get_unchecked(self.vptr) } == self.last_v
+                {
+                    self.vlen += 1;
+                    self.vptr += 1;
+                } else {
+                    self.vlen = 0;
+                }
+            }
+            if pos >= self.hash_len {
+                let h = Self::hash_window(self.vwindow, self.hash_len) & self.v_mask;
+                // SAFETY: `v_mask` matches the allocated table length.
+                let cand = unsafe { *self.v_table.get_unchecked(h) } as usize;
+                unsafe {
+                    *self.v_table.get_unchecked_mut(h) = pos as u32;
+                }
+                if self.vlen == 0 && cand >= NORM_MIN_MATCH && cand < pos
+                    && pos >= NORM_MIN_MATCH
+                {
+                    // Materialized V bytes make confirmation one word compare.
+                    let vp = self.vbuf.as_ptr();
+                    let a = unsafe {
+                        (vp.add(pos - NORM_MIN_MATCH) as *const u64).read_unaligned()
+                    };
+                    let b = unsafe {
+                        (vp.add(cand - NORM_MIN_MATCH) as *const u64).read_unaligned()
+                    };
+                    if u64::from_le(a) == u64::from_le(b) {
+                        self.vlen = NORM_MIN_MATCH as u32;
+                        self.vptr = cand;
+                    }
+                }
+            }
+            if self.vlen > 0 && self.vptr < pos && pos >= self.row_bytes {
+                // SAFETY: `pos >= row_bytes` gives an above byte in `buf`,
+                // and `vptr < pos` indexes a decoded V byte.
+                let above = unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
+                let v = unsafe { *self.vbuf.get_unchecked(self.vptr) };
+                let pred = v.wrapping_add(above);
+                vert_cand = Some((self.vlen, pred));
+            }
+        }
+        if self.v14 {
+            let mut chosen_len = if best_len > 0 && best_ptr < pos {
+                best_len
+            } else {
+                0
+            };
+            let mut chosen_pred = if chosen_len > 0 {
+                Some(self.buf[best_ptr])
+            } else {
+                None
+            };
+            let mut chosen_origin = origin;
+            if let Some((vl, vp)) = vert_cand {
+                if vl > chosen_len && (self.hash_len != 6 || vl >= 10) {
+                    chosen_len = vl;
+                    chosen_pred = Some(vp);
+                    chosen_origin = 3;
+                }
+            }
+            if let Some((nl, np)) = norm_cand {
+                if nl > chosen_len {
+                    chosen_len = nl;
+                    chosen_pred = Some(np);
+                    chosen_origin = 2;
+                }
+            }
+            if let Some(pred) = chosen_pred {
+                self.valid = true;
+                self.len = chosen_len;
+                self.pred = pred;
+                self.origin = chosen_origin;
+            } else {
+                self.valid = false;
+                self.len = 0;
+                self.origin = 0;
+            }
+        } else if let Some((nl, pred)) = norm_cand {
             self.valid = true;
-            self.len = best_len;
+            self.len = nl;
             self.pred = pred;
             self.origin = 2;
         } else if best_len > 0 && best_ptr < pos {
@@ -457,12 +563,26 @@ impl MatchModel {
             };
             self.dwindow = (self.dwindow << 8) | d as u64;
             self.last_d = d;
+            if self.v14 {
+                let idx = self.buf.len();
+                let v = if idx < self.row_bytes {
+                    byte
+                } else {
+                    byte.wrapping_sub(unsafe { *self.buf.get_unchecked(idx - self.row_bytes) })
+                };
+                self.vwindow = (self.vwindow << 8) | v as u64;
+                self.last_v = v;
+                self.vbuf.push(v);
+            }
             self.row_off += 1;
             if self.row_off == self.row_bytes {
                 self.row_off = 0;
             }
         }
         self.buf.push(byte);
+        if self.v14 && self.row_bytes != 0 {
+            debug_assert_eq!(self.vbuf.len(), self.buf.len());
+        }
     }
 }
 
@@ -614,6 +734,80 @@ mod tests {
         stream.extend_from_slice(&pattern);
         after(&mut m, &stream);
         assert_eq!(m.len, 0);
+    }
+
+    #[test]
+    fn v14_vertical_domain_tracks_rows_for_all_widths_and_channels() {
+        for &ch in &[1usize, 2, 3, 4] {
+            for &w in &[1usize, 2, 3, 255, 256] {
+                let row_bytes = w * ch;
+                let mut m = MatchModel::new(row_bytes * 24, 14);
+                m.configure(w, ch, false);
+                let mut seed = 0x1234_5678_9abc_def0u64;
+                let mut step = vec![0u8; row_bytes];
+                for v in step.iter_mut() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *v = (seed >> 33) as u8;
+                }
+                if step.iter().all(|&v| v == 0) {
+                    step[0] = 37;
+                }
+                let mut above = vec![0u8; row_bytes];
+                for (i, v) in above.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *v = ((seed >> 33) as u8).wrapping_add(i as u8);
+                }
+                let mut matched = 0usize;
+                let mut saw_origin = false;
+                for y in 0..24 {
+                    for x in 0..row_bytes {
+                        let byte = if y == 0 {
+                            above[x]
+                        } else {
+                            above[x].wrapping_add(step[x])
+                        };
+                        m.begin_byte();
+                        if y >= 2 && m.valid && m.origin == 3 {
+                            saw_origin = true;
+                            if m.pred == byte {
+                                matched += 1;
+                            }
+                        }
+                        m.end_byte(byte);
+                        above[x] = byte;
+                    }
+                    assert_eq!(m.buf.len(), (y + 1) * row_bytes);
+                    assert_eq!(m.vbuf.len(), m.buf.len());
+                }
+                assert!(saw_origin, "w={w} ch={ch}: vertical origin never selected");
+                assert!(matched > 0, "w={w} ch={ch}: vertical domain never predicted");
+            }
+        }
+    }
+
+    #[test]
+    fn v14_vertical_domain_respects_planar_row_stride() {
+        for &w in &[3usize, 256] {
+            let mut m = MatchModel::new(w * 10, 14);
+            m.configure(w, 3, true);
+            let step: Vec<u8> = (0..w).map(|x| (x * 13 + 7) as u8).collect();
+            let mut above: Vec<u8> = (0..w).map(|x| (x * 5 + 11) as u8).collect();
+            for y in 0..10 {
+                for x in 0..w {
+                    let byte = if y == 0 {
+                        above[x]
+                    } else {
+                        above[x].wrapping_add(step[x])
+                    };
+                    m.begin_byte();
+                    m.end_byte(byte);
+                    above[x] = byte;
+                }
+            }
+            assert_eq!(m.row_bytes, w);
+            assert_eq!(m.row_stride, 1);
+            assert_eq!(m.vbuf.len(), m.buf.len());
+        }
     }
 
     #[test]

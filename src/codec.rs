@@ -8,8 +8,9 @@ use crate::image::{
     ColorMode, ImageData,
 };
 use crate::model::{
-    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_MODELS, N_MODELS_V10,
-    N_MODELS_V11, N_PRED_EXPERTS, N_PRED_EXPERTS_V10, N_PRED_EXPERTS_V11,
+    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_INPUTS_V14, N_MODELS,
+    N_MODELS_V10, N_MODELS_V11, N_PRED_EXPERTS, N_PRED_EXPERTS_V10, N_PRED_EXPERTS_V11,
+    N_PRED_EXPERTS_V14,
 };
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
@@ -17,8 +18,10 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// header; version 11 widens periods to 0..64 and adds reference/DC modes;
 /// version 12 is the fixed default path using the 26/30/59 model geometry and
 /// universal causal reference predictors with an all-zero feature header;
-/// version 13 fences new model semantics behind the same fixed header.
-pub(crate) const VERSION: u8 = 13;
+/// version 13 fences new model semantics behind the same fixed header;
+/// version 14 extends the fixed model geometry with four certified expert slots
+/// and the round-5 match domains behind the same all-zero feature header.
+pub(crate) const VERSION: u8 = 14;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -405,7 +408,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 11 {
+    if tuning.format_version >= 14 && v10.is_zero() && !v10.needs_v11() {
+        14
+    } else if tuning.format_version >= 11 {
         if v10.needs_v11() {
             11
         } else if v10.is_zero() {
@@ -787,7 +792,9 @@ fn encode_payload(
         return Err("internal error: expected an 8-bit plane".into());
     }
     let config = model_config(v10, channel_planar);
-    if tuning.format_version >= 11 {
+    if tuning.format_version >= 14 {
+        encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(img, tuning, config)
+    } else if tuning.format_version >= 11 {
         encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V11, N_INPUTS_V11>(img, tuning, config)
     } else if tuning.format_version >= 10 {
         encode_stream::<N_MODELS_V10, N_PRED_EXPERTS_V10, N_INPUTS_V10>(img, tuning, config)
@@ -985,7 +992,11 @@ fn decode_payload(
         samples: vec![0u16; total],
     };
     let config = model_config(v10, channel_planar);
-    if tuning.format_version >= 11 {
+    if tuning.format_version >= 14 {
+        decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
+            &mut img, payload, tuning, config,
+        )?;
+    } else if tuning.format_version >= 11 {
         decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V11, N_INPUTS_V11>(
             &mut img, payload, tuning, config,
         )?;
@@ -1132,7 +1143,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 13, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 14, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1142,7 +1153,7 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 13);
+            assert_eq!(hdr.tuning.format_version, 14);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
@@ -1596,12 +1607,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v8_to_v12_fixtures_decode_and_reencode_unchanged() {
+    fn legacy_v8_to_v13_fixtures_decode_and_reencode_unchanged() {
         let rgb = fixture_rgb(24, 20);
         for (v, bytes) in [
             (8u8, &include_bytes!("../tests/data/fixtures/v8.paq")[..]),
             (9, &include_bytes!("../tests/data/fixtures/v9.paq")[..]),
             (12, &include_bytes!("../tests/data/fixtures/v12.paq")[..]),
+            (13, &include_bytes!("../tests/data/fixtures/v13.paq")[..]),
         ] {
             let (back, _) = decode(bytes).unwrap();
             assert_eq!(back, rgb, "v{v} decode");

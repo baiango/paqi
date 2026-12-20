@@ -430,7 +430,7 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
         "model     {} contexts + {} predictors, lr 2^-{}, count limit {}, tables {:+}",
         h.tuning.model_mask.count_ones(),
         if h.tuning.pred_experts {
-            paqi::model::N_PRED_EXPERTS
+            paqi::model::N_PRED_EXPERTS_V14
         } else {
             0
         },
