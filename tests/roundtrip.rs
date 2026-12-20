@@ -270,10 +270,10 @@ fn version_eight_streams_decode_on_the_legacy_path() {
     assert_eq!(header.tuning.format_version, 8);
 
     let current = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
-    assert_eq!(current[5], 16);
+    assert_eq!(current[5], 17);
     assert_ne!(
         current, coded,
-        "v16 model semantics must change the payload"
+        "v17 model semantics must change the payload"
     );
 }
 
@@ -470,7 +470,7 @@ fn default_encoding_never_selects_aligned_colour() {
     assert_eq!(find_horizontal_shift(&img, 2), 6);
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let h = codec::read_header(&coded).unwrap();
-    assert_eq!(coded[5], 16);
+    assert_eq!(coded[5], 17);
     assert_eq!(h.color, ColorMode::Diff);
     assert_eq!(h.align, None);
     let (back, _) = codec::decode(&coded).unwrap();
@@ -493,7 +493,7 @@ fn malformed_layout_flags_are_rejected() {
 #[test]
 fn unknown_container_version_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
-    for v in [7u8, 17] {
+    for v in [7u8, 18] {
         let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
         coded[5] = v;
         let err = codec::decode(&coded).unwrap_err();
@@ -526,4 +526,29 @@ fn frozen_v15_fixture_decodes_on_legacy_path() {
     tuning.format_version = 15;
     let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
     assert_eq!(coded, bytes, "frozen v15 re-encode");
+}
+
+#[test]
+fn frozen_v16_fixture_decodes_on_legacy_path() {
+    let img = make_image(24, 20, 3, 8, |x, y, c| {
+        let idx = y * 24 + x;
+        let mut seed = 0x51f1_2026u32;
+        for _ in 0..=idx {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1013904223);
+        }
+        let n = ((seed >> 24) & 7) as u32;
+        match c {
+            0 => ((x as u32 * 9 + y as u32 * 3 + n) & 0xff) as u16,
+            1 => ((x as u32 * 4 + y as u32 * 7 + (n >> 1)) & 0xff) as u16,
+            _ => (((x ^ y) as u32 * 5 + n) & 0xff) as u16,
+        }
+    });
+    let bytes = include_bytes!("data/fixtures/v16.paq");
+    let (back, header) = codec::decode(bytes).unwrap();
+    assert_eq!(header.tuning.format_version, 16);
+    assert_eq!(back, img, "frozen v16 decode");
+    let mut tuning = Tuning::level(2);
+    tuning.format_version = 16;
+    let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(coded, bytes, "frozen v16 re-encode");
 }

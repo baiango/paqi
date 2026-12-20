@@ -47,8 +47,9 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// version 14 keeps that header and adds four certified predictor slots plus
 /// the round-5 match domains. Version 15 keeps the same header and geometry
 /// with causal local-shift predictors. Version 16 adds fixed-lift raw low-bit
-/// colour evidence. v8..v15 decode behaviour stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 16;
+/// colour evidence. Version 17 adds round-8 causal raw evidence. v8..v16
+/// decode behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 17;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -1458,6 +1459,14 @@ pub struct Model<
     raw_low_pc: u8,
     /// R24: adaptive correctness counters for lane x low bit (2 x 6).
     raw_low_cnt: CounterTable,
+    /// R21 v17: per-lane rolling 16-trial masks for raw horizontal-gradient
+    /// extrapolation from the row above and stored-byte MED, plus the pending
+    /// raw hypothesis scored in `end_byte`.
+    raw_h_mask: [u16; 2],
+    raw_h_med: [u16; 2],
+    raw_h_raw: [u8; 2],
+    raw_h_pc: [u8; 2],
+    raw_h_lane: u8,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1757,6 +1766,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_low_lane: 2,
             raw_low_pc: 0,
             raw_low_cnt: CounterTable::with_limit(4, 31),
+            raw_h_mask: [0; 2],
+            raw_h_med: [0; 2],
+            raw_h_raw: [0; 2],
+            raw_h_pc: [0; 2],
+            raw_h_lane: 2,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3172,6 +3186,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 16 {
             self.raw_low_armed = false;
             self.raw_low_lane = 2;
+        }
+        if self.tuning.format_version >= 17 {
+            self.raw_h_lane = 2;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4612,6 +4629,47 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.preds[27].set(pred);
                 }
             }
+            // R21 (v17): raw horizontal gradients repeat from the row above.
+            // T = S_L + S_U - S_UL for raw R/B through SourceCache, issued as
+            // T - pc_cur in slot 27 only after a strong independent per-lane
+            // 16-trial record.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && img.channels >= 3
+                && x >= 1
+                && y >= 1
+                && (c == 1 || c == 2)
+            {
+                let lane = c - 1;
+                let shift = if c == 1 { 0 } else { 16 };
+                let s_l = (self.src_cache.l >> shift) & 0xff;
+                let s_u = (self.src_cache.u >> shift) & 0xff;
+                let s_ul = (self.src_cache.ul >> shift) & 0xff;
+                let t = s_l.wrapping_add(s_u).wrapping_sub(s_ul) & 0xff;
+                let pred = t.wrapping_sub(pc_cur) & 0xff;
+                self.raw_h_raw[lane] = t as u8;
+                self.raw_h_pc[lane] = pc_cur as u8;
+                self.raw_h_lane = lane as u8;
+                let hits = self.raw_h_mask[lane].count_ones();
+                let med_hits = self.raw_h_med[lane].count_ones();
+                if hits >= 15 && hits >= med_hits + 5 {
+                    let old_hits = if self.preds[27].valid {
+                        if self.smooth_cur_ok && self.smooth_cert[c].armed {
+                            self.smooth_cert[c].cand.count_ones()
+                        } else if self.slope_cur_ok && self.slope_cert[c].armed {
+                            self.slope_cert[c].cand.count_ones()
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    if !self.preds[27].valid || hits > old_hits {
+                        self.preds[27].set(pred);
+                    }
+                }
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -4920,6 +4978,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let cand33_match = self.v33_cur == byte;
                     self.v33_cert[c].observe(cand33_match, med_match);
                 }
+            }
+            if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
+                let lane = self.raw_h_lane as usize;
+                let actual_raw = byte.wrapping_add(self.raw_h_pc[lane]);
+                let hit = actual_raw == self.raw_h_raw[lane];
+                let med_hit = self.med_cur == byte;
+                self.raw_h_mask[lane] = (self.raw_h_mask[lane] << 1) | hit as u16;
+                self.raw_h_med[lane] = (self.raw_h_med[lane] << 1) | med_hit as u16;
+                self.raw_h_lane = 2;
             }
             if self.tuning.format_version >= 16 && self.raw_low_lane < 2 {
                 let lane = self.raw_low_lane as usize;

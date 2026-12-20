@@ -23,8 +23,8 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// and the round-5 match domains behind the same all-zero feature header.
 /// version 15 keeps the fixed v14 geometry with causal local-shift predictors.
 /// version 16 adds fixed-lift raw low-bit colour evidence behind the same
-/// all-zero feature header.
-pub(crate) const VERSION: u8 = 16;
+/// all-zero feature header. Version 17 adds round-8 causal raw evidence.
+pub(crate) const VERSION: u8 = 17;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -411,7 +411,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 16 && v10.is_zero() && !v10.needs_v11() {
+    if tuning.format_version >= 17 && v10.is_zero() && !v10.needs_v11() {
+        17
+    } else if tuning.format_version >= 16 && v10.is_zero() && !v10.needs_v11() {
         16
     } else if tuning.format_version >= 15 && v10.is_zero() && !v10.needs_v11() {
         15
@@ -1161,7 +1163,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 16, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 17, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1171,7 +1173,7 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 16);
+            assert_eq!(hdr.tuning.format_version, 17);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
@@ -1625,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v8_to_v15_fixtures_decode_and_reencode_unchanged() {
+    fn legacy_v8_to_v16_fixtures_decode_and_reencode_unchanged() {
         let rgb = fixture_rgb(24, 20);
         for (v, bytes) in [
             (8u8, &include_bytes!("../tests/data/fixtures/v8.paq")[..]),
@@ -1633,10 +1635,11 @@ mod tests {
             (12, &include_bytes!("../tests/data/fixtures/v12.paq")[..]),
             (13, &include_bytes!("../tests/data/fixtures/v13.paq")[..]),
             (15, &include_bytes!("../tests/data/fixtures/v15.paq")[..]),
+            (16, &include_bytes!("../tests/data/fixtures/v16.paq")[..]),
         ] {
             let (back, _) = decode(bytes).unwrap();
             assert_eq!(back, rgb, "v{v} decode");
-            let mut tuning = if v == 15 {
+            let mut tuning = if v >= 15 {
                 Tuning::level(2)
             } else {
                 Tuning::default()
@@ -1704,6 +1707,14 @@ mod tests {
         t15.format_version = 15;
         let coded15 = encode_with(&rgb, EncodeOptions::default(), "png", t15).unwrap();
         assert_eq!(coded15, f15, "v15 re-encode");
+        let f16 = &include_bytes!("../tests/data/fixtures/v16.paq")[..];
+        let (back16, h16) = decode(f16).unwrap();
+        assert_eq!(back16, rgb, "v16 decode");
+        assert_eq!(h16.tuning.format_version, 16);
+        let mut t16 = Tuning::level(2);
+        t16.format_version = 16;
+        let coded16 = encode_with(&rgb, EncodeOptions::default(), "png", t16).unwrap();
+        assert_eq!(coded16, f16, "v16 re-encode");
     }
 
     #[test]
