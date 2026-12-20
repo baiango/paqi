@@ -258,6 +258,14 @@ fn mix2(a: u32, b: u32) -> u32 {
     h ^ (h >> 13)
 }
 
+#[inline(always)]
+fn mix2_prehashed(a: u32, b_mul: u32) -> u32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b_mul;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2545_F491);
+    h ^ (h >> 13)
+}
+
 /// Number of differing bytes between two equal-length slices. Every lane
 /// accumulates a mismatch bit; the sum is independent of the evaluation
 /// order, so vector and scalar paths agree exactly.
@@ -771,9 +779,15 @@ impl PredExpert {
     /// expert is known valid, so no `Option` or validity check is needed.
     #[inline(always)]
     fn predict_rescue(&mut self, bitpos: u32, prefix: u32) -> i32 {
+        let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+        self.predict_rescue_hashed(bitpos, prefix, rescue_b)
+    }
+
+    #[inline(always)]
+    fn predict_rescue_hashed(&mut self, bitpos: u32, prefix: u32, rescue_b: u32) -> i32 {
         let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
         if prefix != expected {
-            let idx = mix2((self.pred as u32) * 9 + bitpos, prefix.wrapping_mul(257)) as usize
+            let idx = mix2_prehashed((self.pred as u32) * 9 + bitpos, rescue_b) as usize
                 & self.rescue.mask();
             self.rescue_idx = idx;
             self.mode = 2;
@@ -3574,16 +3588,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let pred_base = self.pred_base;
         if self.tuning.format_version >= 9 {
-            let bitpos = self.bitpos;
-            let prefix = self.prefix;
+            let rescue_b = self
+                .prefix
+                .wrapping_mul(257)
+                .wrapping_mul(0x85EB_CA77);
             let live = &self.live_preds;
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
             for a in 0..self.n_base_live {
                 let e = unsafe { *live.get_unchecked(a) } as usize;
-                let p =
-                    unsafe { preds.get_unchecked_mut(e) }.predict_rescue(bitpos, prefix);
+                let p = unsafe { preds.get_unchecked_mut(e) }.predict_rescue_hashed(
+                    self.bitpos,
+                    self.prefix,
+                    rescue_b,
+                );
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
@@ -3593,8 +3612,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if self.n_live_preds > self.n_base_live {
                 for a in self.n_base_live..self.n_live_preds {
                     let e = unsafe { *live.get_unchecked(a) } as usize;
-                    let p = unsafe { preds.get_unchecked_mut(e) }
-                        .predict_rescue(bitpos, prefix);
+                    let p = unsafe { preds.get_unchecked_mut(e) }.predict_rescue_hashed(
+                        self.bitpos,
+                        self.prefix,
+                        rescue_b,
+                    );
                     let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                     unsafe {
                         *inputs.get_unchecked_mut(pred_base + e) = s;
@@ -4286,6 +4308,31 @@ mod tests {
                 assert_eq!(m.v31_inc_q[c], 1, "w={w} c={c}");
                 assert_eq!(m.v31_inc_s[c], 1, "w={w} c={c}");
                 assert_eq!(m.v31_inc_cost[c], 0, "w={w} c={c}");
+            }
+        }
+    }
+
+    #[test]
+    fn rescue_hash_factor_matches_mix2() {
+        for pred in 0..=255u8 {
+            let mut old = PredExpert::new();
+            old.set(pred as u32);
+            let mut new = PredExpert::new();
+            new.set(pred as u32);
+            for bitpos in 0..8u32 {
+                for prefix in (1u32 << bitpos)..(1u32 << (bitpos + 1)) {
+                    let want = old.predict(bitpos, prefix, true).expect("valid expert");
+                    let rescue_b = prefix
+                        .wrapping_mul(257)
+                        .wrapping_mul(0x85EB_CA77);
+                    let got = new.predict_rescue_hashed(bitpos, prefix, rescue_b);
+                    assert_eq!(got, want, "pred={pred} bitpos={bitpos} prefix={prefix}");
+                    let a = pred as u32 * 9 + bitpos;
+                    assert_eq!(
+                        mix2_prehashed(a, rescue_b),
+                        mix2(a, prefix.wrapping_mul(257))
+                    );
+                }
             }
         }
     }
