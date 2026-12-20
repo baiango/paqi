@@ -16,3 +16,9 @@ kodim05 encode = ~33.71–33.74 G instructions (ceiling 33.930 G, ~190–215 M h
 | R38 always-on period-three subpixel phase in context 24 | 494,675 | 494,621 | -54 | reverted: phase (x%3)+3*(y%3), channel, raw left/up/UL equality bits, shift-quality bucket + ref/shift flags in hash24 measured adv 494,621 (-54; gate ~-3.2k half of -6.4k estimate), subpixel_stripe_dc 30862->30843 (-19), controls 385,399->385,248 (-151), Kodak 1,515,599->1,514,467 (-1,132), 33.899G; context fragmentation/cold start outweighed phase, below gate |
 | R39 reconstructed raw B for RGBA fourth-channel contexts | 494,675 | 494,675 | 0 | accepted: c=3 alpha uses raw B (G + (B-G), decoded c1/c2) for hash12/13 source terms and predictors 14/15 (raw B current/left); RGB/controls/Kodak all byte-identical 494,675 / 385,399 / 1,515,599; RGBA roundtrip unit test added; 33.773G (helpers inline(never) keep RGB hot path unchanged); all tests pass |
 | R40 cache source neighbourhood once per pixel | 494,675 | 494,675 | 0 | accepted: causal SourceCache keyed (x,y) with packed raw left/up/UL/UR RGBA, NEON MEDs, raw activity high (NEON), phase, filled at c=0 from decoded row buffers and reused c=1..3 (legacy ≤12 path untouched); also reuses decoded previous-channel reads per byte; all 24 byte-identical 494,675 / 385,399 / 1,515,599; kodim05 ~33.695–33.699G vs pre-cache ~33.78–33.79G (~85M instr reduction); RSS 115.88 MB; tests pass |
+
+Final accepted state: adversarial 15 **494,675 B**, controls 5 **385,399 B**,
+Kodak K4 **1,515,599 B**, kodim05 **33.695–33.699 G** instructions
+(pre-cache R39 ~33.78–33.79 G; ceiling 33.930 G), peak RSS 115.88 MB.
+Accepted 3 of 10: R37, R39, R40. Reverted 7: R31–R36, R38.
+All 24 acceptance files verify bit exact; full release test suite passes.
