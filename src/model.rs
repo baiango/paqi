@@ -1478,6 +1478,15 @@ pub struct Model<
     /// R25 v17: per-lane T-error histograms (-1, 0, +1, other) for the
     /// small-residual distribution bias.
     raw_sr_hist: [[u16; 4]; 2],
+    /// R26 v17: confirmed raw-G horizontal step residue mod 4, rolling
+    /// 32-trial suffix-hit record, and pending c0 suffix prediction.
+    g_res_step: u8,
+    g_res_run: u16,
+    g_last_step: u8,
+    g_suf_mask: u32,
+    g_suf_trials: u8,
+    r26_pred: u8,
+    r26_ok: bool,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1789,6 +1798,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_2r_pred: 0,
             raw_2r_lane: 2,
             raw_sr_hist: [[0; 4]; 2],
+            g_res_step: 0,
+            g_res_run: 0,
+            g_last_step: 0,
+            g_suf_mask: 0,
+            g_suf_trials: 0,
+            r26_pred: 0,
+            r26_ok: false,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3208,6 +3224,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 17 {
             self.raw_h_lane = 2;
             self.raw_2r_lane = 2;
+            self.r26_ok = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4689,6 +4706,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            // R26 (v17): infer the low two bits of leading A from the raw R
+            // horizontal gradient and a confirmed raw-G step residue mod 4.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && c == 0
+                && x >= 1
+                && y >= 1
+                && self.g_res_run >= 128
+                && self.g_last_step != 0
+            {
+                let r_l = self.src_cache.l & 0xff;
+                let r_u = self.src_cache.u & 0xff;
+                let r_ul = self.src_cache.ul & 0xff;
+                let t_r = r_l.wrapping_add(r_u).wrapping_sub(r_ul) & 0xff;
+                let g_l = (self.src_cache.l >> 8) & 0xff;
+                self.r26_pred =
+                    t_r.wrapping_sub(g_l).wrapping_sub(self.g_res_step as u32) as u8 & 3;
+                self.r26_ok = true;
+            }
             // R24 (v17): two-row raw gradient T=S_L+S(x,y-2)-S(x-1,y-2)
             // offered to slot 26 after a 24-trial lane record.
             if self.tuning.format_version >= 17
@@ -4924,6 +4961,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 bias -= 896;
             }
         }
+        if self.tuning.format_version >= 17
+            && self.r26_ok
+            && self.bitpos >= 6
+            && self.g_suf_trials >= 32
+            && self.g_suf_mask.count_ones() >= 30
+            && (self.g_suf_mask & 1) != 0
+        {
+            let bit = if self.bitpos == 6 {
+                (self.r26_pred >> 1) & 1
+            } else {
+                self.r26_pred & 1
+            };
+            let consistent = self.bitpos == 6
+                || ((self.prefix & 1) as u8) == ((self.r26_pred >> 1) & 1);
+            if consistent {
+                if bit != 0 {
+                    bias += 768;
+                } else {
+                    bias -= 768;
+                }
+            }
+        }
         if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
             let lane = self.raw_h_lane as usize;
             let h = &self.raw_sr_hist[lane];
@@ -5088,6 +5147,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
                 self.raw_h_lane = 2;
+            }
+            if self.tuning.format_version >= 17 {
+                if self.r26_ok {
+                    let hit = (byte & 3) == self.r26_pred;
+                    self.g_suf_mask = (self.g_suf_mask << 1) | hit as u32;
+                    if self.g_suf_trials < 32 {
+                        self.g_suf_trials += 1;
+                    }
+                    self.r26_ok = false;
+                }
+                if self.config.lifted_rgb
+                    && !self.channel_planar
+                    && self.ch.min(3) == 1
+                {
+                    if self.cur_x == 0 {
+                        self.g_last_step = 0;
+                    } else {
+                        let g_l = ((self.src_cache.l >> 8) & 0xff) as u8;
+                        let full = byte.wrapping_sub(g_l);
+                        self.g_last_step = full;
+                        let step = full & 3;
+                        if step == self.g_res_step && self.g_res_run > 0 {
+                            if self.g_res_run < 255 {
+                                self.g_res_run += 1;
+                            }
+                        } else {
+                            self.g_res_step = step;
+                            self.g_res_run = 1;
+                            self.g_suf_mask = 0;
+                            self.g_suf_trials = 0;
+                        }
+                    }
+                }
             }
             if self.tuning.format_version >= 17 && self.raw_2r_lane < 2 {
                 let lane = self.raw_2r_lane as usize;
