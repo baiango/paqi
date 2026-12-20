@@ -880,6 +880,37 @@ impl SourceCert {
     }
 }
 
+/// R13 16-offer window for raw partner reconstruction in slot 26.
+#[derive(Clone, Copy, Default)]
+struct SourceCert13 {
+    cand: u16,
+    med: u16,
+    n: u8,
+    armed: bool,
+}
+
+impl SourceCert13 {
+    #[inline]
+    fn observe(&mut self, cand_ok: bool, med_ok: bool) {
+        self.cand = (self.cand << 1) | cand_ok as u16;
+        self.med = (self.med << 1) | med_ok as u16;
+        if self.n < 16 {
+            self.n += 1;
+        }
+        if self.n == 16 {
+            let cm = self.cand.count_ones();
+            let mm = self.med.count_ones();
+            if self.armed {
+                if cm < 13 || cm < mm + 4 {
+                    self.armed = false;
+                }
+            } else if cm >= 13 && cm >= mm + 4 {
+                self.armed = true;
+            }
+        }
+    }
+}
+
 /// Causal modular reference state for one channel of the current row.
 ///
 /// The last eight decoded deltas `(byte - reference) & 255` are kept with a
@@ -1348,6 +1379,9 @@ pub struct Model<
     src_cert: [SourceCert; 4],
     src_cur: u8,
     src_cur_ok: bool,
+    r13_cur: u8,
+    r13_cur_ok: bool,
+    r13_cert: [SourceCert13; 4],
     /// R02: previous raw horizontal slope per channel and its certificate.
     src_slope: [u8; 4],
     slope_cert: [SourceCert; 4],
@@ -1605,6 +1639,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             src_cert: [SourceCert::default(); 4],
             src_cur: 0,
             src_cur_ok: false,
+            r13_cur: 0,
+            r13_cur_ok: false,
+            r13_cert: [SourceCert13::default(); 4],
             src_slope: [0; 4],
             slope_cert: [SourceCert::default(); 4],
             slope_cur: 0,
@@ -4014,6 +4051,55 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.preds[26].set_pooled(pred, c as u32);
                 }
             }
+            // R13: raw R reconstruction across banks using R11's certified
+            // partner distance for channel 0. Read only completed pixels.
+            self.r13_cur_ok = false;
+            if self.tuning.format_version >= 16
+                && !self.channel_planar
+                && img.channels >= 3
+                && y > 0
+                && c == 1
+                && x >= 1
+            {
+                let idx0 = x * 4;
+                if let Some(st) = self.col_partner.get(idx0) {
+                    let p = st.dist as usize;
+                    if st.support >= 5 && p > 0 && p <= x {
+                        let xp = x - p;
+                        let channels = img.channels as usize;
+                        let stride = img.width as usize * channels;
+                        let ptr = img.samples.as_ptr();
+                        let row = y * stride;
+                        let rup = (y - 1) * stride;
+                        let a_now =
+                            unsafe { (*ptr.add(row + x * channels + 0) & 0xff) as u32 };
+                        let raw_at = |col: usize, rowoff: usize| -> u32 {
+                            let idx = rowoff + col * channels;
+                            unsafe {
+                                (((*ptr.add(idx) & 0xff) + (*ptr.add(idx + 1) & 0xff))
+                                    & 0xff) as u32
+                            }
+                        };
+                        let r_up_x = raw_at(x, rup);
+                        let r_cur_xp = raw_at(xp, row);
+                        let r_up_xp = raw_at(xp, rup);
+                        let pred = r_up_x
+                            .wrapping_add(r_cur_xp)
+                            .wrapping_sub(r_up_xp)
+                            .wrapping_sub(a_now)
+                            & 0xff;
+                        self.r13_cur = pred as u8;
+                        self.r13_cur_ok = true;
+                        if self.r13_cert[1].armed {
+                            let new_hits = self.r13_cert[1].cand.count_ones();
+                            let old_hits = self.src_cert[1].cand.count_ones();
+                            if !self.preds[26].valid || new_hits > old_hits {
+                                self.preds[26].set_pooled(pred, 1);
+                            }
+                        }
+                    }
+                }
+            }
             // R02: horizontal raw slopes in slot 27. Two equal raw
             // horizontal slopes from x>=3 extrapolate the raw source, then
             // subtract the lifted previous channel once to get the stored
@@ -4375,6 +4461,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let c = self.ch;
                     let med_match = self.med_cur == byte;
                     self.src_cert[c].observe(self.src_cur == byte, med_match);
+                }
+                if self.tuning.format_version >= 16 && self.r13_cur_ok {
+                    let c = self.ch;
+                    let med_match = self.med_cur == byte;
+                    self.r13_cert[c].observe(self.r13_cur == byte, med_match);
                 }
                 if self.slope_cur_ok {
                     let c = self.ch;
