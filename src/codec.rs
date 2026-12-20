@@ -1711,16 +1711,9 @@ mod tests {
         let rgb = fixture_rgb(24, 20);
         let f15 = &include_bytes!("../tests/data/fixtures/v15.paq")[..];
         assert_eq!(decode(f15).unwrap().0, rgb, "v15 decode");
-        let coded = encode_with(
-            &rgb,
-            EncodeOptions::default(),
-            "png",
-            Tuning {
-                format_version: 15,
-                ..Tuning::default()
-            },
-        )
-        .unwrap();
+        let mut t15 = Tuning::level(2);
+        t15.format_version = 15;
+        let coded = encode_with(&rgb, EncodeOptions::default(), "png", t15).unwrap();
         assert_eq!(coded, f15, "v15 re-encode");
     }
 

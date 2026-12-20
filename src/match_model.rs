@@ -150,8 +150,6 @@ pub struct MatchModel {
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
-    /// Version-16 long same-column recurrence by exact four-V tags.
-    v16: bool,
     rec_tag: Vec<u64>,
     rec_y: Vec<u32>,
     rec_state: Vec<Rec37State>,
@@ -232,7 +230,6 @@ impl MatchModel {
             zwindow: 0,
             last_z: 0,
             v15,
-            v16: format_version >= 16,
             bridge_dist: 0,
             bridge_left: 0,
             bridge_streak: 0,
