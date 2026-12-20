@@ -21,6 +21,7 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 13 fences new model semantics behind the same fixed header;
 /// version 14 extends the fixed model geometry with four certified expert slots
 /// and the round-5 match domains behind the same all-zero feature header.
+/// Version 15 adds batch-2 same-column match models behind that header.
 pub(crate) const VERSION: u8 = 15;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
@@ -409,9 +410,8 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
     if tuning.format_version >= 15 && v10.is_zero() && !v10.needs_v11() {
-        return 15;
-    }
-    if tuning.format_version >= 14 && v10.is_zero() && !v10.needs_v11() {
+        15
+    } else if tuning.format_version >= 14 && v10.is_zero() && !v10.needs_v11() {
         14
     } else if tuning.format_version >= 11 {
         if v10.needs_v11() {

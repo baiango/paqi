@@ -273,7 +273,7 @@ fn version_eight_streams_decode_on_the_legacy_path() {
     assert_eq!(current[5], 15);
     assert_ne!(
         current, coded,
-        "v14 model semantics must change the payload"
+        "v15 model semantics must change the payload"
     );
 }
 
