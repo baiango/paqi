@@ -1158,6 +1158,7 @@ struct V33Entry {
 struct PartnerState {
     dist: u8,
     support: u8,
+    residue_mask: u16,
 }
 
 #[inline(always)]
@@ -1438,6 +1439,8 @@ pub struct Model<
     v33_cert: [Cert16Offers; 4],
     v33_partner: u8,
     v33_partner_ok: bool,
+    v33_suffix_ready: bool,
+    v33_suffix_pred: u8,
     col_partner: Vec<PartnerState>,
     med_cur: u8,
     vert_prev: Vec<u8>,
@@ -1687,6 +1690,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v33_cert: [Cert16Offers::default(); 4],
             v33_partner: 0,
             v33_partner_ok: false,
+            v33_suffix_ready: false,
+            v33_suffix_pred: 0,
             col_partner: Vec::new(),
             med_cur: 0,
             vert_prev: Vec::new(),
@@ -3228,6 +3233,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.v33_cur = 0;
             self.v33_partner_ok = false;
             self.v33_partner = 0;
+            self.v33_suffix_ready = false;
+            self.v33_suffix_pred = 0;
             if x == 0 && y == 0 {
                 self.v33_cert[c.min(3)] = Cert16Offers::default();
             } else if self.tuning.format_version >= 16 {
@@ -3280,9 +3287,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.col_partner.resize(need, PartnerState::default());
                         }
                     }
+                    let distinct_v = 1u8
+                        + (v2 != v1) as u8
+                        + ((v3 != v1 && v3 != v2) as u8);
                     let mut dist = 0usize;
                     let mut support = 0u8;
                     let mut active = false;
+                    let mut residue_mask = 0u16;
                     if let Some(st) = self.col_partner.get_mut(idx) {
                         if st.support == 0 && tag_dist != 0 {
                             st.dist = tag_dist as u8;
@@ -3292,6 +3303,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         dist = st.dist as usize;
                         support = st.support;
+                        residue_mask = st.residue_mask;
                     }
                     let cached_pred = if active && dist > 0 && dist <= x {
                         let xp = x - dist;
@@ -3309,7 +3321,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.v33_partner = pred as u8;
                         self.v33_partner_ok = true;
                     }
-                    if tag_dist != 0 {
+                    let tag_pred = if tag_dist != 0 {
                         let xp = x - tag_dist;
                         let cur =
                             unsafe { (*ptr.add(row + xp * channels) & 0xff) as u32 };
@@ -3323,9 +3335,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if self.v33_cert[c.min(3)].armed {
                             self.preds[33].set(pred);
                         }
-                    } else if let Some(pred) = cached_pred {
-                        if support >= 5 {
-                            self.preds[33].set(pred);
+                        Some(pred)
+                    } else {
+                        if let Some(pred) = cached_pred {
+                            if support >= 5 {
+                                self.preds[33].set(pred);
+                            }
+                        }
+                        None
+                    };
+                    if distinct_v >= 3 && residue_mask == u16::MAX {
+                        if let Some(pred) = tag_pred.or(cached_pred) {
+                            self.v33_suffix_pred = pred as u8;
+                            self.v33_suffix_ready = true;
                         }
                     }
                 }
@@ -4346,6 +4368,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.inputs[pred_base + e] = p.map_or(0, |v| self.stretch_p(v));
             }
         }
+        if self.v33_suffix_ready
+            && self.bitpos >= 5
+            && NP >= N_PRED_EXPERTS_V14
+            && self.preds[33].valid
+        {
+            let pbit = (self.v33_suffix_pred as u32 >> (7 - self.bitpos)) & 1;
+            self.inputs[self.pred_base + 33] = if pbit == 1 { 1024 } else { -1024 };
+            self.preds[33].mode = 3;
+        }
         self.inputs[self.bias_pos] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
@@ -4451,6 +4482,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else {
                                 st.support = st.support.saturating_sub(1);
                             }
+                        }
+                    }
+                    if self.v33_cur_ok || self.v33_partner_ok {
+                        let pred = if self.v33_cur_ok {
+                            self.v33_cur
+                        } else {
+                            self.v33_partner
+                        };
+                        let hit = (byte.wrapping_sub(pred) & 7) == 0;
+                        let idx = self.cur_x as usize * 4 + (self.cur_c as usize).min(3);
+                        if let Some(st) = self.col_partner.get_mut(idx) {
+                            st.residue_mask = (st.residue_mask << 1) | hit as u16;
                         }
                     }
                     if self.v33_cur_ok {
@@ -5148,6 +5191,7 @@ mod tests {
         m.col_partner[1 * 4] = PartnerState {
             dist: 63,
             support: 0,
+            residue_mask: 0,
         };
         m.start_byte(&img, 0, 4, 0, 0);
         m.start_byte(&img, 1, 4, 0, 0);
