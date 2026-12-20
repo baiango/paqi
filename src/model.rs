@@ -1250,6 +1250,11 @@ pub struct Model<
     src_cert: [SourceCert; 4],
     src_cur: u8,
     src_cur_ok: bool,
+    /// R02: previous raw horizontal slope per channel and its certificate.
+    src_slope: [u8; 4],
+    slope_cert: [SourceCert; 4],
+    slope_cur: u8,
+    slope_cur_ok: bool,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1443,6 +1448,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             src_cert: [SourceCert::default(); 4],
             src_cur: 0,
             src_cur_ok: false,
+            src_slope: [0; 4],
+            slope_cert: [SourceCert::default(); 4],
+            slope_cur: 0,
+            slope_cur_ok: false,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3095,6 +3104,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.preds[26].set(pred);
                 }
             }
+            // R02: horizontal raw slopes in slot 27. Two equal raw
+            // horizontal slopes from x>=3 extrapolate the raw source, then
+            // subtract the lifted previous channel once to get the stored
+            // byte.
+            self.preds[27].reset();
+            self.slope_cur_ok = false;
+            if x == 0 && c == 0 {
+                self.src_slope = [0; 4];
+            }
+            if !self.channel_planar
+                && img.channels >= 3
+                && x >= 2
+                && (c == 1 || c == 2)
+            {
+                let shift = if c == 1 { 0 } else { 16 };
+                let s_l = (self.src_cache.l >> shift) & 0xff;
+                let s_ll = (self.raw_cur[x - 2] >> shift) & 0xff;
+                let slope = s_l.wrapping_sub(s_ll) & 0xff;
+                let prev = self.src_slope[c];
+                let pred = (s_l + slope).wrapping_sub(pc_cur) & 0xff;
+                if x >= 3 && slope == prev as u32 {
+                    self.slope_cur = pred as u8;
+                    self.slope_cur_ok = true;
+                }
+                self.src_slope[c] = slope as u8;
+                if self.slope_cur_ok && self.slope_cert[c].armed {
+                    self.preds[27].set(pred);
+                }
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -3306,10 +3344,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let c = self.ch;
                 self.cert[c].push(byte == self.cert_pred, byte == self.cert_med);
             }
-            if self.tuning.format_version >= 15 && self.src_cur_ok {
-                let c = self.ch;
-                let med_match = self.med_cur == byte;
-                self.src_cert[c].observe(self.src_cur == byte, med_match);
+            if self.tuning.format_version >= 15 {
+                if self.src_cur_ok {
+                    let c = self.ch;
+                    let med_match = self.med_cur == byte;
+                    self.src_cert[c].observe(self.src_cur == byte, med_match);
+                }
+                if self.slope_cur_ok {
+                    let c = self.ch;
+                    let med_match = self.med_cur == byte;
+                    self.slope_cert[c].observe(self.slope_cur == byte, med_match);
+                }
             }
         } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
