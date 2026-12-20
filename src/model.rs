@@ -1064,6 +1064,41 @@ impl Cert16V {
     }
 }
 
+/// Sliding 16-offer certificate with explicit batch-4 thresholds: arm or stay
+/// armed only with >=10 candidate hits and at least four more hits than MED.
+#[derive(Clone, Copy, Default)]
+struct Cert16Offers {
+    cand_mask: u16,
+    med_mask: u16,
+    n: u8,
+    armed: bool,
+}
+
+impl Cert16Offers {
+    #[inline]
+    fn observe(&mut self, cand_ok: bool, med_ok: bool) {
+        self.cand_mask = (self.cand_mask << 1) | cand_ok as u16;
+        self.med_mask = (self.med_mask << 1) | med_ok as u16;
+        if self.n < 16 {
+            self.n += 1;
+        }
+        if self.n == 16 {
+            let cm = self.cand_mask.count_ones();
+            let mm = self.med_mask.count_ones();
+            self.armed = cm >= 10 && cm >= mm + 4;
+        }
+    }
+}
+
+/// Direct-mapped triple history used by the R35 local column-lag probe.
+#[derive(Clone, Copy, Default)]
+struct V33Entry {
+    tag: u32,
+    epoch: u32,
+    x: u32,
+    ch: u8,
+}
+
 #[inline(always)]
 fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1288,6 +1323,12 @@ pub struct Model<
     /// previous row per channel for prediction.
     tile_rot: Vec<i8>,
     tile_hprev: Vec<u8>,
+    /// Version-15 local column-lag probe (slot 33): per-bin latest column
+    /// tagged by triple, row epoch and channel, plus rolling certification.
+    v33_entry: Box<[V33Entry; 4096]>,
+    v33_cur: u8,
+    v33_cur_ok: bool,
+    v33_cert: [Cert16Offers; 4],
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1495,6 +1536,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r29_valid: 0,
             tile_rot: Vec::new(),
             tile_hprev: Vec::new(),
+            v33_entry: Box::new([V33Entry::default(); 4096]),
+            v33_cur: 0,
+            v33_cur_ok: false,
+            v33_cert: [Cert16Offers::default(); 4],
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -2715,6 +2760,65 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.v31_inc_s[c] = best_s;
             }
         }
+        if self.tuning.format_version >= 15 && NP >= N_PRED_EXPERTS_V14 {
+            self.preds[33].reset();
+            self.v33_cur_ok = false;
+            self.v33_cur = 0;
+            if x == 0 && y == 0 {
+                self.v33_cert[c.min(3)] = Cert16Offers::default();
+            } else if x >= 1 && y >= 4 {
+                let channels = img.channels as usize;
+                let stride = img.width as usize * channels;
+                let row = y * stride + c;
+                let pix = row + x * channels;
+                let ptr = img.samples.as_ptr();
+                let p0 = unsafe { (*ptr.add(pix - stride) & 0xff) as u32 };
+                let p1 = unsafe { (*ptr.add(pix - 2 * stride) & 0xff) as u32 };
+                let p2 = unsafe { (*ptr.add(pix - 3 * stride) & 0xff) as u32 };
+                let p3 = unsafe { (*ptr.add(pix - 4 * stride) & 0xff) as u32 };
+                let v1 = p0.wrapping_sub(p1) & 0xff;
+                let v2 = p1.wrapping_sub(p2) & 0xff;
+                let v3 = p2.wrapping_sub(p3) & 0xff;
+                let triple = v1 | (v2 << 8) | (v3 << 16);
+                let h = (triple ^ ((c as u32) << 24)).wrapping_mul(0x9e37_79b1);
+                let bin = (h >> 20) as usize;
+                let epoch = y as u32;
+                let tbl = self.v33_entry.as_mut_ptr();
+                let e = unsafe { *tbl.add(bin) };
+                let mut hit_xp = 0usize;
+                if e.tag == triple
+                    && e.epoch == epoch
+                    && e.ch as usize == c
+                    && e.x < x as u32
+                {
+                    let d = x - e.x as usize;
+                    if d <= 64 {
+                        hit_xp = e.x as usize;
+                    }
+                }
+                unsafe {
+                    *tbl.add(bin) = V33Entry {
+                        tag: triple,
+                        epoch,
+                        x: x as u32,
+                        ch: c as u8,
+                    };
+                }
+                if hit_xp > 0 {
+                    let xp = hit_xp;
+                    let cur = unsafe { (*ptr.add(row + xp * channels) & 0xff) as u32 };
+                    let cur_up = unsafe {
+                        (*ptr.add((y - 1) * stride + xp * channels + c) & 0xff) as u32
+                    };
+                    let pred = p0.wrapping_add(cur.wrapping_sub(cur_up)) & 0xff;
+                    self.v33_cur = pred as u8;
+                    self.v33_cur_ok = true;
+                    if self.v33_cert[c.min(3)].armed {
+                        self.preds[33].set(pred);
+                    }
+                }
+            }
+        }
         if self.config.has(0)
             && self.config.spatial == 1
             && self.config.period_y > 0
@@ -3575,6 +3679,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.v30_cert[c].observe(cand_match, med_match);
                 let cand31_match = self.v31_cur_ok && self.v31_cur == byte;
                 self.v31_cert[c].observe(cand31_match, med_match);
+                if self.tuning.format_version >= 15 && self.v33_cur_ok {
+                    let cand33_match = self.v33_cur == byte;
+                    self.v33_cert[c].observe(cand33_match, med_match);
+                }
             }
             self.pending_byte = byte;
             self.pending_x = self.cur_x;
@@ -4045,6 +4153,77 @@ mod tests {
         dc.push(9);
         assert_eq!(dc.mode, 9);
         assert_eq!(dc.bin(9), 1);
+    }
+
+    #[test]
+    fn cert16_offers_thresholds() {
+        let mut c = Cert16Offers::default();
+        // 10 hits with 6 MED hits: margin four arms after 16 offers.
+        for i in 0..16 {
+            c.observe(i < 10, i < 6);
+        }
+        assert!(c.armed);
+        // A lower hit rate (9/16) disarms immediately.
+        c.observe(false, false);
+        assert!(!c.armed);
+        // 10 hits but only a margin of three against MED does not arm.
+        let mut c = Cert16Offers::default();
+        for i in 0..16 {
+            c.observe(i < 10, i < 7);
+        }
+        assert!(!c.armed);
+        // Sliding the oldest pair out turns that into 10 hits vs 6 MED hits.
+        c.observe(true, false);
+        assert!(c.armed);
+    }
+
+    #[test]
+    fn r35_column_lag_first_copy_and_plane_reset() {
+        for channels in 1..=4usize {
+            let w = 4usize;
+            let h = 5usize;
+            let mut samples = vec![0u16; w * h * channels];
+            let val = |x: usize, y: usize, c: usize| -> u16 {
+                ((x * 17 + y * 23 + c * 51) & 0xff) as u16
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..channels {
+                        samples[(y * w + x) * channels + c] = val(x, y, c);
+                    }
+                }
+            }
+            let img = ImageData {
+                width: w as u32,
+                height: h as u32,
+                channels: channels as u8,
+                bits: 8,
+                samples,
+            };
+            let tuning = Tuning {
+                format_version: 15,
+                ..Tuning::default()
+            };
+            let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+                img.samples.len(),
+                tuning,
+                ModelConfig::default(),
+            );
+            m.configure_layout(w, channels, false);
+            for c in 0..channels {
+                m.v33_cert[c].armed = true;
+                m.start_byte(&img, 0, 0, c, 0);
+                assert!(!m.v33_cert[c].armed, "reset per plane ch={channels} c={c}");
+                // First copy of the vertical-difference triple abstains.
+                m.start_byte(&img, 1, 4, c, 0);
+                assert!(!m.v33_cur_ok, "first-copy abstention ch={channels} c={c}");
+                // The next column with the same triple proposes U+V(x',y).
+                m.start_byte(&img, 2, 4, c, 0);
+                assert!(m.v33_cur_ok, "second-copy hit ch={channels} c={c}");
+                let expected = val(2, 4, c) as u8;
+                assert_eq!(m.v33_cur, expected, "prediction ch={channels} c={c}");
+            }
+        }
     }
 
     #[test]

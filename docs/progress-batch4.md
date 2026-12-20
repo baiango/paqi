@@ -1,24 +1,8 @@
-# Batch 4 progress (round 4)
+# Round-6 batch 4 progress (R31–R40)
 
-Base `6c9048b` (batch 3 on `7f71f9b`), branch `r3/batch2`. Baselines:
-adversarial 15 = 499,734 B, controls 5 = 385,861 B, Kodak K4 = 1,515,904 B,
-kodim05 encode = ~33.71–33.74 G instructions (ceiling 33.930 G, ~190–215 M headroom).
+Base `3eed60a`. Baselines: adversarial 15 = 995,659 B, controls 5 = 385,194 B,
+Kodak K4 = 1,515,065 B, kodim05 encode = ~33.63 G median in this worktree
+(ceiling 33.930 G).
 
-| item | before adv | after adv | delta | status |
-| --- | ---: | ---: | ---: | --- |
-| R31 source-RGB spatial prediction mapped through fixed lift | 499,734 | 499,794 | +60 | reverted: slot29 raw MED added as always-live predictor regressed adv +60 (controls +43, Kodak +658) and raised kodim05 to 34.624G > 33.930G ceiling; raw reconstruction/MED verified on c0..3, no gain over existing MED/mixer inputs |
-| R32 raw source terms in hash 6 | 499,734 | 499,625 | -109 | reverted: best variant (c>=2 raw previous channels + raw left target) adv -109 only (per_channel_lut -32, subpixel -13, block_permute -52), gate missed (>=half of -10.3k estimate); controls +62 and Kodak +2,726 regressed; speed 33.783G. Variant applying all c: adv 499,636 (-98), ctl +64, Kodak +2,567, 33.905G |
-| R33 raw terms in cross-channel contexts 12/13 | 499,734 | 499,780 | +46 | reverted: spec formula (all c>0, full raw) adv 499,658 (-76) but controls +2,426 and Kodak +66,948 (heavy context fragmentation); c>=2 full adv +78, ctl +2,343, Kodak +52,569; q8-quantised c>=2 adv +46, ctl +1,435, Kodak +18,077, speed 33.779G |
-| R34 modular LUT candidate in indirect model | 499,734 | 499,734 | 0 | reverted: implemented paired LUT/ordinary lookup in IndirectModel (same table, count priority, selected-key update) but fixed CLI preset `Tuning::level(2)` keeps `use_indirect=false`, so output bytes unchanged (0 delta; per_channel_lut unchanged); code layout raised kodim05 to 33.830G, no ratio gate met. Temporarily enabling ordinary indirect regressed adv to 504,184 (+4,450), ctl +1,011, Kodak +993, 34.164G/RSS +17 MB |
-| R35 modular fold and wrap-signature context 15 | 499,734 | 499,707 | -27 | reverted: three interpretations measured, all far below half-estimate (gate ~-4.5k) and controls/Kodak regressed. (a) P=raw MED target, eq L/U/UL: adv 500,048 (+314), ctl +19, Kodak +681, 33.976G over; (b) available previous raw channels R/G gradients at c>=2: adv 499,907 (+173), ctl +18, Kodak +128, 33.774G; (c) modular MED errors + raw L/U equality: adv 499,707 (-27), ctl +16, Kodak +198, 33.851G. Target traps per_channel_lut/subpixel unchanged within 1-2 B |
-| R36 split predictor-confidence tables by channel | 499,734 | 513,890 | +14,156 | reverted: 13-bit per-channel conf index + channel in rescue hash regressed adv to 519,186 (+19,452), ctl 385,199 (-662), Kodak 1,520,115 (+4,211), 34.915G > ceiling and RSS +0.7 MB; without rescue-channel hash change adv 513,890 (+14,156), ctl 384,338 (-1,523), Kodak 1,515,361 (-543), 34.345G still over ceiling. Shared per-(bitpos,pred) confidence warm-starts channels and is essential on structured images |
-| R37 two-axis raw/transformed activity mixer gate | 499,734 | 494,675 | -5,059 | accepted: raw activity = max over reconstructed raw R,G,B neighbour gradients (short-circuit high test), combined with transformed high bit into 4 gate states; adv -5,059 (indep_hf 18021->17705, per_channel_lut 61742->61350, subpixel 31208->30862, diagonal_tile -447, fast_drift -346, rowbase_shift3 -490); controls 385,861->385,399 (-462); Kodak 1,515,904->1,515,599 (-305); all 24 exact; 33.82-33.86G (two runs) under 33.930G; RSS 115.87 MB |
-| R38 always-on period-three subpixel phase in context 24 | 494,675 | 494,621 | -54 | reverted: phase (x%3)+3*(y%3), channel, raw left/up/UL equality bits, shift-quality bucket + ref/shift flags in hash24 measured adv 494,621 (-54; gate ~-3.2k half of -6.4k estimate), subpixel_stripe_dc 30862->30843 (-19), controls 385,399->385,248 (-151), Kodak 1,515,599->1,514,467 (-1,132), 33.899G; context fragmentation/cold start outweighed phase, below gate |
-| R39 reconstructed raw B for RGBA fourth-channel contexts | 494,675 | 494,675 | 0 | accepted: c=3 alpha uses raw B (G + (B-G), decoded c1/c2) for hash12/13 source terms and predictors 14/15 (raw B current/left); RGB/controls/Kodak all byte-identical 494,675 / 385,399 / 1,515,599; RGBA roundtrip unit test added; 33.773G (helpers inline(never) keep RGB hot path unchanged); all tests pass |
-| R40 cache source neighbourhood once per pixel | 494,675 | 494,675 | 0 | accepted: causal SourceCache keyed (x,y) with packed raw left/up/UL/UR RGBA, NEON MEDs, raw activity high (NEON), phase, filled at c=0 from decoded row buffers and reused c=1..3 (legacy ≤12 path untouched); also reuses decoded previous-channel reads per byte; all 24 byte-identical 494,675 / 385,399 / 1,515,599; kodim05 ~33.695–33.699G vs pre-cache ~33.78–33.79G (~85M instr reduction); RSS 115.88 MB; tests pass |
-
-Final accepted state: adversarial 15 **494,675 B**, controls 5 **385,399 B**,
-Kodak K4 **1,515,599 B**, kodim05 **33.695–33.699 G** instructions
-(pre-cache R39 ~33.78–33.79 G; ceiling 33.930 G), peak RSS 115.88 MB.
-Accepted 3 of 10: R37, R39, R40. Reverted 7: R31–R36, R38.
-All 24 acceptance files verify bit exact; full release test suite passes.
+R31 REVERTED adv=995254 ctl=385194 kodak=1515064 instr=33.527G (delta -405; gate -2800 missed; controls 0, Kodak -1)
+R32 REVERTED adv=995360 ctl=385208 kodak=1515067 instr=33.518G (delta -299; gate -3650 missed; controls +14, Kodak +2 regressed)
