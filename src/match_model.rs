@@ -152,6 +152,9 @@ pub struct MatchModel {
     v9: bool,
     rec_tag: Vec<u64>,
     rec_y: Vec<u32>,
+    /// R48: precomputed tag coordinate word per row offset and current row.
+    rec_coord: Vec<u64>,
+    rec_row: u32,
     rec_state: Vec<Rec37State>,
     pub input: i32,
 }
@@ -287,6 +290,8 @@ impl MatchModel {
             v16,
             rec_tag,
             rec_y,
+            rec_coord: Vec::new(),
+            rec_row: 0,
             rec_state: Vec::new(),
             input: 0,
         }
@@ -356,6 +361,24 @@ impl MatchModel {
             self.row_stride = self.row_channels;
             self.row_planar = false;
             self.row_bytes = width.saturating_mul(self.row_channels);
+        }
+        if self.v16 && self.row_bytes != 0 {
+            let rb = self.row_bytes;
+            let mut coords = Vec::with_capacity(rb);
+            if self.row_planar {
+                for off in 0..rb {
+                    coords.push((off as u64) << 32);
+                }
+            } else {
+                let chs = self.row_channels;
+                for off in 0..rb {
+                    let rx = (off / chs) as u64;
+                    let rc = (off % chs) as u64;
+                    coords.push((rx << 32) | (rc << 62));
+                }
+            }
+            self.rec_coord = coords;
+            self.rec_row = 0;
         }
     }
 
@@ -940,7 +963,7 @@ impl MatchModel {
             }
             let off = self.row_off;
             self.rec_state[off].pred_ok = false;
-            let y = pos / rb;
+            let y = self.rec_row as usize;
             if y >= 5 {
                 let vp = self.vbuf.as_ptr();
                 let v1 = unsafe { *vp.add(pos - rb) };
@@ -951,13 +974,7 @@ impl MatchModel {
                     | ((v2 as u32) << 8)
                     | ((v3 as u32) << 16)
                     | ((v4 as u32) << 24);
-                let (rx, rc) = if self.row_planar {
-                    (off as u32, 0u32)
-                } else {
-                    let chs = self.row_channels as usize;
-                    ((off / chs) as u32, (off % chs) as u32)
-                };
-                let tag = (key4 as u64) | ((rx as u64) << 32) | ((rc as u64) << 62);
+                let tag = (key4 as u64) | self.rec_coord[off];
                 let h = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let slot = ((h ^ (h >> 32)) as usize) & 65535;
                 let old_y = self.rec_y[slot];
@@ -1386,6 +1403,7 @@ impl MatchModel {
             if self.row_off == self.row_bytes {
                 self.row_off = 0;
                 self.ch_tag = 0;
+                self.rec_row = self.rec_row.wrapping_add(1);
             } else {
                 self.ch_tag += 1;
                 if self.ch_tag >= self.row_stride {
@@ -2133,6 +2151,41 @@ mod tests {
             assert_eq!(m15.ptr, m16.ptr);
             m15.end_byte(byte);
             m16.end_byte(byte);
+        }
+    }
+
+    #[test]
+    fn r48_cached_recurrence_coordinates_match_rows() {
+        for planar in [false, true] {
+            for &ch in &[1usize, 2, 3, 4] {
+                for &w in &[1usize, 2, 3, 7, 17, 65] {
+                    let row_bytes = if planar { w } else { w * ch };
+                    let rows = 6usize;
+                    let mut m = MatchModel::new(row_bytes * rows, 16);
+                    assert_eq!(m.row_bytes, 0);
+                    assert!(m.rec_coord.is_empty());
+                    assert_eq!(m.rec_row, 0);
+                    m.configure(w, ch, planar);
+                    assert_eq!(m.row_bytes, row_bytes);
+                    assert_eq!(m.rec_coord.len(), row_bytes);
+                    for off in 0..row_bytes {
+                        let want = if planar {
+                            (off as u64) << 32
+                        } else {
+                            (((off / ch) as u64) << 32) | (((off % ch) as u64) << 62)
+                        };
+                        assert_eq!(m.rec_coord[off], want, "off={off}");
+                    }
+                    for y in 0..rows {
+                        assert_eq!(m.rec_row as usize, y);
+                        for i in 0..row_bytes {
+                            m.begin_byte();
+                            m.end_byte(((y * 37 + i * 11 + 5) & 255) as u8);
+                        }
+                    }
+                    assert_eq!(m.rec_row as usize, rows);
+                }
+            }
         }
     }
 
