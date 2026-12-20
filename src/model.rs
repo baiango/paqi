@@ -1645,6 +1645,10 @@ pub struct Model<
     r17_copy_mask: Vec<u16>,
     r17_cur_ok: bool,
     r17_cur_maj: u8,
+    /// v17 R19 low-nibble suffix confidence after 16 joint residue hits.
+    r19_res_mask: Vec<u16>,
+    r19_cur_armed: bool,
+    r19_cnt: CounterTable,
     /// v17 R16 per-lane 256-bin ring histogram of last 32 signed V.
     r16_ring: Vec<u8>,
     r16_cnt: Box<[[u16; 256]; 4]>,
@@ -2049,6 +2053,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r17_copy_mask: Vec::new(),
             r17_cur_ok: false,
             r17_cur_maj: 0,
+            r19_res_mask: Vec::new(),
+            r19_cur_armed: false,
+            r19_cnt: CounterTable::with_limit(4, 31),
             r16_ring: Vec::new(),
             r16_cnt: Box::new([[0u16; 256]; 4]),
             r16_last: Box::new([[0u32; 256]; 4]),
@@ -3690,6 +3697,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r17_maj_mask.resize(width.saturating_mul(4), 0);
             self.r17_copy_mask.clear();
             self.r17_copy_mask.resize(width.saturating_mul(4), 0);
+            self.r19_res_mask.clear();
+            self.r19_res_mask.resize(width, 0);
             self.r16_ring.clear();
             self.r16_ring.resize(4 * 32, 0);
         }
@@ -3722,6 +3731,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11_cur_ok = false;
             self.r18_cur_ok = false;
             self.r17_cur_ok = false;
+            self.r19_cur_armed = false;
             self.r16_cur_ok = false;
             self.r16_offer = false;
             if c == 0 {
@@ -3759,6 +3769,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for v in self.r17_copy_mask.iter_mut() {
                     *v = 0;
                 }
+                for v in self.r19_res_mask.iter_mut() {
+                    *v = 0;
+                }
+                self.r19_cnt = CounterTable::with_limit(4, 31);
                 for v in self.r16_ring.iter_mut() {
                     *v = 0;
                 }
@@ -3862,6 +3876,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             if let Some(m) = self.r17_copy_mask.get_mut(x * 4 + k) {
                                 *m = 0;
                             }
+                        }
+                        if let Some(m) = self.r19_res_mask.get_mut(x) {
+                            *m = 0;
                         }
                     }
                 } else {
@@ -4963,6 +4980,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let pred = uu_v.wrapping_add(s1).wrapping_sub(s2) & 0xff;
                     self.r11_cur_pred = pred as u8;
                     self.r11_cur_ok = true;
+                    if self
+                        .r19_res_mask
+                        .get(x)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0xffff
+                    {
+                        self.r19_cur_armed = true;
+                    }
                     let idx = x * 4 + c;
                     if self
                         .r11_hit_mask
@@ -5903,25 +5929,70 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
+        let bitpos = self.bitpos;
+        let r19_armed = self.tuning.format_version >= 17
+            && self.r19_cur_armed
+            && self.r11_cur_ok
+            && (4..8).contains(&bitpos)
+            && ((self.r11_cur_pred as u32 >> (8 - bitpos))
+                != (self.prefix ^ (1u32 << bitpos)));
+        let r19_idx = if r19_armed {
+            let lane = (self.cur_c as usize).min(3);
+            lane * 4 + (bitpos - 4) as usize
+        } else {
+            0
+        };
+        let r19_bit = if r19_armed {
+            (self.r11_cur_pred as u32 >> (7 - bitpos)) & 1
+        } else {
+            0
+        };
+        let r19_s = if r19_armed {
+            self.stretch_p(self.r19_cnt.p(r19_idx)).clamp(0, 1152)
+        } else {
+            0
+        };
+        let mut raw_same = false;
         let mut bias = 0;
         let mut r8_bias = 0i32;
         if self.tuning.format_version >= 16
             && self.raw_low_armed
-            && self.bitpos >= 2
+            && bitpos >= 2
         {
-            let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
+            let rawbit = (self.raw_low_pred >> (7 - bitpos)) & 1;
+            if rawbit as u32 == r19_bit {
+                raw_same = true;
+            }
+            let idx = self.raw_low_lane as usize * 6 + (bitpos - 2) as usize;
             let s = self.stretch_p(self.raw_low_cnt.p(idx)).clamp(-1856, 1856);
-            if (self.raw_low_pred >> (7 - self.bitpos)) & 1 != 0 {
+            if rawbit != 0 {
                 bias += s;
             } else {
                 bias -= s;
             }
         }
-        if self.r34_ok && self.bitpos >= 2 {
-            if (self.r34_low6 >> (7 - self.bitpos)) & 1 != 0 {
+        if self.r34_ok && bitpos >= 2 {
+            let r34bit = (self.r34_low6 >> (7 - bitpos)) & 1;
+            if r34bit as u32 == r19_bit {
+                raw_same = true;
+            }
+            if r34bit != 0 {
                 bias += 896;
             } else {
                 bias -= 896;
+            }
+        }
+        let r19_add = if r19_armed && r19_s > 0 && !raw_same {
+            r19_s
+        } else {
+            0
+        };
+        let mut new_bias = 0;
+        if r19_add > 0 {
+            if r19_bit == 1 {
+                new_bias += r19_add;
+            } else {
+                new_bias -= r19_add;
             }
         }
         if self.tuning.format_version >= 17
@@ -6056,6 +6127,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 17
+            && self.r11_cur_ok
+            && !(self.r18_cur_ok && self.r18_cur_stored != self.r11_cur_pred)
+        {
+            let cx = self.cur_x as usize;
+            let cc = (self.cur_c as usize).min(3);
+            if self
+                .r20_mask
+                .get(cx * 4 + cc)
+                .copied()
+                .unwrap_or(0)
+                == 0xffff
+            {
+                let pred = self.r11_cur_pred as u32;
+                if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                    let pbit = (pred >> (7 - bitpos)) & 1;
+                    if pbit == 1 {
+                        new_bias += 1024;
+                    } else {
+                        new_bias -= 1024;
+                    }
+                }
+            }
+        }
+        new_bias = new_bias.clamp(-1536, 1536);
+        bias += new_bias;
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -6107,6 +6204,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
             let pred_bit = ((self.raw_low_pred >> (7 - self.bitpos)) & 1) as u32;
             self.raw_low_cnt.update(idx, (pred_bit == bit) as u32);
+        }
+        if self.tuning.format_version >= 17
+            && self.r19_cur_armed
+            && self.r11_cur_ok
+            && (4..8).contains(&self.bitpos)
+            && ((self.r11_cur_pred as u32 >> (8 - self.bitpos))
+                != (self.prefix ^ (1u32 << self.bitpos)))
+        {
+            let lane = (self.cur_c as usize).min(3);
+            let idx = lane * 4 + (self.bitpos - 4) as usize;
+            let pred_bit = ((self.r11_cur_pred >> (7 - self.bitpos)) & 1) as u32;
+            self.r19_cnt.update(idx, (pred_bit == bit) as u32);
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
@@ -6219,6 +6328,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if let Some(m) = self.r17_copy_mask.get_mut(cx * 4 + k) {
                             *m = 0;
                         }
+                    }
+                    if let Some(m) = self.r19_res_mask.get_mut(cx) {
+                        *m = 0;
+                    }
+                }
+            }
+            if self.cur_c == 2 && self.r11_row_active {
+                let cx = self.cur_x as usize;
+                let all = (self.r11_row_res_bits & 0x7) == 0x7;
+                if let Some(m) = self.r19_res_mask.get_mut(cx) {
+                    if all {
+                        *m = (*m << 1) | 1;
+                    } else {
+                        *m = 0;
                     }
                 }
             }
