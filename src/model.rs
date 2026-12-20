@@ -683,6 +683,9 @@ fn build_prefix_salts() -> [u32; 256] {
 
 struct PredExpert {
     pred: u8,
+    /// Confidence-table low index byte. Normally equals `pred`; slot 26 pools
+    /// by channel and high nibble via `set_pooled` (R10).
+    conf_lo: u8,
     valid: bool,
     conf: CounterTable,
     idx: usize,
@@ -698,6 +701,7 @@ impl PredExpert {
     fn new() -> Self {
         Self {
             pred: 0,
+            conf_lo: 0,
             valid: false,
             conf: CounterTable::with_limit(PRED_CONF_BITS, PRED_CONF_LIMIT),
             idx: 0,
@@ -718,6 +722,18 @@ impl PredExpert {
     fn set(&mut self, pred: u32) {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
+        self.conf_lo = pred as u8;
+        self.valid = true;
+        self.mode = 0;
+    }
+
+    /// R10: install a slot-26 proposal whose confidence table pools by
+    /// channel and the high nibble of the predicted byte.
+    #[inline]
+    fn set_pooled(&mut self, pred: u32, c: u32) {
+        debug_assert!(pred <= 255);
+        self.pred = pred as u8;
+        self.conf_lo = (16 * c + (pred >> 4)) as u8;
         self.valid = true;
         self.mode = 0;
     }
@@ -763,7 +779,7 @@ impl PredExpert {
             return self.rescue.p_premasked(idx);
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
-        let idx = (bitpos as usize * 256) + self.pred as usize;
+        let idx = (bitpos as usize * 256) + self.conf_lo as usize;
         let pc = self.conf.p_premasked(idx);
         self.idx = idx;
         self.pbit = pbit as u8;
@@ -3101,7 +3117,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.src_cur = pred as u8;
                 self.src_cur_ok = true;
                 if self.src_cert[c].armed {
-                    self.preds[26].set(pred);
+                    self.preds[26].set_pooled(pred, c as u32);
                 }
             }
             // R02: horizontal raw slopes in slot 27. Two equal raw
@@ -3243,6 +3259,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let pred_base = self.pred_base;
         if self.tuning.format_version >= 9 {
+            let bitpos = self.bitpos;
+            let prefix = self.prefix;
             let live = &self.live_preds;
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
@@ -3250,7 +3268,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             for a in 0..self.n_base_live {
                 let e = unsafe { *live.get_unchecked(a) } as usize;
                 let p =
-                    unsafe { preds.get_unchecked_mut(e) }.predict_rescue(self.bitpos, self.prefix);
+                    unsafe { preds.get_unchecked_mut(e) }.predict_rescue(bitpos, prefix);
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
@@ -3261,7 +3279,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for a in self.n_base_live..self.n_live_preds {
                     let e = unsafe { *live.get_unchecked(a) } as usize;
                     let p = unsafe { preds.get_unchecked_mut(e) }
-                        .predict_rescue(self.bitpos, self.prefix);
+                        .predict_rescue(bitpos, prefix);
                     let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                     unsafe {
                         *inputs.get_unchecked_mut(pred_base + e) = s;
@@ -3621,6 +3639,23 @@ mod tests {
         assert!(c.armed, "six matches stay armed");
         c.push(false, false);
         assert!(!c.armed, "five matches disarm");
+    }
+
+    #[test]
+    fn pooled_confidence_index_groups_by_channel_and_high_nibble() {
+        let mut a = PredExpert::new();
+        let mut b = PredExpert::new();
+        a.set_pooled(0x12, 2);
+        b.set_pooled(0x1f, 2);
+        a.predict_rescue(4, 0x11);
+        b.predict_rescue(4, 0x11);
+        assert_eq!(a.idx, b.idx);
+        assert_eq!(a.idx, 4 * 256 + 16 * 2 + 1);
+        assert_eq!(a.mode, 1);
+        assert_eq!(a.pbit, 0);
+        // Rescue path is preserved on a prefix mismatch.
+        a.predict_rescue(4, 0x10);
+        assert_eq!(a.mode, 2);
     }
 
     #[test]
