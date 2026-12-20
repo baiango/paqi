@@ -1638,6 +1638,23 @@ pub struct Model<
     r18_cur_raw: u8,
     r18_cur_pc: u8,
     r18_cur_stored: u8,
+    /// v17 R20 per-column-lane consecutive full-copy hit mask.
+    r20_mask: Vec<u16>,
+    /// v17 R16 per-lane 256-bin ring histogram of last 32 signed V.
+    r16_ring: Vec<u8>,
+    r16_cnt: Box<[[u16; 256]; 4]>,
+    r16_last: Box<[[u32; 256]; 4]>,
+    r16_pos: [u8; 4],
+    r16_n: [u8; 4],
+    r16_tick: u32,
+    r16_mode: [u8; 4],
+    r16_cur_u: u8,
+    r16_cur_ok: bool,
+    r16_cur_lift: u8,
+    r16_offer: bool,
+    r16_lift_mask: [u32; 4],
+    r16_copy_mask: [u32; 4],
+    r16_trials: [u8; 4],
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2022,6 +2039,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r18_cur_raw: 0,
             r18_cur_pc: 0,
             r18_cur_stored: 0,
+            r20_mask: Vec::new(),
+            r16_ring: Vec::new(),
+            r16_cnt: Box::new([[0u16; 256]; 4]),
+            r16_last: Box::new([[0u32; 256]; 4]),
+            r16_pos: [0; 4],
+            r16_n: [0; 4],
+            r16_tick: 0,
+            r16_mode: [0; 4],
+            r16_cur_u: 0,
+            r16_cur_ok: false,
+            r16_cur_lift: 0,
+            r16_offer: false,
+            r16_lift_mask: [0; 4],
+            r16_copy_mask: [0; 4],
+            r16_trials: [0; 4],
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -3643,6 +3675,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r18_raw_mask.resize(width.saturating_mul(2), 0);
             self.r18_win_mask.clear();
             self.r18_win_mask.resize(width.saturating_mul(2), 0);
+            self.r20_mask.clear();
+            self.r20_mask.resize(width.saturating_mul(4), 0);
+            self.r16_ring.clear();
+            self.r16_ring.resize(4 * 32, 0);
         }
     }
 
@@ -3672,6 +3708,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r30_ok = false;
             self.r11_cur_ok = false;
             self.r18_cur_ok = false;
+            self.r16_cur_ok = false;
+            self.r16_offer = false;
             if c == 0 {
                 self.r11_row_res_bits = 0;
                 self.r11_row_active = false;
@@ -3698,6 +3736,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for v in self.r18_win_mask.iter_mut() {
                     *v = 0;
                 }
+                for v in self.r20_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r16_ring.iter_mut() {
+                    *v = 0;
+                }
+                *self.r16_cnt = [[0u16; 256]; 4];
+                *self.r16_last = [[0u32; 256]; 4];
+                self.r16_pos = [0; 4];
+                self.r16_n = [0; 4];
+                self.r16_tick = 0;
+                self.r16_mode = [0; 4];
+                self.r16_lift_mask = [0; 4];
+                self.r16_copy_mask = [0; 4];
+                self.r16_trials = [0; 4];
             }
         }
         if self.tuning.format_version >= 17
@@ -4252,6 +4305,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let quu = q8(uu);
 
         let med = med_predict(l, u, ul);
+        if self.tuning.format_version >= 17 {
+            self.r16_cur_u = u as u8;
+        }
         if self.tuning.format_version >= 14 {
             self.med_cur = med as u8;
         }
@@ -4887,6 +4943,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     {
                         self.preds[32].set(pred);
                     }
+                    if !self.r16_ring.is_empty() && self.r16_n[c.min(3)] >= 32 {
+                        let lane = c.min(3);
+                        let m = self.r16_mode[lane];
+                        let mut good = 0u32;
+                        let base_ring = lane * 32;
+                        for k in 0..32usize {
+                            let v = self.r16_ring[base_ring + k];
+                            let d = v.wrapping_sub(m) as i8;
+                            if (-7..=7).contains(&d) {
+                                good += 1;
+                            }
+                        }
+                        let vsrc = s1.wrapping_sub(s2) & 0xff;
+                        let r = (vsrc & 0xf) as i32;
+                        let mi = m as i8 as i32;
+                        let diff = (r - mi) & 15;
+                        let s4 = if diff >= 8 { diff - 16 } else { diff };
+                        let lift = (mi + s4) & 0xff;
+                        let lp = uu_v.wrapping_add(lift as u32) & 0xff;
+                        self.r16_cur_lift = lp as u8;
+                        self.r16_cur_ok = true;
+                        let lh = self.r16_lift_mask[lane].count_ones();
+                        let ch = self.r16_copy_mask[lane].count_ones();
+                        if good >= 28
+                            && self.r16_trials[lane] >= 32
+                            && lh >= ch + 2
+                        {
+                            self.r16_offer = true;
+                        }
+                    }
                 }
             }
         }
@@ -5028,6 +5114,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.preds[31].set(pred);
                         }
                     }
+                }
+                if self.tuning.format_version >= 17 && self.r16_offer {
+                    self.preds[30].set(self.r16_cur_lift as u32);
                 }
             } else {
                 self.ref_valid = false;
@@ -5957,6 +6046,57 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
         if self.tuning.format_version >= 17 {
+            if !self.r16_ring.is_empty() && (self.cur_c as usize) < 4 {
+                let lane = self.cur_c as usize;
+                let v = byte.wrapping_sub(self.r16_cur_u);
+                self.r16_tick = self.r16_tick.wrapping_add(1);
+                let tick = self.r16_tick;
+                let pos = self.r16_pos[lane] as usize & 31;
+                let n = self.r16_n[lane];
+                let old = self.r16_ring[lane * 32 + pos];
+                let removed = n >= 32;
+                if removed {
+                    self.r16_cnt[lane][old as usize] =
+                        self.r16_cnt[lane][old as usize].saturating_sub(1);
+                }
+                self.r16_cnt[lane][v as usize] =
+                    self.r16_cnt[lane][v as usize].saturating_add(1);
+                self.r16_ring[lane * 32 + pos] = v;
+                self.r16_pos[lane] = ((pos + 1) & 31) as u8;
+                if n < 32 {
+                    self.r16_n[lane] = n + 1;
+                }
+                self.r16_last[lane][v as usize] = tick;
+                let mode = self.r16_mode[lane];
+                let recompute = n == 0 || (removed && old == mode && old != v);
+                if recompute {
+                    let mut best = 0u16;
+                    let mut best_pos = 0u32;
+                    let mut bestv = mode;
+                    for bin in 0..256usize {
+                        let cnt = self.r16_cnt[lane][bin];
+                        if cnt != 0 {
+                            let lp = self.r16_last[lane][bin];
+                            if cnt > best || (cnt == best && lp > best_pos) {
+                                best = cnt;
+                                best_pos = lp;
+                                bestv = bin as u8;
+                            }
+                        }
+                    }
+                    self.r16_mode[lane] = bestv;
+                } else if v != mode {
+                    let vc = self.r16_cnt[lane][v as usize];
+                    let mc = self.r16_cnt[lane][mode as usize];
+                    if vc > mc
+                        || (vc == mc
+                            && self.r16_last[lane][v as usize]
+                                > self.r16_last[lane][mode as usize])
+                    {
+                        self.r16_mode[lane] = v;
+                    }
+                }
+            }
             if self.r11_cur_ok {
                 let cx = self.cur_x as usize;
                 let cc = (self.cur_c as usize).min(3);
@@ -6017,6 +6157,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 if let Some(m) = self.r18_win_mask.get_mut(idx) {
                     *m = ((*m << 1) | win as u16) & 0xffff;
+                }
+            }
+            if self.r16_cur_ok && self.r11_cur_ok {
+                let lane = (self.cur_c as usize).min(3);
+                let lh = (self.r16_cur_lift == byte) as u32;
+                let ch = (self.r11_cur_pred == byte) as u32;
+                self.r16_lift_mask[lane] = (self.r16_lift_mask[lane] << 1) | lh;
+                self.r16_copy_mask[lane] = (self.r16_copy_mask[lane] << 1) | ch;
+                if self.r16_trials[lane] < 32 {
+                    self.r16_trials[lane] += 1;
+                }
+            }
+            if self.r11_cur_ok {
+                let cx = self.cur_x as usize;
+                let cc = (self.cur_c as usize).min(3);
+                let hit = (self.r11_cur_pred == byte) as u16;
+                if let Some(m) = self.r20_mask.get_mut(cx * 4 + cc) {
+                    if hit != 0 {
+                        *m = (*m << 1) | 1;
+                    } else {
+                        *m = 0;
+                    }
                 }
             }
         }
