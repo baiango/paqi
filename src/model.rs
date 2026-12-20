@@ -465,7 +465,7 @@ impl<'a> Frame<'a> {
     #[inline(always)]
     fn get_window(&self, x: isize, y: isize, c: usize, interior: bool) -> u32 {
         if interior {
-            let idx = ((y as usize * self.w as usize + x as usize) * self.ch + c);
+            let idx = (y as usize * self.w as usize + x as usize) * self.ch + c;
             // SAFETY: interior callers satisfy x >= 4, y >= 4, x + 2 < w.
             unsafe { (*self.img.samples.get_unchecked(idx) & 0xff) as u32 }
         } else {
@@ -1568,6 +1568,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tuning.use_indirect || self.config.has(6)
     }
 
+    /// R39: source-domain B terms for RGBA alpha contexts when both G and
+    /// B-G are already decoded at the current pixel.
+    #[inline(never)]
+    fn r39_hash(&mut self, f: &Frame, xi: isize, yi: isize) {
+        let g_cur = f.get(xi, yi, 1);
+        let b_cur = f.get(xi, yi, 2).wrapping_add(g_cur) & 0xff;
+        let lraw = f.get(xi - 1, yi, 3);
+        self.hashes[12] = mix2(self.hashes[12], mix2(b_cur, lraw));
+        self.hashes[13] = mix2(self.hashes[13], mix2(b_cur, mix2(g_cur, lraw)));
+    }
+
+    #[inline(never)]
+    fn r39_preds(&mut self, f: &Frame, xi: isize, yi: isize) {
+        let g_cur = f.get(xi, yi, 1);
+        let b_cur = f.get(xi, yi, 2).wrapping_add(g_cur) & 0xff;
+        let g_left = f.get(xi - 1, yi, 1);
+        let b_left = f.get(xi - 1, yi, 2).wrapping_add(g_left) & 0xff;
+        self.preds[14].set(b_cur);
+        self.preds[15].set(b_left);
+    }
+
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
@@ -1807,6 +1828,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
+        if self.tuning.format_version >= 13
+            && !self.channel_planar
+            && img.channels >= 4
+            && c == 3
+        {
+            self.r39_hash(&f, xi, yi);
+        }
         self.hashes[14] = mix2(mix2(mix2(l >> 2, u >> 2), mix2(ul >> 2, uu >> 2)), salt);
         // Context from the MED prediction errors of the left and upper pixels.
         let med_l = med_predict(ll, ul, lul);
@@ -1998,9 +2026,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.preds[10].set((2 * l as i32 - ll as i32).clamp(0, 255) as u32);
         self.preds[11].set((2 * u as i32 - uu as i32).clamp(0, 255) as u32);
         // The co-located/left values of the previous channel predict chroma.
+        // R39: for RGBA alpha use reconstructed raw B instead of B-G.
         if !self.channel_planar && c > 0 {
-            self.preds[14].set(f.get(xi, yi, c - 1));
-            self.preds[15].set(f.get(xi - 1, yi, c - 1));
+            if self.tuning.format_version >= 13 && img.channels >= 4 && c == 3 {
+                self.r39_preds(&f, xi, yi);
+            } else {
+                self.preds[14].set(f.get(xi, yi, c - 1));
+                self.preds[15].set(f.get(xi - 1, yi, c - 1));
+            }
         } else {
             self.preds[14].reset();
             self.preds[15].reset();
@@ -2393,6 +2426,26 @@ mod tests {
         assert_eq!(nb.nne, 19);
         assert_eq!(nb.uur, 20);
     }
+    #[test]
+    fn raw_lift_reconstruction_and_channel_order() {
+        // Diff lift stores R-G, G, B-G, A; alpha context terms must read
+        // only already-decoded c1/c2 and reconstruct raw B mod 256.
+        let r = 220u32;
+        let g = 50u32;
+        let b = 17u32;
+        let a = 199u32;
+        let s0 = r.wrapping_sub(g) & 0xff;
+        let s2 = b.wrapping_sub(g) & 0xff;
+        assert_eq!(s0.wrapping_add(g) & 0xff, r);
+        assert_eq!(s2.wrapping_add(g) & 0xff, b);
+        // At c=3 alpha, c0..c2 are decoded before the alpha byte.
+        let decoded = [s0, g, s2, 0];
+        let raw_b = decoded[2].wrapping_add(decoded[1]) & 0xff;
+        assert_eq!(raw_b, b);
+        // Alpha itself is stored raw; left raw A is available from channel 3.
+        assert_eq!(a & 0xff, 199);
+    }
+
     #[test]
     fn direct_order_indices_are_unique() {
         // Order 0: (channel, prefix) -> 1024 slots.

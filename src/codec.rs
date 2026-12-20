@@ -1553,6 +1553,36 @@ mod tests {
     }
 
     #[test]
+    fn rgba_alpha_raw_b_context_roundtrips() {
+        let (w, h) = (29usize, 21usize);
+        let mut samples = Vec::with_capacity(w * h * 4);
+        let mut seed = 0x51A7_9E31u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let r = ((x * 11 + y * 5 + (seed >> 24)) & 0xff) as u16;
+                let g = ((x * 3 + y * 9 + 40) & 0xff) as u16;
+                let b = ((x * 7 + y * 13 + (seed >> 16)) & 0xff) as u16;
+                let a = ((x * 5 + y * 3 + 128) & 0xff) as u16;
+                samples.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let hdr = read_header(&coded).unwrap();
+        assert_eq!(hdr.color, ColorMode::Diff);
+        assert_eq!(hdr.channels, 4);
+        let (back, _) = decode(&coded).unwrap();
+        assert_eq!(back, img);
+    }
+
+    #[test]
     fn legacy_v8_to_v12_fixtures_decode_and_reencode_unchanged() {
         let rgb = fixture_rgb(24, 20);
         for (v, bytes) in [
