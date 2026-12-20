@@ -1029,6 +1029,12 @@ impl ReferenceDc {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RowDirEntry {
+    tag: u32,
+    row: u32,
+}
+
 /// One ranked lag candidate with its normalized score numerator `3*fast+slow`
 /// and deterministic sample count `n`. A zero `lag` marks an empty slot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1280,6 +1286,14 @@ pub struct Model<
     nom_q: u8,
     nom_miss: u8,
     nom_prev: [[LagScore; 4]; 4],
+    /// v16 R03 normalized row-fingerprint directory and current-row pointer.
+    row_dir: Box<[RowDirEntry; 128]>,
+    dir_q: u8,
+    dir_valid: bool,
+    dir_enabled: [bool; 4],
+    dir_mask: [u8; 4],
+    dir_cur: u8,
+    dir_cur_ok: bool,
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
     /// lag, plus the deterministic per-lag slow score used at revalidation.
     row_prefix: Box<[[u32; REF_LAGS + 1]; 4]>,
@@ -1536,6 +1550,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             nom_q: 0,
             nom_miss: 0,
             nom_prev: [[LagScore::default(); 4]; 4],
+            row_dir: Box::new([RowDirEntry::default(); 128]),
+            dir_q: 0,
+            dir_valid: false,
+            dir_enabled: [false; 4],
+            dir_mask: [0; 4],
+            dir_cur: 0,
+            dir_cur_ok: false,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
             row_slow_fp: Box::new([[0; REF_LAGS + 1]; 4]),
@@ -1886,6 +1907,81 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let refv = (samples[(y - q) * stride + xi * ch + c] & 0xff) as u8;
             self.dc[c].push(actual.wrapping_sub(refv));
         }
+    }
+
+    /// v16 R03: probe and insert the normalized row fingerprint at x=4,c=0.
+    fn row_dir_probe(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
+        if self.tuning.format_version < 16 || c != 0 {
+            return;
+        }
+        if x == 0 {
+            self.dir_valid = false;
+            self.dir_enabled = [false; 4];
+            self.dir_mask = [0; 4];
+            self.dir_cur_ok = false;
+            return;
+        }
+        if x != 4 || self.channel_planar {
+            return;
+        }
+        let ch = img.channels as usize;
+        if ch == 0 || ch > 4 {
+            return;
+        }
+        let nch = ch.min(4);
+        let stride = img.width as usize * ch;
+        let samples = &img.samples;
+        if samples.len() < (y + 1) * stride {
+            return;
+        }
+        let mut hcur = [[0u8; 3]; 4];
+        for cc in 0..nch {
+            for xi in 1..=3 {
+                let cur = (samples[y * stride + xi * ch + cc] & 0xff) as u8;
+                let left = (samples[y * stride + (xi - 1) * ch + cc] & 0xff) as u8;
+                hcur[cc][xi - 1] = cur.wrapping_sub(left);
+            }
+        }
+        let last = nch - 1;
+        let tag = (hcur[0][0] as u32)
+            | ((hcur[0][1] as u32) << 8)
+            | ((hcur[0][2] as u32) << 16)
+            | ((hcur[last][0] as u32) << 24);
+        let h = tag.wrapping_mul(0x9E37_79B1);
+        let bin = ((h ^ (h >> 16)) as usize) & 127;
+        let entry = self.row_dir[bin];
+        if entry.row != 0 && y >= 1 && entry.tag == tag {
+            let row = (entry.row - 1) as usize;
+            let age = y.saturating_sub(row);
+            if age >= 1 && age <= 128 && row < y {
+                let mut ok = true;
+                'confirm: for cc in 0..nch {
+                    for xi in 1..=3 {
+                        let cur = (samples[y * stride + xi * ch + cc] & 0xff) as u8;
+                        let left = (samples[y * stride + (xi - 1) * ch + cc] & 0xff) as u8;
+                        let r = (samples[row * stride + xi * ch + cc] & 0xff) as u8;
+                        let rl = (samples[row * stride + (xi - 1) * ch + cc] & 0xff) as u8;
+                        if cur.wrapping_sub(left) != r.wrapping_sub(rl) {
+                            ok = false;
+                            break 'confirm;
+                        }
+                    }
+                }
+                if ok {
+                    self.dir_q = age as u8;
+                    self.dir_valid = true;
+                    self.dir_enabled = [false; 4];
+                    self.dir_mask = [0; 4];
+                    for cc in 0..nch {
+                        self.dir_enabled[cc] = true;
+                    }
+                }
+            }
+        }
+        self.row_dir[bin] = RowDirEntry {
+            tag,
+            row: (y as u32).wrapping_add(1),
+        };
     }
 
     /// v16 R01: nominate a unique clean row period from the first three
@@ -2781,6 +2877,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_low_lane = 2;
         }
         self.revalidate_row(img, x, y, c);
+        if self.tuning.format_version >= 16 {
+            self.dir_cur_ok = false;
+            self.row_dir_probe(img, x, y, c);
+        }
         if self.tuning.format_version >= 13
             && ((x == 8 && self.tuning.format_version < 14) || x == 16)
             && y >= 1
@@ -3637,6 +3737,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        if self.tuning.format_version >= 16 && self.dir_valid && x >= 4 {
+            let ci = c.min(3);
+            let q = self.dir_q as usize;
+            if self.dir_enabled[ci] && q > 0 && y >= q {
+                let r = f.get(xi, yi - q as isize, c) & 0xff;
+                let rl = f.get(xi - 1, yi - q as isize, c) & 0xff;
+                let pred = l.wrapping_add(r).wrapping_sub(rl) & 0xff;
+                self.preds[22].set(pred);
+                self.dir_cur = pred as u8;
+                self.dir_cur_ok = true;
+            }
+        }
+
         if NM > N_MODELS_V10 {
             // v11 contexts: 20 phase, 21 reference confidence, 22 wrapped
             // delta, 23 mismatch/run; 24/25 stay zero until their feature is
@@ -4047,6 +4160,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         (self.med_cur.wrapping_sub(byte) as i8).unsigned_abs() <= 1;
                     self.smooth_cert[c].observe(cand_near, med_near);
                 }
+            }
+            if self.tuning.format_version >= 16 && self.dir_cur_ok {
+                let ci = self.ch.min(3);
+                let miss = (self.dir_cur != byte) as u8;
+                self.dir_mask[ci] = ((self.dir_mask[ci] << 1) | miss) & 0xf;
+                if self.dir_mask[ci].count_ones() >= 3 {
+                    self.dir_enabled[ci] = false;
+                }
+                self.dir_cur_ok = false;
             }
             if self.tuning.format_version >= 15 && (self.r21_valid || self.r29_valid != 0) {
                 let idx = self.r21_idx as usize;
