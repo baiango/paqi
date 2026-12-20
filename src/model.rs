@@ -1165,6 +1165,31 @@ impl Cert16Offers {
     }
 }
 
+/// R32 quantized tile-error histogram per raw lane and strip-position class.
+#[derive(Clone, Copy, Default)]
+struct R32Counts {
+    c: [u16; 6],
+    n: u16,
+    med_mask: u32,
+}
+
+impl R32Counts {
+    #[inline]
+    fn observe(&mut self, cat: usize, med_ok: bool) {
+        self.c[cat] = self.c[cat].saturating_add(1);
+        self.n = self.n.saturating_add(1);
+        self.med_mask = (self.med_mask << 1) | med_ok as u32;
+        if self.n >= 128 {
+            let mut total = 0u16;
+            for v in self.c.iter_mut() {
+                *v >>= 1;
+                total = total.saturating_add(*v);
+            }
+            self.n = total;
+        }
+    }
+}
+
 /// Direct-mapped triple history used by the R35 local column-lag probe.
 #[derive(Clone, Copy, Default)]
 struct V33Entry {
@@ -1690,6 +1715,16 @@ pub struct Model<
     g_ptr_src: u32,
     r34_ok: bool,
     r34_low6: u8,
+    /// R32 quantized tile-error masses per raw lane and x mod 8 class.
+    r32_cnt: [[R32Counts; 2]; 4],
+    r32_obs: bool,
+    r32_lane: u8,
+    r32_bucket: u8,
+    r32_pc: u8,
+    r32_t: u8,
+    r32_valid: bool,
+    r32_base: u8,
+    r32_w: [u16; 5],
     /// R35 previous-row three-H tags per (16-span, channel), transition map
     /// and early local 1..3 continuation state.
     trans_entry: Box<[TransEntry; 2048]>,
@@ -2091,6 +2126,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             g_ptr_src: 0,
             r34_ok: false,
             r34_low6: 0,
+            r32_cnt: [[R32Counts::default(); 2]; 4],
+            r32_obs: false,
+            r32_lane: 0,
+            r32_bucket: 0,
+            r32_pc: 0,
+            r32_t: 0,
+            r32_valid: false,
+            r32_base: 0,
+            r32_w: [0; 5],
             trans_entry: Box::new([TransEntry::default(); 2048]),
             prev_tag: Vec::new(),
             trans_active: [false; 4],
@@ -4415,6 +4459,53 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.raw_low_armed = true;
             }
         }
+        // R32: quantized tile-error masses for raw R/B lanes.
+        self.r32_obs = false;
+        self.r32_valid = false;
+        if self.tuning.format_version >= 17 && !self.channel_planar && x >= 1 && y >= 1 {
+            let lane_opt = if self.config.lifted_rgb {
+                match c {
+                    1 => Some((0usize, 0u32)),
+                    2 => Some((1usize, 16u32)),
+                    _ => None,
+                }
+            } else if c < 4 {
+                Some((c, 0u32))
+            } else {
+                None
+            };
+            if let Some((lane, shift)) = lane_opt {
+                let (sl, su, sul) = if self.config.lifted_rgb {
+                    (
+                        (self.src_cache.l >> shift) & 0xff,
+                        (self.src_cache.u >> shift) & 0xff,
+                        (self.src_cache.ul >> shift) & 0xff,
+                    )
+                } else {
+                    (l, u, ul)
+                };
+                let t = sl.wrapping_add(su).wrapping_sub(sul) & 0xff;
+                let pc = if self.config.lifted_rgb { pc_cur & 0xff } else { 0 };
+                let bucket = ((x & 7) == 0) as usize;
+                self.r32_obs = true;
+                self.r32_lane = lane as u8;
+                self.r32_bucket = bucket as u8;
+                self.r32_pc = pc as u8;
+                self.r32_t = t as u8;
+                let cnt = &self.r32_cnt[lane][bucket];
+                let inset: u32 = cnt.c[..5].iter().map(|&v| v as u32).sum();
+                if cnt.n >= 32
+                    && inset * 32 >= 30 * cnt.n as u32
+                    && cnt.med_mask.count_ones() <= 6
+                {
+                    self.r32_valid = true;
+                    self.r32_base = (t.wrapping_sub(pc)) as u8;
+                    for k in 0..5 {
+                        self.r32_w[k] = cnt.c[k].saturating_add(1);
+                    }
+                }
+            }
+        }
         self.hashes[0] = mix2(salt, 0x01);
         self.hashes[1] = mix2(mix2(salt, l), 0x02);
         self.hashes[2] = mix2(mix2(mix2(salt, ll), l), 0x03);
@@ -6153,6 +6244,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         new_bias = new_bias.clamp(-1536, 1536);
         bias += new_bias;
+        if self.r32_valid {
+            let bitpos = self.bitpos;
+            let shift = 8 - bitpos;
+            let prefix_low = (self.prefix ^ (1u32 << bitpos)) as u8;
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            const DELTAS: [i32; 5] = [-8, -4, 0, 4, 8];
+            for k in 0..5usize {
+                let cand = (self.r32_base as i32 + DELTAS[k]) as u8;
+                if (cand >> shift) == prefix_low {
+                    let w = self.r32_w[k] as u32;
+                    if (cand >> (shift - 1)) & 1 != 0 {
+                        m1 += w;
+                    } else {
+                        m0 += w;
+                    }
+                }
+            }
+            if m0 + m1 != 0 {
+                let p12 = ((m1 + 1) * 4096 / (m0 + m1 + 2)).clamp(1, 4095) as usize;
+                let s = (self.stretch_tbl[p12] as i32) / 2;
+                bias += s.clamp(-1024, 1024);
+            }
+        }
+        if self.tuning.format_version >= 17 {
+            bias = bias.clamp(-1536, 1536);
+        }
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -6399,6 +6517,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if self.tuning.format_version >= 12 {
+            if self.r32_obs {
+                let lane = self.r32_lane as usize;
+                let bucket = self.r32_bucket as usize;
+                let actual = if self.config.lifted_rgb {
+                    byte.wrapping_add(self.r32_pc)
+                } else {
+                    byte
+                };
+                let diff = actual.wrapping_sub(self.r32_t) as u8;
+                let signed = if diff > 127 {
+                    diff as i32 - 256
+                } else {
+                    diff as i32
+                };
+                let cat = match signed {
+                    -8 => 0,
+                    -4 => 1,
+                    0 => 2,
+                    4 => 3,
+                    8 => 4,
+                    _ => 5,
+                };
+                let med_ok = self.med_cur == byte;
+                self.r32_cnt[lane][bucket].observe(cat, med_ok);
+                self.r32_obs = false;
+            }
             if self.ref_valid {
                 let delta = byte.wrapping_sub(self.ref_byte);
                 self.dc[self.ch].push(delta);
