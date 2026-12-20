@@ -1,17 +1,8 @@
-# Round-7 batch 5 progress (instruction savings + match recovery)
+# Round-8 batch 5 progress (instruction savings + narrow evidence)
 
-Base `8a43eb2`. Baselines: adversarial 15 = 1,342,280 B, controls 5 = 384,725 B,
-Kodak K4 = 1,514,643 B. Ceiling 33,930,094,955 instructions on kodim05
-(encode-only, `/usr/bin/time -l`). Paired comparisons below use alternating
-base/candidate runs.
+Base `3268f2c`. Baselines: adversarial 15 = 918,087 B, controls 5 = 383,886 B,
+Kodak K4 = 1,514,567 B. Instruction ceiling 33,930,094,955 on kodim05
+(encode-only, `/usr/bin/time -l`). Base measured encode-only 31.328G (median
+instruction runs reported below).
 
-R41 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=32.944G (v15 byte-identical all 24 files; 8/8 paired runs negative, median -0.359G (-1.08%) vs base; batched [4][65] column increments flushed in update_best before decay; pending flush + row-boundary reference test updated)
-R42 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=32.590G (v15 byte-identical all 24 files; 8/8 paired runs negative, median -0.343G (-1.04%) vs R41; [4][128] mirrored circular V history seeded at x=0, stale entries fenced by p<=min(x,64); updated reference test + width 1/63/64/65 scalar comparison test)
-R43 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=32.556G (v15 byte-identical all 24 files; 16-lane mirrored block chosen after an 8-lane trial regressed +0.020G 0/8 pairs; 20 pairs total 17/20 negative, median -0.044G (-0.13%) vs R42; R42 scalar loop was already LLVM auto-vectorized, manual 16-lane removes per-sample alias/preheader checks; widths 1/63/64/65 scalar-equivalence test green)
-R44 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=32.557G (v15 byte-identical all 24 files; paired vs R43 median -0.004G (-0.014%), 17/26 pairs negative across two runs; pred*9*0x9E37_79B1 cached in PredExpert::set/set_pooled and bitpos term hoisted once per Model::predict; exhaustive 256-proposal/prefix test updated)
-R45 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=31.395G (v15 byte-identical all 24 files; 10/10 paired runs negative, median -1.123G (-3.45%) vs R44; four-way chunks_exact(4) live-expert prediction with packed offsets + scalar remainder; new test covers all live counts 0..34 with noncontiguous valid experts)
-R46 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=31.114G (v15 byte-identical all 24 files; 10/10 paired runs negative, median -0.345G (-1.10%) vs R45; prefix_low and shift hoisted once per Model::predict, rescue hash keeps original prefix and bitpos; exhaustive 255-prefix test updated)
-R47 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=31.040G (v15 byte-identical all 24 files; 9/10 paired runs negative, median -0.041G (-0.13%) vs R46; v31 x=16 prefix rejects both-halves-differ candidates via u64::from_ne_bytes, keeps exact incumbent cost, skips cost>1; new incumbent-outside-shortlist test)
-R48 REVERTED adv=1342280 ctl=384725 kodak=1514643 instr=31.044G (paired vs R47 median +0.014G (+0.045%), only 5/10 pairs negative; precomputed (abs(s),s) visit order + early zero break adds table/branch overhead exceeding the tiny expected saving; table-order unit test passed; bytes unchanged before revert)
-R49 ACCEPTED adv=1342280 ctl=384725 kodak=1514643 instr=30.594G (v15 byte-identical all 24 files; 10/10 paired runs negative, median -0.501G (-1.61%) vs R47; immutable per-limit [u32;256] update rows in 256KB static shared table, pack shift|(carry<<16), chose row in constructor; exhaustive n/bits/boundary-p test; max RSS 95.4MB vs 95.1MB baseline due 256KB table)
-R50 ACCEPTED adv=1337631 ctl=384725 kodak=1514640 instr=30.578G (v16 shim: VERSION/CURRENT_FORMAT_VERSION 16, header_version v16 zero-header case, current-version assertions updated incl unknown 17, frozen v15 fixture added; all 24 files bit-exact and legacy v15 decode green; adversarial -4,649 B (-0.346%) vs 1,342,280, controls 0, Kodak -3; bridge: v16-only state starts empty, snapshot distance=(pos-1)-nptr after >=9 H break with nptr<pos-1, 12-byte same-row/source-row guard, 3 consecutive exact H with 2 distinct among triple proposes cur_left+dbuf[pos-distance] len 8 origin 2, shadow misses never touch main pointers; new focused test; paired speed +0.076G (+0.248%) vs R49, final 30.578G well under 33.930G ceiling; max RSS 95.4MB / footprint 94.5MB vs baseline 95.1/94.2MB)
+R41 ACCEPTED adv=918087 ctl=383886 kodak=1514567 instr=30.823G (all 24 files byte-identical to base v16; median of 3 30.823G vs base 31.328G, -0.505G / -1.61%; 64-row circular H history per column-lane capped at 32768 blocks, row 0 seeded, split reversed slices vectorized by LLVM; max RSS 96.9MB / footprint 96.0MB)

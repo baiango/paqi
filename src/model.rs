@@ -1480,6 +1480,10 @@ pub struct Model<
     /// lag, plus the deterministic per-lag slow score used at revalidation.
     row_prefix: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_prefix_n: [u32; 4],
+    /// R41: 64-row circular horizontal-difference history per column-lane,
+    /// capped at 32768 blocks (2 MiB). Empty for legacy v8..v12 streams.
+    row_diff_hist: Vec<u8>,
+    row_diff_lanes: usize,
     row_slow_fp: Box<[[u64; REF_LAGS + 1]; 4]>,
     /// Version-13 causal shifted-row expert (slot 25): chosen lag/shift per
     /// channel, its independent delta state, and row-difference scratch.
@@ -1948,6 +1952,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             strong_q: 0,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
+            row_diff_hist: Vec::new(),
+            row_diff_lanes: 0,
             row_slow_fp: Box::new([[0; REF_LAGS + 1]; 4]),
             shift_q: [0; 4],
             shift_s: [0; 4],
@@ -2270,7 +2276,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ch = img.channels as usize;
         let w = img.width as usize;
         let stride = w * ch;
-        if y == 0 || ch == 0 {
+        if ch == 0 {
             return;
         }
         let samples = &img.samples;
@@ -2278,6 +2284,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ptr = samples.as_ptr();
         let actual = self.pending_byte as u32;
         let pix = y * stride + x * ch + c;
+        let v13 = self.tuning.format_version >= 13;
+        if y == 0 {
+            if v13 && x > 0 {
+                let left = unsafe { (*ptr.add(pix - ch) & 0xff) as u32 };
+                let hdiff = actual.wrapping_sub(left) as u8;
+                let lane = x * ch + c;
+                if lane < self.row_diff_lanes {
+                    self.row_diff_hist[lane * 64] = hdiff;
+                }
+            }
+            return;
+        }
         let up_idx = pix - stride;
         // SAFETY: every index below is inside the decoded image: y >= 1 and
         // the lag loops stay within the rows/columns above and to the left
@@ -2291,50 +2309,65 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let left = unsafe { (*ptr.add(pix - ch) & 0xff) as u32 };
-        let v13 = self.tuning.format_version >= 13;
         let qmax = y.min(REF_LAGS);
         let pmax = x.min(REF_LAGS);
         if v13 {
             let left_diff = actual.wrapping_sub(left) & 0xff;
             let row_prefix = &mut self.row_prefix[c][1..=qmax];
-            let mut rp = row_prefix.as_mut_ptr();
-            let mut ri = pix;
-            let mut done = 0usize;
             self.row_prefix_n[c] = self.row_prefix_n[c].wrapping_add(1);
-            macro_rules! row_at {
-                ($ri:expr, $ep:expr) => {{
-                    let ri = $ri;
-                    let (r, rl) = unsafe {
-                        (
-                            (*ptr.add(ri) & 0xff) as u32,
-                            (*ptr.add(ri - ch) & 0xff) as u32,
-                        )
-                    };
-                    let pred = r.wrapping_sub(rl) & 0xff;
-                    let inc = (left_diff != pred) as u32 * 16;
-                    unsafe {
-                        *$ep += inc;
-                    }
-                }};
-            }
-            while done + 4 <= qmax {
-                let r0 = ri - stride;
-                let r1 = r0 - stride;
-                let r2 = r1 - stride;
-                let r3 = r2 - stride;
-                row_at!(r0, rp);
-                row_at!(r1, rp.add(1));
-                row_at!(r2, rp.add(2));
-                row_at!(r3, rp.add(3));
-                rp = unsafe { rp.add(4) };
-                ri = r3;
-                done += 4;
-            }
-            while done < qmax {
-                ri -= stride;
-                row_at!(ri, rp);
-                rp = unsafe { rp.add(1) };
-                done += 1;
+            let lane = x * ch + c;
+            if lane < self.row_diff_lanes {
+                let base = lane * 64;
+                let ys = y & 63;
+                let lh = left_diff as u8;
+                let (p_lo, p_hi) = row_prefix.split_at_mut(ys);
+                let (h_lo, h_hi) = self.row_diff_hist[base..base + 64].split_at_mut(ys);
+                for (e, &h) in p_lo.iter_mut().zip(h_lo.iter().rev()) {
+                    *e += (left_diff != h as u32) as u32 * 16;
+                }
+                for (e, &h) in p_hi.iter_mut().zip(h_hi.iter().rev()) {
+                    *e += (left_diff != h as u32) as u32 * 16;
+                }
+                h_hi[0] = lh;
+            } else {
+                let mut rp = row_prefix.as_mut_ptr();
+                let mut ri = pix;
+                let mut done = 0usize;
+                macro_rules! row_at {
+                    ($ri:expr, $ep:expr) => {{
+                        let ri = $ri;
+                        let (r, rl) = unsafe {
+                            (
+                                (*ptr.add(ri) & 0xff) as u32,
+                                (*ptr.add(ri - ch) & 0xff) as u32,
+                            )
+                        };
+                        let pred = r.wrapping_sub(rl) & 0xff;
+                        let inc = (left_diff != pred) as u32 * 16;
+                        unsafe {
+                            *$ep += inc;
+                        }
+                    }};
+                }
+                while done + 4 <= qmax {
+                    let r0 = ri - stride;
+                    let r1 = r0 - stride;
+                    let r2 = r1 - stride;
+                    let r3 = r2 - stride;
+                    row_at!(r0, rp);
+                    row_at!(r1, rp.add(1));
+                    row_at!(r2, rp.add(2));
+                    row_at!(r3, rp.add(3));
+                    rp = unsafe { rp.add(4) };
+                    ri = r3;
+                    done += 4;
+                }
+                while done < qmax {
+                    ri -= stride;
+                    row_at!(ri, rp);
+                    rp = unsafe { rp.add(1) };
+                    done += 1;
+                }
             }
             let up_diff = actual.wrapping_sub(up) & 0xff;
             let col_pending = &mut self.col_pending[c][1..=pmax];
@@ -3735,6 +3768,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.matchm.configure(width, channels, channel_planar);
+        if self.tuning.format_version >= 13 {
+            let lanes = width.saturating_mul(channels).min(32768);
+            self.row_diff_hist.clear();
+            self.row_diff_hist.resize(lanes * 64, 0);
+            self.row_diff_lanes = lanes;
+        }
         if self.tuning.format_version >= 16 {
             let cap = width.checked_mul(4).unwrap_or(0);
             self.col_partner.clear();
