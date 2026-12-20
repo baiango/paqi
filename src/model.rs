@@ -1272,6 +1272,14 @@ pub struct Model<
     slope_cert: [SourceCert; 4],
     slope_cur: u8,
     slope_cur_ok: bool,
+    /// R21: per-(x mod 2048, channel, diagonal sign) rolling 8-sample hit
+    /// masks and the matching MED hit mask, plus the current-sample
+    /// candidates proposed to slot 28.
+    r21_mask: Box<[u8; 2048 * 4 * 2]>,
+    r21_med: Box<[u8; 2048 * 4]>,
+    r21_cand: [u8; 2],
+    r21_idx: u32,
+    r21_valid: bool,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1469,6 +1477,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             slope_cert: [SourceCert::default(); 4],
             slope_cur: 0,
             slope_cur_ok: false,
+            r21_mask: Box::new([0; 2048 * 4 * 2]),
+            r21_med: Box::new([0; 2048 * 4]),
+            r21_cand: [0; 2],
+            r21_idx: 0,
+            r21_valid: false,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -2887,6 +2900,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let dr = 2 * ur as i32 - uur as i32;
         self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
 
+        // R21: per-column diagonal H continuation candidates for slot 28.
+        if self.tuning.format_version >= 15 {
+            self.preds[28].reset();
+            self.r21_valid = false;
+            if x >= 2 && x + 1 < img.width as usize && y >= 1 && c < 4 {
+                let cand = [
+                    (l.wrapping_add(ul).wrapping_sub(lul) & 255) as u8,
+                    (l.wrapping_add(ur).wrapping_sub(u) & 255) as u8,
+                ];
+                self.r21_cand = cand;
+                let idx = ((x & 2047) * 4 + c) as u32;
+                self.r21_idx = idx;
+                self.r21_valid = true;
+                let base = idx as usize * 2;
+                let m_neg = self.r21_mask[base].count_ones();
+                let m_pos = self.r21_mask[base + 1].count_ones();
+                let med_hits = self.r21_med[idx as usize].count_ones();
+                if med_hits <= 2 {
+                    let winner = if m_neg >= 7 && m_pos >= 7 {
+                        Some((m_pos > m_neg) as usize)
+                    } else if m_neg >= 7 {
+                        Some(0)
+                    } else if m_pos >= 7 {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    if let Some(k) = winner {
+                        self.preds[28].set(cand[k] as u32);
+                    }
+                }
+            }
+        }
+
         if self.tuning.format_version >= 14 {
             let vpred = (2 * u as i32 - uu as i32) & 255;
             self.cert_pred = vpred as u8;
@@ -3375,6 +3422,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.slope_cert[c].observe(self.slope_cur == byte, med_match);
                 }
             }
+            if self.tuning.format_version >= 15 && self.r21_valid {
+                let idx = self.r21_idx as usize;
+                let base = idx * 2;
+                let actual = byte;
+                self.r21_mask[base] =
+                    (self.r21_mask[base] << 1) | (self.r21_cand[0] == actual) as u8;
+                self.r21_mask[base + 1] =
+                    (self.r21_mask[base + 1] << 1) | (self.r21_cand[1] == actual) as u8;
+                self.r21_med[idx] =
+                    (self.r21_med[idx] << 1) | (self.med_cur == actual) as u8;
+                self.r21_valid = false;
+            }
         } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
             self.dc[self.ch].push(delta);
@@ -3390,6 +3449,76 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 mod tests {
     use super::*;
     use crate::image::ImageData;
+
+    #[test]
+    fn r21_diagonal_mask_selection_and_bounds() {
+        let mut img = ImageData {
+            width: 8,
+            height: 4,
+            channels: 3,
+            bits: 8,
+            samples: vec![0; 8 * 4 * 3],
+        };
+        // Channel 1 at (3,2): L=10, ul=20, lul=5, u=7, ur=9.
+        let mut set = |x: usize, y: usize, c: usize, v: u16| {
+            img.samples[(y * 8 + x) * 3 + c] = v;
+        };
+        set(2, 2, 1, 10);
+        set(2, 1, 1, 20);
+        set(1, 1, 1, 5);
+        set(3, 1, 1, 7);
+        set(4, 1, 1, 9);
+        let tuning = Tuning {
+            format_version: 15,
+            ..Tuning::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        m.configure_layout(8, 3, false);
+        let idx = ((3 & 2047) * 4 + 1) as usize;
+        let base = idx * 2;
+        // Both signs have 7/8 hits; ties prefer the negative sign: 10+20-5=25.
+        m.r21_mask[base] = 0b0111_1111;
+        m.r21_mask[base + 1] = 0b0111_1111;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, 25);
+        // Positive sign with strictly more hits wins: 10+9-7=12.
+        m.preds[28].reset();
+        m.r21_mask[base + 1] = 0xff;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(m.preds[28].valid);
+        assert_eq!(m.preds[28].pred, 12);
+        // Three MED hits over the last eight samples disqualify both signs.
+        m.r21_med[idx] = 0b0000_0111;
+        m.start_byte(&img, 3, 2, 1, 0);
+        assert!(!m.preds[28].valid);
+        // Borders abstain: x<2 and x+1==width.
+        m.r21_med[idx] = 0;
+        m.start_byte(&img, 1, 2, 1, 0);
+        assert!(!m.preds[28].valid);
+        m.start_byte(&img, 7, 2, 1, 0);
+        assert!(!m.preds[28].valid);
+        // end_byte shifts decoded outcomes into the rolling masks.
+        m.r21_mask[base] = 0;
+        m.r21_mask[base + 1] = 0;
+        m.r21_med[idx] = 0;
+        // Candidate plus hit (byte 12), negative miss.
+        m.start_byte(&img, 3, 2, 1, 0);
+        for b in (0..8).rev() {
+            let bit = (12u8 >> b) & 1;
+            let _ = m.predict();
+            m.update(bit as u32);
+        }
+        m.end_byte(12);
+        assert_eq!(m.r21_mask[base], 0);
+        assert_eq!(m.r21_mask[base + 1], 1);
+        // MED at (3,2): l=10,u=7,ul=20 -> min(l,u)=7 (not 12).
+        assert_eq!(m.r21_med[idx], 0);
+    }
 
     #[test]
     fn interior_neighbours_match_generic() {
