@@ -985,14 +985,14 @@ impl LagScore {
 /// once 16 samples exist an expert arms at >=12 matches with at least two
 /// fewer mismatches than MED and disarms below 6 matches.
 #[derive(Clone, Copy, Default)]
-struct Cert16 {
+struct Cert16V {
     cand_mask: u16,
     med_mask: u16,
     n: u8,
     armed: bool,
 }
 
-impl Cert16 {
+impl Cert16V {
     #[inline]
     fn push(&mut self, cand_ok: bool, med_ok: bool) {
         self.cand_mask = (self.cand_mask << 1) | cand_ok as u16;
@@ -1142,7 +1142,7 @@ pub struct Model<
     /// R40: causal source-domain neighbourhood cache for the current pixel,
     /// backed by rolling rows of already-decoded raw pixels.
     src_cache: SourceCache,
-    cert: [Cert16; 4],
+    cert: [Cert16V; 4],
     cert_pred: u8,
     cert_med: u8,
     raw_prev: Vec<u32>,
@@ -1343,7 +1343,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             med_q: 0,
             pred_state: 0,
             src_cache: SourceCache::default(),
-            cert: [Cert16::default(); 4],
+            cert: [Cert16V::default(); 4],
             cert_pred: 0,
             cert_med: 0,
             raw_prev: Vec::new(),
@@ -3476,27 +3476,27 @@ mod tests {
 
     #[test]
     fn certificate_arm_and_disarm_gates() {
-        let mut c = Cert16::default();
+        let mut c = Cert16V::default();
         // 11 matches is below the 12-match arming threshold.
         for i in 0..16 {
             c.push(i < 11, i < 9);
         }
         assert!(!c.armed);
         // 12 candidate matches with 10 MED matches (two fewer mismatches) arms.
-        c = Cert16::default();
+        c = Cert16V::default();
         for i in 0..16 {
             c.push(i < 12, i < 10);
         }
         assert!(c.armed);
         // 12 candidate matches vs 11 MED matches is not a two-mismatch gap.
-        c = Cert16::default();
+        c = Cert16V::default();
         for i in 0..16 {
             c.push(i < 12, i < 11);
         }
         assert!(!c.armed);
         // Armed stays armed at 6 matches, disarms below 6. The latest twelve
         // outcomes are candidate matches.
-        c = Cert16::default();
+        c = Cert16V::default();
         for i in 0..16 {
             c.push(i >= 4, i >= 6);
         }
