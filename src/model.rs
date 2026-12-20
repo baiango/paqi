@@ -698,6 +698,8 @@ struct PredExpert {
     /// Confidence-table low index byte. Normally equals `pred`; slot 26 pools
     /// by channel and high nibble via `set_pooled` (R10).
     conf_lo: u8,
+    /// R44: cached `pred * 9 * 0x9E37_79B1` term of the rescue hash.
+    pred_mul9: u32,
     valid: bool,
     conf: CounterTable,
     idx: usize,
@@ -714,6 +716,7 @@ impl PredExpert {
         Self {
             pred: 0,
             conf_lo: 0,
+            pred_mul9: 0,
             valid: false,
             conf: CounterTable::with_limit(PRED_CONF_BITS, PRED_CONF_LIMIT),
             idx: 0,
@@ -735,6 +738,7 @@ impl PredExpert {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
         self.conf_lo = pred as u8;
+        self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
     }
@@ -746,6 +750,7 @@ impl PredExpert {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
         self.conf_lo = (16 * c + (pred >> 4)) as u8;
+        self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
     }
@@ -783,15 +788,28 @@ impl PredExpert {
     #[inline(always)]
     fn predict_rescue(&mut self, bitpos: u32, prefix: u32) -> i32 {
         let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
-        self.predict_rescue_hashed(bitpos, prefix, rescue_b)
+        self.predict_rescue_hashed(
+            bitpos,
+            prefix,
+            rescue_b,
+            bitpos.wrapping_mul(0x9E37_79B1),
+        )
     }
 
     #[inline(always)]
-    fn predict_rescue_hashed(&mut self, bitpos: u32, prefix: u32, rescue_b: u32) -> i32 {
+    fn predict_rescue_hashed(
+        &mut self,
+        bitpos: u32,
+        prefix: u32,
+        rescue_b: u32,
+        bit_mul: u32,
+    ) -> i32 {
         let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
         if prefix != expected {
-            let idx = mix2_prehashed((self.pred as u32) * 9 + bitpos, rescue_b) as usize
-                & self.rescue.mask();
+            let mut h = self.pred_mul9.wrapping_add(bit_mul) ^ rescue_b;
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2545_F491);
+            let idx = (h ^ (h >> 13)) as usize & self.rescue.mask();
             self.rescue_idx = idx;
             self.mode = 2;
             return self.rescue.p_premasked(idx);
@@ -4675,6 +4693,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 .prefix
                 .wrapping_mul(257)
                 .wrapping_mul(0x85EB_CA77);
+            let bit_mul = self.bitpos.wrapping_mul(0x9E37_79B1);
             let live = &self.live_preds;
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
@@ -4685,6 +4704,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.bitpos,
                     self.prefix,
                     rescue_b,
+                    bit_mul,
                 );
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
@@ -5724,7 +5744,16 @@ mod tests {
                     let rescue_b = prefix
                         .wrapping_mul(257)
                         .wrapping_mul(0x85EB_CA77);
-                    let got = new.predict_rescue_hashed(bitpos, prefix, rescue_b);
+                    let got = new.predict_rescue_hashed(
+                        bitpos,
+                        prefix,
+                        rescue_b,
+                        bitpos.wrapping_mul(0x9E37_79B1),
+                    );
+                    assert_eq!(
+                        new.pred_mul9,
+                        (pred as u32).wrapping_mul(9).wrapping_mul(0x9E37_79B1)
+                    );
                     assert_eq!(got, want, "pred={pred} bitpos={bitpos} prefix={prefix}");
                     let a = pred as u32 * 9 + bitpos;
                     assert_eq!(
@@ -5799,7 +5828,12 @@ mod tests {
             let mut expected_inputs = Vec::with_capacity(m.n_preds);
             for e in 0..m.n_preds {
                 if m.preds[e].valid {
-                    let p = m.preds[e].predict_rescue_hashed(bitpos, prefix, rescue_b);
+                    let p = m.preds[e].predict_rescue_hashed(
+                        bitpos,
+                        prefix,
+                        rescue_b,
+                        bitpos.wrapping_mul(0x9E37_79B1),
+                    );
                     let s = m.stretch_tbl[p as usize] as i32;
                     expected_inputs.push((pred_base + e, s));
                 } else {
