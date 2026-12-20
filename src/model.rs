@@ -1161,6 +1161,14 @@ struct PartnerState {
     residue_mask: u16,
 }
 
+/// R31 direct-mapped completed 16-wide segment dictionary entry: full tag
+/// (three internal H plus channel) and absolute start pixel index.
+#[derive(Clone, Copy, Default)]
+struct SegEntry {
+    tag: u32,
+    src: u32,
+}
+
 #[inline(always)]
 fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1442,6 +1450,17 @@ pub struct Model<
     v33_suffix_ready: bool,
     v33_suffix_pred: u8,
     col_partner: Vec<PartnerState>,
+    /// R31 repeated segment-gradient dictionary and per-channel continuation
+    /// hit masks (8 bits, newest last) for slot 29.
+    seg_entry: Box<[SegEntry; 4096]>,
+    seg_src: [u32; 4],
+    seg_active: [bool; 4],
+    seg_pred: u8,
+    seg_pred_ok: bool,
+    seg_hits: [u8; 4],
+    seg_ins_ok: bool,
+    seg_ins_tag: u32,
+    seg_abs: u32,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1693,6 +1712,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v33_suffix_ready: false,
             v33_suffix_pred: 0,
             col_partner: Vec::new(),
+            seg_entry: Box::new([SegEntry::default(); 4096]),
+            seg_src: [0; 4],
+            seg_active: [false; 4],
+            seg_pred: 0,
+            seg_pred_ok: false,
+            seg_hits: [0; 4],
+            seg_ins_ok: false,
+            seg_ins_tag: 0,
+            seg_abs: 0,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3827,6 +3855,73 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        // R31: index repeated 16-wide segment gradients in slot 29. Only
+        // completed spans are inserted (after local 15); at local 4 the three
+        // already decoded internal H select a past source span, whose H at
+        // the same offset predicts L+H. Stop the span match on first miss and
+        // keep scoring continuation hits while unarmed.
+        if self.tuning.format_version >= 16 && NP >= N_PRED_EXPERTS_V14 && c < 4 {
+            self.preds[29].reset();
+            self.seg_pred_ok = false;
+            self.seg_ins_ok = false;
+            let w = img.width as usize;
+            let local = x & 15;
+            let span0 = x & !15;
+            let full = span0 + 16 <= w && y < img.height as usize;
+            if local == 0 {
+                self.seg_active[c] = false;
+            }
+            if full {
+                let channels = img.channels as usize;
+                let stride = w * channels;
+                let samples = &img.samples;
+                if local == 4 || local == 15 {
+                    let p = y * stride + span0 * channels + c;
+                    let s0 = (samples[p] & 0xff) as u32;
+                    let s1 = (samples[p + channels] & 0xff) as u32;
+                    let s2 = (samples[p + 2 * channels] & 0xff) as u32;
+                    let s3 = (samples[p + 3 * channels] & 0xff) as u32;
+                    let h1 = s1.wrapping_sub(s0) & 0xff;
+                    let h2 = s2.wrapping_sub(s1) & 0xff;
+                    let h3 = s3.wrapping_sub(s2) & 0xff;
+                    if h1 != h2 && h1 != h3 && h2 != h3 {
+                        let tag =
+                            h1 | (h2 << 8) | (h3 << 16) | ((c as u32) << 24);
+                        if local == 4 {
+                            let bin =
+                                (tag.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+                            let e = self.seg_entry[bin];
+                            let cur_abs = y * w + span0;
+                            if e.tag == tag {
+                                let src_abs = e.src as usize;
+                                if src_abs + 15 < cur_abs {
+                                    self.seg_src[c] = e.src;
+                                    self.seg_active[c] = true;
+                                }
+                            }
+                        } else {
+                            self.seg_ins_ok = true;
+                            self.seg_ins_tag = tag;
+                            self.seg_abs = (y * w + span0) as u32;
+                        }
+                    }
+                }
+                if local >= 4 && self.seg_active[c] {
+                    let src = self.seg_src[c] as usize;
+                    let a =
+                        (samples[(src + local) * channels + c] & 0xff) as u32;
+                    let b =
+                        (samples[(src + local - 1) * channels + c] & 0xff) as u32;
+                    let pred = l.wrapping_add(a.wrapping_sub(b) & 0xff) & 255;
+                    self.seg_pred = pred as u8;
+                    self.seg_pred_ok = true;
+                    if self.seg_hits[c].count_ones() >= 6 {
+                        self.preds[29].set(pred);
+                    }
+                }
+            }
+        }
+
         if self.tuning.format_version >= 14 {
             let vpred = (2 * u as i32 - uu as i32) & 255;
             self.cert_pred = vpred as u8;
@@ -4597,6 +4692,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.dir_enabled[ci] = false;
                 }
                 self.dir_cur_ok = false;
+            }
+            if self.tuning.format_version >= 16 {
+                if self.seg_pred_ok {
+                    let c = self.ch.min(3);
+                    let hit = self.seg_pred == byte;
+                    self.seg_hits[c] = (self.seg_hits[c] << 1) | hit as u8;
+                    if !hit {
+                        self.seg_active[c] = false;
+                    }
+                    self.seg_pred_ok = false;
+                }
+                if self.seg_ins_ok {
+                    let tag = self.seg_ins_tag;
+                    let bin = (tag.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+                    self.seg_entry[bin] = SegEntry {
+                        tag,
+                        src: self.seg_abs,
+                    };
+                    self.seg_ins_ok = false;
+                }
+                if self.cur_x & 15 == 15 {
+                    self.seg_active[self.ch.min(3)] = false;
+                }
             }
             if self.tuning.format_version >= 15 && (self.r21_valid || self.r29_valid != 0) {
                 let idx = self.r21_idx as usize;

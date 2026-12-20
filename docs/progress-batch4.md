@@ -1,8 +1,7 @@
-# Round-6 batch 4 progress (R31–R40)
+# Round-7 batch 4 progress (R31–R40)
 
-Base `3eed60a`. Baselines: adversarial 15 = 995,659 B, controls 5 = 385,194 B,
-Kodak K4 = 1,515,065 B, kodim05 encode = ~33.63 G median in this worktree
-(ceiling 33.930 G).
+Base `8a43eb2` (v15). Baselines: adversarial 15 = 1,342,280 B, controls 5 = 384,725 B,
+Kodak K4 = 1,514,643 B, kodim05 encode = 33.297G instructions (ceiling 33.930G).
+V16 shim introduced with R31 (frozen v15 fixture added).
 
-R31 REVERTED adv=995254 ctl=385194 kodak=1515064 instr=33.527G (delta -405; gate -2800 missed; controls 0, Kodak -1)
-R32 REVERTED adv=995360 ctl=385208 kodak=1515067 instr=33.518G (delta -299; gate -3650 missed; controls +14, Kodak +2 regressed)
+R31 ACCEPTED adv=1310816 ctl=384724 kodak=1514643 instr=33.330G (delta adv -31464; estimate -43000; ctl -1, Kodak 0)
