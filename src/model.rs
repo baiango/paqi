@@ -1425,6 +1425,14 @@ pub struct Model<
     rlane_ok: [bool; 3],
     rlane_miss: [u8; 3],
     rlane_stored: [u8; 4],
+    /// v17 R05 per-lane stable/recent source offsets and alternate window.
+    r05_stable: [u8; 4],
+    r05_recent: [u8; 4],
+    r05_recent_n: [u16; 4],
+    r05_stable_seen: [u16; 4],
+    r05_diff_prev: [bool; 4],
+    r05_until: [u32; 4],
+    r05_cur_src: u8,
     /// v16 R08 lag promoted second from the completed strong row, if any.
     strong_q: u8,
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
@@ -1825,6 +1833,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             rlane_ok: [false; 3],
             rlane_miss: [0; 3],
             rlane_stored: [0; 4],
+            r05_stable: [0; 4],
+            r05_recent: [0; 4],
+            r05_recent_n: [0; 4],
+            r05_stable_seen: [0; 4],
+            r05_diff_prev: [false; 4],
+            r05_until: [0; 4],
+            r05_cur_src: 0,
             strong_q: 0,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
@@ -2388,6 +2403,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.dir2_miss = 0;
                 self.dir2_cur_ok = false;
                 self.dir2_col_miss = false;
+                self.r05_stable = [0; 4];
+                self.r05_recent = [0; 4];
+                self.r05_recent_n = [0; 4];
+                self.r05_stable_seen = [0; 4];
+                self.r05_diff_prev = [false; 4];
+                self.r05_until = [0; 4];
             }
             return;
         }
@@ -4851,6 +4872,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.preds[22].set(pred);
                 self.dir2_cur = pred as u8;
                 self.dir2_cur_ok = true;
+                self.r05_cur_src = r as u8;
+            }
+        }
+        if self.tuning.format_version >= 17 && self.dir2_active && x >= 13 {
+            let ci = c.min(3);
+            let q = self.dir2_q as usize;
+            if q > 0
+                && y >= q
+                && self.r05_stable_seen[ci] >= 16
+                && self.r05_until[ci] > x as u32
+            {
+                let r = f.get(xi, yi - q as isize, c) & 0xff;
+                let pred = r.wrapping_add(self.r05_stable[ci] as u32) & 0xff;
+                self.preds[19].set(pred);
             }
         }
 
@@ -5977,6 +6012,53 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if self.tuning.format_version >= 17 && self.dir2_cur_ok {
                 if self.dir2_cur != byte {
                     self.dir2_col_miss = true;
+                }
+                let ci = self.ch.min(3);
+                let off = byte.wrapping_sub(self.r05_cur_src);
+                if self.r05_recent_n[ci] > 0 && off == self.r05_recent[ci] {
+                    if self.r05_recent_n[ci] < u16::MAX {
+                        self.r05_recent_n[ci] += 1;
+                    }
+                } else {
+                    self.r05_recent[ci] = off;
+                    self.r05_recent_n[ci] = 1;
+                }
+                if self.r05_recent_n[ci] == 12
+                    && (self.r05_stable[ci] != self.r05_recent[ci]
+                        || self.r05_stable_seen[ci] == 0)
+                {
+                    self.r05_stable[ci] = self.r05_recent[ci];
+                    self.r05_stable_seen[ci] = 11;
+                }
+                if self.r05_stable_seen[ci] > 0 && off == self.r05_stable[ci] {
+                    if self.r05_stable_seen[ci] < u16::MAX {
+                        self.r05_stable_seen[ci] += 1;
+                    }
+                    self.r05_diff_prev[ci] = false;
+                    self.r05_until[ci] = 0;
+                } else if !self.r05_diff_prev[ci] {
+                    self.r05_diff_prev[ci] = true;
+                    if self.r05_stable_seen[ci] >= 16 {
+                        self.r05_until[ci] = self.cur_x.saturating_add(13);
+                    }
+                }
+                self.r08_mask24[ci] =
+                    ((self.r08_mask24[ci] << 1) | hit as u32) & 0x00ff_ffff;
+                self.r08_mask32[ci] = (self.r08_mask32[ci] << 1) | hit as u32;
+                if hit {
+                    if self.r08_streak[ci] < 32 {
+                        self.r08_streak[ci] += 1;
+                    }
+                } else {
+                    self.r08_streak[ci] = 0;
+                    self.r08_bias[ci] = 0;
+                }
+                if self.r08_streak[ci] >= 8 {
+                    if self.r08_mask32[ci] == 0xffff_ffff {
+                        self.r08_bias[ci] = 1408;
+                    } else if self.r08_mask24[ci].count_ones() >= 23 {
+                        self.r08_bias[ci] = 896;
+                    }
                 }
                 self.dir2_cur_ok = false;
                 let nch = self.layout_channels as usize;
