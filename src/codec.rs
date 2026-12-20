@@ -1706,4 +1706,22 @@ mod tests {
         assert_eq!(coded15, f15, "v15 re-encode");
     }
 
+    #[test]
+    fn frozen_v15_fixture_decodes_and_reencodes_unchanged() {
+        let rgb = fixture_rgb(24, 20);
+        let f15 = &include_bytes!("../tests/data/fixtures/v15.paq")[..];
+        assert_eq!(decode(f15).unwrap().0, rgb, "v15 decode");
+        let coded = encode_with(
+            &rgb,
+            EncodeOptions::default(),
+            "png",
+            Tuning {
+                format_version: 15,
+                ..Tuning::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(coded, f15, "v15 re-encode");
+    }
+
 }

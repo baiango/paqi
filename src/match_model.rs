@@ -65,6 +65,14 @@ pub struct MatchModel {
     zptr: usize,
     zwindow: u64,
     last_z: u8,
+    /// Version-16 short normalized-interruption bridge state.
+    v16: bool,
+    bridge_dist: usize,
+    bridge_left: u8,
+    bridge_streak: u8,
+    bridge_last1: u8,
+    bridge_last2: u8,
+    bridge_distinct: bool,
     /// Version-15 vertical triple successor table. Each entry packs valid
     /// (bit 63), full 26-bit tagged key (bits 8..33) and last successor V
     /// (bits 0..7).
@@ -224,6 +232,13 @@ impl MatchModel {
             zwindow: 0,
             last_z: 0,
             v15,
+            v16: format_version >= 16,
+            bridge_dist: 0,
+            bridge_left: 0,
+            bridge_streak: 0,
+            bridge_last1: 0,
+            bridge_last2: 0,
+            bridge_distinct: false,
             tri_table,
             tri_state: 0,
             tri_old: 0,
@@ -356,6 +371,28 @@ impl MatchModel {
         }
     }
 
+    #[inline]
+    fn bridge_row_ok(&self, pos: usize, dist: usize) -> bool {
+        if !self.v16 || self.row_bytes == 0 || dist == 0 || pos < dist {
+            return false;
+        }
+        if self.row_off == 0 {
+            return false;
+        }
+        let src = pos - dist;
+        src % self.row_bytes != 0
+    }
+
+    #[inline]
+    fn clear_bridge(&mut self) {
+        self.bridge_dist = 0;
+        self.bridge_left = 0;
+        self.bridge_streak = 0;
+        self.bridge_last1 = 0;
+        self.bridge_last2 = 0;
+        self.bridge_distinct = false;
+    }
+
     #[inline(always)]
     fn norm_d_at(&self, idx: usize, off: usize) -> u8 {
         // SAFETY: callers only pass decoded positions `idx < buf.len()`, and
@@ -405,6 +442,12 @@ impl MatchModel {
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.dbuf.len(), self.buf.len());
             debug_assert_eq!(pos % self.row_bytes, self.row_off);
+        }
+        if self.v16
+            && self.bridge_dist > 0
+            && (self.bridge_left == 0 || !self.bridge_row_ok(pos, self.bridge_dist))
+        {
+            self.clear_bridge();
         }
         if self.hlen > 0 {
             if self.ptr < pos && self.buf[self.ptr] == self.buf[pos - 1] {
@@ -471,6 +514,7 @@ impl MatchModel {
         // Version-13 DC-normalized candidate operates on horizontal modular
         // deltas D[pos] = byte[pos] - byte[pos-stride] (row start: byte).
         let mut norm_cand: Option<(u32, u8)> = None;
+        let mut bridge_cand: Option<(u32, u8)> = None;
         if self.norm_enabled && self.row_bytes != 0 {
             self.cur_row_start = self.is_row_start_off(self.row_off);
             self.cur_left = if self.cur_row_start {
@@ -498,8 +542,32 @@ impl MatchModel {
                         self.nptr_off = 0;
                     }
                 } else {
+                    if self.v16 && self.nlen >= 9 && pos >= 2 && self.nptr < pos - 1 {
+                        let dist = (pos - 1) - self.nptr;
+                        if self.bridge_row_ok(pos, dist) {
+                            self.bridge_dist = dist;
+                            self.bridge_left = 12;
+                            self.bridge_streak = 0;
+                            self.bridge_last1 = 0;
+                            self.bridge_last2 = 0;
+                            self.bridge_distinct = false;
+                        } else {
+                            self.clear_bridge();
+                        }
+                    }
                     self.nlen = 0;
                 }
+            }
+            if self.v16
+                && self.bridge_dist > 0
+                && self.bridge_streak >= 3
+                && self.bridge_distinct
+                && self.bridge_row_ok(pos, self.bridge_dist)
+            {
+                let src = pos - self.bridge_dist;
+                // SAFETY: `src < pos == dbuf.len()` for `dist >= 1`.
+                let d_pred = unsafe { *self.dbuf.get_unchecked(src) };
+                bridge_cand = Some((8, d_pred.wrapping_add(self.cur_left)));
             }
             if pos >= self.hash_len {
                 let h = Self::hash_window(self.dwindow, self.hash_len) & self.norm_mask;
@@ -992,6 +1060,13 @@ impl MatchModel {
                     chosen_origin = 2;
                 }
             }
+            if let Some((bl, bp)) = bridge_cand {
+                if bl > chosen_len {
+                    chosen_len = bl;
+                    chosen_pred = Some(bp);
+                    chosen_origin = 2;
+                }
+            }
             if let Some((tl, tp)) = tri_cand {
                 if tl > chosen_len {
                     chosen_len = tl;
@@ -1109,6 +1184,36 @@ impl MatchModel {
             };
             self.dwindow = (self.dwindow << 8) | d as u64;
             self.last_d = d;
+            if self.v16 && self.bridge_dist > 0 {
+                let pos = self.buf.len();
+                if self.bridge_row_ok(pos, self.bridge_dist) {
+                    let src = pos - self.bridge_dist;
+                    let pred_d = unsafe { *self.dbuf.get_unchecked(src) };
+                    if pred_d == d {
+                        if self.bridge_streak >= 2 {
+                            self.bridge_distinct = !(
+                                self.bridge_last2 == self.bridge_last1
+                                    && self.bridge_last1 == d
+                            );
+                        }
+                        self.bridge_last2 = self.bridge_last1;
+                        self.bridge_last1 = d;
+                        self.bridge_streak = self.bridge_streak.saturating_add(1);
+                    } else {
+                        self.bridge_streak = 0;
+                        self.bridge_distinct = false;
+                    }
+                } else {
+                    self.clear_bridge();
+                }
+                if self.bridge_dist > 0 {
+                    if self.bridge_left <= 1 {
+                        self.clear_bridge();
+                    } else {
+                        self.bridge_left -= 1;
+                    }
+                }
+            }
             if self.v14 {
                 self.dbuf.push(d);
             }
@@ -1933,6 +2038,104 @@ mod tests {
                     assert_eq!(m.dbuf[idx], m.norm_d_at(idx, off));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn r50_bridge_recovers_after_short_interruption_and_respects_layout() {
+        let w = 64usize;
+        let ch = 3usize;
+        let row_bytes = w * ch;
+        let h = 9usize;
+        let mut seed = 0x1234_5678u32;
+        let mut base = vec![0u8; h * row_bytes];
+        for b in base.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 24) as u8;
+        }
+        // Row 6 repeats row 2's horizontal deltas with a different per-channel
+        // DC offset, so raw rows differ but normalized H matches row 2.
+        let dc = [37u8, 91, 143];
+        for x in 0..w {
+            for c in 0..ch {
+                let i = 6 * row_bytes + x * ch + c;
+                let src = 2 * row_bytes + x * ch + c;
+                base[i] = base[src].wrapping_add(dc[c]);
+            }
+        }
+        // One changed RGB pixel near the end of row 6 disturbs six H bytes.
+        for c in 0..ch {
+            let i = 6 * row_bytes + 60 * ch + c;
+            base[i] = base[i].wrapping_add(55);
+        }
+        let mut m15 = MatchModel::new(h * row_bytes, 15);
+        let mut m16 = MatchModel::new(h * row_bytes, 16);
+        m15.configure(w, ch, false);
+        m16.configure(w, ch, false);
+        let mut saw_bridge = false;
+        let mut saw_proposal = false;
+        let mut saw_activation = false;
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..ch {
+                    let b = base[y * row_bytes + x * ch + c];
+                    m15.begin_byte();
+                    m16.begin_byte();
+                    let pos = m16.buf.len();
+                    // The bridge never mutates the main match pointers, and
+                    // v15 streams keep the new state empty.
+                    assert_eq!(m15.hlen, m16.hlen);
+                    assert_eq!(m15.ptr, m16.ptr);
+                    assert_eq!(m15.nlen, m16.nlen);
+                    assert_eq!(m15.nptr, m16.nptr);
+                    assert_eq!(m15.nptr_off, m16.nptr_off);
+                    assert_eq!(m15.plen, m16.plen);
+                    assert_eq!(m15.bridge_dist, 0);
+                    assert_eq!(m15.bridge_streak, 0);
+                    if y == 6 && x == 60 && c == 1 {
+                        // The failed H is at pos - 1; distance is 4 rows.
+                        assert_eq!(m16.bridge_dist, 4 * row_bytes);
+                        assert_eq!(m16.bridge_left, 12);
+                        saw_activation = true;
+                    }
+                    if y == 6 && x == 63 && c == 0 {
+                        assert!(m16.bridge_dist > 0);
+                        assert!(m16.bridge_streak >= 3);
+                        assert!(m16.bridge_distinct);
+                        let expected = m16.cur_left.wrapping_add(
+                            m16.dbuf[pos - m16.bridge_dist],
+                        );
+                        assert!(m16.valid);
+                        assert_eq!(m16.len, 8);
+                        assert_eq!(m16.origin, 2);
+                        assert_eq!(m16.pred, expected);
+                        saw_proposal = true;
+                    }
+                    if m16.bridge_dist > 0 {
+                        saw_bridge = true;
+                    }
+                    if y == 7 && x == 0 && c == 0 {
+                        // Crossing the current row boundary clears the bridge.
+                        assert_eq!(m16.bridge_dist, 0);
+                        assert_eq!(m16.bridge_left, 0);
+                        assert_eq!(m16.bridge_streak, 0);
+                    }
+                    m15.end_byte(b);
+                    m16.end_byte(b);
+                }
+            }
+        }
+        assert!(saw_activation && saw_bridge && saw_proposal);
+        // Shadow misses in the bridge never move the main normalized pointer.
+        for byte in [11u8, 22, 33, 0, 255, 1, 2, 3, 4, 5] {
+            m15.begin_byte();
+            m16.begin_byte();
+            assert_eq!(m15.nlen, m16.nlen);
+            assert_eq!(m15.nptr, m16.nptr);
+            assert_eq!(m15.hlen, m16.hlen);
+            assert_eq!(m15.ptr, m16.ptr);
+            m15.end_byte(byte);
+            m16.end_byte(byte);
         }
     }
 
