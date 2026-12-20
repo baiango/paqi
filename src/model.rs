@@ -1355,7 +1355,6 @@ pub struct Model<
     pending_c: u8,
     has_pending: bool,
     live_preds: [u8; NP],
-    n_base_live: usize,
     n_live_preds: usize,
     n_preds: usize,
     n_inputs: usize,
@@ -1566,7 +1565,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pending_c: 0,
             has_pending: false,
             live_preds: [0; NP],
-            n_base_live: 0,
             n_live_preds: 0,
             n_preds,
             n_inputs,
@@ -3483,26 +3481,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // Maintain the list of predictor experts that are valid for this
         // byte; inactive experts stay at a zero mixer input without paying a
         // per-bit scan over every reserved slot.
-        for a in 0..self.n_base_live {
-            let e = self.live_preds[a] as usize;
-            self.inputs[self.pred_base + e] = 0;
-        }
-        for a in self.n_base_live..self.n_live_preds {
+        for a in 0..self.n_live_preds {
             let e = self.live_preds[a] as usize;
             self.inputs[self.pred_base + e] = 0;
         }
         self.n_live_preds = 0;
-        self.n_base_live = 0;
-        let base_preds = self.n_preds.min(N_PRED_EXPERTS_V11);
         if self.tuning.pred_experts {
-            for e in 0..base_preds {
-                if self.preds[e].valid {
-                    self.live_preds[self.n_live_preds] = e as u8;
-                    self.n_live_preds += 1;
-                    self.n_base_live += 1;
-                }
-            }
-            for e in base_preds..self.n_preds {
+            for e in 0..self.n_preds {
                 if self.preds[e].valid {
                     self.live_preds[self.n_live_preds] = e as u8;
                     self.n_live_preds += 1;
@@ -3596,7 +3581,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
-            for a in 0..self.n_base_live {
+            for a in 0..self.n_live_preds {
                 let e = unsafe { *live.get_unchecked(a) } as usize;
                 let p = unsafe { preds.get_unchecked_mut(e) }.predict_rescue_hashed(
                     self.bitpos,
@@ -3607,20 +3592,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
                     *inputs.get_unchecked_mut(pred_base + e) = s;
-                }
-            }
-            if self.n_live_preds > self.n_base_live {
-                for a in self.n_base_live..self.n_live_preds {
-                    let e = unsafe { *live.get_unchecked(a) } as usize;
-                    let p = unsafe { preds.get_unchecked_mut(e) }.predict_rescue_hashed(
-                        self.bitpos,
-                        self.prefix,
-                        rescue_b,
-                    );
-                    let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
-                    unsafe {
-                        *inputs.get_unchecked_mut(pred_base + e) = s;
-                    }
                 }
             }
         } else {
@@ -4334,6 +4305,84 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn live_predictor_list_alternates_and_clears_inputs() {
+        let w = 4usize;
+        let h = 4usize;
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 1,
+            bits: 8,
+            samples: (0..(w * h) as u16).map(|v| v * 13).collect(),
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            1024,
+            Tuning::level(2),
+            ModelConfig::default(),
+        );
+        m.v30_q[0] = 1;
+        m.v30_off[0] = 0;
+        m.v31_q[0] = 1;
+        m.v31_off[0] = 0;
+        let patterns = [
+            [false, false, false],
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+            [true, false, true],
+            [false, true, true],
+            [true, true, false],
+            [true, true, true],
+            [false, false, false],
+            [true, true, true],
+        ];
+        for (step, pat) in patterns.into_iter().enumerate() {
+            m.v30_cert[0].armed = pat[0];
+            m.v31_cert[0].armed = pat[1];
+            m.cert[0].armed = pat[2];
+            let x = 1usize;
+            let y = 1usize;
+            let c = 0usize;
+            m.start_byte(&img, x, y, c, 0);
+            let expected_live: Vec<u8> = (0..m.n_preds)
+                .filter(|&e| m.preds[e].valid)
+                .map(|e| e as u8)
+                .collect();
+            assert_eq!(
+                &m.live_preds[..m.n_live_preds],
+                expected_live.as_slice(),
+                "step {step}"
+            );
+            assert!(m.preds[30].valid == pat[0]);
+            assert!(m.preds[31].valid == pat[1]);
+            assert!(m.preds[32].valid == pat[2]);
+            for e in 0..m.n_preds {
+                assert_eq!(m.inputs[m.pred_base + e], 0, "stale input step {step} e={e}");
+            }
+            m.predict();
+            let bitpos = m.bitpos;
+            let prefix = m.prefix;
+            let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+            let pred_base = m.pred_base;
+            let mut expected_inputs = Vec::with_capacity(m.n_preds);
+            for e in 0..m.n_preds {
+                if m.preds[e].valid {
+                    let p = m.preds[e].predict_rescue_hashed(bitpos, prefix, rescue_b);
+                    let s = m.stretch_tbl[p as usize] as i32;
+                    expected_inputs.push((pred_base + e, s));
+                } else {
+                    expected_inputs.push((pred_base + e, 0));
+                }
+            }
+            for (slot, want) in expected_inputs {
+                assert_eq!(m.inputs[slot], want, "input step {step} slot {slot}");
+            }
+            m.update(0);
+            m.end_byte(img.samples[y * w + x] as u8);
         }
     }
 
