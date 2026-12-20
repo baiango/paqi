@@ -1093,8 +1093,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let counters = table_bits
             .iter()
+            .enumerate()
             .take(NM)
-            .map(|&b| CounterTable::with_limit(b.min(cap), tuning.limit))
+            .map(|(i, &b)| {
+                if tuning.format_version >= 13 && !tuning.is_enabled(i) {
+                    // Inactive slots stay addressable at their vector index but
+                    // only need a tiny dummy table; active slots keep their
+                    // full allocated sizes.
+                    CounterTable::with_limit(4, tuning.limit)
+                } else {
+                    CounterTable::with_limit(b.min(cap), tuning.limit)
+                }
+            })
             .collect();
         let n_preds = NP;
         let n_inputs = NI;

@@ -1,12 +1,10 @@
-# Batch 5 progress
+# Batch 5 progress (round 4)
 
-R41 ACCEPTED adv=1,670,266 kodak=1,526,676
-R42 REVERTED adv=1,670,123 kodak=1,526,676 (raw gain 9 B, estimate 6,000)
-R43 REVERTED adv=1,669,661 kodak=1,526,382 (adv gain 605 B, estimate 3,000)
-R44 ACCEPTED adv=1,670,318 kodak=1,526,853 (hash change, +0.012% inside 0.05% bound)
-R45 REVERTED adv=1,670,318 kodak=1,526,853 (premise: stored candidates are always >= hash_len, so pos 0 never occurs; no-op)
-R46 REVERTED adv=1,665,708 kodak=1,527,264 (adv -4,610 but Kodak +411)
-R47 REVERTED adv=1,670,638 kodak=1,527,107 (adv +320, worse)
-R48 REVERTED adv=1,670,309 kodak=1,526,774 (adv gain 9 B, estimate 2,000)
-R49 ACCEPTED adv=1,670,318 kodak=1,526,853 (L3 exact; L1/L2 RSS -16.8/-16.3 MiB, L1/L2 ratios improved)
-R50 ACCEPTED adv=1,670,318 kodak=1,526,853 (all totals byte-exact)
+Base `745c324` (batch 4 snapshot, accepted R01–R37; R38–R40 not present).
+Baselines: adversarial 15 = 494,675 B, controls 5 = 385,399 B, Kodak K4 =
+1,515,599 B, kodim05 encode = 33,793,459,889 instructions (ceiling
+33,930,094,955; 33.84G reference), peak RSS = 115,867,648 B.
+
+| item | before adv | after adv | delta | status |
+| --- | ---: | ---: | ---: | --- |
+| R41 real tables only for active slots | 494,675 | 494,675 | 0 | accepted: byte-identical adv/ctl/Kodak; RSS 115,867,648 -> 85,032,960 B (-30.83 MB); instr 33,774,949,366 |
