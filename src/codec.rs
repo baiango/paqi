@@ -1707,6 +1707,7 @@ mod tests {
         t15.format_version = 15;
         let coded15 = encode_with(&rgb, EncodeOptions::default(), "png", t15).unwrap();
         assert_eq!(coded15, f15, "v15 re-encode");
+        // Frozen v16 stream must keep decoding on the v16 semantics.
         let f16 = &include_bytes!("../tests/data/fixtures/v16.paq")[..];
         let (back16, h16) = decode(f16).unwrap();
         assert_eq!(back16, rgb, "v16 decode");
