@@ -61,7 +61,6 @@ pub struct MatchModel {
     tri_table: Vec<u64>,
     tri_idx: usize,
     tri_tag: u32,
-    tri_c: usize,
     tri_ready: bool,
     tri_probe_valid: bool,
     tri_probe_pred: u8,
@@ -69,6 +68,17 @@ pub struct MatchModel {
     tri_up_mask: [u32; 4],
     tri_trials: [u8; 4],
     tri_streak: [u32; 4],
+    /// Version-15 short vertical recurrence table indexed directly by the
+    /// previous two same-column V bytes. Entries pack support (bits 10..11),
+    /// channel tag (bits 8..9) and successor V (bits 0..7).
+    short_table: Vec<u16>,
+    short_idx: usize,
+    short_ready: bool,
+    short_probe_valid: bool,
+    short_probe_pred: u8,
+    short_mask: [u32; 4],
+    short_trials: [u8; 4],
+    ch_tag: usize,
     /// Current byte's normalized context.
     norm_enabled: bool,
     row_bytes: usize,
@@ -135,6 +145,11 @@ impl MatchModel {
         } else {
             Vec::new()
         };
+        let short_table = if v15 {
+            vec![0u16; 1usize << 16]
+        } else {
+            Vec::new()
+        };
         Self {
             buf: Vec::with_capacity(total_bytes.max(16)),
             table: vec![0u32; size],
@@ -168,7 +183,6 @@ impl MatchModel {
             tri_table,
             tri_idx: 0,
             tri_tag: 0,
-            tri_c: 0,
             tri_ready: false,
             tri_probe_valid: false,
             tri_probe_pred: 0,
@@ -176,6 +190,14 @@ impl MatchModel {
             tri_up_mask: [0; 4],
             tri_trials: [0; 4],
             tri_streak: [0; 4],
+            short_table,
+            short_idx: 0,
+            short_ready: false,
+            short_probe_valid: false,
+            short_probe_pred: 0,
+            short_mask: [0; 4],
+            short_trials: [0; 4],
+            ch_tag: 0,
             norm_enabled,
             row_bytes: 0,
             row_channels: 0,
@@ -257,6 +279,7 @@ impl MatchModel {
         }
         let width = width.max(1);
         self.row_channels = channels.max(1);
+        self.ch_tag = 0;
         if channel_planar {
             self.row_stride = 1;
             self.row_planar = true;
@@ -325,6 +348,8 @@ impl MatchModel {
         let pos = self.buf.len();
         self.tri_ready = false;
         self.tri_probe_valid = false;
+        self.short_ready = false;
+        self.short_probe_valid = false;
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.dbuf.len(), self.buf.len());
             debug_assert_eq!(pos % self.row_bytes, self.row_off);
@@ -607,45 +632,65 @@ impl MatchModel {
                 }
             }
         }
-        // Version-15 vertical triple successor: hash the last three V bytes
-        // in this column (oldest high), tagged by channel. Predict above plus
-        // the stored successor before the table slot is overwritten.
+        // Version-15 same-column candidates share the previous two V reads
+        // and the incrementally maintained channel tag.
         let mut tri_cand: Option<(u32, u8)> = None;
+        let mut short_cand: Option<(u32, u8)> = None;
         if self.v15 && self.row_bytes != 0 {
-            let four_rows = self.row_bytes.saturating_mul(4);
-            if pos >= four_rows {
+            let c = self.ch_tag;
+            let three_rows = self.row_bytes.saturating_mul(3);
+            if pos >= three_rows {
                 let vp = self.vbuf.as_ptr();
-                let v1 = unsafe { *vp.add(pos - self.row_bytes) } as u32;
-                let v2 = unsafe { *vp.add(pos - self.row_bytes * 2) } as u32;
-                let v3 = unsafe { *vp.add(pos - self.row_bytes * 3) } as u32;
-                let k = (v3 << 16) | (v2 << 8) | v1;
-                let c = if self.row_stride != 0 {
-                    self.row_off % self.row_stride
-                } else {
-                    0
-                };
-                let tag = k ^ ((c as u32) << 24);
-                let idx = (tag.wrapping_mul(0x9e37_79b1) >> 16) as usize;
-                self.tri_ready = true;
-                self.tri_idx = idx;
-                self.tri_tag = tag;
-                self.tri_c = c;
-                let entry = unsafe { *self.tri_table.get_unchecked(idx) };
-                if entry & (1u64 << 63) != 0
-                    && ((entry >> 8) as u32) == tag
-                {
+                let v1b = unsafe { *vp.add(pos - self.row_bytes) };
+                let v2b = unsafe { *vp.add(pos - self.row_bytes * 2) };
+                let v1 = v1b as usize;
+                let v2 = v2b as usize;
+                let s_idx = (v2 << 8) | v1;
+                self.short_ready = true;
+                self.short_idx = s_idx;
+                let entry = unsafe { *self.short_table.get_unchecked(s_idx) } as u32;
+                let support = (entry >> 10) & 3;
+                let entry_c = ((entry >> 8) & 3) as usize;
+                let sv = entry & 0xff;
+                let d = sv.min((256 - sv) & 0xff);
+                // Ignore near-flat same-column differences where the existing
+                // spatial predictors already predict at least as well.
+                if support >= 2 && entry_c == c && d > 8 {
                     let above = unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
-                    let pred = above.wrapping_add(entry as u8);
-                    self.tri_probe_valid = true;
-                    self.tri_probe_pred = pred;
-                    let hits = self.tri_mask[c].count_ones();
-                    let up_hits = self.tri_up_mask[c].count_ones();
-                    if self.tri_trials[c] >= 16
-                        && self.tri_streak[c] >= 128
-                        && hits >= 12
-                        && hits >= up_hits + 4
+                    let pred = above.wrapping_add((entry & 0xff) as u8);
+                    self.short_probe_valid = true;
+                    self.short_probe_pred = pred;
+                    if self.short_trials[c] >= 16
+                        && self.short_mask[c].count_ones() >= 10
                     {
-                        tri_cand = Some((16, pred));
+                        short_cand = Some((12, pred));
+                    }
+                }
+                let four_rows = self.row_bytes.saturating_mul(4);
+                if pos >= four_rows {
+                    let v3 = unsafe { *vp.add(pos - self.row_bytes * 3) } as u32;
+                    let k = (v3 << 16) | ((v2b as u32) << 8) | v1b as u32;
+                    let tag = k ^ ((c as u32) << 24);
+                    let idx = (tag.wrapping_mul(0x9e37_79b1) >> 16) as usize;
+                    self.tri_ready = true;
+                    self.tri_idx = idx;
+                    self.tri_tag = tag;
+                    let entry = unsafe { *self.tri_table.get_unchecked(idx) };
+                    if entry & (1u64 << 63) != 0 && ((entry >> 8) as u32) == tag {
+                        let above =
+                            unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
+                        let pred = above.wrapping_add(entry as u8);
+                        self.tri_probe_valid = true;
+                        self.tri_probe_pred = pred;
+                        let hits = self.tri_mask[c].count_ones();
+                        let up_hits = self.tri_up_mask[c].count_ones();
+                        if self.tri_trials[c] >= 16
+                            && self.tri_streak[c] >= 128
+                            && hits >= 12
+                            && hits >= up_hits + 4
+                        {
+                            tri_cand = Some((16, pred));
+                        }
                     }
                 }
             }
@@ -687,6 +732,13 @@ impl MatchModel {
                 if tl > chosen_len {
                     chosen_len = tl;
                     chosen_pred = Some(tp);
+                    chosen_origin = 5;
+                }
+            }
+            if let Some((sl, sp)) = short_cand {
+                if sl > chosen_len {
+                    chosen_len = sl;
+                    chosen_pred = Some(sp);
                     chosen_origin = 5;
                 }
             }
@@ -785,30 +837,61 @@ impl MatchModel {
                 self.vwindow = (self.vwindow << 8) | v as u64;
                 self.last_v = v;
                 self.vbuf.push(v);
-                if self.v15 && self.tri_ready {
-                    let above =
-                        unsafe { *self.buf.get_unchecked(idx - self.row_bytes) };
-                    let c = self.tri_c;
-                    let cand_hit = (self.tri_probe_valid && self.tri_probe_pred == byte)
-                        as u32;
-                    let up_hit = (above == byte) as u32;
-                    self.tri_mask[c] =
-                        ((self.tri_mask[c] << 1) | cand_hit) & 0xffff;
-                    self.tri_up_mask[c] =
-                        ((self.tri_up_mask[c] << 1) | up_hit) & 0xffff;
-                    if self.tri_trials[c] < 16 {
-                        self.tri_trials[c] += 1;
+                if self.v15 && (self.tri_ready || self.short_ready) {
+                    let c = self.ch_tag;
+                    if self.tri_ready {
+                        let above =
+                            unsafe { *self.buf.get_unchecked(idx - self.row_bytes) };
+                        let cand_hit = (self.tri_probe_valid
+                            && self.tri_probe_pred == byte) as u32;
+                        let up_hit = (above == byte) as u32;
+                        self.tri_mask[c] =
+                            ((self.tri_mask[c] << 1) | cand_hit) & 0xffff;
+                        self.tri_up_mask[c] =
+                            ((self.tri_up_mask[c] << 1) | up_hit) & 0xffff;
+                        if self.tri_trials[c] < 16 {
+                            self.tri_trials[c] += 1;
+                        }
+                        if cand_hit != 0 {
+                            self.tri_streak[c] =
+                                self.tri_streak[c].saturating_add(1);
+                        } else {
+                            self.tri_streak[c] = 0;
+                        }
+                        let entry = (1u64 << 63)
+                            | ((self.tri_tag as u64) << 8)
+                            | v as u64;
+                        unsafe {
+                            *self.tri_table.get_unchecked_mut(self.tri_idx) = entry;
+                        }
                     }
-                    if cand_hit != 0 {
-                        self.tri_streak[c] = self.tri_streak[c].saturating_add(1);
-                    } else {
-                        self.tri_streak[c] = 0;
-                    }
-                    let entry = (1u64 << 63)
-                        | ((self.tri_tag as u64) << 8)
-                        | v as u64;
-                    unsafe {
-                        *self.tri_table.get_unchecked_mut(self.tri_idx) = entry;
+                    if self.short_ready {
+                        let cand_hit = (self.short_probe_valid
+                            && self.short_probe_pred == byte) as u32;
+                        self.short_mask[c] =
+                            ((self.short_mask[c] << 1) | cand_hit) & 0xffff;
+                        if self.short_trials[c] < 16 {
+                            self.short_trials[c] += 1;
+                        }
+                        let entry = unsafe {
+                            *self.short_table.get_unchecked(self.short_idx)
+                        } as u32;
+                        let support = (entry >> 10) & 3;
+                        let entry_c = ((entry >> 8) & 3) as usize;
+                        let succ = (entry & 0xff) as u8;
+                        let new_support = if support == 0 || entry_c != c {
+                            1u32
+                        } else if succ == v {
+                            (support + 1).min(3)
+                        } else {
+                            1u32
+                        };
+                        let new_entry = ((new_support << 10) | ((c as u32) << 8)
+                            | v as u32) as u16;
+                        unsafe {
+                            *self.short_table.get_unchecked_mut(self.short_idx) =
+                                new_entry;
+                        }
                     }
                 }
                 let two_rows = self.row_bytes.saturating_mul(2);
@@ -828,6 +911,12 @@ impl MatchModel {
             self.row_off += 1;
             if self.row_off == self.row_bytes {
                 self.row_off = 0;
+                self.ch_tag = 0;
+            } else {
+                self.ch_tag += 1;
+                if self.ch_tag >= self.row_stride {
+                    self.ch_tag = 0;
+                }
             }
         }
         self.buf.push(byte);
@@ -1146,6 +1235,79 @@ mod tests {
             assert!(saw_origin5, "ch={ch}: origin 5 never selected");
             assert!(matched > 0, "ch={ch}: origin 5 never predicted");
         }
+    }
+
+    #[test]
+    fn v15_short_vertical_recurrence_predicts_and_respects_magnitude_gate() {
+        for &ch in &[1usize, 2, 3, 4] {
+            let w = 3usize;
+            let row_bytes = w * ch;
+            let rows = 60usize;
+            let mut m = MatchModel::new(row_bytes * rows, 15);
+            m.configure(w, ch, false);
+            m.hash_len = usize::MAX;
+            let delta: Vec<u8> = (0..row_bytes)
+                .map(|i| ((i * 53 + 29) & 0xff) as u8 | 16)
+                .collect();
+            let mut above = vec![0u8; row_bytes];
+            let mut saw_len12 = false;
+            let mut matched = 0usize;
+            for _y in 0..rows {
+                for off in 0..row_bytes {
+                    let byte = above[off].wrapping_add(delta[off]);
+                    m.begin_byte();
+                    if m.valid && m.origin == 5 && m.len == 12 {
+                        saw_len12 = true;
+                        if m.pred == byte {
+                            matched += 1;
+                        }
+                    }
+                    m.end_byte(byte);
+                    above[off] = byte;
+                }
+            }
+            assert!(saw_len12, "ch={ch}: length-12 candidate never selected");
+            assert!(matched > 0, "ch={ch}: length-12 candidate never predicted");
+        }
+        // Near-flat vertical differences are ignored by the magnitude gate.
+        let mut m = MatchModel::new(16 * 32, 15);
+        m.configure(4, 1, false);
+        m.hash_len = usize::MAX;
+        let mut above = [0u8; 4];
+        for _ in 0..32 {
+            for off in 0..4 {
+                let byte = above[off].wrapping_add(2);
+                m.begin_byte();
+                assert!(!(m.valid && m.origin == 5 && m.len == 12));
+                m.end_byte(byte);
+                above[off] = byte;
+            }
+        }
+    }
+
+    #[test]
+    fn v15_short_vertical_support_saturates_and_conflict_resets() {
+        let mut m = MatchModel::new(32, 15);
+        m.configure(1, 1, false);
+        m.hash_len = usize::MAX;
+        let mut above = 0u8;
+        for _y in 0..6 {
+            let byte = above.wrapping_add(20);
+            m.begin_byte();
+            m.end_byte(byte);
+            above = byte;
+        }
+        let idx = (20usize << 8) | 20;
+        let entry = m.short_table[idx] as u32;
+        assert_eq!((entry >> 10) & 3, 3, "support should saturate at 3");
+        assert_eq!(entry & 0xff, 20);
+        // Conflict successor replaces the entry with support 1.
+        let byte = above.wrapping_add(30);
+        m.begin_byte();
+        m.end_byte(byte);
+        let entry = m.short_table[idx] as u32;
+        assert_eq!((entry >> 10) & 3, 1);
+        assert_eq!(entry & 0xff, 30);
     }
 
     #[test]
