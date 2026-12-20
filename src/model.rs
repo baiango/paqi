@@ -1294,6 +1294,8 @@ pub struct Model<
     dir_mask: [u8; 4],
     dir_cur: u8,
     dir_cur_ok: bool,
+    /// v16 R08 lag promoted second from the completed strong row, if any.
+    strong_q: u8,
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
     /// lag, plus the deterministic per-lag slow score used at revalidation.
     row_prefix: Box<[[u32; REF_LAGS + 1]; 4]>,
@@ -1557,6 +1559,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             dir_mask: [0; 4],
             dir_cur: 0,
             dir_cur_ok: false,
+            strong_q: 0,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
             row_slow_fp: Box::new([[0; REF_LAGS + 1]; 4]),
@@ -1869,9 +1872,97 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    /// v16 R08: insert a promoted strong-row lag second into every channel's
+    /// next-row ranking, keeping old order after it and evicting the fourth.
+    fn promote_strong_lag(&mut self, channels: usize) {
+        let q = self.strong_q;
+        if q == 0 {
+            return;
+        }
+        let nch = channels.min(4);
+        for cc in 0..nch {
+            let top = self.row_best[cc][0].lag;
+            if top == q {
+                continue;
+            }
+            let mut new = [LagScore::default(); 4];
+            let mut count = 0usize;
+            if top != 0 {
+                new[0] = LagScore {
+                    lag: top,
+                    num: 1,
+                    n: 1,
+                };
+                count = 1;
+            }
+            new[count] = LagScore {
+                lag: q,
+                num: 1,
+                n: 1,
+            };
+            count += 1;
+            for k in 0..4 {
+                let lag = self.row_best[cc][k].lag;
+                if lag == 0 || lag == q || lag == top {
+                    continue;
+                }
+                if new[..count].iter().any(|e| e.lag == lag) {
+                    continue;
+                }
+                if count < 4 {
+                    new[count] = LagScore {
+                        lag,
+                        num: 1,
+                        n: 1,
+                    };
+                    count += 1;
+                }
+            }
+            self.row_best[cc] = new;
+        }
+    }
+
     /// R21: fold the completed row's prefix mismatch sums into the decaying
     /// global row scores at row start, matching the legacy recurrence.
-    fn fold_row_scores(&mut self) {
+    fn fold_row_scores(&mut self, rows_done: usize) {
+        if self.tuning.format_version >= 16 {
+            self.strong_q = 0;
+            let qmax = rows_done.saturating_sub(1).min(REF_LAGS);
+            if qmax > 0 {
+                let mut best_q = [0u8; 4];
+                let mut counts = [0u8; REF_LAGS + 1];
+                for cc in 0..4 {
+                    let n = self.row_prefix_n[cc];
+                    if n < 32 {
+                        continue;
+                    }
+                    let mut bq = 0usize;
+                    let mut bc = u32::MAX;
+                    for q in 1..=qmax {
+                        let cost = self.row_prefix[cc][q];
+                        if cost < bc {
+                            bc = cost;
+                            bq = q;
+                        }
+                    }
+                    if bq != 0 && bc as u64 <= n as u64 {
+                        best_q[cc] = bq as u8;
+                        counts[bq] += 1;
+                    }
+                }
+                let mut strong = 0u8;
+                let mut best_count = 0u8;
+                for q in 1..=qmax {
+                    if counts[q] > best_count {
+                        best_count = counts[q];
+                        strong = q as u8;
+                    }
+                }
+                if best_count >= 2 {
+                    self.strong_q = strong;
+                }
+            }
+        }
         for cc in 0..4 {
             for lag in 1..=REF_LAGS {
                 let t = self.row_prefix[cc][lag] as u64;
@@ -3573,9 +3664,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.nom_miss = 0;
                     }
                     if self.tuning.format_version >= 13 {
-                        self.fold_row_scores();
+                        self.fold_row_scores(y);
                     }
                     self.update_best(img, img.width as usize, y);
+                    if self.tuning.format_version >= 16 {
+                        self.promote_strong_lag(img.channels as usize);
+                    }
                     for d in self.dc.iter_mut() {
                         d.reset();
                     }
