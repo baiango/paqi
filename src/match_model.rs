@@ -42,6 +42,15 @@ pub struct MatchModel {
     vptr: usize,
     vwindow: u64,
     last_v: u8,
+    /// Version-14 second vertical difference domain
+    /// Z[pos] = byte - 2*above + two_above (mod 256), row >= 2.
+    z_table: Vec<u32>,
+    z_mask: usize,
+    zbuf: Vec<u8>,
+    zlen: u32,
+    zptr: usize,
+    zwindow: u64,
+    last_z: u8,
     /// Current byte's normalized context.
     norm_enabled: bool,
     row_bytes: usize,
@@ -96,6 +105,12 @@ impl MatchModel {
         } else {
             Vec::new()
         };
+        let z_bits = bits.saturating_sub(3).max(12);
+        let z_table = if v14 {
+            vec![0u32; 1usize << z_bits]
+        } else {
+            Vec::new()
+        };
         Self {
             buf: Vec::with_capacity(total_bytes.max(16)),
             table: vec![0u32; size],
@@ -117,6 +132,13 @@ impl MatchModel {
             vptr: 0,
             vwindow: 0,
             last_v: 0,
+            z_table,
+            z_mask: if v14 { (1usize << z_bits) - 1 } else { 0 },
+            zbuf: Vec::with_capacity(if v14 { total_bytes.max(16) } else { 0 }),
+            zlen: 0,
+            zptr: 0,
+            zwindow: 0,
+            last_z: 0,
             norm_enabled,
             row_bytes: 0,
             row_channels: 0,
@@ -455,6 +477,52 @@ impl MatchModel {
                 vert_cand = Some((self.vlen, pred));
             }
         }
+        // Version-14 second vertical difference candidate Z = B - 2U + UU.
+        // Disabled structurally for rows 0 and 1 (pos < 2 * row_bytes).
+        let mut z_cand: Option<(u32, u8)> = None;
+        if self.v14 && self.row_bytes != 0 {
+            let two_rows = self.row_bytes.saturating_mul(2);
+            let z_min = two_rows.saturating_add(NORM_MIN_MATCH);
+            if pos >= z_min {
+                if self.zlen > 0 {
+                    if self.zptr < pos
+                        && unsafe { *self.zbuf.get_unchecked(self.zptr) } == self.last_z
+                    {
+                        self.zlen += 1;
+                        self.zptr += 1;
+                    } else {
+                        self.zlen = 0;
+                    }
+                }
+                if pos >= self.hash_len {
+                    let h = Self::hash_window(self.zwindow, self.hash_len) & self.z_mask;
+                    let cand = unsafe { *self.z_table.get_unchecked(h) } as usize;
+                    unsafe {
+                        *self.z_table.get_unchecked_mut(h) = pos as u32;
+                    }
+                    if self.zlen == 0 && cand >= z_min && cand < pos {
+                        let zp = self.zbuf.as_ptr();
+                        let a = unsafe {
+                            (zp.add(pos - NORM_MIN_MATCH) as *const u64).read_unaligned()
+                        };
+                        let b = unsafe {
+                            (zp.add(cand - NORM_MIN_MATCH) as *const u64).read_unaligned()
+                        };
+                        if u64::from_le(a) == u64::from_le(b) {
+                            self.zlen = NORM_MIN_MATCH as u32;
+                            self.zptr = cand;
+                        }
+                    }
+                }
+                if self.zlen > 0 && self.zptr < pos {
+                    let u = unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
+                    let uu = unsafe { *self.buf.get_unchecked(pos - two_rows) };
+                    let base = u.wrapping_mul(2).wrapping_sub(uu);
+                    let z = unsafe { *self.zbuf.get_unchecked(self.zptr) };
+                    z_cand = Some((self.zlen, base.wrapping_add(z)));
+                }
+            }
+        }
         if self.v14 {
             let mut chosen_len = if best_len > 0 && best_ptr < pos {
                 best_len
@@ -472,6 +540,13 @@ impl MatchModel {
                     chosen_len = vl;
                     chosen_pred = Some(vp);
                     chosen_origin = 3;
+                }
+            }
+            if let Some((zl, zp)) = z_cand {
+                if zl > chosen_len && (self.hash_len != 6 || zl >= 9) {
+                    chosen_len = zl;
+                    chosen_pred = Some(zp);
+                    chosen_origin = 4;
                 }
             }
             if let Some((nl, np)) = norm_cand {
@@ -573,6 +648,19 @@ impl MatchModel {
                 self.vwindow = (self.vwindow << 8) | v as u64;
                 self.last_v = v;
                 self.vbuf.push(v);
+                let two_rows = self.row_bytes.saturating_mul(2);
+                let z = if idx < two_rows {
+                    byte
+                } else {
+                    byte.wrapping_sub(
+                        unsafe { *self.buf.get_unchecked(idx - self.row_bytes) }
+                            .wrapping_mul(2),
+                    )
+                    .wrapping_add(unsafe { *self.buf.get_unchecked(idx - two_rows) })
+                };
+                self.zwindow = (self.zwindow << 8) | z as u64;
+                self.last_z = z;
+                self.zbuf.push(z);
             }
             self.row_off += 1;
             if self.row_off == self.row_bytes {
@@ -582,6 +670,7 @@ impl MatchModel {
         self.buf.push(byte);
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.vbuf.len(), self.buf.len());
+            debug_assert_eq!(self.zbuf.len(), self.buf.len());
         }
     }
 }
@@ -808,6 +897,56 @@ mod tests {
             assert_eq!(m.row_stride, 1);
             assert_eq!(m.vbuf.len(), m.buf.len());
         }
+    }
+
+    #[test]
+    fn v14_second_difference_domain_respects_row_border() {
+        let w = 17usize;
+        let ch = 3usize;
+        let row_bytes = w * ch;
+        let mut m = MatchModel::new(row_bytes * 14, 14);
+        m.configure(w, ch, false);
+        let mut seed = 0xdead_beef_cafe_1234u64;
+        let mut zpat = vec![0u8; row_bytes];
+        for v in zpat.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (seed >> 33) as u8;
+        }
+        let mut rows = vec![vec![0u8; row_bytes]; 4];
+        for y in 0..2 {
+            for v in rows[y].iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *v = (seed >> 33) as u8;
+            }
+        }
+        let mut saw_origin4 = false;
+        let mut matched = 0usize;
+        for y in 0..14 {
+            if y >= 2 {
+                for x in 0..row_bytes {
+                    let r = (2usize.wrapping_mul(rows[(y - 1) & 3][x] as usize))
+                        .wrapping_sub(rows[(y - 2) & 3][x] as usize)
+                        .wrapping_add(zpat[x] as usize);
+                    rows[y & 3][x] = (r & 0xff) as u8;
+                }
+            }
+            for x in 0..row_bytes {
+                let byte = rows[y & 3][x];
+                m.begin_byte();
+                if y < 2 {
+                    assert_ne!(m.origin, 4, "Z domain must be disabled on row {y}");
+                } else if m.valid && m.origin == 4 {
+                    saw_origin4 = true;
+                    if m.pred == byte {
+                        matched += 1;
+                    }
+                }
+                m.end_byte(byte);
+            }
+            assert_eq!(m.zbuf.len(), m.buf.len());
+        }
+        assert!(saw_origin4, "Z domain never selected");
+        assert!(matched > 0, "Z domain never predicted correctly");
     }
 
     #[test]
