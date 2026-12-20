@@ -1182,6 +1182,22 @@ struct PartnerState {
     residue_mask: u16,
 }
 
+/// v17 R11 two-way vertical-residue recurrence entry: 72-bit packed key,
+/// column tag and the row that last carried this key.
+#[derive(Clone, Copy, Default)]
+struct R11Entry {
+    key: u128,
+    x: u32,
+    row: u32,
+}
+
+#[inline]
+fn r11_bucket(key: u128, x: u32) -> usize {
+    let lo = key as u32 ^ ((key >> 32) as u32);
+    let hi = (key >> 64) as u32 ^ x.wrapping_mul(0x9e37_79b1);
+    (mix2(lo, hi) & 32767) as usize
+}
+
 /// R31 direct-mapped completed 16-wide segment dictionary entry: full tag
 /// (three internal H plus channel) and absolute start pixel index.
 #[derive(Clone, Copy, Default)]
@@ -1605,6 +1621,16 @@ pub struct Model<
     v33_suffix_ready: bool,
     v33_suffix_pred: u8,
     col_partner: Vec<PartnerState>,
+    /// v17 R11 joint vertical residue recurrence state.
+    r11_table: Vec<[R11Entry; 2]>,
+    r11_prev_q: Vec<u8>,
+    r11_lock_q: Vec<u8>,
+    r11_hit_mask: Vec<u8>,
+    r11_res_mask: Vec<u8>,
+    r11_cur_ok: bool,
+    r11_cur_pred: u8,
+    r11_row_active: bool,
+    r11_row_res_bits: u8,
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -1970,6 +1996,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v33_suffix_ready: false,
             v33_suffix_pred: 0,
             col_partner: Vec::new(),
+            r11_table: if tuning.format_version >= 17 {
+                vec![[R11Entry::default(); 2]; 32768]
+            } else {
+                Vec::new()
+            },
+            r11_prev_q: Vec::new(),
+            r11_lock_q: Vec::new(),
+            r11_hit_mask: Vec::new(),
+            r11_res_mask: Vec::new(),
+            r11_cur_ok: false,
+            r11_cur_pred: 0,
+            r11_row_active: false,
+            r11_row_res_bits: 0,
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -3579,6 +3618,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let cap = width.checked_mul(2).unwrap_or(0);
             self.r28_cols.clear();
             self.r28_cols.resize(cap, R28Col::default());
+            self.r11_prev_q.clear();
+            self.r11_prev_q.resize(width, 0);
+            self.r11_lock_q.clear();
+            self.r11_lock_q.resize(width, 0);
+            self.r11_hit_mask.clear();
+            self.r11_hit_mask.resize(width.saturating_mul(4), 0);
+            self.r11_res_mask.clear();
+            self.r11_res_mask.resize(width, 0);
         }
     }
 
@@ -3606,6 +3653,111 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r29_ok = false;
             self.r30_valid = false;
             self.r30_ok = false;
+            self.r11_cur_ok = false;
+            if c == 0 {
+                self.r11_row_res_bits = 0;
+                self.r11_row_active = false;
+            }
+            if x == 0 && y == 0 && c == 0 && !self.r11_table.is_empty() {
+                for e in self.r11_table.iter_mut() {
+                    *e = [R11Entry::default(); 2];
+                }
+                for v in self.r11_prev_q.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r11_lock_q.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r11_hit_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r11_res_mask.iter_mut() {
+                    *v = 0;
+                }
+            }
+        }
+        if self.tuning.format_version >= 17
+            && c == 0
+            && !self.channel_planar
+            && img.channels >= 3
+            && y >= 7
+            && x < self.r11_lock_q.len()
+            && x < self.r11_prev_q.len()
+            && x < self.r11_res_mask.len()
+            && !self.r11_table.is_empty()
+        {
+            let w = img.width as usize;
+            let chn = img.channels as usize;
+            let mut key = 0u128;
+            for i in 0..6usize {
+                let r = y - 1 - i;
+                let mut triple = 0u32;
+                for lane in 0..3usize {
+                    let cur = (img.samples[(r * w + x) * chn + lane] & 0xff) as u32;
+                    let up =
+                        (img.samples[((r - 1) * w + x) * chn + lane] & 0xff) as u32;
+                    let v = cur.wrapping_sub(up) & 0xf;
+                    triple |= v << (lane * 4);
+                }
+                key |= (triple as u128) << (i * 12);
+            }
+            let bin = r11_bucket(key, x as u32);
+            let x32 = x as u32;
+            let y32 = y as u32;
+            let entries = &mut self.r11_table[bin];
+            let mut hit_q = 0u8;
+            let mut match_i: Option<usize> = None;
+            let mut best_row = 0u32;
+            for (j, e) in entries.iter().enumerate() {
+                if e.row != 0 && e.key == key && e.x == x32 {
+                    if match_i.is_none() || e.row > best_row {
+                        match_i = Some(j);
+                        best_row = e.row;
+                    }
+                    let age = y32.saturating_sub(e.row);
+                    if (1..=128).contains(&age)
+                        && (hit_q == 0 || age < hit_q as u32)
+                    {
+                        hit_q = age as u8;
+                    }
+                }
+            }
+            if let Some(j) = match_i {
+                entries[j].row = y32;
+            } else {
+                let j = if entries[0].row <= entries[1].row {
+                    0
+                } else {
+                    1
+                };
+                entries[j] = R11Entry {
+                    key,
+                    x: x32,
+                    row: y32,
+                };
+            }
+            if hit_q != 0 {
+                if self.r11_prev_q[x] == hit_q {
+                    if self.r11_lock_q[x] != hit_q {
+                        self.r11_lock_q[x] = hit_q;
+                        self.r11_res_mask[x] = 0xff;
+                        let hb = x * 4;
+                        for k in 0..4 {
+                            if let Some(m) = self.r11_hit_mask.get_mut(hb + k) {
+                                *m = 0;
+                            }
+                        }
+                    }
+                } else {
+                    self.r11_prev_q[x] = hit_q;
+                }
+            } else {
+                self.r11_prev_q[x] = 0;
+            }
+            let lq = self.r11_lock_q[x] as usize;
+            if chn >= 3 && lq > 0 && y > lq {
+                self.r11_row_active = true;
+            }
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4671,6 +4823,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.preds[32].reset();
             }
         }
+        if self.tuning.format_version >= 17 {
+            if NP >= N_PRED_EXPERTS_V14
+                && !self.channel_planar
+                && img.channels >= 3
+                && c < 3
+                && y > 0
+                && x < self.r11_lock_q.len()
+            {
+                let q = self.r11_lock_q[x] as usize;
+                if q > 0 && y > q {
+                    let side = img.width as usize;
+                    let chn = img.channels as usize;
+                    let stride = side * chn;
+                    let base = y * stride + x * chn + c;
+                    let uu_v = (img.samples[base - stride] & 0xff) as u32;
+                    let s1 = (img.samples[base - q * stride] & 0xff) as u32;
+                    let s2 =
+                        (img.samples[base - (q + 1) * stride] & 0xff) as u32;
+                    let pred = uu_v.wrapping_add(s1).wrapping_sub(s2) & 0xff;
+                    self.r11_cur_pred = pred as u8;
+                    self.r11_cur_ok = true;
+                    let idx = x * 4 + c;
+                    if self
+                        .r11_hit_mask
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0)
+                        .count_ones()
+                        >= 7
+                    {
+                        self.preds[32].set(pred);
+                    }
+                }
+            }
+        }
 
         // Causal references. Version 12 always runs the adaptive universal
         // lag predictors; legacy v11 streams use the stored feature modes.
@@ -5681,6 +5868,45 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.tuning.format_version >= 17 {
+            if self.r11_cur_ok {
+                let cx = self.cur_x as usize;
+                let cc = (self.cur_c as usize).min(3);
+                let idx = cx * 4 + cc;
+                let hit = (self.r11_cur_pred == byte) as u8;
+                if let Some(m) = self.r11_hit_mask.get_mut(idx) {
+                    *m = (*m << 1) | hit;
+                }
+                if (self.r11_cur_pred ^ byte) & 0xf == 0 {
+                    self.r11_row_res_bits |= 1 << cc;
+                }
+            }
+            if self.cur_c == 2 && self.r11_row_active {
+                let cx = self.cur_x as usize;
+                let all = (self.r11_row_res_bits & 0x7) == 0x7;
+                let mut unlock = false;
+                if let Some(m) = self.r11_res_mask.get_mut(cx) {
+                    *m = (*m << 1) | all as u8;
+                    if m.count_ones() <= 6 {
+                        unlock = true;
+                    }
+                }
+                if unlock {
+                    if let Some(q) = self.r11_lock_q.get_mut(cx) {
+                        *q = 0;
+                    }
+                    if let Some(p) = self.r11_prev_q.get_mut(cx) {
+                        *p = 0;
+                    }
+                    let hb = cx * 4;
+                    for k in 0..4 {
+                        if let Some(m) = self.r11_hit_mask.get_mut(hb + k) {
+                            *m = 0;
+                        }
+                    }
+                }
+            }
+        }
         if self.tuning.format_version >= 12 {
             if self.ref_valid {
                 let delta = byte.wrapping_sub(self.ref_byte);
