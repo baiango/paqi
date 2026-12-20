@@ -3306,6 +3306,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let inc_s = self.v31_s[c];
             let mut inc_cost = u32::MAX;
             let half = w / 2;
+            let actual_lo = u64::from_ne_bytes(actual_v[0..8].try_into().unwrap());
+            let actual_hi = u64::from_ne_bytes(actual_v[8..16].try_into().unwrap());
             for k in 0..4 {
                 let q = self.row_best[c][k].lag as usize;
                 if q == 0 || q >= y {
@@ -3330,9 +3332,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         r as i32 - w as i32
                     };
-                    let cost = n as u32
-                        - prefix_matches16(actual_v.as_ptr(), unsafe { rptr.add(r) });
-                    if q as u8 == inc_q && s == inc_s {
+                    let is_inc = q as u8 == inc_q && s == inc_s;
+                    let bptr = unsafe { rptr.add(r) };
+                    let cost = if is_inc {
+                        n as u32 - prefix_matches16(actual_v.as_ptr(), bptr)
+                    } else {
+                        let b_lo = u64::from_ne_bytes(unsafe { *bptr.cast::<[u8; 8]>() });
+                        let b_hi = u64::from_ne_bytes(unsafe {
+                            *bptr.add(8).cast::<[u8; 8]>()
+                        });
+                        if b_lo != actual_lo && b_hi != actual_hi {
+                            continue;
+                        }
+                        let cost = n as u32 - prefix_matches16(actual_v.as_ptr(), bptr);
+                        if cost > 1 {
+                            continue;
+                        }
+                        cost
+                    };
+                    if is_inc {
                         inc_cost = cost;
                     }
                     let abs_s = s.abs();
@@ -5945,6 +5963,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r47_v31_prefix_incumbent_outside_shortlist() {
+        type TestModel = Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>;
+        let w = 32usize;
+        let h = 8usize;
+        let base: Vec<u16> = (0..w).map(|x| (x * 7) as u16).collect();
+        let make_img = |flip: bool| {
+            let mut samples = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    samples.push(base[x].wrapping_mul(y as u16) & 0xff);
+                }
+            }
+            if flip {
+                samples[(h - 2) * w] = samples[(h - 2) * w].wrapping_add(1) & 0xff;
+                samples[(h - 2) * w + 1] =
+                    samples[(h - 2) * w + 1].wrapping_add(1) & 0xff;
+            }
+            ImageData {
+                width: w as u32,
+                height: h as u32,
+                channels: 1,
+                bits: 8,
+                samples,
+            }
+        };
+        // Candidate q=2, s=0 is exact; incumbent q=1 is outside row_best.
+        let img = make_img(false);
+        let mut m = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+        m.row_best[0][0] = LagScore { lag: 2, num: 1, n: 1 };
+        m.v31_q[0] = 1;
+        m.v31_s[0] = 0;
+        m.v31_off[0] = 0;
+        m.v31_inc_q[0] = 1;
+        m.v31_inc_s[0] = 0;
+        m.v31_inc_cost[0] = 0;
+        m.start_byte(&img, 16, h - 1, 0, 0);
+        assert_eq!(m.v31_q[0], 2);
+        assert_eq!(m.v31_s[0], 0);
+        assert_eq!(m.v31_off[0], 0);
+        // Two mismatches (both halves differ): no accepted candidate, state
+        // stays unchanged even though the incumbent is outside the shortlist.
+        let img = make_img(true);
+        let mut m = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+        m.row_best[0][0] = LagScore { lag: 2, num: 1, n: 1 };
+        m.v31_q[0] = 1;
+        m.v31_s[0] = 0;
+        m.v31_off[0] = 0;
+        m.v31_inc_q[0] = 1;
+        m.v31_inc_s[0] = 0;
+        m.v31_inc_cost[0] = 7;
+        m.start_byte(&img, 16, h - 1, 0, 0);
+        assert_eq!(m.v31_q[0], 1);
+        assert_eq!(m.v31_s[0], 0);
+        assert_eq!(m.v31_inc_q[0], 1);
+        assert_eq!(m.v31_inc_cost[0], 7);
     }
 
     #[test]
