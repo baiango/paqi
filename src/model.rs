@@ -1324,6 +1324,10 @@ pub struct Model<
     slope_cert: [SourceCert; 4],
     slope_cur: u8,
     slope_cur_ok: bool,
+    /// R28: wrapped smooth-channel slope candidate and per-lane certificate.
+    smooth_cur: u8,
+    smooth_cur_ok: bool,
+    smooth_cert: [SourceCert; 4],
     /// R21/R29: per-(x mod 2048, channel) rolling 8-sample hit masks for
     /// H-,H+,V-,V+ candidates (four lanes), separate H/V MED hit masks, and
     /// the current-sample candidates.
@@ -1561,6 +1565,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             slope_cert: [SourceCert::default(); 4],
             slope_cur: 0,
             slope_cur_ok: false,
+            smooth_cur: 0,
+            smooth_cur_ok: false,
+            smooth_cert: [SourceCert::default(); 4],
             r21_mask: Box::new([0; 2048 * 4 * 4]),
             r21_med: Box::new([0; 2048 * 4]),
             r21_cand: [0; 2],
@@ -3524,6 +3531,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // byte.
             self.preds[27].reset();
             self.slope_cur_ok = false;
+            self.smooth_cur_ok = false;
             if x == 0 && c == 0 {
                 self.src_slope = [0; 4];
             }
@@ -3547,7 +3555,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.slope_cur_ok = true;
                 }
                 self.src_slope[c] = slope as u8;
-                if self.slope_cur_ok && self.slope_cert[c].armed {
+                if self.tuning.format_version >= 16 && x >= 4 {
+                    let s1 = if x - 3 < self.raw_cur.len() {
+                        (self.raw_cur[x - 3] >> shift) & 0xff
+                    } else {
+                        0
+                    };
+                    let s2 = if x - 4 < self.raw_cur.len() {
+                        (self.raw_cur[x - 4] >> shift) & 0xff
+                    } else {
+                        0
+                    };
+                    let d1 = (s_l.wrapping_sub(s_ll) & 0xff) as u8 as i8 as i32;
+                    let d2 = (s_ll.wrapping_sub(s1) & 0xff) as u8 as i8 as i32;
+                    let d3 = (s1.wrapping_sub(s2) & 0xff) as u8 as i8 as i32;
+                    let med_slope =
+                        d1 + d2 + d3 - d1.min(d2).min(d3) - d1.max(d2).max(d3);
+                    let pred_smooth =
+                        ((s_l as i32 + med_slope) & 255).wrapping_sub(pc_cur as i32) & 255;
+                    self.smooth_cur = pred_smooth as u8;
+                    self.smooth_cur_ok = true;
+                }
+                if self.tuning.format_version >= 16 {
+                    if self.smooth_cur_ok && self.smooth_cert[c].armed {
+                        if self.slope_cur_ok {
+                            self.preds[27].set(pred);
+                        } else {
+                            self.preds[27].set(self.smooth_cur as u32);
+                        }
+                    } else if self.slope_cur_ok && self.slope_cert[c].armed {
+                        self.preds[27].set(pred);
+                    }
+                } else if self.slope_cur_ok && self.slope_cert[c].armed {
                     self.preds[27].set(pred);
                 }
             }
@@ -3836,6 +3875,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let c = self.ch;
                     let med_match = self.med_cur == byte;
                     self.slope_cert[c].observe(self.slope_cur == byte, med_match);
+                }
+                if self.tuning.format_version >= 16 && self.smooth_cur_ok {
+                    let c = self.ch;
+                    let cand_near =
+                        (self.smooth_cur.wrapping_sub(byte) as i8).unsigned_abs() <= 1;
+                    let med_near =
+                        (self.med_cur.wrapping_sub(byte) as i8).unsigned_abs() <= 1;
+                    self.smooth_cert[c].observe(cand_near, med_near);
                 }
             }
             if self.tuning.format_version >= 15 && (self.r21_valid || self.r29_valid != 0) {
