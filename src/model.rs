@@ -980,6 +980,40 @@ impl LagScore {
     }
 }
 
+/// Sliding 16-byte causal certificate shared by the v14 certified experts.
+/// `cand_mask`/`med_mask` hold the latest decoded byte outcomes per channel;
+/// once 16 samples exist an expert arms at >=12 matches with at least two
+/// fewer mismatches than MED and disarms below 6 matches.
+#[derive(Clone, Copy, Default)]
+struct Cert16 {
+    cand_mask: u16,
+    med_mask: u16,
+    n: u8,
+    armed: bool,
+}
+
+impl Cert16 {
+    #[inline]
+    fn push(&mut self, cand_ok: bool, med_ok: bool) {
+        self.cand_mask = (self.cand_mask << 1) | cand_ok as u16;
+        self.med_mask = (self.med_mask << 1) | med_ok as u16;
+        if self.n < 16 {
+            self.n += 1;
+        }
+        if self.n == 16 {
+            let cm = self.cand_mask.count_ones();
+            let mm = self.med_mask.count_ones();
+            if self.armed {
+                if cm < 6 {
+                    self.armed = false;
+                }
+            } else if cm >= 12 && cm >= mm + 2 {
+                self.armed = true;
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1108,6 +1142,9 @@ pub struct Model<
     /// R40: causal source-domain neighbourhood cache for the current pixel,
     /// backed by rolling rows of already-decoded raw pixels.
     src_cache: SourceCache,
+    cert: [Cert16; 4],
+    cert_pred: u8,
+    cert_med: u8,
     raw_prev: Vec<u32>,
     raw_cur: Vec<u32>,
     phase_xm: u32,
@@ -1306,6 +1343,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             med_q: 0,
             pred_state: 0,
             src_cache: SourceCache::default(),
+            cert: [Cert16::default(); 4],
+            cert_pred: 0,
+            cert_med: 0,
             raw_prev: Vec::new(),
             raw_cur: Vec::new(),
             phase_xm: 0,
@@ -2780,6 +2820,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let dr = 2 * ur as i32 - uur as i32;
         self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
 
+        if self.tuning.format_version >= 14 {
+            let vpred = (2 * u as i32 - uu as i32) & 255;
+            self.cert_pred = vpred as u8;
+            self.cert_med = med as u8;
+            if self.cert[c.min(3)].armed {
+                self.preds[32].set(vpred as u32);
+            } else {
+                self.preds[32].reset();
+            }
+        }
+
         // Causal references. Version 12 always runs the adaptive universal
         // lag predictors; legacy v11 streams use the stored feature modes.
         if NP > N_PRED_EXPERTS {
@@ -3174,6 +3225,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pending_y = self.cur_y;
             self.pending_c = self.cur_c;
             self.has_pending = true;
+            if self.tuning.format_version >= 14 {
+                let c = self.ch;
+                self.cert[c].push(byte == self.cert_pred, byte == self.cert_med);
+            }
         } else if self.ref_valid && self.config.dc_mode != 0 {
             let delta = byte.wrapping_sub(self.ref_byte);
             self.dc[self.ch].push(delta);
@@ -3391,6 +3446,54 @@ mod tests {
         dc.push(9);
         assert_eq!(dc.mode, 9);
         assert_eq!(dc.bin(9), 1);
+    }
+
+    #[test]
+    fn cert_wrapping_vertical_exhaustive() {
+        for u in 0..256i32 {
+            for uu in 0..256i32 {
+                let wrapping = (2 * u - uu) & 255;
+                let additive = (u + (u.wrapping_sub(uu))) & 255;
+                assert_eq!(wrapping, additive, "u={u} uu={uu}");
+            }
+        }
+        assert_eq!((2 * 0 - 255) & 255, 1);
+        assert_eq!((2 * 255 - 0) & 255, 254);
+    }
+
+    #[test]
+    fn certificate_arm_and_disarm_gates() {
+        let mut c = Cert16::default();
+        // 11 matches is below the 12-match arming threshold.
+        for i in 0..16 {
+            c.push(i < 11, i < 9);
+        }
+        assert!(!c.armed);
+        // 12 candidate matches with 10 MED matches (two fewer mismatches) arms.
+        c = Cert16::default();
+        for i in 0..16 {
+            c.push(i < 12, i < 10);
+        }
+        assert!(c.armed);
+        // 12 candidate matches vs 11 MED matches is not a two-mismatch gap.
+        c = Cert16::default();
+        for i in 0..16 {
+            c.push(i < 12, i < 11);
+        }
+        assert!(!c.armed);
+        // Armed stays armed at 6 matches, disarms below 6. The latest twelve
+        // outcomes are candidate matches.
+        c = Cert16::default();
+        for i in 0..16 {
+            c.push(i >= 4, i >= 6);
+        }
+        assert!(c.armed);
+        for _ in 0..10 {
+            c.push(false, false);
+        }
+        assert!(c.armed, "six matches stay armed");
+        c.push(false, false);
+        assert!(!c.armed, "five matches disarm");
     }
 
 }
