@@ -376,6 +376,80 @@ fn mismatch_count_u128(ap: *const u8, bp: *const u8, n: usize) -> u32 {
     (hi & mask).count_ones()
 }
 
+/// Count matching bytes in a 16-byte prefix. Caller guarantees 16 readable
+/// bytes at both pointers.
+#[inline(always)]
+fn prefix_matches16(ap: *const u8, bp: *const u8) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: caller guarantees 16 readable bytes; NEON is mandatory.
+        unsafe {
+            let a = vld1q_u8(ap);
+            let b = vld1q_u8(bp);
+            let eq = vceqq_u8(a, b);
+            let ones = vshrq_n_u8::<7>(eq);
+            vaddlvq_u8(ones) as u32
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        16 - mismatch_count_u128(ap, bp, 16)
+    }
+}
+
+/// Exact four-gram hash-vote candidate shifts for wide rows (>4096): returns
+/// residues r in 0..w with at least one matching four-byte gram between `a`
+/// and circular `b` shifted by `r + b_offset`. No stride grid or approximation
+/// is used; callers re-evaluate candidates with the exact mismatch count.
+fn four_gram_shift_votes(a: &[u8], b: &[u8], w: usize, b_offset: usize) -> Vec<usize> {
+    use std::collections::HashMap;
+    if w < 4 || a.len() < 4 || b.len() < w {
+        return Vec::new();
+    }
+    let mut pos_map: HashMap<[u8; 4], Vec<u32>> = HashMap::new();
+    for p in 0..w {
+        let key = [
+            b[p],
+            b[(p + 1) % w],
+            b[(p + 2) % w],
+            b[(p + 3) % w],
+        ];
+        pos_map.entry(key).or_default().push(p as u32);
+    }
+    let mut votes = vec![0u32; w];
+    let m = a.len();
+    let grams = if m >= w && b.len() >= w && b_offset == 0 && a.len() == w {
+        w
+    } else {
+        m.saturating_sub(3)
+    };
+    for i in 0..grams {
+        let ai = i % m;
+        let key = [
+            a[ai],
+            a[(ai + 1) % m],
+            a[(ai + 2) % m],
+            a[(ai + 3) % m],
+        ];
+        if let Some(ps) = pos_map.get(&key) {
+            let base = (i + b_offset) % w;
+            for &p in ps {
+                let p = p as usize;
+                let r = if p >= base { p - base } else { p + w - base };
+                votes[r] += 1;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (r, &v) in votes.iter().enumerate() {
+        if v > 0 {
+            out.push(r);
+        }
+    }
+    out
+}
+
 /// Deterministic shift-candidate ordering: lower cost, then zero/smaller
 /// |s|, then smaller q, then signed s.
 #[inline]
@@ -1091,6 +1165,16 @@ pub struct Model<
     v30_cert: [Cert16; 4],
     v30_cur: u8,
     v30_cur_ok: bool,
+    /// Version-14 full-width shifted-Up expert (slot 31).
+    v31_q: [u8; 4],
+    v31_s: [i32; 4],
+    v31_off: [usize; 4],
+    v31_inc_q: [u8; 4],
+    v31_inc_s: [i32; 4],
+    v31_inc_cost: [u32; 4],
+    v31_cert: [Cert16; 4],
+    v31_cur: u8,
+    v31_cur_ok: bool,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1265,6 +1349,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v30_cert: [Cert16::default(); 4],
             v30_cur: 0,
             v30_cur_ok: false,
+            v31_q: [0; 4],
+            v31_s: [0; 4],
+            v31_off: [0; 4],
+            v31_inc_q: [0; 4],
+            v31_inc_s: [0; 4],
+            v31_inc_cost: [0; 4],
+            v31_cert: [Cert16::default(); 4],
+            v31_cur: 0,
+            v31_cur_ok: false,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -1713,6 +1806,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.v30_q[c] = 0;
                 self.v30_dx[c] = 0;
                 self.v30_off[c] = 0;
+                self.v31_q[c] = 0;
+                self.v31_s[c] = 0;
+                self.v31_off[c] = 0;
             }
         }
         if w == 0 || rows_done < 2 {
@@ -1825,7 +1921,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 14 && rows_done >= 3 {
             if self.vert_prev.len() < w {
                 self.vert_prev.resize(w, 0);
-                self.vert_ref.resize(2 * w, 0);
+            }
+            if self.vert_ref.len() < 2 * w + 16 {
+                self.vert_ref.resize(2 * w + 16, 0);
             }
             let y = rows_done;
             for c in 0..channels.min(4) {
@@ -1910,6 +2008,143 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.v30_inc_q[c] = 0;
                     self.v30_inc_dx[c] = 0;
                     self.v30_inc_cost[c] = 0;
+                }
+            }
+            // R03: full-width shifted-Up residual reference for slot 31,
+            // ranked on the top-four row lags with exact row mismatch cost.
+            if self.vert_ref.len() < 2 * w + 16 {
+                self.vert_ref.resize(2 * w + 16, 0);
+            }
+            for c in 0..channels.min(4) {
+                let inc_q = self.v31_inc_q[c];
+                let inc_s = self.v31_inc_s[c];
+                let mut inc_cost = u32::MAX;
+                let row_a = unsafe { ptr.add((y - 1) * stride + c) };
+                let row_b = unsafe { ptr.add((y - 2) * stride + c) };
+                for x in 0..w {
+                    let cur = unsafe { (*row_a.add(x * channels) & 0xff) as u8 };
+                    let up = unsafe { (*row_b.add(x * channels) & 0xff) as u8 };
+                    self.vert_prev[x] = cur.wrapping_sub(up);
+                }
+                let mut best_cost = u32::MAX;
+                let mut best_abs = i32::MAX;
+                let mut best_s = 0i32;
+                let mut best_q = 0u8;
+                for k in 0..4 {
+                    let q = self.row_best[c][k].lag;
+                    if q == 0 || q as usize + 2 > y {
+                        continue;
+                    }
+                    let rr = y - 1 - q as usize;
+                    let ra = unsafe { ptr.add(rr * stride + c) };
+                    let rb = unsafe { ptr.add((rr - 1) * stride + c) };
+                    for x in 0..w {
+                        let cur = unsafe { (*ra.add(x * channels) & 0xff) as u8 };
+                        let up = unsafe { (*rb.add(x * channels) & 0xff) as u8 };
+                        let d = cur.wrapping_sub(up);
+                        self.vert_ref[x] = d;
+                        self.vert_ref[x + w] = d;
+                    }
+                    if w >= 16 {
+                        for x in 0..16 {
+                            self.vert_ref[2 * w + x] = self.vert_ref[x % w];
+                        }
+                    }
+                    let aptr = self.vert_prev.as_ptr();
+                    let bptr = self.vert_ref.as_ptr();
+                    if w > 4096 {
+                        let cands = four_gram_shift_votes(
+                            &self.vert_prev[..w],
+                            &self.vert_ref[..w],
+                            w,
+                            0,
+                        );
+                        for r in cands {
+                            let s = if r <= w / 2 {
+                                r as i32
+                            } else {
+                                r as i32 - w as i32
+                            };
+                            let cost =
+                                unsafe { mismatch_count_ptr(aptr, bptr.add(r), w) };
+                            if q == inc_q && s == inc_s {
+                                inc_cost = cost;
+                            }
+                            let abs_s = s.abs();
+                            if cand_better(
+                                cost, abs_s, q, s, best_cost, best_abs, best_q, best_s,
+                            ) {
+                                best_cost = cost;
+                                best_abs = abs_s;
+                                best_s = s;
+                                best_q = q;
+                            }
+                        }
+                    } else {
+                        let half = w / 2;
+                        for r in 0..w {
+                            let s = if r <= half {
+                                r as i32
+                            } else {
+                                r as i32 - w as i32
+                            };
+                            let is_inc = q == inc_q && s == inc_s;
+                            if w >= 16 && !is_inc {
+                                let m =
+                                    prefix_matches16(aptr, unsafe { bptr.add(r) });
+                                if m < 8 {
+                                    continue;
+                                }
+                            }
+                            let cost =
+                                unsafe { mismatch_count_ptr(aptr, bptr.add(r), w) };
+                            if is_inc {
+                                inc_cost = cost;
+                            }
+                            let abs_s = s.abs();
+                            if cand_better(
+                                cost, abs_s, q, s, best_cost, best_abs, best_q, best_s,
+                            ) {
+                                best_cost = cost;
+                                best_abs = abs_s;
+                                best_s = s;
+                                best_q = q;
+                            }
+                        }
+                    }
+                }
+                let mut chosen_q = best_q;
+                let mut chosen_s = best_s;
+                let mut chosen_cost = best_cost;
+                if inc_q != 0 && w.saturating_sub(1) >= 32 {
+                    if inc_cost == u32::MAX && (inc_q as usize) + 2 <= y {
+                        inc_cost = self.v31_inc_cost[c];
+                    }
+                    let zero_tie = best_cost == inc_cost && best_s == 0 && inc_s != 0;
+                    if best_q != 0
+                        && inc_cost != u32::MAX
+                        && !zero_tie
+                        && (best_cost as u64) * 16 >= (inc_cost as u64) * 15
+                    {
+                        chosen_q = inc_q;
+                        chosen_s = inc_s;
+                        chosen_cost = inc_cost;
+                    }
+                }
+                if chosen_q != 0 && (chosen_cost as u64) * 16 <= w as u64 {
+                    self.v31_q[c] = chosen_q;
+                    self.v31_s[c] = chosen_s;
+                    self.v31_off[c] = chosen_s.rem_euclid(w as i32) as usize;
+                    self.v31_inc_q[c] = chosen_q;
+                    self.v31_inc_s[c] = chosen_s;
+                    self.v31_inc_cost[c] = chosen_cost;
+                } else {
+                    self.v31_q[c] = 0;
+                    self.v31_s[c] = 0;
+                    self.v31_off[c] = 0;
+                    self.v31_inc_q[c] = 0;
+                    self.v31_inc_s[c] = 0;
+                    self.v31_inc_cost[c] = 0;
                 }
             }
         }
@@ -2048,7 +2283,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 13
-            && (x == 8 || x == 16)
+            && ((x == 8 && self.tuning.format_version < 14) || x == 16)
             && y >= 1
         {
             let w = img.width as usize;
@@ -2145,6 +2380,93 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let _ = &mut last_x;
                 self.dc25_latest[c] = actual_last.wrapping_sub(ref_last);
                 let _ = &mut last_x;
+            }
+        }
+        if self.tuning.format_version >= 14 && x == 16 && y >= 2 {
+            let w = img.width as usize;
+            let channels = img.channels as usize;
+            let stride = w * channels;
+            let samples = &img.samples;
+            let ptr = samples.as_ptr();
+            let n = x;
+            let mut actual_v = [0u8; 16];
+            unsafe {
+                let row = ptr.add(y * stride + c);
+                let row_up = ptr.add((y - 1) * stride + c);
+                for i in 0..n {
+                    let cur = (*row.add(i * channels) & 0xff) as u8;
+                    let up = (*row_up.add(i * channels) & 0xff) as u8;
+                    actual_v[i] = cur.wrapping_sub(up);
+                }
+            }
+            if self.shift_ref.len() < 2 * w + 16 {
+                self.shift_ref.resize(2 * w + 16, 0);
+            }
+            let mut best_cost = u32::MAX;
+            let mut best_abs = i32::MAX;
+            let mut best_s = 0i32;
+            let mut best_q = 0u8;
+            let inc_q = self.v31_q[c];
+            let inc_s = self.v31_s[c];
+            let mut inc_cost = u32::MAX;
+            let half = w / 2;
+            for k in 0..4 {
+                let q = self.row_best[c][k].lag as usize;
+                if q == 0 || q >= y {
+                    continue;
+                }
+                let ref_row = unsafe { ptr.add((y - q) * stride + c) };
+                let ref_up = unsafe { ptr.add((y - q - 1) * stride + c) };
+                for x0 in 0..w {
+                    let r = unsafe { (*ref_row.add(x0 * channels) & 0xff) as u8 };
+                    let ru = unsafe { (*ref_up.add(x0 * channels) & 0xff) as u8 };
+                    let d = r.wrapping_sub(ru);
+                    self.shift_ref[x0] = d;
+                    self.shift_ref[x0 + w] = d;
+                }
+                for x0 in 0..16 {
+                    self.shift_ref[2 * w + x0] = self.shift_ref[x0 % w];
+                }
+                let rptr = self.shift_ref.as_ptr();
+                for r in 0..w {
+                    let s = if r <= half {
+                        r as i32
+                    } else {
+                        r as i32 - w as i32
+                    };
+                    let cost = n as u32
+                        - prefix_matches16(actual_v.as_ptr(), unsafe { rptr.add(r) });
+                    if q as u8 == inc_q && s == inc_s {
+                        inc_cost = cost;
+                    }
+                    let abs_s = s.abs();
+                    if cand_better(
+                        cost, abs_s, q as u8, s, best_cost, best_abs, best_q, best_s,
+                    ) {
+                        best_cost = cost;
+                        best_abs = abs_s;
+                        best_s = s;
+                        best_q = q as u8;
+                    }
+                }
+            }
+            let strong = best_cost * 16 <= n as u32;
+            let improve = if inc_q == 0 {
+                best_q != 0 && strong
+            } else if (inc_cost as u64) * 4 > n as u64 {
+                best_q != 0 && strong && best_cost < inc_cost
+            } else {
+                best_q != 0
+                    && strong
+                    && best_cost < inc_cost
+                    && best_cost * 8 <= inc_cost * 7
+            };
+            if improve {
+                self.v31_q[c] = best_q;
+                self.v31_s[c] = best_s;
+                self.v31_off[c] = best_s.rem_euclid(w as i32) as usize;
+                self.v31_inc_q[c] = best_q;
+                self.v31_inc_s[c] = best_s;
             }
         }
         if self.config.has(0)
@@ -2476,6 +2798,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.preds[30].reset();
                     self.v30_cur_ok = false;
                     self.v30_cur = 0;
+                    self.preds[31].reset();
+                    self.v31_cur_ok = false;
+                    self.v31_cur = 0;
                 }
                 let q = self.row_best[c][0].lag as usize;
                 if q > 0 && y >= q {
@@ -2551,6 +2876,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.v30_cur_ok = true;
                         if self.v30_cert[c].armed {
                             self.preds[30].set(pred);
+                        }
+                    }
+                    let q31 = self.v31_q[c] as usize;
+                    if q31 > 0 && y >= q31 {
+                        let w = img.width as usize;
+                        let mut xm = x + self.v31_off[c];
+                        if xm >= w {
+                            xm -= w;
+                        }
+                        let r = f.get(xm as isize, yi - q31 as isize, c) & 0xff;
+                        let ru = f.get(xm as isize, yi - q31 as isize - 1, c) & 0xff;
+                        let pred = u.wrapping_add(r).wrapping_sub(ru) & 0xff;
+                        self.v31_cur = pred as u8;
+                        self.v31_cur_ok = true;
+                        if self.v31_cert[c].armed {
+                            self.preds[31].set(pred);
                         }
                     }
                 }
@@ -2806,9 +3147,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if self.tuning.format_version >= 14 {
                 let c = self.ch.min(3);
-                let cand_match = self.v30_cur_ok && self.v30_cur == byte;
                 let med_match = self.med_cur == byte;
+                let cand_match = self.v30_cur_ok && self.v30_cur == byte;
                 self.v30_cert[c].observe(cand_match, med_match);
+                let cand31_match = self.v31_cur_ok && self.v31_cur == byte;
+                self.v31_cert[c].observe(cand31_match, med_match);
             }
             self.pending_byte = byte;
             self.pending_x = self.cur_x;
