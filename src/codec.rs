@@ -807,12 +807,14 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         img.channels as usize,
         config.channel_planar,
     );
-    let mut enc = Encoder::new();
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
         img.channels as usize,
     );
+    let coded_sample_count = w.saturating_mul(h).saturating_mul(ch);
+    let capacity = (coded_sample_count / 2 + 16).max(64);
+    let mut enc = Encoder::with_capacity(capacity);
     let mut idx = 0usize;
     if config.channel_planar {
         // One continuous stream, one channel plane after another.

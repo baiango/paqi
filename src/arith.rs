@@ -11,14 +11,18 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
             x1: 0,
             x2: 0xffff_ffff,
-            out: Vec::new(),
+            out: Vec::with_capacity(capacity),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn encode(&mut self, bit: u32, p: u32) {
         debug_assert!((1..4096).contains(&p));
         let range = (self.x2 - self.x1) as u64;
@@ -75,14 +79,25 @@ impl<'a> Decoder<'a> {
         d
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_byte(&mut self) -> u8 {
-        let b = self.data.get(self.pos).copied().unwrap_or(0);
-        self.pos += 1;
-        b
+        if self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            b
+        } else {
+            self.next_byte_tail()
+        }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn next_byte_tail(&mut self) -> u8 {
+        self.pos += 1;
+        0
+    }
+
+    #[inline(always)]
     pub fn decode(&mut self, p: u32) -> u32 {
         debug_assert!((1..4096).contains(&p));
         let range = (self.x2 - self.x1) as u64;
