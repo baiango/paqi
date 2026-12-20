@@ -460,6 +460,19 @@ impl<'a> Frame<'a> {
         (self.img.samples[i] >> self.shift) as u32
     }
 
+    /// Scaled sample read for a caller that has already checked the pixel is
+    /// inside the interior fast window.
+    #[inline(always)]
+    fn get_window(&self, x: isize, y: isize, c: usize, interior: bool) -> u32 {
+        if interior {
+            let idx = ((y as usize * self.w as usize + x as usize) * self.ch + c);
+            // SAFETY: interior callers satisfy x >= 4, y >= 4, x + 2 < w.
+            unsafe { (*self.img.samples.get_unchecked(idx) & 0xff) as u32 }
+        } else {
+            self.get(x, y, c)
+        }
+    }
+
     /// Full precision sample value, 0 outside the image.
     #[inline]
     fn get_full(&self, x: isize, y: isize, c: usize) -> u32 {
@@ -1690,7 +1703,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);
 
-        let nb = if f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+        let interior = f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize;
+        let nb = if interior {
             f.neighbours_interior(x, y, c)
         } else {
             f.neighbours_generic(xi, yi, c)
@@ -1850,11 +1864,109 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             _ => 3,
         };
         self.ch = c.min(3);
+        let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
+            let raw_high = if img.channels >= 3 && !self.channel_planar {
+                let gl = |c: usize, x: isize, y: isize| f.get_window(x, y, c, interior);
+                let act = |a: u32, b: u32, d: u32| {
+                    (a as i32 - b as i32).unsigned_abs()
+                        + (b as i32 - d as i32).unsigned_abs()
+                        >= 12
+                };
+                let g_high = if c == 1 {
+                    act(l, u, ul)
+                } else {
+                    let l1 = gl(1, xi - 1, yi);
+                    let u1 = gl(1, xi, yi - 1);
+                    let ul1 = gl(1, xi - 1, yi - 1);
+                    if c == 0 {
+                        let rl = l.wrapping_add(l1) & 0xff;
+                        let ru = u.wrapping_add(u1) & 0xff;
+                        let rul = ul.wrapping_add(ul1) & 0xff;
+                        if act(rl, ru, rul) || act(l1, u1, ul1) {
+                            true
+                        } else {
+                            let l2 = gl(2, xi - 1, yi);
+                            let u2 = gl(2, xi, yi - 1);
+                            let ul2 = gl(2, xi - 1, yi - 1);
+                            act(
+                                l2.wrapping_add(l1) & 0xff,
+                                u2.wrapping_add(u1) & 0xff,
+                                ul2.wrapping_add(ul1) & 0xff,
+                            )
+                        }
+                    } else if c == 2 {
+                        let bl = l.wrapping_add(l1) & 0xff;
+                        let bu = u.wrapping_add(u1) & 0xff;
+                        let bul = ul.wrapping_add(ul1) & 0xff;
+                        if act(bl, bu, bul) || act(l1, u1, ul1) {
+                            true
+                        } else {
+                            let l0 = gl(0, xi - 1, yi);
+                            let u0 = gl(0, xi, yi - 1);
+                            let ul0 = gl(0, xi - 1, yi - 1);
+                            act(
+                                l0.wrapping_add(l1) & 0xff,
+                                u0.wrapping_add(u1) & 0xff,
+                                ul0.wrapping_add(ul1) & 0xff,
+                            )
+                        }
+                    } else if act(l1, u1, ul1) {
+                        true
+                    } else {
+                        let l0 = gl(0, xi - 1, yi);
+                        let u0 = gl(0, xi, yi - 1);
+                        let ul0 = gl(0, xi - 1, yi - 1);
+                        let l2 = gl(2, xi - 1, yi);
+                        let u2 = gl(2, xi, yi - 1);
+                        let ul2 = gl(2, xi - 1, yi - 1);
+                        act(
+                            l0.wrapping_add(l1) & 0xff,
+                            u0.wrapping_add(u1) & 0xff,
+                            ul0.wrapping_add(ul1) & 0xff,
+                        ) || act(
+                            l2.wrapping_add(l1) & 0xff,
+                            u2.wrapping_add(u1) & 0xff,
+                            ul2.wrapping_add(ul1) & 0xff,
+                        )
+                    }
+                };
+                if c == 1 && !g_high {
+                    let l0 = gl(0, xi - 1, yi);
+                    let u0 = gl(0, xi, yi - 1);
+                    let ul0 = gl(0, xi - 1, yi - 1);
+                    let l2 = gl(2, xi - 1, yi);
+                    let u2 = gl(2, xi, yi - 1);
+                    let ul2 = gl(2, xi - 1, yi - 1);
+                    act(
+                        l0.wrapping_add(l) & 0xff,
+                        u0.wrapping_add(u) & 0xff,
+                        ul0.wrapping_add(ul) & 0xff,
+                    ) || act(
+                        l2.wrapping_add(l) & 0xff,
+                        u2.wrapping_add(u) & 0xff,
+                        ul2.wrapping_add(ul) & 0xff,
+                    )
+                } else {
+                    g_high
+                }
+            } else {
+                activity >= 12
+            };
+            let t_high = act >= 2;
+            match (t_high, raw_high) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (true, true) => 3,
+            }
+        } else {
+            act
+        };
         self.left_byte = l as u8;
         self.direct_index = aux == 0;
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
-        self.sel_base = (self.ch * 4 + act) * 4 + self.pred_state;
+        self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
         // Spatial predictors, cheapest first: MED, average, planar, GAP.
         self.preds[0].set(med);
         self.preds[1].set((l + u) >> 1);
