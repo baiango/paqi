@@ -473,6 +473,57 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Reconstructed source-domain sample of a decoded pixel, using direct
+    /// interior reads when the fast window is active.
+    #[inline(always)]
+    fn raw_pixel_at(&self, x: isize, y: isize, interior: bool) -> [u32; 4] {
+        let ch = self.ch;
+        if ch >= 3 {
+            if interior {
+                let base = (y as usize * self.w as usize + x as usize) * ch;
+                let ptr = self.img.samples.as_ptr();
+                // SAFETY: interior callers keep all four neighbour pixels in
+                // bounds (x >= 4, y >= 4, x + 2 < w) and 8-bit samples.
+                let s0 = (unsafe { *ptr.add(base) } & 0xff) as u32;
+                let s1 = (unsafe { *ptr.add(base + 1) } & 0xff) as u32;
+                let s2 = (unsafe { *ptr.add(base + 2) } & 0xff) as u32;
+                let a = if ch >= 4 {
+                    (unsafe { *ptr.add(base + 3) } & 0xff) as u32
+                } else {
+                    0
+                };
+                [
+                    s0.wrapping_add(s1) & 0xff,
+                    s1,
+                    s2.wrapping_add(s1) & 0xff,
+                    a,
+                ]
+            } else {
+                let s0 = self.get(x, y, 0);
+                let s1 = self.get(x, y, 1);
+                let s2 = self.get(x, y, 2);
+                let a = if ch >= 4 { self.get(x, y, 3) } else { 0 };
+                [
+                    s0.wrapping_add(s1) & 0xff,
+                    s1 & 0xff,
+                    s2.wrapping_add(s1) & 0xff,
+                    a & 0xff,
+                ]
+            }
+        } else if ch == 2 {
+            [
+                self.get(x, y, 0) & 0xff,
+                self.get(x, y, 1) & 0xff,
+                0,
+                0,
+            ]
+        } else if ch == 1 {
+            [self.get(x, y, 0) & 0xff, 0, 0, 0]
+        } else {
+            [0; 4]
+        }
+    }
+
     /// Full precision sample value, 0 outside the image.
     #[inline]
     fn get_full(&self, x: isize, y: isize, c: usize) -> u32 {
@@ -826,6 +877,102 @@ impl LagScore {
     }
 }
 
+#[inline(always)]
+fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let vl = vreinterpret_u8_u32(vdup_n_u32(l));
+            let vu = vreinterpret_u8_u32(vdup_n_u32(u));
+            let vul = vreinterpret_u8_u32(vdup_n_u32(ul));
+            let d1 = vabd_u8(vl, vu);
+            let d2 = vabd_u8(vu, vul);
+            return vmaxv_u8(vqadd_u8(d1, d2)) >= 12;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let act = |a: u8, b: u8, d: u8| -> i32 {
+            (a as i32 - b as i32).unsigned_abs() as i32
+                + (b as i32 - d as i32).unsigned_abs() as i32
+        };
+        let lv = [l as u8, (l >> 8) as u8, (l >> 16) as u8, (l >> 24) as u8];
+        let uv = [u as u8, (u >> 8) as u8, (u >> 16) as u8, (u >> 24) as u8];
+        let ulv = [ul as u8, (ul >> 8) as u8, (ul >> 16) as u8, (ul >> 24) as u8];
+        act(lv[0], uv[0], ulv[0]) >= 12
+            || act(lv[1], uv[1], ulv[1]) >= 12
+            || act(lv[2], uv[2], ulv[2]) >= 12
+    }
+}
+
+#[inline(always)]
+fn med_packed(l: u32, u: u32, ul: u32, ch: usize) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let vl = vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(l)));
+            let vu = vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(u)));
+            let vul = vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(ul)));
+            let lo = vminq_u16(vl, vu);
+            let hi = vmaxq_u16(vl, vu);
+            let p = vqsubq_u16(vaddq_u16(vl, vu), vul);
+            let r = vmaxq_u16(lo, vminq_u16(hi, p));
+            let out = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(r)), 0);
+            return if ch >= 4 { out } else { out & 0x00ff_ffff };
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let med = |a: u32, b: u32, c: u32| -> u32 { med_predict(a, b, c) & 0xff };
+        let lv = [l & 0xff, (l >> 8) & 0xff, (l >> 16) & 0xff, (l >> 24) & 0xff];
+        let uv = [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff, (u >> 24) & 0xff];
+        let ulv = [ul & 0xff, (ul >> 8) & 0xff, (ul >> 16) & 0xff, (ul >> 24) & 0xff];
+        let mut out = med(lv[0], uv[0], ulv[0])
+            | (med(lv[1], uv[1], ulv[1]) << 8)
+            | (med(lv[2], uv[2], ulv[2]) << 16);
+        if ch >= 4 {
+            out |= med(lv[3], uv[3], ulv[3]) << 24;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourceCache {
+    valid: bool,
+    x: usize,
+    y: usize,
+    /// Packed raw RGBA bytes: R | G<<8 | B<<16 | A<<24.
+    l: u32,
+    u: u32,
+    ul: u32,
+    ur: u32,
+    med: u32,
+    raw_high: bool,
+    phase: u32,
+}
+
+impl Default for SourceCache {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            x: usize::MAX,
+            y: usize::MAX,
+            l: 0,
+            u: 0,
+            ul: 0,
+            ur: 0,
+            med: 0,
+            raw_high: false,
+            phase: 0,
+        }
+    }
+}
+
 pub struct Model<
     const NM: usize = N_MODELS,
     const NP: usize = N_PRED_EXPERTS,
@@ -838,6 +985,7 @@ pub struct Model<
     matchm: MatchModel,
     indirect: IndirectModel,
     tuning: Tuning,
+    indirect_on: bool,
     salts: [u32; 256],
     idx: [usize; NM],
     inputs: [i32; NI],
@@ -853,6 +1001,13 @@ pub struct Model<
     ch: usize,
     med_q: u32,
     pred_state: usize,
+    /// R40: causal source-domain neighbourhood cache for the current pixel,
+    /// backed by rolling rows of already-decoded raw pixels.
+    src_cache: SourceCache,
+    raw_prev: Vec<u32>,
+    raw_cur: Vec<u32>,
+    phase_xm: u32,
+    phase_ym: u32,
     preds: [PredExpert; NP],
     /// Per-channel causal reference deltas of the current row (v11).
     dc: Box<[ReferenceDc; 4]>,
@@ -951,6 +1106,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 n_active_ctx += 1;
             }
         }
+        let indirect_on = config.has(6) || tuning.use_indirect;
         Self {
             counters,
             active_ctx,
@@ -965,6 +1121,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 IndirectModel::disabled()
             },
             tuning,
+            indirect_on,
             salts: build_prefix_salts(),
             idx: [0; NM],
             inputs: [0; NI],
@@ -977,6 +1134,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ch: 0,
             med_q: 0,
             pred_state: 0,
+            src_cache: SourceCache::default(),
+            raw_prev: Vec::new(),
+            raw_cur: Vec::new(),
+            phase_xm: 0,
+            phase_ym: 0,
             preds: std::array::from_fn(|_| PredExpert::new()),
             dc: {
                 let mut arr: [ReferenceDc; 4] = std::array::from_fn(|_| ReferenceDc::new());
@@ -1564,8 +1726,92 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
+    #[inline(always)]
     fn indirect_on(&self) -> bool {
-        self.tuning.use_indirect || self.config.has(6)
+        self.indirect_on
+    }
+
+    /// R40: fill the source-domain neighbourhood cache once for pixel (x,y).
+    /// Neighbours are fully decoded; the current pixel's unknown bytes are
+    /// never read. Raw rows are accumulated as pixels finish.
+    #[inline]
+    fn fill_source_cache(
+        &mut self,
+        f: &Frame,
+        x: usize,
+        y: usize,
+        interior: bool,
+        l_stored: u32,
+    ) {
+        let w = f.w as usize;
+        if self.raw_prev.len() != w {
+            self.raw_prev.resize(w, 0);
+            self.raw_cur.resize(w, 0);
+        }
+        let ch = f.ch;
+        let pack = |raw: [u32; 4]| -> u32 {
+            (raw[0] & 0xff)
+                | ((raw[1] & 0xff) << 8)
+                | ((raw[2] & 0xff) << 16)
+                | ((raw[3] & 0xff) << 24)
+        };
+        if x == 0 && y > 0 && w > 0 {
+            let last = pack(f.raw_pixel_at(w as isize - 1, y as isize - 1, false));
+            self.raw_cur[w - 1] = last;
+            std::mem::swap(&mut self.raw_prev, &mut self.raw_cur);
+        }
+        let l = if x > 0 {
+            let lv = if interior && x >= 5 && ch >= 3 {
+                let idx = (y * w + x - 1) * ch;
+                let ptr = f.img.samples.as_ptr();
+                unsafe {
+                    let s0 = l_stored & 0xff;
+                    let s1 = *ptr.add(idx + 1) as u32;
+                    let s2 = *ptr.add(idx + 2) as u32;
+                    let a = if ch >= 4 { *ptr.add(idx + 3) as u32 } else { 0 };
+                    ((s0.wrapping_add(s1)) & 0xff)
+                        | ((s1 & 0xff) << 8)
+                        | (((s2.wrapping_add(s1)) & 0xff) << 16)
+                        | ((a & 0xff) << 24)
+                }
+            } else {
+                pack(f.raw_pixel_at(x as isize - 1, y as isize, interior && x >= 5))
+            };
+            self.raw_cur[x - 1] = lv;
+            lv
+        } else {
+            0
+        };
+        let u = if y > 0 { self.raw_prev[x] } else { 0 };
+        let ul = if y > 0 && x > 0 { self.raw_prev[x - 1] } else { 0 };
+        let ur = if y > 0 && x + 1 < w {
+            self.raw_prev[x + 1]
+        } else {
+            0
+        };
+        let raw_high = ch >= 3 && raw_activity_high(l, u, ul);
+        let med = med_packed(l, u, ul, ch);
+        if x == 0 {
+            self.phase_xm = 0;
+            if y > 0 {
+                self.phase_ym = if self.phase_ym == 2 { 0 } else { self.phase_ym + 1 };
+            }
+        } else {
+            self.phase_xm = if self.phase_xm == 2 { 0 } else { self.phase_xm + 1 };
+        }
+        let phase = self.phase_xm + 3 * self.phase_ym;
+        self.src_cache = SourceCache {
+            valid: true,
+            x,
+            y,
+            l,
+            u,
+            ul,
+            ur,
+            med,
+            raw_high,
+            phase,
+        };
     }
 
     /// R39: source-domain B terms for RGBA alpha contexts when both G and
@@ -1574,7 +1820,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     fn r39_hash(&mut self, f: &Frame, xi: isize, yi: isize) {
         let g_cur = f.get(xi, yi, 1);
         let b_cur = f.get(xi, yi, 2).wrapping_add(g_cur) & 0xff;
-        let lraw = f.get(xi - 1, yi, 3);
+        let lraw = (self.src_cache.l >> 24) & 0xff;
         self.hashes[12] = mix2(self.hashes[12], mix2(b_cur, lraw));
         self.hashes[13] = mix2(self.hashes[13], mix2(b_cur, mix2(g_cur, lraw)));
     }
@@ -1583,8 +1829,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     fn r39_preds(&mut self, f: &Frame, xi: isize, yi: isize) {
         let g_cur = f.get(xi, yi, 1);
         let b_cur = f.get(xi, yi, 2).wrapping_add(g_cur) & 0xff;
-        let g_left = f.get(xi - 1, yi, 1);
-        let b_left = f.get(xi - 1, yi, 2).wrapping_add(g_left) & 0xff;
+        let b_left = (self.src_cache.l >> 16) & 0xff;
         self.preds[14].set(b_cur);
         self.preds[15].set(b_left);
     }
@@ -1745,6 +1990,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             nne,
             uur,
         } = nb;
+        if c == 0 && self.tuning.format_version >= 13 && !self.channel_planar {
+            self.fill_source_cache(&f, x, y, interior, l);
+        }
 
         let ch = c as u32 + 1;
         let mut salt = mix2(
@@ -1771,6 +2019,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let g1 = grad8(l as i32 - ul as i32);
         let g2 = grad8(u as i32 - ul as i32);
 
+        let (pc_cur, pc_left) = if !self.channel_planar && c > 0 {
+            if interior {
+                (
+                    f.get_window(xi, yi, c - 1, true),
+                    f.get_window(xi - 1, yi, c - 1, true),
+                )
+            } else {
+                (f.get(xi, yi, c - 1), f.get(xi - 1, yi, c - 1))
+            }
+        } else {
+            (l, ul)
+        };
+        let (pc2_cur, pc2_left) = if !self.channel_planar && c > 1 {
+            if interior {
+                (
+                    f.get_window(xi, yi, c - 2, true),
+                    f.get_window(xi - 1, yi, c - 2, true),
+                )
+            } else {
+                (f.get(xi, yi, c - 2), f.get(xi - 1, yi, c - 2))
+            }
+        } else {
+            (l, ul)
+        };
         self.hashes[0] = mix2(salt, 0x01);
         self.hashes[1] = mix2(mix2(salt, l), 0x02);
         self.hashes[2] = mix2(mix2(mix2(salt, ll), l), 0x03);
@@ -1781,15 +2053,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.hashes[6] = if self.channel_planar {
             mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
         } else if c > 1 {
-            let p1 = f.get(xi, yi, c - 1);
-            let p2 = f.get(xi, yi, c - 2);
-            let l1 = f.get(xi - 1, yi, c - 1);
-            let l2 = f.get(xi - 1, yi, c - 2);
-            mix2(mix2(salt, mix2(q8(p1), q8(p2))), mix2(q8(l1), q8(l2)))
+            mix2(
+                mix2(salt, mix2(q8(pc_cur), q8(pc2_cur))),
+                mix2(q8(pc_left), q8(pc2_left)),
+            )
         } else if c == 1 {
-            let pc = f.get(xi, yi, 0);
-            let pl = f.get(xi - 1, yi, 0);
-            mix2(mix2(salt, mix2(q8(pc), q8(pl))), mix2(q8(l), q8(u)))
+            mix2(
+                mix2(salt, mix2(q8(pc_cur), q8(pc_left))),
+                mix2(q8(l), q8(u)),
+            )
         } else {
             mix2(mix2(salt, mix2(q8(l), q8(u))), mix2(q8(ul), q8(uu)))
         };
@@ -1812,19 +2084,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.hashes[10] = mix2(mix2(mix2(salt, u), mix2(uu, uuu)), 0x0b);
         self.hashes[11] = mix2(mix2(mix2(salt, g1), mix2(g2, ql)), qu);
         self.hashes[12] = if !self.channel_planar && c > 0 {
-            let pc = f.get(xi, yi, c - 1);
-            let pl = f.get(xi - 1, yi, c - 1);
-            mix2(mix2(salt, pc), mix2(pl, 0x0d))
+            mix2(mix2(salt, pc_cur), mix2(pc_left, 0x0d))
         } else {
             mix2(mix2(salt, l), mix2(ll, u))
         };
         self.hashes[13] = if !self.channel_planar && c >= 2 {
-            let r0 = f.get(xi, yi, 0);
-            let g = f.get(xi, yi, 1);
-            mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e)
+            if c == 2 {
+                mix2(mix2(mix2(salt, pc2_cur), mix2(pc_cur, l)), 0x0e)
+            } else {
+                let r0 = f.get(xi, yi, 0);
+                let g = f.get(xi, yi, 1);
+                mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e)
+            }
         } else if !self.channel_planar && c == 1 {
-            let pc = f.get(xi, yi, 0);
-            mix2(mix2(salt, pc), mix2(l, u))
+            mix2(mix2(salt, pc_cur), mix2(l, u))
         } else {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
@@ -1894,89 +2167,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.ch = c.min(3);
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
-                let gl = |c: usize, x: isize, y: isize| f.get_window(x, y, c, interior);
-                let act = |a: u32, b: u32, d: u32| {
-                    (a as i32 - b as i32).unsigned_abs()
-                        + (b as i32 - d as i32).unsigned_abs()
-                        >= 12
-                };
-                let g_high = if c == 1 {
-                    act(l, u, ul)
-                } else {
-                    let l1 = gl(1, xi - 1, yi);
-                    let u1 = gl(1, xi, yi - 1);
-                    let ul1 = gl(1, xi - 1, yi - 1);
-                    if c == 0 {
-                        let rl = l.wrapping_add(l1) & 0xff;
-                        let ru = u.wrapping_add(u1) & 0xff;
-                        let rul = ul.wrapping_add(ul1) & 0xff;
-                        if act(rl, ru, rul) || act(l1, u1, ul1) {
-                            true
-                        } else {
-                            let l2 = gl(2, xi - 1, yi);
-                            let u2 = gl(2, xi, yi - 1);
-                            let ul2 = gl(2, xi - 1, yi - 1);
-                            act(
-                                l2.wrapping_add(l1) & 0xff,
-                                u2.wrapping_add(u1) & 0xff,
-                                ul2.wrapping_add(ul1) & 0xff,
-                            )
-                        }
-                    } else if c == 2 {
-                        let bl = l.wrapping_add(l1) & 0xff;
-                        let bu = u.wrapping_add(u1) & 0xff;
-                        let bul = ul.wrapping_add(ul1) & 0xff;
-                        if act(bl, bu, bul) || act(l1, u1, ul1) {
-                            true
-                        } else {
-                            let l0 = gl(0, xi - 1, yi);
-                            let u0 = gl(0, xi, yi - 1);
-                            let ul0 = gl(0, xi - 1, yi - 1);
-                            act(
-                                l0.wrapping_add(l1) & 0xff,
-                                u0.wrapping_add(u1) & 0xff,
-                                ul0.wrapping_add(ul1) & 0xff,
-                            )
-                        }
-                    } else if act(l1, u1, ul1) {
-                        true
-                    } else {
-                        let l0 = gl(0, xi - 1, yi);
-                        let u0 = gl(0, xi, yi - 1);
-                        let ul0 = gl(0, xi - 1, yi - 1);
-                        let l2 = gl(2, xi - 1, yi);
-                        let u2 = gl(2, xi, yi - 1);
-                        let ul2 = gl(2, xi - 1, yi - 1);
-                        act(
-                            l0.wrapping_add(l1) & 0xff,
-                            u0.wrapping_add(u1) & 0xff,
-                            ul0.wrapping_add(ul1) & 0xff,
-                        ) || act(
-                            l2.wrapping_add(l1) & 0xff,
-                            u2.wrapping_add(u1) & 0xff,
-                            ul2.wrapping_add(ul1) & 0xff,
-                        )
-                    }
-                };
-                if c == 1 && !g_high {
-                    let l0 = gl(0, xi - 1, yi);
-                    let u0 = gl(0, xi, yi - 1);
-                    let ul0 = gl(0, xi - 1, yi - 1);
-                    let l2 = gl(2, xi - 1, yi);
-                    let u2 = gl(2, xi, yi - 1);
-                    let ul2 = gl(2, xi - 1, yi - 1);
-                    act(
-                        l0.wrapping_add(l) & 0xff,
-                        u0.wrapping_add(u) & 0xff,
-                        ul0.wrapping_add(ul) & 0xff,
-                    ) || act(
-                        l2.wrapping_add(l) & 0xff,
-                        u2.wrapping_add(u) & 0xff,
-                        ul2.wrapping_add(ul) & 0xff,
-                    )
-                } else {
-                    g_high
-                }
+                self.src_cache.raw_high
             } else {
                 activity >= 12
             };
@@ -2030,6 +2221,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !self.channel_planar && c > 0 {
             if self.tuning.format_version >= 13 && img.channels >= 4 && c == 3 {
                 self.r39_preds(&f, xi, yi);
+            } else if c <= 2 {
+                self.preds[14].set(pc_cur);
+                self.preds[15].set(pc_left);
             } else {
                 self.preds[14].set(f.get(xi, yi, c - 1));
                 self.preds[15].set(f.get(xi - 1, yi, c - 1));

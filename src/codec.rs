@@ -1560,10 +1560,11 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let r = ((x * 11 + y * 5 + (seed >> 24)) & 0xff) as u16;
-                let g = ((x * 3 + y * 9 + 40) & 0xff) as u16;
-                let b = ((x * 7 + y * 13 + (seed >> 16)) & 0xff) as u16;
-                let a = ((x * 5 + y * 3 + 128) & 0xff) as u16;
+                let (xu, yu) = (x as u32, y as u32);
+                let r = ((xu * 11 + yu * 5 + (seed >> 24)) & 0xff) as u16;
+                let g = ((xu * 3 + yu * 9 + 40) & 0xff) as u16;
+                let b = ((xu * 7 + yu * 13 + (seed >> 16)) & 0xff) as u16;
+                let a = ((xu * 5 + yu * 3 + 128) & 0xff) as u16;
                 samples.extend_from_slice(&[r, g, b, a]);
             }
         }
