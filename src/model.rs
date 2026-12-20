@@ -1334,6 +1334,9 @@ pub struct Model<
     col_err: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
+    /// R41: per-row batched column-score increments, flushed into `col_err`
+    /// and `col_fast` at the row boundary before their decay.
+    col_pending: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [[LagScore; 4]; 4],
     col_best: [[LagScore; 3]; 4],
     /// v16 early row-lag nomination: active nominee, consecutive joint
@@ -1653,6 +1656,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             col_err: Box::new([[0; REF_LAGS + 1]; 4]),
             row_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
+            col_pending: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [[LagScore::default(); 4]; 4],
             col_best: [[LagScore::default(); 3]; 4],
             nom_active: false,
@@ -1944,15 +1948,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let up = unsafe { (*ptr.add(up_idx) & 0xff) as u32 };
             let up_diff = actual.wrapping_sub(up) & 0xff;
-            let col_err = &mut self.col_err[c][1..=pmax];
-            let col_fast = &mut self.col_fast[c][1..=pmax];
-            let mut ce = col_err.as_mut_ptr();
-            let mut cf = col_fast.as_mut_ptr();
+            let col_pending = &mut self.col_pending[c][1..=pmax];
+            let mut cp = col_pending.as_mut_ptr();
             let mut ci = pix;
             let mut ui = up_idx;
             let mut done = 0usize;
             macro_rules! col_at {
-                ($ci:expr, $ui:expr, $ep:expr, $fp:expr) => {{
+                ($ci:expr, $ui:expr, $ep:expr) => {{
                     let (r, ru) = unsafe {
                         (
                             (*ptr.add($ci) & 0xff) as u32,
@@ -1962,8 +1964,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let pred = r.wrapping_sub(ru) & 0xff;
                     let inc = (up_diff != pred) as u32 * 16;
                     unsafe {
-                        *$ep += inc;
-                        *$fp += inc;
+                        *$ep = (*$ep).wrapping_add(inc);
                     }
                 }};
             }
@@ -1976,12 +1977,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let u2 = u1 - ch;
                 let c3 = c2 - ch;
                 let u3 = u2 - ch;
-                col_at!(c0, u0, ce, cf);
-                col_at!(c1, u1, ce.add(1), cf.add(1));
-                col_at!(c2, u2, ce.add(2), cf.add(2));
-                col_at!(c3, u3, ce.add(3), cf.add(3));
-                ce = unsafe { ce.add(4) };
-                cf = unsafe { cf.add(4) };
+                col_at!(c0, u0, cp);
+                col_at!(c1, u1, cp.add(1));
+                col_at!(c2, u2, cp.add(2));
+                col_at!(c3, u3, cp.add(3));
+                cp = unsafe { cp.add(4) };
                 ci = c3;
                 ui = u3;
                 done += 4;
@@ -1989,9 +1989,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             while done < pmax {
                 ci -= ch;
                 ui -= ch;
-                col_at!(ci, ui, ce, cf);
-                ce = unsafe { ce.add(1) };
-                cf = unsafe { cf.add(1) };
+                col_at!(ci, ui, cp);
+                cp = unsafe { cp.add(1) };
                 done += 1;
             }
         } else {
@@ -2491,12 +2490,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// so far. At the start of row `rows_done` the row scores cover rows
     /// 0..rows_done and the column scores cover rows 0..rows_done.
     fn update_best(&mut self, img: &ImageData, w: usize, rows_done: usize) {
+        // Flush the previous byte's pending observation before consuming the
+        // batched column increments at this row boundary.
+        self.observe_pending(img);
         let row_fixed = w.saturating_sub(1) as u64;
         let col_fixed = rows_done.saturating_sub(1) as u64;
         let nch = (img.channels as usize).min(4);
         for c in 0..nch {
             if self.tuning.format_version >= 13 {
                 for lag in 1..=REF_LAGS {
+                    let pend = self.col_pending[c][lag];
+                    self.col_pending[c][lag] = 0;
+                    self.col_err[c][lag] =
+                        self.col_err[c][lag].wrapping_add(pend);
+                    self.col_fast[c][lag] =
+                        self.col_fast[c][lag].wrapping_add(pend);
                     let q = lag as u64;
                     if rows_done as u64 > q {
                         let n = row_fixed * (rows_done as u64 - q);
@@ -5850,6 +5858,16 @@ mod tests {
                         &ref_row[c][1..=REF_LAGS],
                         "row_prefix ch={ch} y={y} c={c}"
                     );
+                    // R41: pending column increments are flushed into both
+                    // scalar column totals at the row boundary.
+                    for lag in 1..=REF_LAGS {
+                        let pend = m.col_pending[c][lag];
+                        m.col_pending[c][lag] = 0;
+                        m.col_err[c][lag] =
+                            m.col_err[c][lag].wrapping_add(pend);
+                        m.col_fast[c][lag] =
+                            m.col_fast[c][lag].wrapping_add(pend);
+                    }
                     assert_eq!(
                         &m.col_err[c][1..=REF_LAGS],
                         &ref_col[c][1..=REF_LAGS],
