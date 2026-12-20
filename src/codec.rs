@@ -1698,6 +1698,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(coded11, f11, "v11 re-encode");
+        // Frozen v16 stream must keep decoding on the legacy semantics.
+        let f16 = &include_bytes!("../tests/data/fixtures/v16.paq")[..];
+        let (back16, h16) = decode(f16).unwrap();
+        assert_eq!(back16, rgb, "v16 decode");
+        assert_eq!(h16.tuning.format_version, 16);
+        let coded16 = encode_with(&rgb, EncodeOptions::default(), "png", {
+            let mut t = Tuning::default();
+            t.format_version = 16;
+            t
+        })
+        .unwrap();
+        assert_eq!(coded16, f16, "v16 re-encode");
         // Frozen v15 stream must keep decoding on the legacy semantics.
         let f15 = &include_bytes!("../tests/data/fixtures/v15.paq")[..];
         let (back15, h15) = decode(f15).unwrap();

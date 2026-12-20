@@ -1633,6 +1633,22 @@ pub struct Model<
     raw_carry: [bool; 2],
     raw_fresh_n: [u8; 2],
     raw_fresh_s: [u8; 2],
+    /// R49: per-lane two-block raw H OR/change history and current suffix
+    /// certificate.
+    r49_last_or: [u8; 2],
+    r49_cur_or: [u8; 2],
+    r49_cur_cnt: [u8; 2],
+    r49_last_first: [u8; 2],
+    r49_cur_first: [u8; 2],
+    r49_last_change: [bool; 2],
+    r49_cur_change: [bool; 2],
+    r49_have: [bool; 2],
+    r49_k: u8,
+    r49_pred: u8,
+    r49_armed: bool,
+    r49_cand: [u16; 2],
+    r49_med: [u16; 2],
+    r49_n: [u8; 2],
     r29_med: Box<[u8; 2048 * 4]>,
     r29_cand: [u8; 2],
     r29_valid: u8,
@@ -2058,6 +2074,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_carry: [false; 2],
             raw_fresh_n: [0; 2],
             raw_fresh_s: [0; 2],
+            r49_last_or: [0; 2],
+            r49_cur_or: [0; 2],
+            r49_cur_cnt: [0; 2],
+            r49_last_first: [0; 2],
+            r49_cur_first: [0; 2],
+            r49_last_change: [false; 2],
+            r49_cur_change: [false; 2],
+            r49_have: [false; 2],
+            r49_k: 0,
+            r49_pred: 0,
+            r49_armed: false,
+            r49_cand: [0; 2],
+            r49_med: [0; 2],
+            r49_n: [0; 2],
             r29_med: Box::new([0; 2048 * 4]),
             r29_cand: [0; 2],
             r29_valid: 0,
@@ -3986,6 +4016,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if chn >= 3 && lq > 0 && y > lq {
                 self.r11_row_active = true;
             }
+            self.r49_k = 0;
+            self.r49_armed = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4501,13 +4533,47 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.raw_row_cnt[lane] = 0;
                 self.raw_low_mask[lane] = 0;
                 self.raw_low_nz[lane] = 0;
-            } else if (self.raw_low_mask[lane] == 0xff
-                && (self.raw_low_nz[lane] & 0x7f) != 0)
-                || (self.raw_carry[lane] && self.raw_fresh_n[lane] >= 2)
-            {
-                self.raw_low_pred =
-                    (self.raw_low_prev[lane] as u32).wrapping_sub(pc_cur) as u8;
-                self.raw_low_armed = true;
+                if self.tuning.format_version >= 17 {
+                    self.r49_last_or[lane] = 0;
+                    self.r49_cur_or[lane] = 0;
+                    self.r49_cur_cnt[lane] = 0;
+                    self.r49_last_first[lane] = 0;
+                    self.r49_cur_first[lane] = 0;
+                    self.r49_last_change[lane] = false;
+                    self.r49_cur_change[lane] = false;
+                    self.r49_have[lane] = false;
+                }
+            } else {
+                if (self.raw_low_mask[lane] == 0xff
+                    && (self.raw_low_nz[lane] & 0x7f) != 0)
+                    || (self.raw_carry[lane] && self.raw_fresh_n[lane] >= 2)
+                {
+                    self.raw_low_pred =
+                        (self.raw_low_prev[lane] as u32).wrapping_sub(pc_cur) as u8;
+                    self.raw_low_armed = true;
+                }
+                if self.tuning.format_version >= 17 && self.r49_have[lane] {
+                    let distinct = self.r49_last_change[lane]
+                        || self.r49_cur_change[lane]
+                        || (self.r49_cur_cnt[lane] > 0
+                            && self.r49_cur_first[lane] != self.r49_last_first[lane]);
+                    if distinct {
+                        let or = self.r49_last_or[lane] | self.r49_cur_or[lane];
+                        let k = or.trailing_zeros() as u8;
+                        if (3..=5).contains(&k) {
+                            self.r49_k = k;
+                            self.r49_pred =
+                                (self.raw_low_prev[lane] as u32).wrapping_sub(pc_cur) as u8;
+                            if self.r49_n[lane] >= 16 {
+                                let c = self.r49_cand[lane].count_ones();
+                                let m = self.r49_med[lane].count_ones();
+                                if c >= 14 && c >= m + 4 {
+                                    self.r49_armed = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // R32: quantized tile-error masses for raw R/B lanes.
@@ -6195,9 +6261,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut raw_same = false;
         let mut bias = 0;
         let mut r8_bias = 0i32;
+        let r49_bit = self.tuning.format_version >= 17
+            && self.r49_armed
+            && self.bitpos >= 8 - self.r49_k as u32;
+        if r49_bit {
+            if (self.r49_pred >> (7 - self.bitpos)) & 1 != 0 {
+                bias += 1024;
+            } else {
+                bias -= 1024;
+            }
+        }
         if self.tuning.format_version >= 16
             && self.raw_low_armed
             && bitpos >= 2
+            && !r49_bit
         {
             let rawbit = (self.raw_low_pred >> (7 - bitpos)) & 1;
             if rawbit as u32 == r19_bit {
@@ -6460,7 +6537,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe { preds.get_unchecked_mut(e) }.update(bit);
             }
         }
-        if self.tuning.format_version >= 16 && self.raw_low_armed && self.bitpos >= 2 {
+        let r49_bit = self.tuning.format_version >= 17
+            && self.r49_armed
+            && self.bitpos >= 8 - self.r49_k as u32;
+        if self.tuning.format_version >= 16
+            && self.raw_low_armed
+            && self.bitpos >= 2
+            && !r49_bit
+        {
             let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
             let pred_bit = ((self.raw_low_pred >> (7 - self.bitpos)) & 1) as u32;
             self.raw_low_cnt.update(idx, (pred_bit == bit) as u32);
@@ -6966,6 +7050,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                     self.raw_low_prev[lane] = s;
+                    if self.tuning.format_version >= 17 {
+                        let cnt = self.r49_cur_cnt[lane] as usize;
+                        if cnt == 0 {
+                            self.r49_cur_first[lane] = d;
+                            self.r49_cur_change[lane] = false;
+                            self.r49_cur_or[lane] = 0;
+                        } else if d != self.r49_cur_first[lane] {
+                            self.r49_cur_change[lane] = true;
+                        }
+                        self.r49_cur_or[lane] |= d;
+                        if cnt == 7 {
+                            self.r49_last_or[lane] = self.r49_cur_or[lane];
+                            self.r49_last_first[lane] = self.r49_cur_first[lane];
+                            self.r49_last_change[lane] = self.r49_cur_change[lane];
+                            self.r49_have[lane] = true;
+                            self.r49_cur_or[lane] = 0;
+                            self.r49_cur_cnt[lane] = 0;
+                            self.r49_cur_change[lane] = false;
+                        } else {
+                            self.r49_cur_cnt[lane] = cnt as u8 + 1;
+                        }
+                        if self.r49_k != 0 {
+                            let mask = ((1u16 << self.r49_k) - 1) as u8;
+                            let cand_ok = (self.r49_pred ^ byte) & mask == 0;
+                            let med_ok = (self.med_cur ^ byte) & mask == 0;
+                            self.r49_cand[lane] =
+                                (self.r49_cand[lane] << 1) | cand_ok as u16;
+                            self.r49_med[lane] = (self.r49_med[lane] << 1) | med_ok as u16;
+                            if self.r49_n[lane] < 16 {
+                                self.r49_n[lane] += 1;
+                            }
+                        }
+                    }
                 }
                 self.raw_low_lane = 2;
                 self.raw_low_armed = false;
