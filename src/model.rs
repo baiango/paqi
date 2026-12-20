@@ -1715,6 +1715,17 @@ pub struct Model<
     g_ptr_src: u32,
     r34_ok: bool,
     r34_low6: u8,
+    /// R31 tile-gradient stencil history per lane (three gradient candidates).
+    r31_sum: [[u16; 3]; 4],
+    r31_cand_mask: [u16; 4],
+    r31_med_mask: [u16; 4],
+    r31_n: [u8; 4],
+    r31_obs: bool,
+    r31_lane: u8,
+    r31_pc: u8,
+    r31_pred: u8,
+    r31_raw_l: u8,
+    r31_h: [u8; 3],
     /// R32 quantized tile-error masses per raw lane and x mod 8 class.
     r32_cnt: [[R32Counts; 2]; 4],
     r32_obs: bool,
@@ -2126,6 +2137,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             g_ptr_src: 0,
             r34_ok: false,
             r34_low6: 0,
+            r31_sum: [[0; 3]; 4],
+            r31_cand_mask: [0; 4],
+            r31_med_mask: [0; 4],
+            r31_n: [0; 4],
+            r31_obs: false,
+            r31_lane: 0,
+            r31_pc: 0,
+            r31_pred: 0,
+            r31_raw_l: 0,
+            r31_h: [0; 3],
             r32_cnt: [[R32Counts::default(); 2]; 4],
             r32_obs: false,
             r32_lane: 0,
@@ -4799,6 +4820,90 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        // R31: tile gradient stencil in slot 28. For each raw lane compare
+        // H above, H left and H two rows above over the last eight columns
+        // of the current 8-column strip; issue S_L + H - pc_cur when the
+        // rolling candidate/med certificates are strong.
+        self.r31_obs = false;
+        if self.tuning.format_version >= 17 && NP >= N_PRED_EXPERTS_V14 && x >= 2 && y >= 2 {
+            let lane_opt = if self.config.lifted_rgb {
+                match c {
+                    1 => Some((0usize, 0u32)),
+                    2 => Some((1usize, 16u32)),
+                    _ => None,
+                }
+            } else if c < 4 {
+                Some((c, 0u32))
+            } else {
+                None
+            };
+            if let Some((lane, shift)) = lane_opt {
+                let (rl, ru, rul, rll, ru2, rul2) = if self.config.lifted_rgb {
+                    let src_l = (self.src_cache.l >> shift) & 0xff;
+                    let src_u = (self.src_cache.u >> shift) & 0xff;
+                    let src_ul = (self.src_cache.ul >> shift) & 0xff;
+                    let raw_at = |px: isize, py: isize| -> u8 {
+                        let p = f.raw_pixel_at(px, py, interior);
+                        match shift {
+                            0 => p[0] as u8,
+                            16 => p[2] as u8,
+                            _ => 0,
+                        }
+                    };
+                    let rll = raw_at(xi - 2, yi);
+                    let ru2 = raw_at(xi, yi - 2);
+                    let rul2 = raw_at(xi - 1, yi - 2);
+                    (
+                        src_l as u8,
+                        src_u as u8,
+                        src_ul as u8,
+                        rll,
+                        ru2,
+                        rul2,
+                    )
+                } else {
+                    let ch = c;
+                    (
+                        f.get(xi - 1, yi, ch) as u8,
+                        f.get(xi, yi - 1, ch) as u8,
+                        f.get(xi - 1, yi - 1, ch) as u8,
+                        f.get(xi - 2, yi, ch) as u8,
+                        f.get(xi, yi - 2, ch) as u8,
+                        f.get(xi - 1, yi - 2, ch) as u8,
+                    )
+                };
+                let hc = [
+                    ru.wrapping_sub(rul),
+                    rl.wrapping_sub(rll),
+                    ru2.wrapping_sub(rul2),
+                ];
+                let sums = self.r31_sum[lane];
+                let mut best = 0usize;
+                for k in 1..3 {
+                    if sums[k] < sums[best] {
+                        best = k;
+                    }
+                }
+                let hidden = self.r31_cand_mask[lane];
+                let hmed = self.r31_med_mask[lane];
+                let armed = self.r31_n[lane] >= 16
+                    && hidden.count_ones() >= 10
+                    && hmed.count_ones() <= 3;
+                let pc = if self.config.lifted_rgb { pc_cur as u8 } else { 0 };
+                let raw_pred = rl.wrapping_add(hc[best]);
+                let pred = raw_pred.wrapping_sub(pc);
+                if armed {
+                    self.preds[28].set(pred as u32);
+                }
+                self.r31_obs = true;
+                self.r31_lane = lane as u8;
+                self.r31_pc = pc;
+                self.r31_pred = pred;
+                self.r31_raw_l = rl;
+                self.r31_h = hc;
+            }
+        }
+
         // R31: index repeated 16-wide segment gradients in slot 29. Only
         // completed spans are inserted (after local 15); at local 4 the three
         // already decoded internal H select a past source span, whose H at
@@ -6542,6 +6647,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let med_ok = self.med_cur == byte;
                 self.r32_cnt[lane][bucket].observe(cat, med_ok);
                 self.r32_obs = false;
+            }
+            if self.r31_obs {
+                let lane = self.r31_lane as usize;
+                let actual_raw = if self.config.lifted_rgb {
+                    byte.wrapping_add(self.r31_pc)
+                } else {
+                    byte
+                };
+                let actual_h = actual_raw.wrapping_sub(self.r31_raw_l);
+                if self.cur_x & 7 == 0 {
+                    self.r31_sum[lane] = [0; 3];
+                }
+                for k in 0..3usize {
+                    let d = (actual_h.wrapping_sub(self.r31_h[k]) as i8).unsigned_abs() as u16;
+                    self.r31_sum[lane][k] += d.min(12);
+                }
+                let hit = self.r31_pred == byte;
+                let med_ok = self.med_cur == byte;
+                self.r31_cand_mask[lane] =
+                    (self.r31_cand_mask[lane] << 1) | hit as u16;
+                self.r31_med_mask[lane] =
+                    (self.r31_med_mask[lane] << 1) | med_ok as u16;
+                if self.r31_n[lane] < 16 {
+                    self.r31_n[lane] += 1;
+                }
+                self.r31_obs = false;
             }
             if self.ref_valid {
                 let delta = byte.wrapping_sub(self.ref_byte);
