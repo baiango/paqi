@@ -1274,6 +1274,12 @@ pub struct Model<
     col_fast: Box<[[u32; REF_LAGS + 1]; 4]>,
     row_best: [[LagScore; 4]; 4],
     col_best: [[LagScore; 3]; 4],
+    /// v16 early row-lag nomination: active nominee, consecutive joint
+    /// misses, and the ranking snapshot to restore on cancellation.
+    nom_active: bool,
+    nom_q: u8,
+    nom_miss: u8,
+    nom_prev: [[LagScore; 4]; 4],
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
     /// lag, plus the deterministic per-lag slow score used at revalidation.
     row_prefix: Box<[[u32; REF_LAGS + 1]; 4]>,
@@ -1526,6 +1532,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             col_fast: Box::new([[0; REF_LAGS + 1]; 4]),
             row_best: [[LagScore::default(); 4]; 4],
             col_best: [[LagScore::default(); 3]; 4],
+            nom_active: false,
+            nom_q: 0,
+            nom_miss: 0,
+            nom_prev: [[LagScore::default(); 4]; 4],
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
             row_slow_fp: Box::new([[0; REF_LAGS + 1]; 4]),
@@ -1858,7 +1868,152 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// score `3*prefix_fast + global_slow` at 16-pixel checkpoints. Applies
     /// the R19 1/16 incumbent margin and rebuilds the primary lag's causal
     /// modular DC history from the decoded row before switching.
+    /// v16 R01: replay up to the last eight decoded modular deltas of the
+    /// current row/channel against row `y - q`.
+    fn replay_dc(&mut self, img: &ImageData, c: usize, y: usize, q: usize, x_end: usize) {
+        self.dc[c].reset();
+        if q == 0 || q > y || x_end == 0 {
+            return;
+        }
+        let ch = img.channels as usize;
+        let w = img.width as usize;
+        let stride = w * ch;
+        let n = x_end.min(8);
+        let samples = &img.samples;
+        for k in (1..=n).rev() {
+            let xi = x_end - k;
+            let actual = (samples[y * stride + xi * ch + c] & 0xff) as u8;
+            let refv = (samples[(y - q) * stride + xi * ch + c] & 0xff) as u8;
+            self.dc[c].push(actual.wrapping_sub(refv));
+        }
+    }
+
+    /// v16 R01: nominate a unique clean row period from the first three
+    /// internal H of every channel at x=4, and cancel after three consecutive
+    /// joint misses.
+    #[inline]
+    fn early_row_nomination(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
+        if c != 0 || y == 0 || x < 4 || c >= img.channels as usize {
+            return;
+        }
+        let nch = (img.channels as usize).min(4);
+        let ch = img.channels as usize;
+        let stride = img.width as usize * ch;
+        if x == 4 {
+            let qmax = y.min(REF_LAGS);
+            if qmax == 0 || img.width < 4 {
+                return;
+            }
+            let samples = &img.samples;
+            let mut hs = [0u8; 3];
+            for xi in 1..4 {
+                let cur = (samples[y * stride + xi * ch] & 0xff) as u8;
+                let left = (samples[y * stride + (xi - 1) * ch] & 0xff) as u8;
+                hs[xi - 1] = cur.wrapping_sub(left);
+            }
+            if hs[0] == hs[1] && hs[1] == hs[2] {
+                return;
+            }
+            for cc in 0..nch {
+                if self.row_prefix_n[cc] == 0 {
+                    return;
+                }
+            }
+            let mut found = 0u8;
+            for q in 1..=qmax {
+                let mut ok = true;
+                for cc in 0..nch {
+                    if self.row_prefix[cc][q] != 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if found != 0 {
+                        return;
+                    }
+                    found = q as u8;
+                }
+            }
+            if found == 0 {
+                return;
+            }
+            let q = found;
+            for cc in 0..nch {
+                self.nom_prev[cc] = self.row_best[cc];
+                let mut new = [LagScore::default(); 4];
+                new[0] = LagScore {
+                    lag: q,
+                    num: 1,
+                    n: 1,
+                };
+                let mut count = 1usize;
+                for k in 0..4 {
+                    let lag = self.row_best[cc][k].lag;
+                    if lag == 0 || lag == q {
+                        continue;
+                    }
+                    if new[..count].iter().any(|e| e.lag == lag) {
+                        continue;
+                    }
+                    if count < 4 {
+                        new[count] = LagScore {
+                            lag,
+                            num: 1,
+                            n: 1,
+                        };
+                        count += 1;
+                    }
+                }
+                self.row_best[cc] = new;
+                self.replay_dc(img, cc, y, q as usize, 4);
+            }
+            self.nom_active = true;
+            self.nom_q = q;
+            self.nom_miss = 0;
+            return;
+        }
+        if x >= 5 && self.nom_active {
+            let px = x - 1;
+            let q = self.nom_q as usize;
+            if q == 0 || q > y {
+                self.nom_active = false;
+                self.nom_miss = 0;
+                return;
+            }
+            let samples = &img.samples;
+            let mut miss = false;
+            for cc in 0..nch {
+                let cur = (samples[y * stride + px * ch + cc] & 0xff) as u8;
+                let left = (samples[y * stride + (px - 1) * ch + cc] & 0xff) as u8;
+                let r = (samples[(y - q) * stride + px * ch + cc] & 0xff) as u8;
+                let rl = (samples[(y - q) * stride + (px - 1) * ch + cc] & 0xff) as u8;
+                if cur.wrapping_sub(left) != r.wrapping_sub(rl) {
+                    miss = true;
+                    break;
+                }
+            }
+            if miss {
+                self.nom_miss = self.nom_miss.saturating_add(1);
+                if self.nom_miss >= 3 {
+                    for cc in 0..nch {
+                        self.row_best[cc] = self.nom_prev[cc];
+                        let oq = self.row_best[cc][0].lag as usize;
+                        self.replay_dc(img, cc, y, oq, x);
+                    }
+                    self.nom_active = false;
+                    self.nom_miss = 0;
+                }
+            } else {
+                self.nom_miss = 0;
+            }
+        }
+    }
+
     fn revalidate_row(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
+        if self.tuning.format_version >= 16 {
+            self.early_row_nomination(img, x, y, c);
+        }
         if self.tuning.format_version < 13
             || x < 16
             || x > 240
@@ -1960,6 +2115,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let changed_primary = inc_q != top_q[0];
+        if changed_primary && self.tuning.format_version >= 16 {
+            self.nom_active = false;
+            self.nom_miss = 0;
+        }
         for k in 0..4 {
             self.row_best[c][k] = if top_q[k] == 0 {
                 LagScore::default()
@@ -3309,6 +3468,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.ref_valid = false;
                 self.ref_byte = 0;
                 if x == 0 && c == 0 {
+                    if self.tuning.format_version >= 16 {
+                        self.nom_active = false;
+                        self.nom_miss = 0;
+                    }
                     if self.tuning.format_version >= 13 {
                         self.fold_row_scores();
                     }
