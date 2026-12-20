@@ -1972,19 +1972,47 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }};
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                unsafe {
+                    let actual_v = vdupq_n_u8(up_diff as u8);
+                    let inc_mask = vdupq_n_u8(16);
+                    while done + 16 <= pmax {
+                        // Ascending lag order p..p+15 lives at descending
+                        // mirrored addresses hp..hp-15; reverse the loaded
+                        // block to line the lanes up with col_pending.
+                        let v = vld1q_u8(hp.sub(15));
+                        let reversed = vrev64q_u8(v);
+                        let ordered = vextq_u8(reversed, reversed, 8);
+                        let eq = vceqq_u8(ordered, actual_v);
+                        let inc = vandq_u8(vmvnq_u8(eq), inc_mask);
+                        let lo16 = vmovl_u8(vget_low_u8(inc));
+                        let hi16 = vmovl_u8(vget_high_u8(inc));
+                        let a0 = vaddw_u16(vld1q_u32(cp.add(done)), vget_low_u16(lo16));
+                        let a1 = vaddw_u16(vld1q_u32(cp.add(done + 4)), vget_high_u16(lo16));
+                        let a2 = vaddw_u16(vld1q_u32(cp.add(done + 8)), vget_low_u16(hi16));
+                        let a3 = vaddw_u16(vld1q_u32(cp.add(done + 12)), vget_high_u16(hi16));
+                        vst1q_u32(cp.add(done), a0);
+                        vst1q_u32(cp.add(done + 4), a1);
+                        vst1q_u32(cp.add(done + 8), a2);
+                        vst1q_u32(cp.add(done + 12), a3);
+                        hp = hp.sub(16);
+                        done += 16;
+                    }
+                }
+            }
             while done + 4 <= pmax {
-                col_at!(hp, cp);
-                col_at!(hp.sub(1), cp.add(1));
-                col_at!(hp.sub(2), cp.add(2));
-                col_at!(hp.sub(3), cp.add(3));
+                col_at!(hp, cp.add(done));
+                col_at!(hp.sub(1), cp.add(done + 1));
+                col_at!(hp.sub(2), cp.add(done + 2));
+                col_at!(hp.sub(3), cp.add(done + 3));
                 hp = unsafe { hp.sub(4) };
-                cp = unsafe { cp.add(4) };
                 done += 4;
             }
             while done < pmax {
-                col_at!(hp, cp);
+                col_at!(hp, cp.add(done));
                 hp = unsafe { hp.sub(1) };
-                cp = unsafe { cp.add(1) };
                 done += 1;
             }
         } else {
