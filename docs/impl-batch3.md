@@ -1,133 +1,106 @@
-# paqi implementation batch 3 — report (round 2)
+# paqi implementation batch 3 — report (round 4, R21–R30)
 
-Worktree `../paqi-r2-3`, branch `r2/batch3`, base `cec4daa68f771d2847356b3fb90e388a05b20662`.
-All measurements ran in this worktree with the release binary and `--verify`
-(all 24 files print `verify ok, bit exact`).
+Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`,
+branch `r3/batch2`, base `3eaaaf0` (accepted batch 2 on `7f71f9b`).
+All 24 acceptance encodes print `verify  ok, bit exact`; `cargo test --release`
+passes (51 lib + 41 integration tests). One unconditional v13 encode path;
+legacy v8–v12 decode/encode unchanged.
 
 ## Outcome
 
-**Accepted: 4 of 10 — R04, R07, R29, R46.**
-Final state: adversarial 15 **76,138 B** (frozen 1,222,191; −93.77 %),
-controls **319,240 B** (unchanged), Kodak **1,488,788 B** (unchanged),
-kodim05 encode-only **32,260,200,706** retired instructions (below the
-32,346,238,137 frozen baseline and far below the 35,580,861,950 ceiling).
+**Accepted: 1 of 10 — R21.** Seven items were implemented, measured and
+reverted per the half-estimate gate; two were skipped on a reverted dependency.
 
-The other six items were implemented and measured (all bit-exact, controls
-and Kodak byte-identical when armed/off), then reverted per the batch
-protocol because their incremental drops on this standalone base were below
-half the listed estimate: the accepted local R04/R07 spatial+periodic
-prerequisite already predicts the exact repeated rows, leaving only seed
-rows for most later refinements.
+| set | batch-2 baseline | final (R21) | delta |
+| --- | ---: | ---: | ---: |
+| Round-4 adversarial 15 | 639,950 B | **499,734 B** | **−140,216 B (−21.91%)** |
+| Round-2 controls 5 | 385,861 B | **385,861 B** | 0 |
+| Kodak K4 | 1,515,904 B | **1,515,904 B** | 0 |
+| `kodim05` encode instr | ~33.925 G | **33.699–33.701 G** (two runs) | −~0.225 G |
+| peak RSS | ~115.9 MB | 115.87 MB | 0 |
 
-| ID | title | status | adv after | ctl after | kodak after | instr | notes |
-|---|---|---|---:|---:|---:|---:|---|
-| R04 | Interleaved filtered raw streams | ACCEPTED | 98,011 | 319,240 | 1,488,788 | 32,254,891,310 | −1,124,180 adv (−91.98 %); includes local v10 header + minimal R02/R06/R50 spatial selection overlap; interleaved variant chosen by prefix score |
-| R07 | Direct periodic match candidate | ACCEPTED | 78,589 | 319,240 | 1,488,788 | 32,245,487,452 | −19,422 adv (−19.82 %); stored-layout lag, longer confirmed history wins, ties periodic |
-| R08 | Horizontal DC-normalized match | REVERTED | 78,589 | 319,240 | 1,488,788 | — | measured 76,503 (−2,086; gate −390,000); normalized match largely overlapped by local R04/R07 spatial+periodic |
-| R11 | Rescue after coded-prefix divergence | REVERTED | 78,589 | 319,240 | 1,488,788 | — | measured 78,933 (+344; gate −4,000); exact periodic rows leave almost no prefix divergence |
-| R12 | Four-byte hashes on filtered streams | REVERTED | 78,589 | 319,240 | 1,488,788 | — | measured 77,895 (−694, H0<4 arming) / 77,444 (−1,145, all spatial); gate −2,000; also needs an entropy proxy outside the v10 contract |
-| R26 | Residual-run context | REVERTED | 78,589 | 319,240 | 1,488,788 | — | measured 78,279 (−310; gate −2,000); contexts mostly see Q seed rows |
-| R29 | Two-value indirect entries | ACCEPTED | 76,138 | 319,240 | 1,488,788 | 32,276,255,298 | −2,451 adv (−3.12 %); feature bit 6 lazy u64 two-entry table |
-| R32 | Stable periodic counter limits | REVERTED | 76,138 | 319,240 | 1,488,788 | — | limit63 output-identical for current indirect sm (shift cap); minimal slot17 phase context measured 75,578 (−560; gate −2,500) |
-| R33 | Direct filtered `(L,U)` index | REVERTED | 76,138 | 319,240 | 1,488,788 | — | measured 76,134 (−4; gate −4,000); R07 predicts repeated rows directly |
-| R46 | Rolling match window | ACCEPTED | 76,138 | 319,240 | 1,488,788 | 32,260,200,706 | 0 B change, all `.paq` byte-identical; speed −0.02…−0.05 % instructions |
+Against the original round-4 baseline (adv 1,286,529 B, controls 386,774 B,
+Kodak 1,523,338 B): adversarial **−786,795 B (−61.16%)**, controls −913 B,
+Kodak −7,434 B. Ceiling 33,930,094,955 instructions: final ~33.70 G leaves
+~230 M instructions headroom.
 
-## Final per-file adversarial result
+## Per-item table
 
-| file | frozen B | final B | delta |
-|---|---:|---:|---:|
-| `rowbase_walk.png` | 105,572 | 5,996 | −99,576 |
-| `nlc_perm.png` | 113,755 | 5,877 | −107,878 |
-| `colbase_walk.png` | 70,699 | 5,436 | −65,263 |
-| `palette_walk.png` | 22,197 | 1,704 | −20,493 |
-| `rowbase_tie.png` | 30,280 | 1,592 | −28,688 |
-| `strata_q5.png` | 68,587 | 4,017 | −64,570 |
-| `strata_q7_col.png` | 141,370 | 5,477 | −135,893 |
-| `strata_q11_diag.png` | 102,397 | 6,571 | −95,826 |
-| `strata_perm.png` | 62,210 | 6,903 | −55,307 |
-| `strata_quant.png` | 26,750 | 3,629 | −23,121 |
-| `column_strata.png` | 107,364 | 6,418 | −100,946 |
-| `strata_q8_dual.png` | 105,513 | 5,583 | −99,930 |
-| `strata_q13_micro.png` | 69,937 | 5,901 | −64,036 |
-| `strata_quant8.png` | 15,990 | 2,645 | −13,345 |
-| `strata_lut3.png` | 179,570 | 8,389 | −171,181 |
-| **total** | **1,222,191** | **76,138** | **−1,146,053 (−93.77 %)** |
+Status `ACCEPTED`, `REVERTED` or `SKIPPED`. `adv/ctl/kodak/instr` are the
+accepted state after the item (unchanged for reverted/skipped items); measured
+trial values are in notes.
 
-Header modes are v10 `features=1|64` (`spatial` 1 for 13 horizontal row
-cases, `spatial` 2 for the 2 vertical column cases; `variant` bit 1 strong
-period on all 15; bit 0 interleaved on `nlc_perm`, `palette_walk`,
-`strata_perm`, `strata_lut3`). Controls and Kodak remain byte-identical v9
-containers.
+| ID | title | status | adv | ctl | kodak | instr | notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| R21 | within-row multi-period candidate revalidation | ACCEPTED | 499,734 | 385,861 | 1,515,904 | 33.70G | −140,216 adv: multi_period 130,982→21,344 (−83.7%), period_switch 46,311→16,862, block_shear −316, cluster_jitter −448, block_permute −365; controls/Kodak exact; exact-prefix + R19-margin re-rank at x=16..240; prefix sums replace per-byte row fast/slow updates (net −225 M instr) |
+| R22 | independent lag scores in four 64-column banks | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial col_outlier 51,793→30,904 (−20,889, 40.3%, passes item 40% test) but below half-estimate gate −32,150; trial adv ~478.8k; Kodak +482 (1,516,386); cross-bank boundary residual and bank overfit |
+| R23 | causal 2D reference vectors `(q,s)` per bank, slots 25/26 | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial adv ~494,214 (−5.5k; gate −32,150); indep_hf_channels 18,021→10,669, rowbase_shift3 −496, but two_phase +2,438, diagonal_tile +189 (item test missed), period_switch +455; controls −219, Kodak −86 |
+| R24 | adaptive raw diagonal-neighbour expert slot 28 | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial adv ~486,539 (−13,195; gate −19,300), diagonal_ramp 26,225→24,321 (−1,904), indep_hf_lut/per_channel/fast_drift gains; controls −140, Kodak −696; 35.03G > 33.930G ceiling (always-live slot-28 predictor cost) |
+| R25 | diagonal linear continuation in slot 28 | SKIPPED | 499,734 | 385,861 | 1,515,904 | 33.70G | depends on reverted R24 slot-28 expert; standalone would repeat over-ceiling always-live predictor cost |
+| R26 | eight-way dihedral tile candidate in indirect input | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | implemented tile proxy in IndirectModel, but fixed CLI preset `Tuning::level(2)` has `use_indirect=false` so ordinary/tile indirect input is disabled; bytes unchanged 499,734, trial instr 33.835G (+~0.135G layout/state), no ratio effect |
+| R27 | per-tile candidate modular DC state | SKIPPED | 499,734 | 385,861 | 1,515,904 | 33.70G | depends on R26 (inactive because indirect input disabled in fixed preset) |
+| R28 | tile phase context 25 | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial without R26 mapping selection: adv 499,625 (−109; gate −3,200), controls 385,795 (−66), Kodak exact, 33.725G |
+| R29 | sparse long lags replacing slot 22 | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial adv 499,533 (−201; gate −12,850), controls/Kodak exact, diagonal_ramp −141, 33.946G > 33.930G ceiling |
+| R30 | reference mismatch and exact-run context 23 | REVERTED | 499,734 | 385,861 | 1,515,904 | 33.70G | trial adv 499,583 (−151; gate −3,200), cluster_jitter 5,128→5,137, controls 385,899 (+38), Kodak 1,515,043 (−861), 33.75G |
+
+## Final per-file adversarial state
+
+| file | batch-2 B | final B | delta |
+| --- | ---: | ---: | ---: |
+| block_shear.png | 6,277 | 5,961 | −316 |
+| diagonal_tile.png | 7,484 | 7,484 | 0 |
+| rowbase_shift3.png | 3,976 | 3,976 | 0 |
+| rowbase_shift_col.png | 114,881 | 114,881 | 0 |
+| two_phase_rows.png | 87,391 | 87,391 | 0 |
+| cluster_jitter_rows.png | 5,576 | 5,128 | −448 |
+| col_outlier_jitter.png | 51,793 | 51,793 | 0 |
+| fast_drift_rows.png | 4,318 | 4,318 | 0 |
+| multi_period_interleave.png | 130,982 | 21,344 | −109,638 |
+| period_switch.png | 46,311 | 16,862 | −29,449 |
+| block_permute_2d.png | 43,765 | 43,400 | −365 |
+| diagonal_ramp_pattern.png | 26,225 | 26,225 | 0 |
+| indep_hf_channels.png | 18,021 | 18,021 | 0 |
+| per_channel_lut.png | 61,742 | 61,742 | 0 |
+| subpixel_stripe_dc.png | 31,208 | 31,208 | 0 |
+| **total** | **639,950** | **499,734** | **−140,216 (−21.91%)** |
 
 ## Files / symbols changed
 
-* `src/codec.rs`
-  * `V10Header` (16-byte extension after the 9 tuning bytes), `Header.v10`,
-    `header_version`, `write_header`/`parse_header` v10 read/write and full
-    feature/spatial/period/variant/reserved validation; emit v9 when all v10
-    fields are zero (legacy v8/v9 headers/payloads byte-identical).
-  * Minimal local spatial prerequisite (overlap noted below):
-    `conditional_entropy_interleaved`, `residual_repeat_score`,
-    `PeriodStats`, `find_row_period`, `find_col_period`, `choose_interleaved`,
-    `select_spatial`; `encode_auto` gates spatial and applies the 1 % layout
-    guard and interleaved variant bit 0.
-  * `encode_workspace`, `encode_payload`/`encode_stream`,
-    `decode`/`decode_payload`/`decode_stream`: v10 feature dispatch,
-    spatial forward/inverse around payload, legacy/v10 model monomorphisms.
-  * Unit tests for spatial roundtrip, v10 header truncation/unknown/reserved
-    rejection, and header layout bit matching coded order.
-* `src/image.rs`
-  * `spatial_forward_sub`, `spatial_inverse_sub`, `spatial_forward_up`,
-    `spatial_inverse_up` (wrapping filtered residuals for feature bit 0).
-* `src/model.rs`
-  * `ModelConfig`, `N_MODELS_V10=22`, `N_PRED_EXPERTS_V10=24`,
-    `N_INPUTS_V10=49`, `TABLE_BITS_V10`, `CURRENT_FORMAT_VERSION=10`,
-    `Model::<NM,NP,NI>` const-generic layouts keeping legacy v8/v9 at
-    20/17/40 and v10 at 22/24/49 (mixer init `65536/49`).
-  * `Model::start_byte`: R07 periodic lag handoff to `MatchModel` using
-    stored layout/channels/period; `indirect_on` enables feature bit 6 even
-    at the fixed level-2 preset; `Model::new_with` v10 indirect-v2 allocation.
-* `src/match_model.rs`
-  * R07: `MatchModel::periodic_lag`, `begin_periodic`, independent hash and
-    periodic candidates (`hlen`/`plen`), longer confirmed history wins, ties
-    periodic, periodic pointer synchronized every byte.
-  * R46: rolling `window: u64` updated in `end_byte`, `hash_window` for
-    4/6/8-byte zero-padded little-endian avalanche, legacy FNV v8 path
-    untouched; tests over 10,001-byte payloads and both small/large streams.
-* `src/indirect.rs`
-  * R29: `table_v2: Vec<u64>`, `new_v2`, `pack_v2`/`unpack_v2`, two
-    `(value,count)` pairs + age bits, highest count / recency tie-break,
-    saturation 255, shared confidence keyed by
-    `(winner_count.min(15), per-bit agreement, bitpos)`; legacy 32-bit table
-    path unchanged; unit tests for A,B alternation, saturation and ties.
-* `tests/roundtrip.rs`
-  * `unknown_container_version_is_rejected` now rejects versions 7 and 11
-    (10 is valid v10).
-* `docs/progress-batch3.md`
-  * per-item progress/measurement log.
+* `src/model.rs` (R21 only; all other source changes reverted):
+  * `Model` fields `row_prefix`, `row_prefix_n`, `row_slow_fp`.
+  * `Model::observe_pending` (v13 branch): accumulates current-row R07
+    mismatch sums into `row_prefix` instead of updating both decaying row
+    fast/slow arrays per byte; `row_prefix_n` counts samples.
+  * `Model::fold_row_scores`: folds completed-row prefix sums into
+    `row_err`/`row_fast` with the original decay rounding at row start.
+  * `Model::update_best`: computes fixed-point normalized `row_slow_fp` once
+    per row for every lag.
+  * `Model::revalidate_row`: at `x=16..240` step 16 re-ranks top four row lags
+    from `3*prefix_fast + global_slow`; requires an exact-prefix challenger and
+    strong incumbent prefix mismatch (≥14/16 samples), applies the R19 1/16
+    margin, updates slots 17/19/20/21/22, and rebuilds the new primary lag's
+    causal latest/mode modular DC ring from decoded prefix pixels.
+  * `Model::start_byte`: calls `revalidate_row` before the R17 slot-25 block.
+* `docs/progress-batch3.md`: per-item progress/measurement log (round 4).
 
-## Merge notes
+## Next-batch notes
 
-* **Local prerequisite overlap:** this tree starts at `cec4daa` and does not
-  contain the round-2 batch1/2 patches. R04 therefore carries a minimal local
-  R01 v10 header, R02/R06 spatial detector, and R50 MDL guard (and R07 uses
-  stored period/layout). At hand-merge with the real batch1/2 code, keep a
-  single v10 header parser/selector; the `src/codec.rs` selection helpers and
-  `src/image.rs` spatial functions are the overlap to reconcile. R08's
-  normalized-match estimate is largely absorbed by this prerequisite on the
-  standalone adversarial set.
-* **v8/v9 compatibility:** all v8/v9 decode/encode paths keep the original
-  header layout, 20/17/40 model monomorphization, hashes, tables, and
-  probabilities; controls and all four Kodak files are byte-identical v9
-  containers to the base commit.
-* **R29 feature arming:** the local selector sets feature bit 6 alongside
-  spatial bit 0; the u64 table is allocated only when bit 6 is stored. The
-  confidence index uses per-bit agreement of the two stored values for the
-  `agreement_of_two_values` dimension (deterministic encoder/decoder).
-* **Reverted items:** R08, R11, R12, R26, R32, R33 are not in the branch;
-  their measured standalone-base results are recorded above. With the full
-  prerequisite stack they may show larger gains, but all had to pass the
-  half-estimate gate against this branch's state per protocol.
-* **Performance/memory:** final `kodim05` encode-only 32,260,200,706 retired
-  instructions (frozen 32.35G baseline, −0.27 %; ceiling 35.58G), peak RSS
-  ~128.4 MB (v10 model layout), controls/Kodak paths unchanged in work done.
+* Speed headroom is back to ~230 M instructions (33.70 G vs 33.930 G ceiling)
+  thanks to R21's prefix-folded row scoring; use it deliberately. Adding an
+  always-live predictor slot (R24 slot 28) cost ~1.3 G on kodim05 (predict/
+  update loop per bit), so new slots need causal gating or offsetting savings.
+* R21's prefix revalidation only updates the 1..64 row-lag table; slots 24/25
+  remain dummy/zero and slot 28 remains free.
+* Remaining large adversarial files: rowbase_shift_col 114,881;
+  two_phase_rows 87,391; per_channel_lut 61,742; col_outlier_jitter 51,793;
+  block_permute_2d 43,400; subpixel_stripe_dc 31,208; diagonal_ramp_pattern
+  26,225; multi_period_interleave 21,344; indep_hf_channels 18,021;
+  period_switch 16,862.
+* `col_outlier_jitter` bank lag work (R22) got within the 40% item test
+  (51,793→30,904) but missed half-estimate; remaining cost is dominated by
+  column-block DC boundaries and outlier-affected residuals. `diagonal_ramp`
+  is dominated by 64-column block DC crossings; a dedicated per-block DC state
+  (R27-style) rather than more shift vectors is likely needed.
+* Indirect-based R26/R27 cannot affect the fixed CLI path while
+  `Tuning::level(2).use_indirect` is false; resolve whether indirect is part of
+  the single path before re-proposing them.
