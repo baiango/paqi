@@ -3465,7 +3465,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             {
                 let shift = if c == 1 { 0 } else { 16 };
                 let s_l = (self.src_cache.l >> shift) & 0xff;
-                let s_ll = (self.raw_cur[x - 2] >> shift) & 0xff;
+                let s_ll = if x - 2 < self.raw_cur.len() {
+                    (self.raw_cur[x - 2] >> shift) & 0xff
+                } else {
+                    0
+                };
                 let slope = s_l.wrapping_sub(s_ll) & 0xff;
                 let prev = self.src_slope[c];
                 let pred = (s_l + slope).wrapping_sub(pc_cur) & 0xff;
