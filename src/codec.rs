@@ -21,7 +21,7 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 13 fences new model semantics behind the same fixed header;
 /// version 14 extends the fixed model geometry with four certified expert slots
 /// and the round-5 match domains behind the same all-zero feature header.
-/// Version 15 adds batch-2 same-column match models behind that header.
+/// version 15 keeps the fixed v14 geometry with causal local-shift predictors.
 pub(crate) const VERSION: u8 = 15;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
