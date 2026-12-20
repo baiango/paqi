@@ -1263,6 +1263,29 @@ fn med_packed(l: u32, u: u32, ul: u32, ch: usize) -> u32 {
     }
 }
 
+/// R28 per-column last-64 raw vertical-step history, top-four leaders and
+/// coverage for one lane.
+#[derive(Clone, Copy)]
+struct R28Col {
+    ring: [u8; 64],
+    pos: u8,
+    samples: u32,
+    leaders: [u8; 4],
+    cover: u8,
+}
+
+impl Default for R28Col {
+    fn default() -> Self {
+        Self {
+            ring: [0; 64],
+            pos: 0,
+            samples: 0,
+            leaders: [0; 4],
+            cover: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SourceCache {
     valid: bool,
@@ -1493,6 +1516,18 @@ pub struct Model<
     lowstep_run: [[u8; 2]; 2],
     r27_pred: u8,
     r27_ok: bool,
+    /// R28 v17: last 64 raw vertical steps per lane, top-four leaders by
+    /// count, coverage, and 32-trial hit/MED records for the slot-26 offer.
+    r28_cols: Vec<R28Col>,
+    r28_mask: [u32; 2],
+    r28_med: [u32; 2],
+    r28_trials: [u8; 2],
+    r28_valid: bool,
+    r28_pred_ok: bool,
+    r28_pred: u8,
+    r28_lane: u8,
+    r28_pc: u8,
+    r28_col: usize,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1815,6 +1850,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             lowstep_run: [[0; 2]; 2],
             r27_pred: 0,
             r27_ok: false,
+            r28_cols: Vec::new(),
+            r28_mask: [0; 2],
+            r28_med: [0; 2],
+            r28_trials: [0; 2],
+            r28_valid: false,
+            r28_pred_ok: false,
+            r28_pred: 0,
+            r28_lane: 2,
+            r28_pc: 0,
+            r28_col: 0,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3215,6 +3260,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.col_partner.clear();
             self.col_partner.resize(cap, PartnerState::default());
         }
+        if self.tuning.format_version >= 17 {
+            let cap = width.checked_mul(2).unwrap_or(0);
+            self.r28_cols.clear();
+            self.r28_cols.resize(cap, R28Col::default());
+        }
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -3236,6 +3286,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_2r_lane = 2;
             self.r26_ok = false;
             self.r27_ok = false;
+            self.r28_valid = false;
+            self.r28_pred_ok = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4728,6 +4780,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r27_ok = true;
                 }
             }
+            // R28 (v17): vertical raw slope modes offered to slot 26.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && img.channels >= 3
+                && y >= 1
+                && (c == 1 || c == 2)
+            {
+                let lane = c - 1;
+                let shift = if c == 1 { 0 } else { 16 };
+                let width = img.width as usize;
+                let col_idx = lane * width + x;
+                self.r28_lane = lane as u8;
+                self.r28_pc = pc_cur as u8;
+                self.r28_col = col_idx;
+                self.r28_valid = true;
+                if let Some(col) = self.r28_cols.get(col_idx) {
+                    if col.samples >= 64 {
+                        let s_u = (self.src_cache.u >> shift) & 0xff;
+                        let pred = s_u
+                            .wrapping_add(col.leaders[0] as u32)
+                            .wrapping_sub(pc_cur)
+                            & 0xff;
+                        self.r28_pred = pred as u8;
+                        self.r28_pred_ok = true;
+                        let hits = self.r28_mask[lane].count_ones();
+                        let med_hits = self.r28_med[lane].count_ones();
+                        if col.cover >= 62
+                            && self.r28_trials[lane] >= 32
+                            && hits >= 12
+                            && med_hits <= 4
+                            && !self.preds[26].valid
+                        {
+                            self.preds[26].set_pooled(pred, c as u32);
+                        }
+                    }
+                }
+            }
             // R26 (v17): infer the low two bits of leading A from the raw R
             // horizontal gradient and a confirmed raw-G step residue mod 4.
             if self.tuning.format_version >= 17
@@ -5199,6 +5289,67 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.raw_h_lane = 2;
             }
             if self.tuning.format_version >= 17 {
+                if self.r28_valid {
+                    let lane = self.r28_lane as usize;
+                    let actual_raw = byte.wrapping_add(self.r28_pc);
+                    let shift = if lane == 0 { 0 } else { 16 };
+                    let s_u = ((self.src_cache.u >> shift) & 0xff) as u8;
+                    let v = actual_raw.wrapping_sub(s_u);
+                    let col_idx = self.r28_col;
+                    let top4_hit = self.r28_cols.get(col_idx).is_some_and(|col| {
+                        col.leaders.iter().any(|&l| l == v)
+                    });
+                    if let Some(col) = self.r28_cols.get_mut(col_idx) {
+                        col.ring[col.pos as usize] = v;
+                        col.pos = (col.pos + 1) & 63;
+                        col.samples += 1;
+                        if col.samples % 16 == 0 {
+                            let mut counts = [0u16; 256];
+                            for &val in col.ring.iter() {
+                                counts[val as usize] += 1;
+                            }
+                            let mut leaders = [0u8; 4];
+                            let mut best = [0u16; 4];
+                            for (val, &n) in counts.iter().enumerate() {
+                                if n == 0 {
+                                    continue;
+                                }
+                                let mut pos = 4usize;
+                                for k in 0..4 {
+                                    if n > best[k] {
+                                        pos = k;
+                                        break;
+                                    }
+                                }
+                                if pos < 4 {
+                                    for k in (pos + 1..4).rev() {
+                                        best[k] = best[k - 1];
+                                        leaders[k] = leaders[k - 1];
+                                    }
+                                    best[pos] = n;
+                                    leaders[pos] = val as u8;
+                                }
+                            }
+                            col.leaders = leaders;
+                            col.cover = best
+                                .iter()
+                                .map(|&v| v as u32)
+                                .sum::<u32>()
+                                .min(64) as u8;
+                        }
+                    }
+                    if self.r28_pred_ok {
+                        let hit = top4_hit;
+                        let med_hit = self.med_cur == byte;
+                        self.r28_mask[lane] = (self.r28_mask[lane] << 1) | hit as u32;
+                        self.r28_med[lane] = (self.r28_med[lane] << 1) | med_hit as u32;
+                        if self.r28_trials[lane] < 32 {
+                            self.r28_trials[lane] += 1;
+                        }
+                        self.r28_pred_ok = false;
+                    }
+                    self.r28_valid = false;
+                }
                 if self.r26_ok {
                     let hit = (byte & 3) == self.r26_pred;
                     self.g_suf_mask = (self.g_suf_mask << 1) | hit as u32;
