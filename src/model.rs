@@ -93,8 +93,6 @@ pub struct ModelConfig {
     pub mismatch_mode: u8,
     pub dc_mode: u8,
     pub ref_mode: u8,
-    /// Fixed 8-bit RGB Diff lift layout: stored channels are A=R-G, G, C=B-G.
-    pub lifted_rgb: bool,
 }
 
 impl ModelConfig {
@@ -4607,29 +4605,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
-<<<<<<< HEAD
-        let bias = if self.tuning.format_version >= 16
+        let mut bias = 0;
+        if self.tuning.format_version >= 16
             && self.raw_low_armed
             && self.bitpos >= 2
         {
             let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
             let s = self.stretch_p(self.raw_low_cnt.p(idx)).clamp(-1856, 1856);
             if (self.raw_low_pred >> (7 - self.bitpos)) & 1 != 0 {
-                s
+                bias += s;
             } else {
-                -s
-=======
-        let extra = if self.r34_ok && self.bitpos >= 2 {
-            if (self.r34_low6 >> (7 - self.bitpos)) & 1 != 0 {
-                896
-            } else {
-                -896
->>>>>>> f310ee9 (R34: Reuse the match for the first lifted channel)
+                bias -= s;
             }
-        } else {
-            0
-        };
-<<<<<<< HEAD
+        }
+        if self.r34_ok && self.bitpos >= 2 {
+            if (self.r34_low6 >> (7 - self.bitpos)) & 1 != 0 {
+                bias += 896;
+            } else {
+                bias -= 896;
+            }
+        }
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -4637,11 +4632,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 .predict_with_bias(&self.inputs[..self.mix_n], bias)
         };
         pr.clamp(1, 4095)
-=======
-        self.mixer
-            .predict_with_logit(&self.inputs[..self.mix_n], extra)
-            .clamp(1, 4095)
->>>>>>> f310ee9 (R34: Reuse the match for the first lifted channel)
     }
 
     #[inline]

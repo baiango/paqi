@@ -522,10 +522,8 @@ fn frozen_v15_fixture_decodes_on_legacy_path() {
     let (back, header) = codec::decode(bytes).unwrap();
     assert_eq!(header.tuning.format_version, 15);
     assert_eq!(back, img, "frozen v15 decode");
-    let tuning = Tuning {
-        format_version: 15,
-        ..Tuning::default()
-    };
+    let mut tuning = Tuning::level(2);
+    tuning.format_version = 15;
     let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
     assert_eq!(coded, bytes, "frozen v15 re-encode");
 }

@@ -916,7 +916,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
-            false,
         )?;
         let lo = decode_payload(
             header.width,
@@ -927,7 +926,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
-            false,
         )?;
         hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
     } else {
@@ -937,7 +935,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         let lifted_rgb = header.bits == 8
             && header.color == ColorMode::Diff
             && header.channels >= 3
-            && !header.planar;
+            && !header.channel_planar;
         decode_payload(
             header.width,
             header.height,
@@ -947,10 +945,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.channel_planar,
             lifted_rgb,
             &header.v10,
-            header.bits == 8
-                && header.color == ColorMode::Diff
-                && header.channels >= 3
-                && !header.channel_planar,
         )?
     };
     let mut img = ImageData {
@@ -1642,10 +1636,12 @@ mod tests {
         ] {
             let (back, _) = decode(bytes).unwrap();
             assert_eq!(back, rgb, "v{v} decode");
-            let tuning = Tuning {
-                format_version: v,
-                ..Tuning::default()
+            let mut tuning = if v == 15 {
+                Tuning::level(2)
+            } else {
+                Tuning::default()
             };
+            tuning.format_version = v;
             let coded = encode_with(&rgb, EncodeOptions::default(), "png", tuning).unwrap();
             assert_eq!(coded, bytes, "v{v} re-encode");
         }
