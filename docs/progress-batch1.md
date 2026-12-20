@@ -1,10 +1,4 @@
-R01 ACCEPTED adv=1286529 ctl=386774 kodak=1523338 instr=30.77G
-R02 ACCEPTED adv=1228534 ctl=386965 kodak=1523422 instr=32.00G
-R03 ACCEPTED adv=1188791 ctl=386469 kodak=1518391 instr=33.42G
-R04 ACCEPTED adv=1097671 ctl=385879 kodak=1515905 instr=33.91G
-R05 REVERTED adv=1097671 ctl=385879 kodak=1515905 instr=33.91G
-R06 REVERTED adv=1097671 ctl=385879 kodak=1515905 instr=33.91G
-R07 REVERTED adv=1097671 ctl=385879 kodak=1515905 instr=33.90G
-R08 REVERTED adv=1097671 ctl=385879 kodak=1515905 instr=33.90G
-R09 REVERTED adv=1097671 ctl=385879 kodak=1515905 instr=33.90G
-R10 ACCEPTED adv=1097671 ctl=385879 kodak=1515905 instr=33.87G
+# Round-5 batch 1 progress
+R00 ACCEPTED (prep) adv=1231981 ctl=385407 kodak=1515603 instr=33.72G shim <26,34,63>; v8-v13 fixtures
+R00b ACCEPTED adv=1231981 ctl=385407 kodak=1515603 instr=33.72G output-identical inactive-hash skip
+R01 ACCEPTED adv=369117 ctl=385406 kodak=1515603 instr=33.28G cert slot30 2D vertical vector ref q1..12 dx+-16; compact mixer layout (output-identical)

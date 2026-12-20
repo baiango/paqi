@@ -713,6 +713,32 @@ impl PredExpert {
     }
 }
 
+/// Causal 16-byte expert certification window (v14). Scores whether an expert
+/// proposal matched the last 16 decoded samples of a channel against the MED
+/// predictor on the same samples. Arms only with a strong margin and disarms
+/// below six matches; only decoded pixels enter the window.
+#[derive(Clone, Copy, Default)]
+struct Cert16 {
+    cand: u16,
+    med: u16,
+    armed: bool,
+}
+
+impl Cert16 {
+    #[inline]
+    fn observe(&mut self, cand_match: bool, med_match: bool) {
+        self.cand = (self.cand << 1) | cand_match as u16;
+        self.med = (self.med << 1) | med_match as u16;
+        let cm = self.cand.count_ones();
+        let mm = self.med.count_ones();
+        if cm < 6 {
+            self.armed = false;
+        } else if !self.armed {
+            self.armed = cm >= 12 && mm + 2 <= cm;
+        }
+    }
+}
+
 /// Causal modular reference state for one channel of the current row.
 ///
 /// The last eight decoded deltas `(byte - reference) & 255` are kept with a
@@ -1053,6 +1079,21 @@ pub struct Model<
     ref25_valid: bool,
     shift_prev: Vec<u8>,
     shift_ref: Vec<u8>,
+    /// Version-14 local 2D/vertical vector reference (slot 30): chosen lag and
+    /// circular x shift per channel, incumbent hysteresis state, vertical
+    /// residual scratch rows, and the 16-byte certification window.
+    v30_q: [u8; 4],
+    v30_dx: [i32; 4],
+    v30_off: [usize; 4],
+    v30_inc_q: [u8; 4],
+    v30_inc_dx: [i32; 4],
+    v30_inc_cost: [u32; 4],
+    v30_cert: [Cert16; 4],
+    v30_cur: u8,
+    v30_cur_ok: bool,
+    med_cur: u8,
+    vert_prev: Vec<u8>,
+    vert_ref: Vec<u8>,
     cur_x: u32,
     cur_y: u32,
     cur_c: u8,
@@ -1066,12 +1107,13 @@ pub struct Model<
     n_live_preds: usize,
     n_preds: usize,
     n_inputs: usize,
-    bias_idx: usize,
-    mix_len: usize,
-    /// v14 keeps the four new expert slots after the bias in the mixer input
-    /// buffer so the base 59-input geometry can be evaluated without touching
-    /// the extra slots while they are unarmed.
-    mixer_base_n: usize,
+    /// Compact mixer input layout: structurally zero inputs are omitted from
+    /// the dense mixer while preserving every remaining input's weight.
+    mix_n: usize,
+    match_pos: usize,
+    indirect_pos: usize,
+    pred_base: usize,
+    bias_pos: usize,
     config: ModelConfig,
 }
 
@@ -1137,16 +1179,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let indirect_on = config.has(6) || tuning.use_indirect;
+        let match_pos = n_active_ctx;
+        let indirect_pos = match_pos + tuning.use_match as usize;
+        let pred_base = indirect_pos + indirect_on as usize;
+        let bias_pos = pred_base + n_preds;
+        let mix_n = bias_pos + 1;
         Self {
             counters,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
-            mixer: Mixer::with_lr_init(
+            mixer: Mixer::with_lr_scaled(
+                mix_n,
                 n_inputs,
                 4 * 4 * 4 * 16 * 8,
                 tuning.lr_shift,
-                mixer_base_n,
             ),
             matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: if config.has(6) {
@@ -1209,6 +1256,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ref25_valid: false,
             shift_prev: Vec::new(),
             shift_ref: Vec::new(),
+            v30_q: [0; 4],
+            v30_dx: [0; 4],
+            v30_off: [0; 4],
+            v30_inc_q: [0; 4],
+            v30_inc_dx: [0; 4],
+            v30_inc_cost: [0; 4],
+            v30_cert: [Cert16::default(); 4],
+            v30_cur: 0,
+            v30_cur_ok: false,
+            med_cur: 0,
+            vert_prev: Vec::new(),
+            vert_ref: Vec::new(),
             cur_x: 0,
             cur_y: 0,
             cur_c: 0,
@@ -1222,9 +1281,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_live_preds: 0,
             n_preds,
             n_inputs,
-            bias_idx: NM + 2 + n_preds.min(N_PRED_EXPERTS_V11),
-            mix_len: mixer_base_n,
-            mixer_base_n,
+            mix_n,
+            match_pos,
+            indirect_pos,
+            pred_base,
+            bias_pos,
             config,
         }
     }
@@ -1648,6 +1709,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.shift_q[c] = 0;
             self.shift_s[c] = 0;
             self.shift_off[c] = 0;
+            if self.tuning.format_version >= 14 {
+                self.v30_q[c] = 0;
+                self.v30_dx[c] = 0;
+                self.v30_off[c] = 0;
+            }
         }
         if w == 0 || rows_done < 2 {
             return;
@@ -1754,6 +1820,97 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.shift_off[c] = 0;
                 self.shift_inc_q[c] = 0;
                 self.shift_inc_s[c] = 0;
+            }
+        }
+        if self.tuning.format_version >= 14 && rows_done >= 3 {
+            if self.vert_prev.len() < w {
+                self.vert_prev.resize(w, 0);
+                self.vert_ref.resize(2 * w, 0);
+            }
+            let y = rows_done;
+            for c in 0..channels.min(4) {
+                let inc_q = self.v30_inc_q[c];
+                let inc_dx = self.v30_inc_dx[c];
+                let mut inc_cost = u32::MAX;
+                // Vertical residual row y-1: P(y-1,x) - P(y-2,x).
+                let row_a = unsafe { ptr.add((y - 1) * stride + c) };
+                let row_b = unsafe { ptr.add((y - 2) * stride + c) };
+                for x in 0..w {
+                    let cur = unsafe { (*row_a.add(x * channels) & 0xff) as u8 };
+                    let up = unsafe { (*row_b.add(x * channels) & 0xff) as u8 };
+                    self.vert_prev[x] = cur.wrapping_sub(up);
+                }
+                let mut best_cost = u32::MAX;
+                let mut best_abs = i32::MAX;
+                let mut best_dx = 0i32;
+                let mut best_q = 0u8;
+                for q in 1..=12u8 {
+                    if y < q as usize + 2 {
+                        continue;
+                    }
+                    let rr = y - 1 - q as usize;
+                    let ra = unsafe { ptr.add(rr * stride + c) };
+                    let rb = unsafe { ptr.add((rr - 1) * stride + c) };
+                    for x in 0..w {
+                        let cur = unsafe { (*ra.add(x * channels) & 0xff) as u8 };
+                        let up = unsafe { (*rb.add(x * channels) & 0xff) as u8 };
+                        let d = cur.wrapping_sub(up);
+                        self.vert_ref[x] = d;
+                        self.vert_ref[x + w] = d;
+                    }
+                    let aptr = self.vert_prev.as_ptr();
+                    let bptr = self.vert_ref.as_ptr();
+                    for (idx, &start) in starts.iter().enumerate() {
+                        let dx = idx as i32 - 16;
+                        let cost =
+                            unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
+                        if q == inc_q && dx == inc_dx {
+                            inc_cost = cost;
+                        }
+                        let abs_s = dx.abs();
+                        if cand_better(
+                            cost, abs_s, q, dx, best_cost, best_abs, best_q, best_dx,
+                        ) {
+                            best_cost = cost;
+                            best_abs = abs_s;
+                            best_dx = dx;
+                            best_q = q;
+                        }
+                    }
+                }
+                let mut chosen_q = best_q;
+                let mut chosen_dx = best_dx;
+                let mut chosen_cost = best_cost;
+                if inc_q != 0 && w.saturating_sub(1) >= 32 {
+                    if inc_cost == u32::MAX && inc_q as usize + 2 <= y {
+                        inc_cost = self.v30_inc_cost[c];
+                    }
+                    let zero_tie = best_cost == inc_cost && best_dx == 0 && inc_dx != 0;
+                    if best_q != 0
+                        && inc_cost != u32::MAX
+                        && !zero_tie
+                        && (best_cost as u64) * 16 >= (inc_cost as u64) * 15
+                    {
+                        chosen_q = inc_q;
+                        chosen_dx = inc_dx;
+                        chosen_cost = inc_cost;
+                    }
+                }
+                if chosen_q != 0 && (chosen_cost as u64) * 16 <= w as u64 {
+                    self.v30_q[c] = chosen_q;
+                    self.v30_dx[c] = chosen_dx;
+                    self.v30_off[c] = chosen_dx.rem_euclid(w as i32) as usize;
+                    self.v30_inc_q[c] = chosen_q;
+                    self.v30_inc_dx[c] = chosen_dx;
+                    self.v30_inc_cost[c] = chosen_cost;
+                } else {
+                    self.v30_q[c] = 0;
+                    self.v30_dx[c] = 0;
+                    self.v30_off[c] = 0;
+                    self.v30_inc_q[c] = 0;
+                    self.v30_inc_dx[c] = 0;
+                    self.v30_inc_cost[c] = 0;
+                }
             }
         }
     }
@@ -2061,6 +2218,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let quu = q8(uu);
 
         let med = med_predict(l, u, ul);
+        if self.tuning.format_version >= 14 {
+            self.med_cur = med as u8;
+        }
         let g1 = grad8(l as i32 - ul as i32);
         let g2 = grad8(u as i32 - ul as i32);
 
@@ -2312,6 +2472,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if self.tuning.format_version >= 13 {
                     self.preds[25].reset();
                 }
+                if self.tuning.format_version >= 14 {
+                    self.preds[30].reset();
+                    self.v30_cur_ok = false;
+                    self.v30_cur = 0;
+                }
                 let q = self.row_best[c][0].lag as usize;
                 if q > 0 && y >= q {
                     let r = f.get(xi, yi - q as isize, c) & 0xff;
@@ -2368,6 +2533,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if x >= 1 {
                             let latest = self.dc25_latest[c] as u32;
                             self.preds[25].set((r + latest) & 0xff);
+                        }
+                    }
+                }
+                if self.tuning.format_version >= 14 {
+                    let q30 = self.v30_q[c] as usize;
+                    if q30 > 0 && y >= q30 {
+                        let w = img.width as usize;
+                        let mut xm = x + self.v30_off[c];
+                        if xm >= w {
+                            xm -= w;
+                        }
+                        let r = f.get(xm as isize, yi - q30 as isize, c) & 0xff;
+                        let ru = f.get(xm as isize, yi - q30 as isize - 1, c) & 0xff;
+                        let pred = u.wrapping_add(r).wrapping_sub(ru) & 0xff;
+                        self.v30_cur = pred as u8;
+                        self.v30_cur_ok = true;
+                        if self.v30_cert[c].armed {
+                            self.preds[30].set(pred);
                         }
                     }
                 }
@@ -2434,16 +2617,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // per-bit scan over every reserved slot.
         for a in 0..self.n_base_live {
             let e = self.live_preds[a] as usize;
-            self.inputs[NM + 2 + e] = 0;
+            self.inputs[self.pred_base + e] = 0;
         }
         for a in self.n_base_live..self.n_live_preds {
             let e = self.live_preds[a] as usize;
-            self.inputs[NM + 3 + e] = 0;
+            self.inputs[self.pred_base + e] = 0;
         }
         self.n_live_preds = 0;
         self.n_base_live = 0;
         let base_preds = self.n_preds.min(N_PRED_EXPERTS_V11);
-        let mut extra_active = false;
         if self.tuning.pred_experts {
             for e in 0..base_preds {
                 if self.preds[e].valid {
@@ -2456,15 +2638,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if self.preds[e].valid {
                     self.live_preds[self.n_live_preds] = e as u8;
                     self.n_live_preds += 1;
-                    extra_active = true;
                 }
             }
         }
-        self.mix_len = if extra_active {
-            self.n_inputs
-        } else {
-            self.mixer_base_n
-        };
 
         self.prefix = 1;
         self.bitpos = 0;
@@ -2519,35 +2695,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let p = counter.p_premasked(idx);
             unsafe {
                 *self.idx.get_unchecked_mut(i) = idx;
-                *self.inputs.get_unchecked_mut(i) =
-                    *tbl.get_unchecked(p as usize) as i32;
+                *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
             }
         }
         for a in self.n_direct_ctx..self.n_active_ctx {
-            // SAFETY: same invariants as the direct loop.
             let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
             let counter = unsafe { self.counters.get_unchecked(i) };
             let idx = (unsafe { *self.hashes.get_unchecked(i) } ^ ps) as usize & counter.mask();
             let p = counter.p_premasked(idx);
             unsafe {
                 *self.idx.get_unchecked_mut(i) = idx;
-                *self.inputs.get_unchecked_mut(i) =
-                    *tbl.get_unchecked(p as usize) as i32;
+                *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
             }
         }
-        self.inputs[NM] = if self.tuning.use_match {
+        if self.tuning.use_match {
             let p = self.matchm.predict_bit(self.bitpos, self.prefix);
-            p.map_or(0, |v| self.stretch_p(v))
+            self.inputs[self.match_pos] = p.map_or(0, |v| self.stretch_p(v));
         } else {
             self.matchm.predict_bit(self.bitpos, self.prefix);
-            0
-        };
-        self.inputs[NM + 1] = if self.indirect_on() {
+        }
+        if self.indirect_on() {
             let p = self.indirect.predict_bit(self.bitpos, self.prefix);
-            p.map_or(0, |v| self.stretch_p(v))
-        } else {
-            0
-        };
+            self.inputs[self.indirect_pos] = p.map_or(0, |v| self.stretch_p(v));
+        }
+        let pred_base = self.pred_base;
         if self.tuning.format_version >= 9 {
             let live = &self.live_preds;
             let preds = &mut self.preds;
@@ -2560,7 +2731,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
-                    *inputs.get_unchecked_mut(NM + 2 + e) = s;
+                    *inputs.get_unchecked_mut(pred_base + e) = s;
                 }
             }
             if self.n_live_preds > self.n_base_live {
@@ -2570,7 +2741,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         .predict_rescue(self.bitpos, self.prefix);
                     let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                     unsafe {
-                        *inputs.get_unchecked_mut(NM + 3 + e) = s;
+                        *inputs.get_unchecked_mut(pred_base + e) = s;
                     }
                 }
             }
@@ -2578,10 +2749,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             for a in 0..self.n_live_preds {
                 let e = self.live_preds[a] as usize;
                 let p = self.preds[e].predict(self.bitpos, self.prefix, false);
-                self.inputs[NM + 2 + e] = p.map_or(0, |v| self.stretch_p(v));
+                self.inputs[pred_base + e] = p.map_or(0, |v| self.stretch_p(v));
             }
         }
-        self.inputs[self.bias_idx] = 256; // bias
+        self.inputs[self.bias_pos] = 256; // bias
 
         self.mixer.sel = if self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
@@ -2589,9 +2760,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
-        let mix_len = self.mix_len;
         self.mixer
-            .predict_with(&self.inputs[..mix_len])
+            .predict_with(&self.inputs[..self.mix_n])
             .clamp(1, 4095)
     }
 
@@ -2611,8 +2781,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.indirect_on() {
             self.indirect.update_bit(bit);
         }
-        let mix_len = self.mix_len;
-        self.mixer.update_with(bit, &self.inputs[..mix_len]);
+        self.mixer.update_with(bit, &self.inputs[..self.mix_n]);
         {
             let live = &self.live_preds;
             let preds = &mut self.preds;
@@ -2634,6 +2803,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if self.tuning.format_version >= 13 && self.ref25_valid {
                 self.dc25_latest[self.ch] = byte.wrapping_sub(self.ref25_byte);
+            }
+            if self.tuning.format_version >= 14 {
+                let c = self.ch.min(3);
+                let cand_match = self.v30_cur_ok && self.v30_cur == byte;
+                let med_match = self.med_cur == byte;
+                self.v30_cert[c].observe(cand_match, med_match);
             }
             self.pending_byte = byte;
             self.pending_x = self.cur_x;
