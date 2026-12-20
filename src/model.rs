@@ -5976,19 +5976,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
         // Maintain the list of predictor experts that are valid for this
         // byte; inactive experts stay at a zero mixer input without paying a
-        // per-bit scan over every reserved slot.
-        for a in 0..self.n_live_preds {
-            let e = self.live_preds[a] as usize;
-            self.inputs[self.pred_base + e] = 0;
-        }
-        self.n_live_preds = 0;
+        // per-bit scan over every reserved slot. Permanent spatial slots are
+        // always live, so only invalid conditional slots need clearing.
         if self.tuning.pred_experts {
+            self.n_live_preds = 0;
             for e in 0..self.n_preds {
                 if self.preds[e].valid {
                     self.live_preds[self.n_live_preds] = e as u8;
                     self.n_live_preds += 1;
+                } else if !(e < 17 && e != 14 && e != 15) {
+                    self.inputs[self.pred_base + e] = 0;
                 }
             }
+        } else {
+            for a in 0..self.n_live_preds {
+                let e = self.live_preds[a] as usize;
+                self.inputs[self.pred_base + e] = 0;
+            }
+            self.n_live_preds = 0;
         }
 
         for a in 0..self.n_active_ctx {
@@ -7979,7 +7984,14 @@ mod tests {
             assert!(m.preds[31].valid == pat[1]);
             assert!(m.preds[32].valid == pat[2]);
             for e in 0..m.n_preds {
-                assert_eq!(m.inputs[m.pred_base + e], 0, "stale input step {step} e={e}");
+                // Live slots are overwritten by predict; every invalid slot
+                // must already be zero after start_byte.
+                if !m.preds[e].valid {
+                    assert_eq!(
+                        m.inputs[m.pred_base + e], 0,
+                        "stale input step {step} e={e}"
+                    );
+                }
             }
             m.predict();
             let bitpos = m.bitpos;
