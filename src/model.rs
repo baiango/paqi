@@ -1122,6 +1122,13 @@ struct V33Entry {
     ch: u8,
 }
 
+/// R11 persistent column partner distance and 4-bit support per (x,c).
+#[derive(Clone, Copy, Default)]
+struct PartnerState {
+    dist: u8,
+    support: u8,
+}
+
 #[inline(always)]
 fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1391,6 +1398,9 @@ pub struct Model<
     v33_cur: u8,
     v33_cur_ok: bool,
     v33_cert: [Cert16Offers; 4],
+    v33_partner: u8,
+    v33_partner_ok: bool,
+    col_partner: Vec<PartnerState>,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1630,6 +1640,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             v33_cur: 0,
             v33_cur_ok: false,
             v33_cert: [Cert16Offers::default(); 4],
+            v33_partner: 0,
+            v33_partner_ok: false,
+            col_partner: Vec::new(),
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -2951,6 +2964,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Configure raster layout state for the version-13 match domains.
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.matchm.configure(width, channels, channel_planar);
+        if self.tuning.format_version >= 16 {
+            let cap = width.checked_mul(4).unwrap_or(0);
+            self.col_partner.clear();
+            self.col_partner.resize(cap, PartnerState::default());
+        }
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -3163,8 +3181,109 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[33].reset();
             self.v33_cur_ok = false;
             self.v33_cur = 0;
+            self.v33_partner_ok = false;
+            self.v33_partner = 0;
             if x == 0 && y == 0 {
                 self.v33_cert[c.min(3)] = Cert16Offers::default();
+            } else if self.tuning.format_version >= 16 {
+                if y >= 4 {
+                    let channels = img.channels as usize;
+                    let stride = img.width as usize * channels;
+                    let row = y * stride + c;
+                    let pix = row + x * channels;
+                    let ptr = img.samples.as_ptr();
+                    let p0 = unsafe { (*ptr.add(pix - stride) & 0xff) as u32 };
+                    let p1 = unsafe { (*ptr.add(pix - 2 * stride) & 0xff) as u32 };
+                    let p2 = unsafe { (*ptr.add(pix - 3 * stride) & 0xff) as u32 };
+                    let p3 = unsafe { (*ptr.add(pix - 4 * stride) & 0xff) as u32 };
+                    let v1 = p0.wrapping_sub(p1) & 0xff;
+                    let v2 = p1.wrapping_sub(p2) & 0xff;
+                    let v3 = p2.wrapping_sub(p3) & 0xff;
+                    let triple = v1 | (v2 << 8) | (v3 << 16);
+                    let h = (triple ^ ((c as u32) << 24)).wrapping_mul(0x9e37_79b1);
+                    let bin = (h >> 20) as usize;
+                    let epoch = y as u32;
+                    let tbl = self.v33_entry.as_mut_ptr();
+                    let e = unsafe { *tbl.add(bin) };
+                    let mut tag_dist = 0usize;
+                    if e.tag == triple
+                        && e.epoch == epoch
+                        && epoch != 0
+                        && e.ch as usize == c
+                        && e.x != 0
+                    {
+                        let xp = e.x as usize - 1;
+                        if xp < x {
+                            let d = x - xp;
+                            if d <= 64 {
+                                tag_dist = d;
+                            }
+                        }
+                    }
+                    unsafe {
+                        *tbl.add(bin) = V33Entry {
+                            tag: triple,
+                            epoch,
+                            x: (x + 1) as u32,
+                            ch: c as u8,
+                        };
+                    }
+                    let idx = x * 4 + c.min(3);
+                    if idx >= self.col_partner.len() {
+                        let need = (x + 1).checked_mul(4).unwrap_or(0);
+                        if need > self.col_partner.len() {
+                            self.col_partner.resize(need, PartnerState::default());
+                        }
+                    }
+                    let mut dist = 0usize;
+                    let mut support = 0u8;
+                    let mut active = false;
+                    if let Some(st) = self.col_partner.get_mut(idx) {
+                        if st.support == 0 && tag_dist != 0 {
+                            st.dist = tag_dist as u8;
+                            active = true;
+                        } else if st.support > 0 {
+                            active = true;
+                        }
+                        dist = st.dist as usize;
+                        support = st.support;
+                    }
+                    let cached_pred = if active && dist > 0 && dist <= x {
+                        let xp = x - dist;
+                        let cur =
+                            unsafe { (*ptr.add(row + xp * channels) & 0xff) as u32 };
+                        let cur_up = unsafe {
+                            (*ptr.add((y - 1) * stride + xp * channels + c) & 0xff)
+                                as u32
+                        };
+                        Some(p0.wrapping_add(cur.wrapping_sub(cur_up)) & 0xff)
+                    } else {
+                        None
+                    };
+                    if let Some(pred) = cached_pred {
+                        self.v33_partner = pred as u8;
+                        self.v33_partner_ok = true;
+                    }
+                    if tag_dist != 0 {
+                        let xp = x - tag_dist;
+                        let cur =
+                            unsafe { (*ptr.add(row + xp * channels) & 0xff) as u32 };
+                        let cur_up = unsafe {
+                            (*ptr.add((y - 1) * stride + xp * channels + c) & 0xff)
+                                as u32
+                        };
+                        let pred = p0.wrapping_add(cur.wrapping_sub(cur_up)) & 0xff;
+                        self.v33_cur = pred as u8;
+                        self.v33_cur_ok = true;
+                        if self.v33_cert[c.min(3)].armed {
+                            self.preds[33].set(pred);
+                        }
+                    } else if let Some(pred) = cached_pred {
+                        if support >= 5 {
+                            self.preds[33].set(pred);
+                        }
+                    }
+                }
             } else if x >= 1 && y >= 4 {
                 let channels = img.channels as usize;
                 let stride = img.width as usize * channels;
@@ -4180,7 +4299,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.v30_cert[c].observe(cand_match, med_match);
                 let cand31_match = self.v31_cur_ok && self.v31_cur == byte;
                 self.v31_cert[c].observe(cand31_match, med_match);
-                if self.tuning.format_version >= 15 && self.v33_cur_ok {
+                if self.tuning.format_version >= 16 {
+                    if self.v33_partner_ok {
+                        let idx = self.cur_x as usize * 4 + (self.cur_c as usize).min(3);
+                        let matched = self.v33_partner == byte;
+                        if let Some(st) = self.col_partner.get_mut(idx) {
+                            if matched {
+                                st.support = (st.support + 1).min(15);
+                            } else {
+                                st.support = st.support.saturating_sub(1);
+                            }
+                        }
+                    }
+                    if self.v33_cur_ok {
+                        let cand33_match = self.v33_cur == byte;
+                        self.v33_cert[c].observe(cand33_match, med_match);
+                    }
+                } else if self.v33_cur_ok {
                     let cand33_match = self.v33_cur == byte;
                     self.v33_cert[c].observe(cand33_match, med_match);
                 }
@@ -4783,6 +4918,99 @@ mod tests {
                 assert_eq!(m.v33_cur, expected, "prediction ch={channels} c={c}");
             }
         }
+    }
+
+    #[test]
+    fn r11_column_partner_seed_support_and_offer() {
+        let (w, h) = (3usize, 17usize);
+        let base = |y: usize| ((y * 37) & 0xff) as u16;
+        let col1 = |y: usize| -> u16 {
+            let off = if y >= 13 {
+                110u16
+            } else if y >= 4 {
+                50u16
+            } else {
+                0u16
+            };
+            (base(y) + off) & 0xff
+        };
+        let mut samples = vec![0u16; w * h];
+        for y in 0..h {
+            samples[y * w] = base(y);
+            samples[y * w + 1] = col1(y);
+            samples[y * w + 2] = base(y);
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 1,
+            bits: 8,
+            samples,
+        };
+        let tuning = Tuning {
+            format_version: 16,
+            ..Tuning::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            tuning,
+            ModelConfig::default(),
+        );
+        m.configure_layout(w, 1, false);
+        m.v33_cert[0].armed = true;
+        let mut supports = Vec::new();
+        for y in 4..=16usize {
+            m.start_byte(&img, 0, y, 0, 0);
+            m.start_byte(&img, 1, y, 0, 0);
+            let actual = col1(y) as u8;
+            if y == 4 {
+                assert!(m.v33_cur_ok, "x'=0 tag hit must seed partner dist");
+                assert!(m.v33_partner_ok);
+            }
+            if y == 14 {
+                assert!(!m.v33_cur_ok, "tag miss at support four");
+                assert!(m.v33_partner_ok);
+                assert!(!m.preds[33].valid, "support<5 must not offer slot 33");
+            }
+            if y == 15 {
+                assert!(!m.v33_cur_ok, "tag miss at support five");
+                assert!(m.v33_partner_ok);
+                assert!(m.preds[33].valid, "support>=5 offers through tag miss");
+            }
+            m.end_byte(actual);
+            supports.push(m.col_partner[1 * 4].support);
+        }
+        // y4 wrong (seed stays 0), y5..y7 tag misses with support 0,
+        // y8 first correct seeds support 1, then rises to 5, y13 wrong
+        // decrements, y14/y15 tag misses increment.
+        assert_eq!(&supports[..4], &[0, 0, 0, 0]);
+        assert_eq!(supports[4], 1);
+        assert_eq!(&supports[5..10], &[2, 3, 4, 5, 4]);
+        assert_eq!(&supports[10..], &[5, 6, 7]);
+
+        // Replace at zero: a stale distance is replaced by the verified tag.
+        m.col_partner[1 * 4] = PartnerState {
+            dist: 63,
+            support: 0,
+        };
+        m.start_byte(&img, 0, 4, 0, 0);
+        m.start_byte(&img, 1, 4, 0, 0);
+        assert_eq!(m.col_partner[1 * 4].dist, 1);
+
+        // Legacy v15 keeps excluding column zero as a partner.
+        let old = Tuning {
+            format_version: 15,
+            ..Tuning::default()
+        };
+        let mut mo = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            img.samples.len(),
+            old,
+            ModelConfig::default(),
+        );
+        mo.configure_layout(w, 1, false);
+        mo.start_byte(&img, 0, 4, 0, 0);
+        mo.start_byte(&img, 1, 4, 0, 0);
+        assert!(!mo.v33_cur_ok);
     }
 
     #[test]
