@@ -7,3 +7,4 @@ kodim05 encode = ~33.71–33.74 G instructions (ceiling 33.930 G, ~190–215 M h
 | item | before adv | after adv | delta | status |
 | --- | ---: | ---: | ---: | --- |
 | R31 source-RGB spatial prediction mapped through fixed lift | 499,734 | 499,794 | +60 | reverted: slot29 raw MED added as always-live predictor regressed adv +60 (controls +43, Kodak +658) and raised kodim05 to 34.624G > 33.930G ceiling; raw reconstruction/MED verified on c0..3, no gain over existing MED/mixer inputs |
+| R32 raw source terms in hash 6 | 499,734 | 499,625 | -109 | reverted: best variant (c>=2 raw previous channels + raw left target) adv -109 only (per_channel_lut -32, subpixel -13, block_permute -52), gate missed (>=half of -10.3k estimate); controls +62 and Kodak +2,726 regressed; speed 33.783G. Variant applying all c: adv 499,636 (-98), ctl +64, Kodak +2,567, 33.905G |
