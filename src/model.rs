@@ -1631,6 +1631,13 @@ pub struct Model<
     r11_cur_pred: u8,
     r11_row_active: bool,
     r11_row_res_bits: u8,
+    /// v17 R18 raw vertical cancellation evidence and current candidates.
+    r18_raw_mask: Vec<u16>,
+    r18_win_mask: Vec<u16>,
+    r18_cur_ok: bool,
+    r18_cur_raw: u8,
+    r18_cur_pc: u8,
+    r18_cur_stored: u8,
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2009,6 +2016,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r11_cur_pred: 0,
             r11_row_active: false,
             r11_row_res_bits: 0,
+            r18_raw_mask: Vec::new(),
+            r18_win_mask: Vec::new(),
+            r18_cur_ok: false,
+            r18_cur_raw: 0,
+            r18_cur_pc: 0,
+            r18_cur_stored: 0,
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -3626,6 +3639,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11_hit_mask.resize(width.saturating_mul(4), 0);
             self.r11_res_mask.clear();
             self.r11_res_mask.resize(width, 0);
+            self.r18_raw_mask.clear();
+            self.r18_raw_mask.resize(width.saturating_mul(2), 0);
+            self.r18_win_mask.clear();
+            self.r18_win_mask.resize(width.saturating_mul(2), 0);
         }
     }
 
@@ -3654,6 +3671,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r30_valid = false;
             self.r30_ok = false;
             self.r11_cur_ok = false;
+            self.r18_cur_ok = false;
             if c == 0 {
                 self.r11_row_res_bits = 0;
                 self.r11_row_active = false;
@@ -3672,6 +3690,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *v = 0;
                 }
                 for v in self.r11_res_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r18_raw_mask.iter_mut() {
+                    *v = 0;
+                }
+                for v in self.r18_win_mask.iter_mut() {
                     *v = 0;
                 }
             }
@@ -3744,6 +3768,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let hb = x * 4;
                         for k in 0..4 {
                             if let Some(m) = self.r11_hit_mask.get_mut(hb + k) {
+                                *m = 0;
+                            }
+                        }
+                        for k in 0..2 {
+                            if let Some(m) = self.r18_raw_mask.get_mut(x * 2 + k) {
+                                *m = 0;
+                            }
+                            if let Some(m) = self.r18_win_mask.get_mut(x * 2 + k) {
                                 *m = 0;
                             }
                         }
@@ -5224,6 +5256,62 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            // R18: raw R/B vertical cancellation into slot 26 for lifted
+            // colour. The raw channels stay smooth across G-only marks while
+            // subtracting the already decoded current A or G recovers the
+            // stored byte. Requires 15/16 raw hits and at least three wins
+            // over the stored V copy.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && img.channels >= 3
+                && (c == 1 || c == 2)
+                && x < self.r11_lock_q.len()
+            {
+                let q = self.r11_lock_q[x] as usize;
+                if q > 0 && y > q {
+                    let side = img.width as usize;
+                    let chn = img.channels as usize;
+                    let stored = |row: usize, lane: usize| -> u32 {
+                        (img.samples[(row * side + x) * chn + lane] & 0xff) as u32
+                    };
+                    let raw_at = |row: usize| -> u32 {
+                        let g = stored(row, 1);
+                        if c == 1 {
+                            stored(row, 0).wrapping_add(g) & 0xff
+                        } else {
+                            stored(row, 2).wrapping_add(g) & 0xff
+                        }
+                    };
+                    let raw_u = raw_at(y - 1);
+                    let raw_q = raw_at(y - q);
+                    let raw_q1 = raw_at(y - q - 1);
+                    let raw_pred =
+                        raw_u.wrapping_add(raw_q).wrapping_sub(raw_q1) & 0xff;
+                    let pred = raw_pred.wrapping_sub(pc_cur) & 0xff;
+                    self.r18_cur_ok = true;
+                    self.r18_cur_raw = raw_pred as u8;
+                    self.r18_cur_pc = pc_cur as u8;
+                    self.r18_cur_stored = pred as u8;
+                    let lane = if c == 1 { 0usize } else { 1usize };
+                    let idx = x * 2 + lane;
+                    let raw_hits = self
+                        .r18_raw_mask
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0)
+                        .count_ones();
+                    let wins = self
+                        .r18_win_mask
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0)
+                        .count_ones();
+                    if raw_hits >= 15 && wins >= 3 && !self.preds[26].valid {
+                        self.preds[26].set_pooled(pred, c as u32);
+                    }
+                }
+            }
             // R02: horizontal raw slopes in slot 27. Two equal raw
             // horizontal slopes from x>=3 extrapolate the raw source, then
             // subtract the lifted previous channel once to get the stored
@@ -5904,6 +5992,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *m = 0;
                         }
                     }
+                    for k in 0..2 {
+                        if let Some(m) = self.r18_raw_mask.get_mut(cx * 2 + k) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.r18_win_mask.get_mut(cx * 2 + k) {
+                            *m = 0;
+                        }
+                    }
+                }
+            }
+            if self.r18_cur_ok {
+                let cx = self.cur_x as usize;
+                let cc = self.cur_c as usize;
+                let lane = if cc == 1 { 0usize } else { 1usize };
+                let actual_raw = self.r18_cur_pc.wrapping_add(byte);
+                let raw_ok = actual_raw == self.r18_cur_raw;
+                let stored_ok =
+                    self.r11_cur_ok && self.r11_cur_pred == byte;
+                let win = raw_ok && self.r11_cur_ok && !stored_ok;
+                let idx = cx * 2 + lane;
+                if let Some(m) = self.r18_raw_mask.get_mut(idx) {
+                    *m = ((*m << 1) | raw_ok as u16) & 0xffff;
+                }
+                if let Some(m) = self.r18_win_mask.get_mut(idx) {
+                    *m = ((*m << 1) | win as u16) & 0xffff;
                 }
             }
         }
