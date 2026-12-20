@@ -4698,14 +4698,54 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
-            for a in 0..self.n_live_preds {
-                let e = unsafe { *live.get_unchecked(a) } as usize;
-                let p = unsafe { preds.get_unchecked_mut(e) }.predict_rescue_hashed(
-                    self.bitpos,
-                    self.prefix,
-                    rescue_b,
-                    bit_mul,
-                );
+            let live = &live[..self.n_live_preds];
+            let bitpos = self.bitpos;
+            let prefix = self.prefix;
+            let mut chunks = live.chunks_exact(4);
+            for chunk in &mut chunks {
+                let e0 = chunk[0] as usize;
+                let e1 = chunk[1] as usize;
+                let e2 = chunk[2] as usize;
+                let e3 = chunk[3] as usize;
+                let p0 = unsafe {
+                    preds.get_unchecked_mut(e0).predict_rescue_hashed(
+                        bitpos, prefix, rescue_b, bit_mul,
+                    )
+                };
+                let p1 = unsafe {
+                    preds.get_unchecked_mut(e1).predict_rescue_hashed(
+                        bitpos, prefix, rescue_b, bit_mul,
+                    )
+                };
+                let p2 = unsafe {
+                    preds.get_unchecked_mut(e2).predict_rescue_hashed(
+                        bitpos, prefix, rescue_b, bit_mul,
+                    )
+                };
+                let p3 = unsafe {
+                    preds.get_unchecked_mut(e3).predict_rescue_hashed(
+                        bitpos, prefix, rescue_b, bit_mul,
+                    )
+                };
+                // SAFETY: probabilities are 12-bit values in 0..4096.
+                unsafe {
+                    *inputs.get_unchecked_mut(pred_base + e0) =
+                        *tbl.get_unchecked(p0 as usize) as i32;
+                    *inputs.get_unchecked_mut(pred_base + e1) =
+                        *tbl.get_unchecked(p1 as usize) as i32;
+                    *inputs.get_unchecked_mut(pred_base + e2) =
+                        *tbl.get_unchecked(p2 as usize) as i32;
+                    *inputs.get_unchecked_mut(pred_base + e3) =
+                        *tbl.get_unchecked(p3 as usize) as i32;
+                }
+            }
+            for &e in chunks.remainder() {
+                let e = e as usize;
+                let p = unsafe {
+                    preds.get_unchecked_mut(e).predict_rescue_hashed(
+                        bitpos, prefix, rescue_b, bit_mul,
+                    )
+                };
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
@@ -5845,6 +5885,58 @@ mod tests {
             }
             m.update(0);
             m.end_byte(img.samples[y * w + x] as u8);
+        }
+    }
+
+    #[test]
+    fn unrolled_expert_prediction_matches_reference_for_all_live_counts() {
+        type TestModel = Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>;
+        let perm: Vec<u8> = (0..N_PRED_EXPERTS_V14)
+            .map(|k| ((k * 13 + 5) % N_PRED_EXPERTS_V14) as u8)
+            .collect();
+        for n in 0..=N_PRED_EXPERTS_V14 {
+            let chosen = &perm[..n];
+            let mut a = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+            let mut b = TestModel::new_with(1024, Tuning::level(2), ModelConfig::default());
+            for (i, &e) in chosen.iter().enumerate() {
+                let pred = ((e as u32 * 37 + i as u32 * 11 + 3) & 255) as u32;
+                a.preds[e as usize].set(pred);
+                b.preds[e as usize].set(pred);
+            }
+            for (i, &e) in chosen.iter().enumerate() {
+                a.live_preds[i] = e;
+                b.live_preds[i] = e;
+            }
+            a.n_live_preds = n;
+            b.n_live_preds = n;
+            let bitpos = 3u32;
+            let prefix = 8 | ((n as u32 * 5 + 1) & 7);
+            a.bitpos = bitpos;
+            a.prefix = prefix;
+            b.bitpos = bitpos;
+            b.prefix = prefix;
+            a.predict();
+            let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+            let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
+            for &e in chosen {
+                let e = e as usize;
+                let p = b.preds[e].predict_rescue_hashed(
+                    bitpos, prefix, rescue_b, bit_mul,
+                );
+                b.inputs[b.pred_base + e] = b.stretch_tbl[p as usize] as i32;
+            }
+            for e in 0..N_PRED_EXPERTS_V14 {
+                assert_eq!(a.preds[e].valid, b.preds[e].valid, "n={n} e={e}");
+                assert_eq!(a.preds[e].mode, b.preds[e].mode, "n={n} e={e}");
+                assert_eq!(a.preds[e].idx, b.preds[e].idx, "n={n} e={e}");
+                assert_eq!(a.preds[e].rescue_idx, b.preds[e].rescue_idx, "n={n} e={e}");
+                assert_eq!(a.preds[e].pbit, b.preds[e].pbit, "n={n} e={e}");
+                assert_eq!(
+                    a.inputs[a.pred_base + e],
+                    b.inputs[b.pred_base + e],
+                    "n={n} e={e}"
+                );
+            }
         }
     }
 
