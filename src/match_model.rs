@@ -76,6 +76,14 @@ pub struct MatchModel {
     short_state: u64,
     short_mask: [u32; 4],
     short_trials: [u8; 4],
+    /// Version-15 four-V successor table. Entries pack valid bit 63,
+    /// channel bits 40..41, exact key bits 8..39 and successor V bits 0..7.
+    /// Per-byte state: slot 0..15, key 16..47, channel 48..49, probe valid
+    /// bit 50, probe byte 51..58, ready bit 59.
+    quad_table: Vec<u64>,
+    quad_state: u64,
+    quad_mask: [u32; 4],
+    quad_trials: [u8; 4],
     ch_tag: usize,
     /// Current byte's normalized context.
     norm_enabled: bool,
@@ -148,6 +156,11 @@ impl MatchModel {
         } else {
             Vec::new()
         };
+        let quad_table = if v15 {
+            vec![0u64; 1usize << 16]
+        } else {
+            Vec::new()
+        };
         Self {
             buf: Vec::with_capacity(total_bytes.max(16)),
             table: vec![0u32; size],
@@ -189,6 +202,10 @@ impl MatchModel {
             short_state: 0,
             short_mask: [0; 4],
             short_trials: [0; 4],
+            quad_table,
+            quad_state: 0,
+            quad_mask: [0; 4],
+            quad_trials: [0; 4],
             ch_tag: 0,
             norm_enabled,
             row_bytes: 0,
@@ -340,6 +357,7 @@ impl MatchModel {
         let pos = self.buf.len();
         self.tri_state = 0;
         self.short_state = 0;
+        self.quad_state = 0;
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.dbuf.len(), self.buf.len());
             debug_assert_eq!(pos % self.row_bytes, self.row_off);
@@ -626,6 +644,7 @@ impl MatchModel {
         // and the incrementally maintained channel tag.
         let mut tri_cand: Option<(u32, u8)> = None;
         let mut short_cand: Option<(u32, u8)> = None;
+        let mut quad_cand: Option<(u32, u8)> = None;
         if self.v15 && self.row_bytes != 0 {
             let c = self.ch_tag;
             let three_rows = self.row_bytes * 3;
@@ -701,6 +720,41 @@ impl MatchModel {
                     }
                     self.tri_state = ts;
                 }
+                let five_rows = self.row_bytes * 5;
+                if pos >= five_rows {
+                    let v3b = unsafe { *vp.add(pos - self.row_bytes * 3) };
+                    let v4b = unsafe { *vp.add(pos - self.row_bytes * 4) };
+                    let v3 = v3b as u32;
+                    let v4 = v4b as u32;
+                    let k = (v4 << 24) | (v3 << 16) | ((v2b as u32) << 8) | v1b as u32;
+                    let mix = k ^ ((c as u32).wrapping_mul(0x85ebca77));
+                    let q_idx = (mix.wrapping_mul(0x9e37_79b1) >> 16) as usize;
+                    let entry = unsafe { *self.quad_table.get_unchecked(q_idx) };
+                    let mut qs = (q_idx as u64)
+                        | ((k as u64) << 16)
+                        | ((c as u64) << 48)
+                        | (1u64 << 59);
+                    let succ_ok = (entry as u32 & 0xff).wrapping_sub(9) < 239;
+                    let key_ok = v1b.wrapping_sub(9) < 239
+                        || v2b.wrapping_sub(9) < 239;
+                    if entry & (1u64 << 63) != 0
+                        && ((entry >> 8) & 0xffff_ffff) as u32 == k
+                        && ((entry >> 40) & 3) as usize == c
+                        && succ_ok
+                        && key_ok
+                    {
+                        let above =
+                            unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
+                        let pred = above.wrapping_add(entry as u8);
+                        qs |= (1u64 << 50) | ((pred as u64) << 51);
+                        if self.quad_trials[c] >= 16
+                            && self.quad_mask[c].count_ones() >= 12
+                        {
+                            quad_cand = Some((20, pred));
+                        }
+                    }
+                    self.quad_state = qs;
+                }
             }
         }
         if self.v14 {
@@ -747,6 +801,13 @@ impl MatchModel {
                 if sl > chosen_len {
                     chosen_len = sl;
                     chosen_pred = Some(sp);
+                    chosen_origin = 5;
+                }
+            }
+            if let Some((ql, qp)) = quad_cand {
+                if ql > chosen_len {
+                    chosen_len = ql;
+                    chosen_pred = Some(qp);
                     chosen_origin = 5;
                 }
             }
@@ -847,7 +908,8 @@ impl MatchModel {
                 self.vbuf.push(v);
                 let ts = self.tri_state;
                 let ss = self.short_state;
-                if self.v15 && (ts | ss) != 0 {
+                let qs = self.quad_state;
+                if self.v15 && (ts | ss | qs) != 0 {
                     let c = self.ch_tag;
                     if ts & (1u64 << 52) != 0 {
                         let matched = ts & (1u64 << 42) != 0;
@@ -930,6 +992,30 @@ impl MatchModel {
                                 *self.short_table.get_unchecked_mut(idx16) =
                                     new_entry;
                             }
+                        }
+                    }
+                    if qs & (1u64 << 59) != 0 {
+                        let slot = (qs & 0xffff) as usize;
+                        let key = ((qs >> 16) & 0xffff_ffff) as u32;
+                        let qc = ((qs >> 48) & 3) as usize;
+                        let above =
+                            unsafe { *self.buf.get_unchecked(idx - self.row_bytes) };
+                        let avail = qs & (1u64 << 50) != 0;
+                        if avail {
+                            let probe = ((qs >> 51) & 0xff) as u8 == byte;
+                            let win = (probe && above != byte) as u32;
+                            self.quad_mask[c] =
+                                ((self.quad_mask[c] << 1) | win) & 0xffff;
+                            if self.quad_trials[c] < 16 {
+                                self.quad_trials[c] += 1;
+                            }
+                        }
+                        let entry = (1u64 << 63)
+                            | ((qc as u64) << 40)
+                            | ((key as u64) << 8)
+                            | v as u64;
+                        unsafe {
+                            *self.quad_table.get_unchecked_mut(slot) = entry;
                         }
                     }
                 }
@@ -1404,6 +1490,54 @@ mod tests {
             let got = m.tri_table[base];
             assert_eq!(got as u8, want_succ);
             assert_eq!((got >> 34) & 7, want_sup);
+        }
+    }
+
+    #[test]
+    fn v15_four_delta_successor_predicts_and_respects_gates() {
+        for &ch in &[1usize, 2, 3, 4] {
+            let w = 3usize;
+            let row_bytes = w * ch;
+            let rows = 40usize;
+            let mut m = MatchModel::new(row_bytes * rows, 15);
+            m.configure(w, ch, false);
+            m.hash_len = usize::MAX;
+            let delta: Vec<u8> = (0..row_bytes)
+                .map(|i| (20 + i * 7) as u8)
+                .collect();
+            let mut above = vec![0u8; row_bytes];
+            let mut saw_len20 = false;
+            let mut matched = 0usize;
+            for _y in 0..rows {
+                for off in 0..row_bytes {
+                    let byte = above[off].wrapping_add(delta[off]);
+                    m.begin_byte();
+                    if m.valid && m.origin == 5 && m.len == 20 {
+                        saw_len20 = true;
+                        if m.pred == byte {
+                            matched += 1;
+                        }
+                    }
+                    m.end_byte(byte);
+                    above[off] = byte;
+                }
+            }
+            assert!(saw_len20, "ch={ch}: length-20 candidate never selected");
+            assert!(matched > 0, "ch={ch}: length-20 candidate never predicted");
+        }
+        // Near-flat differences are filtered by both magnitude gates.
+        let mut m = MatchModel::new(4 * 40, 15);
+        m.configure(4, 1, false);
+        m.hash_len = usize::MAX;
+        let mut above = [0u8; 4];
+        for _ in 0..40 {
+            for off in 0..4 {
+                let byte = above[off].wrapping_add(2);
+                m.begin_byte();
+                assert!(!(m.valid && m.origin == 5 && m.len == 20));
+                m.end_byte(byte);
+                above[off] = byte;
+            }
         }
     }
 
