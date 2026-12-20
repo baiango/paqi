@@ -15,3 +15,7 @@ kodim05 encode = 33.925 G instructions (ceiling 33.930 G).
 | R28 tile phase context 25 | 499,734 | 499,734 | 0 | reverted: without R26 tile mapping selection the tile-phase/unselected hash measured adv 499,625 (-109; gate -3,200), controls 385,795 (-66), Kodak exact, 33.73G; block_permute 43,400->43,321 |
 | R26 eight-way dihedral tile candidate in indirect input | 499,734 | 499,734 | 0 | reverted: tile candidate path implemented in IndirectModel but the fixed single-path CLI preset (`Tuning::level(2)`) has `use_indirect=false`, so ordinary/tile indirect input is disabled and bytes were unchanged (499,734); added ~111M instructions from code layout/wider state, no ratio effect |
 | R27 per-tile candidate modular DC state | 499,734 | 499,734 | 0 | skipped: depends on R26 (reverted/inactive because indirect input disabled in fixed preset) |
+| R29 sparse long lags replacing slot 22 | 499,734 | 499,734 | 0 | reverted: adv 499,533 (-201; gate -12,850), controls/Kodak exact, diagonal_ramp 26,225->26,084 but block_shear +4, multi_period +6; 33.946G > 33.930G ceiling (row-boundary long-lag mismatch scans) |
+
+Final accepted state (R21 only): adversarial 15 **499,734 B**, controls **385,861 B**,
+Kodak **1,515,904 B**, kodim05 **~33.70G** instructions (ceiling 33.930G).
