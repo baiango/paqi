@@ -1649,6 +1649,14 @@ pub struct Model<
     r49_cand: [u16; 2],
     r49_med: [u16; 2],
     r49_n: [u8; 2],
+    /// R50: per-lane last-32 raw vertical step masks (in {0,1}, ones, MED
+    /// hits) and the current two-candidate raw U pair.
+    r50_v_mask: [u32; 2],
+    r50_one_mask: [u32; 2],
+    r50_med_mask: [u32; 2],
+    r50_active: bool,
+    r50_c0: u8,
+    r50_c1: u8,
     r29_med: Box<[u8; 2048 * 4]>,
     r29_cand: [u8; 2],
     r29_valid: u8,
@@ -2088,6 +2096,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r49_cand: [0; 2],
             r49_med: [0; 2],
             r49_n: [0; 2],
+            r50_v_mask: [0; 2],
+            r50_one_mask: [0; 2],
+            r50_med_mask: [0; 2],
+            r50_active: false,
+            r50_c0: 0,
+            r50_c1: 0,
             r29_med: Box::new([0; 2048 * 4]),
             r29_cand: [0; 2],
             r29_valid: 0,
@@ -4018,6 +4032,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.r49_k = 0;
             self.r49_armed = false;
+            self.r50_active = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4572,6 +4587,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 }
                             }
                         }
+                    }
+                }
+                if self.tuning.format_version >= 17
+                    && y > 0
+                    && self.src_cache.valid
+                    && self.r50_v_mask[lane] == u32::MAX
+                {
+                    let ones = self.r50_one_mask[lane].count_ones();
+                    let zeros = 32 - ones;
+                    if ones >= 4
+                        && zeros >= 4
+                        && self.r50_med_mask[lane].count_ones() <= 16
+                    {
+                        let raw_u = if c == 1 {
+                            (self.src_cache.u & 0xff) as u32
+                        } else {
+                            ((self.src_cache.u >> 16) & 0xff) as u32
+                        };
+                        let b0 = raw_u.wrapping_sub(pc_cur) & 0xff;
+                        self.r50_c0 = b0 as u8;
+                        self.r50_c1 = b0.wrapping_add(1) as u8;
+                        self.r50_active = true;
                     }
                 }
             }
@@ -6494,6 +6531,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 bias += s.clamp(-1024, 1024);
             }
         }
+        if self.tuning.format_version >= 17 && self.r50_active {
+            let bitpos = self.bitpos;
+            let b0 = self.r50_c0;
+            let b1 = self.r50_c1;
+            let s0 = ((1u32 << bitpos) | ((b0 as u32) >> (8 - bitpos))) == self.prefix;
+            let s1 = ((1u32 << bitpos) | ((b1 as u32) >> (8 - bitpos))) == self.prefix;
+            let bit0 = ((b0 as u32) >> (7 - bitpos)) & 1;
+            let bit1 = ((b1 as u32) >> (7 - bitpos)) & 1;
+            let common = match (s0, s1) {
+                (true, false) => Some(bit0),
+                (false, true) => Some(bit1),
+                (true, true) if bit0 == bit1 => Some(bit0),
+                _ => None,
+            };
+            if let Some(b) = common {
+                if b != 0 {
+                    bias += 896;
+                } else {
+                    bias -= 896;
+                }
+            }
+        }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
@@ -7020,6 +7079,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.raw_low_mask[lane] = 0;
                     self.raw_low_nz[lane] = 0;
                     self.raw_low_prev[lane] = s;
+                    if self.tuning.format_version >= 17 {
+                        if self.cur_y == 0 {
+                            self.r50_v_mask[lane] = 0;
+                            self.r50_one_mask[lane] = 0;
+                            self.r50_med_mask[lane] = 0;
+                        } else {
+                            let raw_u = if self.cur_c == 1 {
+                                (self.src_cache.u & 0xff) as u32
+                            } else {
+                                ((self.src_cache.u >> 16) & 0xff) as u32
+                            };
+                            let v = (s as u32).wrapping_sub(raw_u) & 0xff;
+                            let valid = v <= 1;
+                            self.r50_v_mask[lane] =
+                                (self.r50_v_mask[lane] << 1) | valid as u32;
+                            self.r50_one_mask[lane] = (self.r50_one_mask[lane] << 1)
+                                | ((v == 1) as u32);
+                            self.r50_med_mask[lane] = (self.r50_med_mask[lane] << 1)
+                                | ((self.med_cur == byte) as u32);
+                        }
+                    }
                 } else {
                     let d = s.wrapping_sub(self.raw_low_prev[lane]);
                     let success = d & 0x3f == 0;
@@ -7081,6 +7161,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             if self.r49_n[lane] < 16 {
                                 self.r49_n[lane] += 1;
                             }
+                        }
+                    }
+                    if self.tuning.format_version >= 17 {
+                        if self.cur_y == 0 {
+                            self.r50_v_mask[lane] = 0;
+                            self.r50_one_mask[lane] = 0;
+                            self.r50_med_mask[lane] = 0;
+                        } else {
+                            let raw_u = if self.cur_c == 1 {
+                                (self.src_cache.u & 0xff) as u32
+                            } else {
+                                ((self.src_cache.u >> 16) & 0xff) as u32
+                            };
+                            let v = (s as u32).wrapping_sub(raw_u) & 0xff;
+                            let valid = v <= 1;
+                            self.r50_v_mask[lane] =
+                                (self.r50_v_mask[lane] << 1) | valid as u32;
+                            self.r50_one_mask[lane] =
+                                (self.r50_one_mask[lane] << 1) | ((v == 1) as u32);
+                            self.r50_med_mask[lane] = (self.r50_med_mask[lane] << 1)
+                                | ((self.med_cur == byte) as u32);
                         }
                     }
                 }
