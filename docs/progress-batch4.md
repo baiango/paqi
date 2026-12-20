@@ -5,3 +5,5 @@ Kodak K4 = 1,514,643 B, kodim05 encode = 33.297G instructions (ceiling 33.930G).
 V16 shim introduced with R31 (frozen v15 fixture added).
 
 R31 ACCEPTED adv=1310816 ctl=384724 kodak=1514643 instr=33.330G (delta adv -31464; estimate -43000; ctl -1, Kodak 0)
+R32 SKIPPED alternative to accepted R31 (both claim slot 29; R31 measured -31464 vs R32 estimate -29000).
+R33 ACCEPTED adv=1308339 ctl=384725 kodak=1514643 instr=33.376G (delta -2477 vs parent; estimate -2700; ctl +1 vs parent but equal frozen baseline, Kodak 0)

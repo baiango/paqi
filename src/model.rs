@@ -1461,6 +1461,16 @@ pub struct Model<
     seg_ins_ok: bool,
     seg_ins_tag: u32,
     seg_abs: u32,
+    /// R33 two-H short-probe dictionary, shadow hit mask/trial count and
+    /// separate pending offer for the local-3 byte.
+    short_entry: Box<[SegEntry; 2048]>,
+    short_pred: u8,
+    short_pred_ok: bool,
+    short_hits: [u32; 4],
+    short_trials: [u8; 4],
+    short_ins_ok: bool,
+    short_ins_tag: u32,
+    short_abs: u32,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1721,6 +1731,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             seg_ins_ok: false,
             seg_ins_tag: 0,
             seg_abs: 0,
+            short_entry: Box::new([SegEntry::default(); 2048]),
+            short_pred: 0,
+            short_pred_ok: false,
+            short_hits: [0; 4],
+            short_trials: [0; 4],
+            short_ins_ok: false,
+            short_ins_tag: 0,
+            short_abs: 0,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3864,6 +3882,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[29].reset();
             self.seg_pred_ok = false;
             self.seg_ins_ok = false;
+            self.short_pred_ok = false;
+            self.short_ins_ok = false;
             let w = img.width as usize;
             let local = x & 15;
             let span0 = x & !15;
@@ -3875,34 +3895,71 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let channels = img.channels as usize;
                 let stride = w * channels;
                 let samples = &img.samples;
-                if local == 4 || local == 15 {
+                let cur_abs = y * w + span0;
+                if local == 3 || local == 4 || local == 15 {
                     let p = y * stride + span0 * channels + c;
                     let s0 = (samples[p] & 0xff) as u32;
                     let s1 = (samples[p + channels] & 0xff) as u32;
                     let s2 = (samples[p + 2 * channels] & 0xff) as u32;
-                    let s3 = (samples[p + 3 * channels] & 0xff) as u32;
                     let h1 = s1.wrapping_sub(s0) & 0xff;
                     let h2 = s2.wrapping_sub(s1) & 0xff;
-                    let h3 = s3.wrapping_sub(s2) & 0xff;
-                    if h1 != h2 && h1 != h3 && h2 != h3 {
-                        let tag =
-                            h1 | (h2 << 8) | (h3 << 16) | ((c as u32) << 24);
-                        if local == 4 {
-                            let bin =
-                                (tag.wrapping_mul(0x9e37_79b1) >> 20) as usize;
-                            let e = self.seg_entry[bin];
-                            let cur_abs = y * w + span0;
-                            if e.tag == tag {
-                                let src_abs = e.src as usize;
-                                if src_abs + 15 < cur_abs {
-                                    self.seg_src[c] = e.src;
-                                    self.seg_active[c] = true;
+                    if local == 3 || local == 15 {
+                        if h1 != h2 {
+                            let stag = h1 | (h2 << 8) | ((c as u32) << 16);
+                            if local == 3 {
+                                let bin =
+                                    (stag.wrapping_mul(0x9e37_79b1) >> 21) as usize;
+                                let e = self.short_entry[bin];
+                                if e.tag == stag {
+                                    let src_abs = e.src as usize;
+                                    if src_abs + 15 < cur_abs {
+                                        let src = e.src as usize;
+                                        let a = (samples[(src + 3) * channels + c]
+                                            & 0xff) as u32;
+                                        let b = (samples[(src + 2) * channels + c]
+                                            & 0xff) as u32;
+                                        let pred =
+                                            l.wrapping_add(a.wrapping_sub(b) & 0xff) & 255;
+                                        self.short_pred = pred as u8;
+                                        self.short_pred_ok = true;
+                                        if self.short_trials[c] >= 32
+                                            && self.short_hits[c].count_ones() >= 30
+                                        {
+                                            self.preds[29].set(pred);
+                                        }
+                                    }
                                 }
+                            } else {
+                                self.short_ins_ok = true;
+                                self.short_ins_tag = stag;
+                                self.short_abs = cur_abs as u32;
                             }
-                        } else {
-                            self.seg_ins_ok = true;
-                            self.seg_ins_tag = tag;
-                            self.seg_abs = (y * w + span0) as u32;
+                        }
+                    }
+                    if local == 4 || local == 15 {
+                        let s3 = (samples[p + 3 * channels] & 0xff) as u32;
+                        let h3 = s3.wrapping_sub(s2) & 0xff;
+                        if h1 != h2 && h1 != h3 && h2 != h3 {
+                            let tag = h1
+                                | (h2 << 8)
+                                | (h3 << 16)
+                                | ((c as u32) << 24);
+                            if local == 4 {
+                                let bin =
+                                    (tag.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+                                let e = self.seg_entry[bin];
+                                if e.tag == tag {
+                                    let src_abs = e.src as usize;
+                                    if src_abs + 15 < cur_abs {
+                                        self.seg_src[c] = e.src;
+                                        self.seg_active[c] = true;
+                                    }
+                                }
+                            } else {
+                                self.seg_ins_ok = true;
+                                self.seg_ins_tag = tag;
+                                self.seg_abs = cur_abs as u32;
+                            }
                         }
                     }
                 }
@@ -4711,6 +4768,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         src: self.seg_abs,
                     };
                     self.seg_ins_ok = false;
+                }
+                if self.short_pred_ok {
+                    let c = self.ch.min(3);
+                    let hit = self.short_pred == byte;
+                    self.short_hits[c] = (self.short_hits[c] << 1) | hit as u32;
+                    if self.short_trials[c] < 32 {
+                        self.short_trials[c] += 1;
+                    }
+                    self.short_pred_ok = false;
+                }
+                if self.short_ins_ok {
+                    let tag = self.short_ins_tag;
+                    let bin = (tag.wrapping_mul(0x9e37_79b1) >> 21) as usize;
+                    self.short_entry[bin] = SegEntry {
+                        tag,
+                        src: self.short_abs,
+                    };
+                    self.short_ins_ok = false;
                 }
                 if self.cur_x & 15 == 15 {
                     self.seg_active[self.ch.min(3)] = false;
