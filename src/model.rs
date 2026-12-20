@@ -1412,6 +1412,19 @@ pub struct Model<
     dir2_cur_ok: bool,
     dir2_col_miss: bool,
     layout_channels: u8,
+    /// v17 R08 per-lane exact R01-offer windows and prefix-boost state.
+    r08_mask24: [u32; 4],
+    r08_mask32: [u32; 4],
+    r08_streak: [u8; 4],
+    r08_bias: [u16; 4],
+    /// v17 R03 independent raw lane directories (R,G,B) and per-lane offers.
+    rlane_dir: Box<[RowDirEntry; 3 * 4096]>,
+    rlane_q: [u8; 3],
+    rlane_active: [bool; 3],
+    rlane_pred: [u8; 3],
+    rlane_ok: [bool; 3],
+    rlane_miss: [u8; 3],
+    rlane_stored: [u8; 4],
     /// v16 R08 lag promoted second from the completed strong row, if any.
     strong_q: u8,
     /// R21: current-row prefix mismatch sums (16 per mismatch) per channel and
@@ -1801,6 +1814,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             dir2_cur_ok: false,
             dir2_col_miss: false,
             layout_channels: 0,
+            r08_mask24: [0; 4],
+            r08_mask32: [0; 4],
+            r08_streak: [0; 4],
+            r08_bias: [0; 4],
+            rlane_dir: Box::new([RowDirEntry::default(); 3 * 4096]),
+            rlane_q: [0; 3],
+            rlane_active: [false; 3],
+            rlane_pred: [0; 3],
+            rlane_ok: [false; 3],
+            rlane_miss: [0; 3],
+            rlane_stored: [0; 4],
             strong_q: 0,
             row_prefix: Box::new([[0; REF_LAGS + 1]; 4]),
             row_prefix_n: [0; 4],
@@ -3288,6 +3312,133 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.indirect_on
     }
 
+    /// v17 R03: maintain independent raw-lane (R,G,B) row directories keyed
+    /// by the 16 raw horizontal differences at x=5..20, queried at x=21.
+    fn raw_lane_step(&mut self, f: &Frame, x: usize, y: usize) {
+        if self.tuning.format_version < 17
+            || !self.config.lifted_rgb
+            || f.ch < 3
+            || self.channel_planar
+        {
+            self.rlane_ok = [false; 3];
+            return;
+        }
+        if x == 0 {
+            self.rlane_q = [0; 3];
+            self.rlane_active = [false; 3];
+            self.rlane_miss = [0; 3];
+            self.rlane_pred = [0; 3];
+            self.rlane_ok = [false; 3];
+        }
+        self.rlane_ok = [false; 3];
+        let fw = f.w as usize;
+        if x == 21 && fw > 21 && self.raw_cur.len() >= fw {
+            let multi = [true; 3];
+            let mut hs = [[0u8; 16]; 3];
+            for lane in 0..3usize {
+                let shift = lane * 8;
+                let mut prev = ((self.raw_cur[4] >> shift) & 0xff) as u8;
+                let mut tag = 0x811c_9dc5u32 ^ (lane as u32).wrapping_mul(0x9e37_79b1);
+                let mut distinct = false;
+                for k in 0..16usize {
+                    let xi = 5 + k;
+                    let cur = ((self.raw_cur[xi] >> shift) & 0xff) as u8;
+                    let hv = cur.wrapping_sub(prev);
+                    hs[lane][k] = hv;
+                    if k > 0 && hv != hs[lane][0] {
+                        distinct = true;
+                    }
+                    tag = (tag ^ hv as u32).wrapping_mul(0x0100_0193);
+                    prev = cur;
+                }
+                if !distinct || !multi[lane] {
+                    self.rlane_active[lane] = false;
+                    self.rlane_q[lane] = 0;
+                    continue;
+                }
+                let htag = tag.wrapping_mul(0x9E37_79B1);
+                let bin = (((htag ^ (htag >> 16)) as usize) & 2047) * 2;
+                let base = lane * 4096 + bin;
+                let mut best_age = u32::MAX;
+                for way in 0..2usize {
+                    let e = self.rlane_dir[base + way];
+                    if e.row == 0 || e.tag != tag {
+                        continue;
+                    }
+                    let row = (e.row - 1) as usize;
+                    if row >= y {
+                        continue;
+                    }
+                    let age = y - row;
+                    if age < 1 || age > 128 || age as u32 >= best_age {
+                        continue;
+                    }
+                    let mut ok = true;
+                    let mut prev_src =
+                        (f.raw_pixel_at(4, row as isize, false)[lane] & 0xff) as u8;
+                    for k in 0..16usize {
+                        let xi = 5 + k;
+                        let cur_src =
+                            (f.raw_pixel_at(xi as isize, row as isize, false)[lane]
+                                & 0xff) as u8;
+                        if cur_src.wrapping_sub(prev_src) != hs[lane][k] {
+                            ok = false;
+                            break;
+                        }
+                        prev_src = cur_src;
+                    }
+                    if ok {
+                        best_age = age as u32;
+                    }
+                }
+                if best_age != u32::MAX {
+                    self.rlane_q[lane] = best_age as u8;
+                    self.rlane_active[lane] = true;
+                    self.rlane_miss[lane] = 0;
+                } else {
+                    self.rlane_q[lane] = 0;
+                    self.rlane_active[lane] = false;
+                }
+                let entry = RowDirEntry {
+                    tag,
+                    row: (y as u32).wrapping_add(1),
+                };
+                let w0 = self.rlane_dir[base];
+                let w1 = self.rlane_dir[base + 1];
+                if w0.row != 0 && w0.tag == tag {
+                    self.rlane_dir[base] = entry;
+                } else if w1.row != 0 && w1.tag == tag {
+                    self.rlane_dir[base + 1] = entry;
+                } else if w1.row == 0 {
+                    self.rlane_dir[base + 1] = entry;
+                } else if w0.row == 0 || w0.row <= w1.row {
+                    self.rlane_dir[base] = entry;
+                } else {
+                    self.rlane_dir[base + 1] = entry;
+                }
+            }
+        }
+        if x >= 21 && y >= 1 {
+            let left = self.src_cache.l;
+            for lane in 0..3usize {
+                let q = self.rlane_q[lane] as usize;
+                if !self.rlane_active[lane] || q == 0 || y < q {
+                    continue;
+                }
+                let row = y - q;
+                let src_cur =
+                    (f.raw_pixel_at(x as isize, row as isize, false)[lane] & 0xff) as u8;
+                let src_left =
+                    (f.raw_pixel_at(x as isize - 1, row as isize, false)[lane] & 0xff)
+                        as u8;
+                let raw_left = ((left >> (lane * 8)) & 0xff) as u8;
+                let pred = raw_left.wrapping_add(src_cur.wrapping_sub(src_left));
+                self.rlane_pred[lane] = pred;
+                self.rlane_ok[lane] = true;
+            }
+        }
+    }
+
     /// R40: fill the source-domain neighbourhood cache once for pixel (x,y).
     /// Neighbours are fully decoded; the current pixel's unknown bytes are
     /// never read. Raw rows are accumulated as pixels finish.
@@ -3369,6 +3520,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_high,
             phase,
         };
+        if self.tuning.format_version >= 17 {
+            self.raw_lane_step(f, x, y);
+        }
     }
 
     /// R39: source-domain B terms for RGBA alpha contexts when both G and
@@ -4396,6 +4550,34 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.preds[29].set(pred);
                     }
                 }
+            }
+        }
+
+        // v17 R03: independent raw lane reconstructions offered in slot 29.
+        if self.tuning.format_version >= 17
+            && self.config.lifted_rgb
+            && NP >= N_PRED_EXPERTS_V14
+            && c < 3
+        {
+            let offer = if c == 0 {
+                if self.rlane_ok[0] && self.rlane_ok[1] {
+                    Some(self.rlane_pred[0].wrapping_sub(self.rlane_pred[1]))
+                } else {
+                    None
+                }
+            } else if c == 1 {
+                if self.rlane_ok[0] {
+                    Some(self.rlane_pred[0].wrapping_sub(pc_cur as u8))
+                } else {
+                    None
+                }
+            } else if self.rlane_ok[2] {
+                Some(self.rlane_pred[2].wrapping_sub(pc_cur as u8))
+            } else {
+                None
+            };
+            if let Some(pred) = offer {
+                self.preds[29].set(pred as u32);
             }
         }
 
@@ -5759,6 +5941,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.dir_enabled[ci] = false;
                 }
                 self.dir_cur_ok = false;
+            }
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && self.layout_channels >= 3
+            {
+                let cur_c = self.cur_c as usize;
+                if cur_c < 4 {
+                    self.rlane_stored[cur_c] = byte;
+                }
+                if cur_c == 1 {
+                    let g = byte;
+                    let actual_r = self.rlane_stored[0].wrapping_add(g);
+                    for (lane, actual) in [(0usize, actual_r), (1usize, g)] {
+                        if self.rlane_ok[lane] {
+                            let miss = (self.rlane_pred[lane] != actual) as u8;
+                            self.rlane_miss[lane] =
+                                (self.rlane_miss[lane] << 1) | miss;
+                            if self.rlane_miss[lane].count_ones() >= 3 {
+                                self.rlane_active[lane] = false;
+                            }
+                        }
+                    }
+                } else if cur_c == 2 {
+                    let actual_b = byte.wrapping_add(self.rlane_stored[1]);
+                    if self.rlane_ok[2] {
+                        let miss = (self.rlane_pred[2] != actual_b) as u8;
+                        self.rlane_miss[2] = (self.rlane_miss[2] << 1) | miss;
+                        if self.rlane_miss[2].count_ones() >= 3 {
+                            self.rlane_active[2] = false;
+                        }
+                    }
+                }
             }
             if self.tuning.format_version >= 17 && self.dir2_cur_ok {
                 if self.dir2_cur != byte {
