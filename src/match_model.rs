@@ -84,6 +84,11 @@ pub struct MatchModel {
     quad_state: u64,
     quad_mask: [u32; 4],
     quad_trials: [u8; 4],
+    /// Version-15 vertical length-8/9 proposal evidence: rolling hits and
+    /// trial count per channel, plus packed per-byte pending observation.
+    vert_ev_mask: [u32; 4],
+    vert_ev_trials: [u8; 4],
+    vert_ev_state: u64,
     ch_tag: usize,
     /// Current byte's normalized context.
     norm_enabled: bool,
@@ -206,6 +211,9 @@ impl MatchModel {
             quad_state: 0,
             quad_mask: [0; 4],
             quad_trials: [0; 4],
+            vert_ev_mask: [0; 4],
+            vert_ev_trials: [0; 4],
+            vert_ev_state: 0,
             ch_tag: 0,
             norm_enabled,
             row_bytes: 0,
@@ -358,6 +366,7 @@ impl MatchModel {
         self.tri_state = 0;
         self.short_state = 0;
         self.quad_state = 0;
+        self.vert_ev_state = 0;
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.dbuf.len(), self.buf.len());
             debug_assert_eq!(pos % self.row_bytes, self.row_off);
@@ -591,6 +600,11 @@ impl MatchModel {
                 let above = unsafe { *self.buf.get_unchecked(pos - self.row_bytes) };
                 let v = unsafe { *self.vbuf.get_unchecked(self.vptr) };
                 let pred = v.wrapping_add(above);
+                if self.v15 && (self.vlen == 8 || self.vlen == 9) {
+                    let c = self.ch_tag;
+                    self.vert_ev_state =
+                        1 | ((pred as u64) << 1) | ((c as u64) << 9);
+                }
                 vert_cand = Some((self.vlen, pred));
             }
         }
@@ -770,7 +784,12 @@ impl MatchModel {
             };
             let mut chosen_origin = origin;
             if let Some((vl, vp)) = vert_cand {
-                if vl > chosen_len && (self.hash_len != 6 || vl >= 10) {
+                let evidence = self.v15
+                    && self.vert_ev_trials[self.ch_tag] >= 16
+                    && self.vert_ev_mask[self.ch_tag].count_ones() >= 15;
+                if vl > chosen_len
+                    && (self.hash_len != 6 || vl >= 10 || evidence)
+                {
                     chosen_len = vl;
                     chosen_pred = Some(vp);
                     chosen_origin = 3;
@@ -1042,6 +1061,16 @@ impl MatchModel {
                 if self.ch_tag >= self.row_stride {
                     self.ch_tag = 0;
                 }
+            }
+        }
+        if self.v15 && self.vert_ev_state & 1 != 0 {
+            let ev = self.vert_ev_state;
+            let c = ((ev >> 9) & 3) as usize;
+            let pred = ((ev >> 1) & 0xff) as u8;
+            let hit = (pred == byte) as u32;
+            self.vert_ev_mask[c] = ((self.vert_ev_mask[c] << 1) | hit) & 0xffff;
+            if self.vert_ev_trials[c] < 16 {
+                self.vert_ev_trials[c] += 1;
             }
         }
         self.buf.push(byte);
@@ -1539,6 +1568,36 @@ mod tests {
                 above[off] = byte;
             }
         }
+    }
+
+    #[test]
+    fn v15_vertical_short_proposal_evidence_tracks_hits() {
+        let w = 8usize;
+        let rows = 4usize;
+        let row_bytes = w;
+        let mut m = MatchModel::new(row_bytes * rows, 15);
+        m.configure(w, 1, false);
+        m.hash_len = 6;
+        // Row 0: bytes 20, V=20. Row 1: bytes 40, V=20.
+        for _ in 0..2 {
+            for _ in 0..w {
+                let byte = if m.buf.is_empty() { 20 } else { 40 };
+                m.begin_byte();
+                m.end_byte(byte);
+            }
+        }
+        // Each subsequent byte gets a synthetic length-9 proposal.
+        for pos in row_bytes * 2..row_bytes * rows {
+            m.vlen = 8;
+            m.vptr = pos - 2;
+            m.begin_byte();
+            assert!(m.vert_ev_state & 1 != 0, "proposal at {pos} not tracked");
+            let pred = ((m.vert_ev_state >> 1) & 0xff) as u8;
+            m.end_byte(pred);
+        }
+        assert_eq!(m.vert_ev_trials[0], 16);
+        assert_eq!(m.vert_ev_mask[0].count_ones(), 16);
+        assert!(m.vert_ev_mask[0].count_ones() >= 14);
     }
 
     #[test]
