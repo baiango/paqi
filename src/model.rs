@@ -1467,6 +1467,14 @@ pub struct Model<
     raw_h_raw: [u8; 2],
     raw_h_pc: [u8; 2],
     raw_h_lane: u8,
+    /// R24 v17: per-lane 24-trial exact / near / MED masks for the two-row
+    /// raw gradient hypothesis, plus the pending stored-byte proposal.
+    raw_2r_mask: [u32; 2],
+    raw_2r_near: [u32; 2],
+    raw_2r_med: [u32; 2],
+    raw_2r_trials: [u8; 2],
+    raw_2r_pred: u8,
+    raw_2r_lane: u8,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1771,6 +1779,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_h_raw: [0; 2],
             raw_h_pc: [0; 2],
             raw_h_lane: 2,
+            raw_2r_mask: [0; 2],
+            raw_2r_near: [0; 2],
+            raw_2r_med: [0; 2],
+            raw_2r_trials: [0; 2],
+            raw_2r_pred: 0,
+            raw_2r_lane: 2,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3189,6 +3203,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if self.tuning.format_version >= 17 {
             self.raw_h_lane = 2;
+            self.raw_2r_lane = 2;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4670,6 +4685,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            // R24 (v17): two-row raw gradient T=S_L+S(x,y-2)-S(x-1,y-2)
+            // offered to slot 26 after a 24-trial lane record.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && img.channels >= 3
+                && y >= 2
+                && x >= 1
+                && (c == 1 || c == 2)
+            {
+                let lane = c - 1;
+                let shift = if c == 1 { 0 } else { 16 };
+                let s_l = (self.src_cache.l >> shift) & 0xff;
+                let r2 = f.raw_pixel_at(xi, yi - 2, interior);
+                let r2l = f.raw_pixel_at(xi - 1, yi - 2, interior);
+                let s2 = if c == 1 { r2[0] } else { r2[2] };
+                let s2l = if c == 1 { r2l[0] } else { r2l[2] };
+                let t = s_l.wrapping_add(s2).wrapping_sub(s2l) & 0xff;
+                let pred = t.wrapping_sub(pc_cur) & 0xff;
+                self.raw_2r_pred = pred as u8;
+                self.raw_2r_lane = lane as u8;
+                let hits = self.raw_2r_mask[lane].count_ones();
+                let med_hits = self.raw_2r_med[lane].count_ones();
+                let eligible = self.raw_2r_trials[lane] >= 24
+                    && ((hits >= 18 && hits >= med_hits + 8 && (self.raw_2r_mask[lane] & 1) != 0)
+                        || (hits >= 15
+                            && self.raw_2r_near[lane].count_ones() == 24
+                            && med_hits <= 4));
+                if eligible && !self.preds[26].valid {
+                    self.preds[26].set(pred);
+                }
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -4987,6 +5034,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.raw_h_mask[lane] = (self.raw_h_mask[lane] << 1) | hit as u16;
                 self.raw_h_med[lane] = (self.raw_h_med[lane] << 1) | med_hit as u16;
                 self.raw_h_lane = 2;
+            }
+            if self.tuning.format_version >= 17 && self.raw_2r_lane < 2 {
+                let lane = self.raw_2r_lane as usize;
+                let exact = self.raw_2r_pred == byte;
+                let near = (self.raw_2r_pred.wrapping_sub(byte) as i8).unsigned_abs() <= 1;
+                let med_hit = self.med_cur == byte;
+                self.raw_2r_mask[lane] = (self.raw_2r_mask[lane] << 1) | exact as u32;
+                self.raw_2r_near[lane] = (self.raw_2r_near[lane] << 1) | near as u32;
+                self.raw_2r_med[lane] = (self.raw_2r_med[lane] << 1) | med_hit as u32;
+                if self.raw_2r_trials[lane] < 24 {
+                    self.raw_2r_trials[lane] += 1;
+                }
+                self.raw_2r_lane = 2;
             }
             if self.tuning.format_version >= 16 && self.raw_low_lane < 2 {
                 let lane = self.raw_low_lane as usize;
