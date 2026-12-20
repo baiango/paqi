@@ -3016,7 +3016,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.hashes[22] = mix2(mix2(salt, delta), (ql << 4) | qu);
             self.hashes[23] = mix2(salt, (delta != 0) as u32 | ((self.ref_valid as u32) << 1));
-            self.hashes[24] = 0;
+            self.hashes[24] = if self.tuning.format_version >= 14 {
+                mix2(
+                    salt,
+                    mix2(
+                        q8(l.wrapping_sub(ul) & 255),
+                        mix2(
+                            q8(u.wrapping_sub(uu) & 255),
+                            q8(ul.wrapping_sub(uul) & 255),
+                        ),
+                    ),
+                )
+            } else {
+                0
+            };
             self.hashes[25] = 0;
         }
 
