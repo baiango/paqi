@@ -93,6 +93,8 @@ pub struct ModelConfig {
     pub mismatch_mode: u8,
     pub dc_mode: u8,
     pub ref_mode: u8,
+    /// Fixed 8-bit RGB Diff lift layout: stored channels are A=R-G, G, C=B-G.
+    pub lifted_rgb: bool,
 }
 
 impl ModelConfig {
@@ -1471,6 +1473,11 @@ pub struct Model<
     short_ins_ok: bool,
     short_ins_tag: u32,
     short_abs: u32,
+    /// R34 last validated G continuation pointer and A low-six-bit logit.
+    g_ptr_valid: bool,
+    g_ptr_src: u32,
+    r34_ok: bool,
+    r34_low6: u8,
     med_cur: u8,
     vert_prev: Vec<u8>,
     vert_ref: Vec<u8>,
@@ -1739,6 +1746,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             short_ins_ok: false,
             short_ins_tag: 0,
             short_abs: 0,
+            g_ptr_valid: false,
+            g_ptr_src: 0,
+            r34_ok: false,
+            r34_low6: 0,
             med_cur: 0,
             vert_prev: Vec::new(),
             vert_ref: Vec::new(),
@@ -3979,6 +3990,65 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        // R34: reuse last pixel's validated G continuation pointer to predict
+        // the low six bits of the leading lifted A channel (R-G), assuming
+        // raw R increments stay multiples of 64. No current-pixel G read.
+        self.r34_ok = false;
+        if self.tuning.format_version >= 16
+            && NP >= N_PRED_EXPERTS_V14
+            && c == 0
+            && self.config.lifted_rgb
+        {
+            let local = x & 15;
+            if local == 0 {
+                self.g_ptr_valid = false;
+            }
+            if local >= 5
+                && self.g_ptr_valid
+                && self.seg_hits[1].count_ones() >= 7
+                && x >= 9
+                && y < img.height as usize
+            {
+                let w = img.width as usize;
+                let channels = img.channels as usize;
+                let stride = w * channels;
+                let samples = &img.samples;
+                let base = y * stride;
+                let mut prev_r = 0u32;
+                let mut first_d = 0u32;
+                let mut varied = false;
+                let mut ok = true;
+                for k in 0..9usize {
+                    let xi = x - 9 + k;
+                    let a = (samples[base + xi * channels] & 0xff) as u32;
+                    let g = (samples[base + xi * channels + 1] & 0xff) as u32;
+                    let r = a.wrapping_add(g) & 0xff;
+                    if k > 0 {
+                        let d = r.wrapping_sub(prev_r) & 0xff;
+                        if d & 63 != 0 {
+                            ok = false;
+                            break;
+                        }
+                        if k == 1 {
+                            first_d = d;
+                        } else if d != first_d {
+                            varied = true;
+                        }
+                    }
+                    prev_r = r;
+                }
+                if ok && varied {
+                    let src = self.g_ptr_src as usize;
+                    let gs = (samples[(src + local) * channels + 1] & 0xff) as u32;
+                    let gl =
+                        (samples[(src + local - 1) * channels + 1] & 0xff) as u32;
+                    let h_gref = gs.wrapping_sub(gl) & 0xff;
+                    self.r34_low6 = (l.wrapping_sub(h_gref) & 0x3f) as u8;
+                    self.r34_ok = true;
+                }
+            }
+        }
+
         if self.tuning.format_version >= 14 {
             let vpred = (2 * u as i32 - uu as i32) & 255;
             self.cert_pred = vpred as u8;
@@ -4537,6 +4607,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.sel_base * 8 + self.bitpos as usize
         };
         self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
+<<<<<<< HEAD
         let bias = if self.tuning.format_version >= 16
             && self.raw_low_armed
             && self.bitpos >= 2
@@ -4547,10 +4618,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 s
             } else {
                 -s
+=======
+        let extra = if self.r34_ok && self.bitpos >= 2 {
+            if (self.r34_low6 >> (7 - self.bitpos)) & 1 != 0 {
+                896
+            } else {
+                -896
+>>>>>>> f310ee9 (R34: Reuse the match for the first lifted channel)
             }
         } else {
             0
         };
+<<<<<<< HEAD
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
         } else {
@@ -4558,6 +4637,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 .predict_with_bias(&self.inputs[..self.mix_n], bias)
         };
         pr.clamp(1, 4095)
+=======
+        self.mixer
+            .predict_with_logit(&self.inputs[..self.mix_n], extra)
+            .clamp(1, 4095)
+>>>>>>> f310ee9 (R34: Reuse the match for the first lifted channel)
     }
 
     #[inline]
@@ -4758,7 +4842,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if !hit {
                         self.seg_active[c] = false;
                     }
+                    if c == 1 {
+                        self.g_ptr_valid = hit;
+                        if hit {
+                            self.g_ptr_src = self.seg_src[1];
+                        }
+                    }
                     self.seg_pred_ok = false;
+                } else if self.ch.min(3) == 1 {
+                    self.g_ptr_valid = false;
                 }
                 if self.seg_ins_ok {
                     let tag = self.seg_ins_tag;

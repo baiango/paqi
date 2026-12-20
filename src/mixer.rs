@@ -57,13 +57,20 @@ impl Mixer {
     /// the matching [`Mixer::update_with`] call.
     #[inline]
     pub fn predict_with(&mut self, inputs: &[i32]) -> i32 {
+        self.predict_with_logit(inputs, 0)
+    }
+
+    /// Like [`Mixer::predict_with`] but adds an external signed logit (in the
+    /// same integer units as `dot >> 16`) before the single squash clamp.
+    #[inline]
+    pub fn predict_with_logit(&mut self, inputs: &[i32], extra: i32) -> i32 {
         let base = self.sel * self.n;
         let ws = &self.w[base..base + self.n];
         let mut dot: i64 = 0;
         for (&w, &x) in ws.iter().zip(inputs.iter()) {
             dot += (w as i64) * (x as i64);
         }
-        self.pr = self.squash_logit((dot >> 16) as i32);
+        self.pr = self.squash_logit((dot >> 16) as i32 + extra);
         self.pr
     }
 

@@ -774,7 +774,6 @@ fn byte_plane(img: &ImageData, shift: u32) -> ImageData {
 
 fn model_config(v10: &V10Header, channel_planar: bool, lifted_rgb: bool) -> ModelConfig {
     ModelConfig {
-        lifted_rgb,
         features: v10.features,
         spatial: v10.spatial,
         period_y: v10.period_y,
@@ -788,6 +787,7 @@ fn model_config(v10: &V10Header, channel_planar: bool, lifted_rgb: bool) -> Mode
         mismatch_mode: v10.mismatch_mode,
         dc_mode: v10.dc_mode,
         ref_mode: v10.ref_mode,
+        lifted_rgb,
     }
 }
 
@@ -916,6 +916,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
+            false,
         )?;
         let lo = decode_payload(
             header.width,
@@ -926,6 +927,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
+            false,
         )?;
         hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
     } else {
@@ -945,6 +947,10 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.channel_planar,
             lifted_rgb,
             &header.v10,
+            header.bits == 8
+                && header.color == ColorMode::Diff
+                && header.channels >= 3
+                && !header.channel_planar,
         )?
     };
     let mut img = ImageData {
