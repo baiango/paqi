@@ -11,26 +11,39 @@
 
 pub const DEFAULT_LIMIT: u32 = 127;
 
-const SHIFT_FOR: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut n = 0usize;
-    while n < 256 {
-        let mut v = n + 1;
-        let mut bits = 0u32;
-        while v > 1 {
-            v >>= 1;
-            bits += 1;
-        }
-        t[n] = if 1 + bits > 7 { 7 } else { 1 + bits } as u8;
-        n += 1;
+const fn shift_for(n: u32) -> u32 {
+    let mut v = n + 1;
+    let mut bits = 0u32;
+    while v > 1 {
+        v >>= 1;
+        bits += 1;
     }
-    t
-};
+    if 1 + bits > 7 {
+        7
+    } else {
+        1 + bits
+    }
+}
+
+/// R49: one immutable row per counter limit. Each entry packs the adaptation
+/// shift in the low byte and the count-increment flag in bit 16.
+static UPDATE_ROWS: std::sync::LazyLock<Box<[[u32; 256]; 256]>> =
+    std::sync::LazyLock::new(|| {
+        let mut rows = Box::new([[0u32; 256]; 256]);
+        for (limit, row) in rows.iter_mut().enumerate() {
+            let lim = (limit as u32).clamp(4, 255);
+            for (n, word) in row.iter_mut().enumerate() {
+                let carry = ((n as u32) < lim) as u32;
+                *word = shift_for(n as u32) | (carry << 16);
+            }
+        }
+        rows
+    });
 
 pub struct CounterTable {
     slots: Vec<u32>,
     mask: usize,
-    limit: u32,
+    update_row: &'static [u32; 256],
 }
 
 impl CounterTable {
@@ -41,10 +54,12 @@ impl CounterTable {
     pub fn with_limit(bits: u32, limit: u32) -> Self {
         let bits = bits.clamp(4, 26);
         let size = 1usize << bits;
+        let limit = limit.clamp(4, 255);
+        let rows = std::sync::LazyLock::force(&UPDATE_ROWS);
         Self {
             slots: vec![0x8000u32; size],
             mask: size - 1,
-            limit: limit.clamp(4, 255),
+            update_row: &rows[limit as usize],
         }
     }
 
@@ -83,11 +98,12 @@ impl CounterTable {
         let n = s >> 16;
         let target = (bit as i32) * 65535;
         debug_assert!(n < 256);
-        // SAFETY: `limit` is clamped to 255 and `n` starts at zero and is
-        // capped at `limit`, so `n` is always in 0..=255.
-        let shift = unsafe { *SHIFT_FOR.get_unchecked(n as usize) } as i32;
+        // SAFETY: `n` starts at zero and is capped at the row's limit, so `n`
+        // is always in 0..=255.
+        let word = unsafe { *self.update_row.get_unchecked(n as usize) };
+        let shift = (word & 0xff) as i32;
         let d = (target - p) >> shift;
-        let carry = ((n < self.limit) as u32) << 16;
+        let carry = word & 0x0001_0000;
         unsafe {
             *self.slots.get_unchecked_mut(idx) =
                 s.wrapping_add(d as u32).wrapping_add(carry);
@@ -153,19 +169,35 @@ mod tests {
 
     #[test]
     fn additive_update_matches_reference() {
-        let limit = 255u32;
-        let mut c = CounterTable::with_limit(4, limit);
-        for p in 0..=65535u32 {
-            for bit in 0..=1u32 {
-                for n in [0u32, 1, 14, 15, 63, 254, 255] {
-                    c.slots[0] = (n << 16) | p;
+        for limit in [4u32, 15, 31, 63, 255] {
+            let mut c = CounterTable::with_limit(4, limit);
+            for p in [0u32, 1, 8, 32767, 32768, 65534, 65535] {
+                for bit in 0..=1u32 {
+                    for n in 0..=limit {
+                        c.slots[0] = (n << 16) | p;
+                        c.update_premasked(0, bit);
+                        let target = (bit as i32) * 65535;
+                        let shift = shift_for(n) as i32;
+                        let np = (p as i32) + ((target - p as i32) >> shift);
+                        let nn = (n + 1).min(limit);
+                        let want = (np as u32 & 0xffff) | (nn << 16);
+                        assert_eq!(c.slots[0], want, "limit={limit} p={p} bit={bit} n={n}");
+                    }
+                }
+            }
+        }
+        // Exhaust every packed row entry up to each limit for both bits.
+        for limit in 4u32..=255 {
+            let mut c = CounterTable::with_limit(4, limit);
+            for n in 0..=limit {
+                for bit in 0..=1u32 {
+                    c.slots[0] = (n << 16) | 12345;
                     c.update_premasked(0, bit);
-                    let target = (bit as i32) * 65535;
-                    let shift = SHIFT_FOR[n as usize] as i32;
-                    let np = (p as i32) + ((target - p as i32) >> shift);
+                    let shift = shift_for(n) as i32;
+                    let np = 12345 + (((bit as i32) * 65535 - 12345) >> shift);
                     let nn = (n + 1).min(limit);
                     let want = (np as u32 & 0xffff) | (nn << 16);
-                    assert_eq!(c.slots[0], want, "p={p} bit={bit} n={n}");
+                    assert_eq!(c.slots[0], want, "limit={limit} bit={bit} n={n}");
                 }
             }
         }
