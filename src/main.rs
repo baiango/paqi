@@ -28,13 +28,15 @@ OPTIONS:
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
       --config <name>   input profile: default (image) or av2 (AVM OBU -> PAQI)
+      --dav2d <path>    patched dav2d CLI (AV2 profile)
+      --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
+      --paqi-lib <path> dynamic libpaqi library (AV2 profile)
   -h, --help            show this help
 
 The AV2 profile uses patched dav2d to convert an unmodified avmenc OBU into a
 PAQI entropy-coded .paqi stream; decompression of .paqi also uses patched
-dav2d. Set PAQI_DAV2D (or DAV2D) to the patched dav2d CLI, optionally
-PAQI_DAV2D_LIBDIR/DAV2D_LIBDIR for libdav2d, and PAQI_ENTROPY_LIB if
-libpaqi.dylib is not next to the paqi executable.
+dav2d. Pass --dav2d, optional --dav2d-libdir, and optional --paqi-lib (the
+latter defaults to libpaqi next to the paqi executable).
 
 JPEG inputs are transcoded losslessly: the quantised DCT coefficients are
 entropy-coded and the original JPEG file is rebuilt bit-for-bit on
@@ -85,6 +87,7 @@ struct CompressArgs {
     verify: bool,
     compare_png: bool,
     config: ConfigKind,
+    av2_cli: av2::Av2CliPaths,
 }
 
 fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
@@ -94,6 +97,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut verify = false;
     let mut compare_png = false;
     let mut config = ConfigKind::Default;
+    let mut av2_cli = av2::Av2CliPaths::default();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -117,6 +121,24 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                     }
                     None => return Err("--config needs a name (default or av2)".into()),
                 };
+            }
+            "--dav2d" => {
+                i += 1;
+                av2_cli.dav2d = Some(PathBuf::from(
+                    args.get(i).ok_or("--dav2d needs a path argument")?,
+                ));
+            }
+            "--dav2d-libdir" => {
+                i += 1;
+                av2_cli.dav2d_libdir = Some(PathBuf::from(
+                    args.get(i).ok_or("--dav2d-libdir needs a path argument")?,
+                ));
+            }
+            "--paqi-lib" => {
+                i += 1;
+                av2_cli.paqi_lib = Some(PathBuf::from(
+                    args.get(i).ok_or("--paqi-lib needs a path argument")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
             s => {
@@ -147,6 +169,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         verify,
         compare_png,
         config,
+        av2_cli,
     })
 }
 
@@ -249,7 +272,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
 
 fn compress_av2(a: &CompressArgs) -> Result<(), String> {
     let t0 = Instant::now();
-    let stats = av2::transcode_obu(&a.input, &a.output, a.verify)?;
+    let stats = av2::transcode_obu(&a.input, &a.output, a.verify, &a.av2_cli)?;
     println!(
         "input   {}  ({} bytes, AVM OBU bitstream)",
         a.input.display(),
@@ -326,6 +349,7 @@ fn compress_jpeg(a: &CompressArgs, raw: Vec<u8>) -> Result<(), String> {
 fn decompress_cmd(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut av2_cli = av2::Av2CliPaths::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -333,6 +357,24 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
                 i += 1;
                 output = Some(PathBuf::from(
                     args.get(i).ok_or("-o needs a path argument")?,
+                ));
+            }
+            "--dav2d" => {
+                i += 1;
+                av2_cli.dav2d = Some(PathBuf::from(
+                    args.get(i).ok_or("--dav2d needs a path argument")?,
+                ));
+            }
+            "--dav2d-libdir" => {
+                i += 1;
+                av2_cli.dav2d_libdir = Some(PathBuf::from(
+                    args.get(i).ok_or("--dav2d-libdir needs a path argument")?,
+                ));
+            }
+            "--paqi-lib" => {
+                i += 1;
+                av2_cli.paqi_lib = Some(PathBuf::from(
+                    args.get(i).ok_or("--paqi-lib needs a path argument")?,
                 ));
             }
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
@@ -356,7 +398,7 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
             return Err("input and output refer to the same file".into());
         }
         let t0 = Instant::now();
-        av2::decompress_paqi(&input, &output)?;
+        av2::decompress_paqi(&input, &output, &av2_cli)?;
         println!(
             "decoded {} -> {} (AV2/PAQI bitstream via patched dav2d)",
             input.display(),

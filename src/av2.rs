@@ -12,6 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Debug, Default)]
+pub struct Av2CliPaths {
+    pub dav2d: Option<PathBuf>,
+    pub dav2d_libdir: Option<PathBuf>,
+    pub paqi_lib: Option<PathBuf>,
+}
+
 pub struct CompressStats {
     pub raw_obu: usize,
     pub tile_size: usize,
@@ -20,28 +27,15 @@ pub struct CompressStats {
     pub verify_md5: Option<String>,
 }
 
-fn find_dav2d() -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("PAQI_DAV2D").or_else(|_| env::var("DAV2D")) {
-        if !p.trim().is_empty() {
-            return Ok(PathBuf::from(p));
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("dav2d");
-            if cand.exists() {
-                return Ok(cand);
-            }
-        }
-    }
-    Ok(PathBuf::from("dav2d"))
+fn find_dav2d(cli: &Av2CliPaths) -> PathBuf {
+    cli.dav2d
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("dav2d"))
 }
 
-fn find_paqi_lib() -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("PAQI_ENTROPY_LIB") {
-        if !p.trim().is_empty() {
-            return Ok(PathBuf::from(p));
-        }
+fn find_paqi_lib(cli: &Av2CliPaths) -> Result<PathBuf, String> {
+    if let Some(p) = &cli.paqi_lib {
+        return Ok(p.clone());
     }
     let exe = env::current_exe().map_err(|e| format!("cannot locate paqi executable: {e}"))?;
     let dir = exe
@@ -60,14 +54,13 @@ fn find_paqi_lib() -> Result<PathBuf, String> {
             return Ok(cand);
         }
     }
-    Err("cannot find libpaqi dynamic library; set PAQI_ENTROPY_LIB".into())
+    Err("cannot find libpaqi dynamic library; pass --paqi-lib <path>".into())
 }
 
-fn libdir_env() -> Option<String> {
-    env::var("PAQI_DAV2D_LIBDIR")
-        .or_else(|_| env::var("DAV2D_LIBDIR"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+fn libdir_from_cli(cli: &Av2CliPaths) -> Option<String> {
+    cli.dav2d_libdir
+        .as_ref()
+        .map(|p| p.display().to_string())
 }
 
 fn set_loader_path(cmd: &mut Command, libdir: Option<&str>) {
@@ -248,10 +241,15 @@ fn decode_md5(
     Ok(md5)
 }
 
-pub fn transcode_obu(input: &Path, output: &Path, verify: bool) -> Result<CompressStats, String> {
-    let dav2d = find_dav2d()?;
-    let lib = find_paqi_lib()?;
-    let libdir = libdir_env();
+pub fn transcode_obu(
+    input: &Path,
+    output: &Path,
+    verify: bool,
+    cli: &Av2CliPaths,
+) -> Result<CompressStats, String> {
+    let dav2d = find_dav2d(cli);
+    let lib = find_paqi_lib(cli)?;
+    let libdir = libdir_from_cli(cli);
     let d = fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
     if d.is_empty() {
         return Err("input OBU is empty".into());
@@ -310,10 +308,10 @@ pub fn transcode_obu(input: &Path, output: &Path, verify: bool) -> Result<Compre
     })
 }
 
-pub fn decompress_paqi(input: &Path, output: &Path) -> Result<(), String> {
-    let dav2d = find_dav2d()?;
-    let lib = find_paqi_lib()?;
-    let libdir = libdir_env();
+pub fn decompress_paqi(input: &Path, output: &Path, cli: &Av2CliPaths) -> Result<(), String> {
+    let dav2d = find_dav2d(cli);
+    let lib = find_paqi_lib(cli)?;
+    let libdir = libdir_from_cli(cli);
     let mut cmd = Command::new(&dav2d);
     cmd.args(["-q", "-i"]).arg(input).arg("-o").arg(output);
     cmd.env("PAQI_ENTROPY_LIB", &lib);
