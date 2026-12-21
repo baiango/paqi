@@ -1911,6 +1911,19 @@ pub struct Model<
     r11v_trial: bool,
     r11v_hit: [[u32; 2]; 4],
     r11v_med: [[u32; 2]; 4],
+    /// v18 R13 five-step phase probe table (32768 entries; 0xFFFF empty,
+    /// 0xFFFE ambiguous) and the short-row offer state.
+    r11v_short_table: Vec<u16>,
+    r11v_short_valid: bool,
+    r11v_short_s: i32,
+    r11v_short_ok: bool,
+    r11v_short_pred: u8,
+    r11v_short_med: u8,
+    r11v_short_lane: u8,
+    r11v_short_bucket: u8,
+    r11v_short_trial: bool,
+    r11v_short_hit: [[u32; 2]; 4],
+    r11v_short_med_mask: [[u32; 2]; 4],
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2471,6 +2484,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r11v_trial: false,
             r11v_hit: [[0; 2]; 4],
             r11v_med: [[0; 2]; 4],
+            r11v_short_table: Vec::new(),
+            r11v_short_valid: false,
+            r11v_short_s: 0,
+            r11v_short_ok: false,
+            r11v_short_pred: 0,
+            r11v_short_med: 0,
+            r11v_short_lane: 0,
+            r11v_short_bucket: 0,
+            r11v_short_trial: false,
+            r11v_short_hit: [[0; 2]; 4],
+            r11v_short_med_mask: [[0; 2]; 4],
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -4039,6 +4063,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     b.ambig = true;
                 }
             }
+            for v in self.r11v_short_table.iter_mut() {
+                *v = u16::MAX;
+            }
+            for s in 0..w {
+                let mut key = 0u32;
+                for k in 0..5usize {
+                    let t = (s + 1 + k) % w;
+                    let h = (self.r11v_t[phase_lane * w + t] & 7) as u32;
+                    key |= h << (3 * k);
+                }
+                let idx = (key & 0x7fff) as usize;
+                let e = self.r11v_short_table[idx];
+                if e == u16::MAX {
+                    self.r11v_short_table[idx] = s as u16;
+                } else if e != 0xFFFE && e != s as u16 {
+                    self.r11v_short_table[idx] = 0xFFFE;
+                }
+            }
             self.r11v_inited = true;
             return;
         }
@@ -4131,6 +4173,87 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             None
         }
+    }
+
+    /// v18 R13: look up the five-step low-three-bit key in the 32768-entry
+    /// short-probe table. Sentinels and ambiguity return None.
+    fn r11v_query_short(
+        &self,
+        img: &ImageData,
+        w: usize,
+        ch: usize,
+        y: usize,
+    ) -> Option<i32> {
+        if self.r11v_t.is_empty()
+            || self.r11v_short_table.len() != 32768
+            || w != self.r11v_w
+            || ch == 0
+            || y == 0
+            || y >= img.height as usize
+        {
+            return None;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return None;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let mut key = 0u32;
+        for k in 0..5usize {
+            let x = 1 + k;
+            let cur = unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+            let left =
+                unsafe { (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8 };
+            key |= ((cur.wrapping_sub(left) & 7) as u32) << (3 * k);
+        }
+        let e = self.r11v_short_table[(key & 0x7fff) as usize];
+        if e == u16::MAX || e == 0xFFFE {
+            None
+        } else if (e as usize) < w {
+            Some(e as i32)
+        } else {
+            None
+        }
+    }
+
+    /// v18 R13: validate the short-probe offset on one already decoded step.
+    fn r11v_validate_short(
+        &self,
+        img: &ImageData,
+        w: usize,
+        ch: usize,
+        y: usize,
+        x: usize,
+        s: i32,
+    ) -> bool {
+        if self.r11v_t.is_empty()
+            || w != self.r11v_w
+            || ch == 0
+            || x == 0
+            || x >= w
+            || y == 0
+            || y >= img.height as usize
+        {
+            return false;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return false;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let cur = unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+        let left =
+            unsafe { (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8 };
+        let actual = cur.wrapping_sub(left) & 7;
+        let t = ((x as i32 + s).rem_euclid(w as i32)) as usize;
+        let expected = self.r11v_t[phase_lane * w + t] & 7;
+        actual == expected
     }
 
     /// v17 R03: maintain independent raw-lane (R,G,B) row directories keyed
@@ -4789,12 +4912,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r11v_c.resize(4 * width, 0);
                 self.r11v_buckets.clear();
                 self.r11v_buckets.resize(4096, R11V18Bucket::default());
+                self.r11v_short_table.clear();
+                self.r11v_short_table.resize(32768, u16::MAX);
             } else {
                 self.r11v_t.clear();
                 self.r11v_c.clear();
                 self.r11v_buckets.clear();
+                self.r11v_short_table.clear();
             }
             self.r11v_inited = false;
+            self.r11v_short_valid = false;
+            self.r11v_short_ok = false;
+            self.r11v_short_hit = [[0; 2]; 4];
+            self.r11v_short_med_mask = [[0; 2]; 4];
             self.r11v_row_valid = false;
             self.r11v_commit_valid = false;
             self.r11v_hit = [[0; 2]; 4];
@@ -5329,12 +5459,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 18 {
             self.r11v_cur_ok = false;
             self.r11v_trial = false;
+            self.r11v_short_ok = false;
+            self.r11v_short_trial = false;
             if x == 0 && y == 0 && c == 0 {
                 self.r11v_inited = false;
                 self.r11v_row_valid = false;
                 self.r11v_commit_valid = false;
+                self.r11v_short_valid = false;
                 self.r11v_hit = [[0; 2]; 4];
                 self.r11v_med = [[0; 2]; 4];
+                self.r11v_short_hit = [[0; 2]; 4];
+                self.r11v_short_med_mask = [[0; 2]; 4];
             }
             if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
                 let w = img.width as usize;
@@ -5342,6 +5477,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r11v_prepare_row(img, w, chn, y);
                 self.r11v_row_valid = false;
                 self.r11v_commit_valid = false;
+                self.r11v_short_valid = false;
+            }
+            if x == 6
+                && c == 0
+                && y >= 1
+                && self.r11v_inited
+                && !self.r11v_t.is_empty()
+            {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                if let Some(s) = self.r11v_query_short(img, w, chn, y) {
+                    self.r11v_short_s = s;
+                    self.r11v_short_valid = true;
+                }
+            }
+            if x >= 7
+                && x <= 9
+                && c == 0
+                && y >= 1
+                && self.r11v_short_valid
+                && self.r11v_inited
+                && !self.r11v_t.is_empty()
+            {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                let px = x - 1;
+                let ok = self.r11v_validate_short(img, w, chn, y, px, self.r11v_short_s);
+                if !ok || x == 9 {
+                    self.r11v_short_valid = false;
+                }
             }
             if x == 9
                 && c == 0
@@ -5954,6 +6119,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     & 0xff;
                 self.r11v_cur_pred = pred as u8;
                 self.r11v_cur_ok = true;
+            }
+        }
+        if self.tuning.format_version >= 18
+            && !self.r11v_t.is_empty()
+            && (6..=8).contains(&x)
+            && y >= 1
+            && c < self.r11v_lanes
+        {
+            self.r11v_short_lane = c as u8;
+            self.r11v_short_bucket = ((x & 3) == 0) as u8;
+            self.r11v_short_med = med as u8;
+            self.r11v_short_trial = true;
+            if self.r11v_short_valid {
+                let w = self.r11v_w;
+                let t = ((x as i32 + self.r11v_short_s).rem_euclid(w as i32)) as usize;
+                let base = c * w;
+                let pred = ((l & 0xff) as u32)
+                    .wrapping_add(self.r11v_t[base + t] as u32)
+                    .wrapping_add(self.r11v_c[base + x] as u32)
+                    & 0xff;
+                self.r11v_short_pred = pred as u8;
+                self.r11v_short_ok = true;
             }
         }
         if self.tuning.format_version >= 14 {
@@ -8110,6 +8297,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 18 && self.r11v_short_ok {
+            let lane = self.r11v_short_lane as usize;
+            let bucket = self.r11v_short_bucket as usize;
+            if lane < 4 && bucket < 2 {
+                let hit = self.r11v_short_hit[lane][bucket];
+                let hc = hit.count_ones();
+                if hc >= 30 && hc >= self.r11v_short_med_mask[lane][bucket].count_ones() + 4 {
+                    let pred = self.r11v_short_pred as u32;
+                    let bitpos = self.bitpos;
+                    let prefix_low = self.prefix ^ (1u32 << bitpos);
+                    if (pred >> (8 - bitpos)) == prefix_low {
+                        let b = (pred >> (7 - bitpos)) & 1;
+                        if b != 0 {
+                            bias += 640;
+                        } else {
+                            bias -= 640;
+                        }
+                    }
+                }
+            }
+        }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
@@ -8354,6 +8562,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if self.tuning.format_version >= 18 {
             self.r9_finish_byte(byte);
+        }
+        if self.tuning.format_version >= 18 && self.r11v_short_trial {
+            let lane = self.r11v_short_lane as usize;
+            let bucket = self.r11v_short_bucket as usize;
+            if lane < 4 && bucket < 2 {
+                let hit = self.r11v_short_ok && self.r11v_short_pred == byte;
+                let med = self.r11v_short_med == byte;
+                self.r11v_short_hit[lane][bucket] =
+                    (self.r11v_short_hit[lane][bucket] << 1) | hit as u32;
+                self.r11v_short_med_mask[lane][bucket] =
+                    (self.r11v_short_med_mask[lane][bucket] << 1) | med as u32;
+            }
+            self.r11v_short_trial = false;
         }
         if self.tuning.format_version >= 18 && self.r11v_trial {
             let lane = self.r11v_lane as usize;
