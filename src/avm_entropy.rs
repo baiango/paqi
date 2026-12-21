@@ -70,7 +70,8 @@ const R14_INPUT: usize = BASE_COUNTERS + 27;
 const SCAN_EDGE_INPUT: usize = 35;
 const SCAN_MASS_INPUT: usize = 36;
 const SCAN_TC_INPUT: usize = 37;
-const N_INPUTS: usize = 38;
+const NODE_TC_INPUT: usize = 38;
+const N_INPUTS: usize = 39;
 const NEW_COUNTERS: usize = 3;
 const CDF_SHAPE_INPUT: usize = 5;
 const ESTABLISHED_COLUMN_LAST: usize = PROB_TRANS_INPUT;
@@ -96,7 +97,7 @@ const ACTIVE_ROOT_ROWS: usize = 32 * 4;
 const SIGN_LITERAL_SEL: usize = 391;
 const BOOL_CONT_SEL: usize = 411;
 const BOOL_FIRST_SEL: usize = 412;
-const N_SETS: usize = BOOL_FIRST_SEL + 1;
+const N_SETS: usize = 573;
 const FLAGGED_ROOT_ZERO_SEL: usize = 261;
 const FLAGGED_ROOT_ACTIVE_SEL: usize = 263;
 const LR_SHIFT: u32 = 12;
@@ -362,6 +363,96 @@ fn r25_adjustment(
 ) -> i64 {
     if flag && at_zero && scan_end >= 128 && m > 0 && mass == 0 {
         -OCCUPANCY_PRIOR
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r06_adjustment(root: bool, tc: u32, scan_end: u32, pb: u32) -> i64 {
+    if root && tc == 0 && scan_end >= 128 && pb >= 8 {
+        -160_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r07_adjustment(root: bool, tc: u32, pb: u32) -> i64 {
+    if root && tc == 1 && pb < 14 {
+        160_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r08_adjustment(root: bool, pb: u32) -> i64 {
+    if root && pb < 8 {
+        128_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r09_adjustment(root: bool, tc: u32, m: u32) -> i64 {
+    if root && tc == 4 && m == 0 {
+        64_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r10_adjustment(root: bool, z: u32) -> i64 {
+    if root && z >= 128 {
+        256_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r16_adjustment(kind: u32, nsym: u32, prev_pb: u32) -> i64 {
+    if kind == 2 && nsym == 2 && prev_pb >= 22 {
+        384_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r17_adjustment(kind: u32, nsym: u32, node: u32, pb: u32, prev_pb: u32) -> i64 {
+    if kind == 4 && nsym == 8 && node == 0x408 && pb < 10 && prev_pb >= 14 {
+        384_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r18_adjustment(kind: u32, pb: u32, six: u32) -> i64 {
+    if kind == 0 && pb >= 26 && six != 0 {
+        -384_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r19_adjustment(kind: u32, suffix_input: i32) -> i64 {
+    if kind == 0 {
+        8192_i64 * i64::from(suffix_input)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r20_adjustment(kind: u32, nsym: u32, node_motif_input: i32) -> i64 {
+    if kind == 4 && nsym >= 7 {
+        8192_i64 * i64::from(node_motif_input)
     } else {
         0
     }
@@ -689,6 +780,7 @@ struct Prediction {
     extra: [Option<usize>; 11],
     extra2: [Option<usize>; 10],
     scan_idxs: [u32; NEW_COUNTERS],
+    node_tc_idx: u32,
     scan_sign_loc: Option<usize>,
     #[allow(dead_code)]
     match_pos: Option<u64>,
@@ -737,6 +829,7 @@ struct Model {
     typed_calls: u32,
     counts: [CounterTable; N_COUNTERS],
     newcts: [CounterTable; NEW_COUNTERS],
+    node_tc: CounterTable,
     weights: Vec<i32>,
     shared: [[i32; N_INPUTS]; 5],
     bias: [i32; N_SETS],
@@ -846,6 +939,7 @@ impl Model {
             typed_calls: 0,
             counts,
             newcts,
+            node_tc: CounterTable::with_limit(14, 31),
             weights,
             shared: [[0; N_INPUTS]; 5],
             bias: [0; N_SETS],
@@ -980,8 +1074,12 @@ impl Model {
             let prefix = self.hist & ((1u32 << d) - 1);
             k2 = mix_hash(mix_hash(nsym, node), prefix);
         } else if kind == 4 {
-            let tail = (self.prev_kind << 8) | (self.hist & 255);
-            k2 = mix_hash(mix_hash(kind, pb), tail);
+            if nsym != 4 {
+                k2 = mix_hash(mix_hash(nsym, node), self.typed_calls);
+            } else {
+                let tail = (self.prev_kind << 8) | (self.hist & 255);
+                k2 = mix_hash(mix_hash(kind, pb), tail);
+            }
         } else if (kind as usize) < self.kind_hist.len() {
             k2 = mix_hash(mix_hash(kind, pb), u32::from(self.kind_hist[kind as usize]));
         }
@@ -1225,6 +1323,7 @@ impl Model {
         }
         let mut geo_r = 0u32;
         let mut geo_x = 0u32;
+        let mut geo_y = 0u32;
         let mut geo_m = 0u32;
         let mut geo_side = 0u32;
         let mut geo_mass = 0u32;
@@ -1236,6 +1335,7 @@ impl Model {
             let x = u32::from(x8);
             let y = u32::from(y8);
             geo_x = x;
+            geo_y = y;
             let m = x.min(y);
             geo_m = m;
             geo_side = u32::from(x > y);
@@ -1255,6 +1355,14 @@ impl Model {
             inputs[SCAN_TC_INPUT] =
                 stretch(self.newcts[2].p_premasked(idx2)).clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
         }
+        let mut node_tc_idx: u32 = u32::MAX;
+        if active {
+            let sk: u32 = mix_hash(nsym, node);
+            let key: u32 = mix_hash(sk, 8 * geo_r + self.tc);
+            let idx: usize = key as usize & self.node_tc.mask();
+            node_tc_idx = idx as u32;
+            inputs[NODE_TC_INPUT] = stretch(self.node_tc.p_premasked(idx)).clamp(-768, 768);
+        }
         let suffix_idx = (mix_hash(kind, self.hist) as usize) & (SUFFIX_ENTRIES - 1);
         let (mut suffix_input, match_pos) = self.suffix_predict(kind, suffix_idx);
         if kind == 4 && h16 == 0 {
@@ -1273,6 +1381,11 @@ impl Model {
                 sym_node_residual(&self.sym_active_counts, lo, hi, mid, pbase12);
         }
         let flagged = active && node == 0x0001_0004;
+        let root = flagged && !self.scan_ext;
+        let inner = active && !flagged && !self.scan_ext;
+        let (x, y): (u32, u32) = (geo_x, geo_y);
+        let tc = self.tc;
+        let edge = 2 * geo_m.min(7) + geo_side;
         let sign = sign_literal_gate(
             kind,
             nsym,
@@ -1280,7 +1393,7 @@ impl Model {
             self.scan_cursor,
             self.scan_len,
         );
-        let sel = if kind == 2 && nsym == 1 {
+        let mut sel = if kind == 2 && nsym == 1 {
             if sign {
                 let loc = u32::from(self.scan_list[self.scan_cursor.min(1023)] >> 3);
                 sign_literal_sel(loc, self.one_run)
@@ -1302,6 +1415,19 @@ impl Model {
         } else {
             (mix_hash(mix_hash(kind, nsym), node) as usize) & (HASH_SETS - 1)
         };
+        if root {
+            sel = 413usize + (2 * edge + ((tc >> 1) & 1)) as usize;
+        }
+        if inner {
+            let group: Option<usize> = match node {
+                0x002 => Some(0), 0x004 => Some(1),
+                0x104 => Some(2), 0x204 => Some(3), _ => None,
+            };
+            if let Some(j) = group {
+                let cell: u32 = 4 * x.min(3) + y.min(3);
+                sel = 445 + 32 * j + (2 * cell + ((tc >> 1) & 1)) as usize;
+            }
+        }
         let ki = kind as usize;
         let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
         dot += wide_literal_prefix_seed(kind, nsym, inputs[2]);
@@ -1350,12 +1476,48 @@ impl Model {
             dot += r24_adjustment(flagged, at_zero, self.scan_end, geo_m);
             dot += r25_adjustment(flagged, at_zero, self.scan_end, geo_m, geo_mass);
         }
+        if inner && node == 0x002 && (tc & 2) != 0 {
+            dot += 256_i64 * 65536;
+        }
+        if inner && node == 0x204 {
+            dot -= 256_i64 * 65536;
+        }
+        let end = self.scan_end;
+        let m = geo_mass;
+        let z = u32::from(self.z);
+        dot += r06_adjustment(root, tc, end, pb);
+        dot += r07_adjustment(root, tc, pb);
+        dot += r08_adjustment(root, pb);
+        dot += r09_adjustment(root, tc, m);
+        dot += r10_adjustment(root, z);
+        dot += r16_adjustment(kind, nsym, self.prev_pb);
+        dot += r17_adjustment(kind, nsym, node, pb, self.prev_pb);
+        dot += r18_adjustment(kind, pb, self.six);
+        dot += r19_adjustment(kind, inputs[SUFFIX_INPUT]);
+        dot += r20_adjustment(kind, nsym, inputs[NODE_MOTIF_INPUT]);
+        if root {
+            dot += 8192_i64 * i64::from(inputs[SCAN_EDGE_INPUT]);
+        }
+        if inner && m == 0 {
+            dot -= 256_i64 * 65536;
+        }
+        if root && end < 128 && m == 0 {
+            dot -= 64_i64 * 65536;
+        }
+        if kind == 4 && nsym != 4 && self.bool_run >= 3 {
+            dot -= 128_i64 * 65536;
+        }
         let pr = squash((dot >> 16) as i32).clamp(1, 4095);
         let base_p = pbase12.clamp(1, 4095);
         let share = if kind == 2 && nsym > 1 {
             self.wide_share[nsym as usize]
         } else {
             self.shares[ki]
+        };
+        let share: i32 = if active && self.scan_ext {
+            share.max(49152)
+        } else {
+            share
         };
         let share = binary_cdf_share(kind, nsym, share);
         let share = r22_share_floor(flagged, self.z, share);
@@ -1376,6 +1538,7 @@ impl Model {
             extra,
             extra2,
             scan_idxs,
+            node_tc_idx,
             scan_sign_loc,
             match_pos,
         };
@@ -1400,6 +1563,9 @@ impl Model {
             if idx != u32::MAX {
                 self.newcts[j].update_premasked(idx as usize, bit);
             }
+        }
+        if pred.node_tc_idx != u32::MAX {
+            self.node_tc.update_premasked(pred.node_tc_idx as usize, bit);
         }
         if let Some(loc) = pred.scan_sign_loc {
             self.sign_hist[loc] =
@@ -1448,11 +1614,26 @@ impl Model {
             if i == SCAN_EDGE_INPUT || i == SCAN_MASS_INPUT || i == SCAN_TC_INPUT {
                 d *= 4;
             }
+            if i == NODE_TC_INPUT {
+                d *= 4;
+            }
             if warm_bool {
                 d *= 4;
             }
             d = slow_established_step(d, pred.kind, pred.nsym, i);
             d = six_way_learning_step(d, pred.kind, pred.nsym);
+            if pred.kind == 0 && self.bool_run > 0 {
+                d = rounddiv(d, 2);
+            }
+            if pred.kind == 4 && pred.nsym == 3 {
+                d *= 2;
+            }
+            if pred.kind == 4 && pred.nsym == 5 && i == SUFFIX_INPUT {
+                d *= 2;
+            }
+            if pred.kind == 4 && pred.nsym == 2 {
+                d *= 2;
+            }
             let g = if pred.kind == 2 { rounddiv(d, 2) } else { rounddiv(d, 4) };
             self.shared[ki][i] =
                 (self.shared[ki][i] as i64 + g).clamp(-(1 << 22), 1 << 22) as i32;
@@ -2573,8 +2754,9 @@ mod tests {
         assert_eq!(wide_literal_prefix_seed(2, 3, 256), 8192 * 256);
         assert_eq!(wide_literal_prefix_seed(2, 1, 256), 0);
         assert_eq!(N_COUNTERS, 32);
-        assert_eq!(N_INPUTS, 38);
-        assert_eq!(N_SETS, 413);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_SETS, 573);
 
         let m = Model::new();
         assert_eq!(m.gap, 0);
@@ -2608,6 +2790,20 @@ mod tests {
         assert_eq!(m.bool_run, 0);
         assert_eq!(m.last_n, 0);
         assert_eq!(m.counts[SCAN_SIGN_COUNTER].mask(), 65535);
+        for i in 0..N_COUNTERS {
+            let want = if i <= 6 {
+                262143
+            } else if i == 7 {
+                16383
+            } else if i <= 21 {
+                65535
+            } else if i == 24 || i == 26 {
+                32767
+            } else {
+                16383
+            };
+            assert_eq!(m.counts[i].mask(), want, "counter {i}");
+        }
         assert_eq!(m.tc, 0);
         assert!(m.plane.iter().all(|&x| x == 0));
         assert_eq!(m.last_sign_tok, 0);
@@ -2615,9 +2811,18 @@ mod tests {
         assert_eq!(m.newcts[0].mask(), 1023);
         assert_eq!(m.newcts[1].mask(), 255);
         assert_eq!(m.newcts[2].mask(), 16383);
+        assert_eq!(m.node_tc.mask(), 16383);
         for s in 0..N_SETS {
-            assert_eq!(m.weights[s * N_INPUTS], 1 << 16);
-            assert_eq!(m.weights[s * N_INPUTS + 3], 8192);
+            for i in 0..N_INPUTS {
+                let want = if i == 0 {
+                    1 << 16
+                } else if i == 3 {
+                    8192
+                } else {
+                    0
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want);
+            }
         }
     }
 
@@ -2927,7 +3132,11 @@ mod tests {
         for &(at, z, expect) in &[(0u8, 7u8, 271usize), (0, 8, 272), (4, 7, 273), (4, 8, 274)] {
             rows.at[17] = at;
             rows.z = z;
+            assert_eq!(rows.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, 417);
+            rows.scan_ext = true;
             assert_eq!(rows.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, expect);
+            rows.scan_ext = false;
+            assert_eq!(active_root_sel(1, 0, 0, at != 0, z), expect);
         }
         rows.scan_active = false;
         rows.z = 8;
@@ -3068,8 +3277,11 @@ mod tests {
         s.at[17] = 0;
         s.z = 0;
         let p = s.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p.sel, 417);
         let expect = active_root_sel(1, 0, 0, false, 0);
-        assert_eq!(p.sel, expect);
+        assert_eq!(expect, 271);
+        s.scan_ext = true;
+        assert_eq!(s.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, expect);
 
         let mut b = Model::new();
         b.bool_run = 0;
@@ -3126,5 +3338,831 @@ mod tests {
             h.model.typed_calls,
             ((((18 << 5) | 23) << 5) | 31) << 5 | 6
         );
+    }
+
+    #[test]
+    fn round6_r01_root_selector_axis_tc() {
+        let mut m = Model::new();
+        assert_eq!(XY[128], (8, 7));
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = 129;
+        m.scan_i = 0;
+        m.tc = 2;
+        let p = m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p.sel, 444);
+        m.tc = 1;
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, 443);
+        m.tc = 3;
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, 444);
+
+        m.tc = 2;
+        m.scan_ext = true;
+        let ext = m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(ext.sel, active_root_sel(7, 1, 0, false, 0));
+        assert_eq!(ext.sel, 323);
+        assert_ne!(ext.sel, 444);
+
+        m.scan_ext = false;
+        let not_flagged = m.predict(2048, 7, 4, 4, 0x008, 0, 0);
+        assert_eq!(
+            not_flagged.sel,
+            (mix_hash(mix_hash(4, 4), 0x008) as usize) & (HASH_SETS - 1)
+        );
+    }
+
+    #[test]
+    fn round6_r02_inner_coord_tc_selector() {
+        let mut m = Model::new();
+        assert_eq!(XY[24], (3, 3));
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = 25;
+        m.scan_i = 0;
+        m.tc = 2;
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x002, 0, 0).sel, 476);
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x004, 0, 0).sel, 508);
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x104, 0, 0).sel, 540);
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x204, 0, 0).sel, 572);
+        m.tc = 1;
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x204, 0, 0).sel, 445 + 96 + 30);
+        m.tc = 2;
+
+        assert_eq!(XY[40], (4, 4));
+        m.scan_end = 41;
+        assert_eq!(m.predict(2048, 7, 4, 4, 0x204, 0, 0).sel, 572);
+
+        m.scan_end = 25;
+        m.scan_ext = true;
+        let ext = m.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(
+            ext.sel,
+            (mix_hash(mix_hash(4, 4), 0x204) as usize) & (HASH_SETS - 1)
+        );
+        assert_ne!(ext.sel, 572);
+
+        m.scan_ext = false;
+        let invalid = m.predict(2048, 7, 4, 4, 0x106, 0, 0);
+        assert_eq!(
+            invalid.sel,
+            (mix_hash(mix_hash(4, 4), 0x106) as usize) & (HASH_SETS - 1)
+        );
+        assert!(invalid.sel < HASH_SETS);
+    }
+
+    #[test]
+    fn round6_r03_node_tc_counter() {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = 25;
+        m.scan_i = 0;
+        m.tc = 2;
+        let p = m.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let sk = mix_hash(4, 0x004);
+        let key = mix_hash(sk, 8 * 25 + 2);
+        let idx = (key as usize) & m.node_tc.mask();
+        assert_eq!(p.node_tc_idx, idx as u32);
+        assert_eq!(
+            p.inputs[NODE_TC_INPUT],
+            stretch(m.node_tc.p_premasked(idx)).clamp(-768, 768)
+        );
+        assert_eq!(p.inputs[NODE_TC_INPUT], 0);
+        assert_eq!(m.node_tc.p_premasked(idx), 2048);
+        m.update(1, &p);
+        assert_eq!(m.node_tc.p_premasked(idx), 3072);
+
+        let mut cold = Model::new();
+        cold.scan_active = false;
+        let q = cold.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(q.node_tc_idx, u32::MAX);
+        assert_eq!(q.inputs[NODE_TC_INPUT], 0);
+        cold.update(1, &q);
+
+        let mut d = Model::new();
+        d.scan_active = true;
+        d.scan_ext = false;
+        d.scan_end = 25;
+        d.scan_i = 0;
+        d.tc = 2;
+        let a = d.predict(2048, 7, 4, 4, 4, 0, 0);
+        let b = d.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(
+            a.node_tc_idx,
+            (mix_hash(mix_hash(4, 4), 8 * 25 + 2) as usize & 16383) as u32
+        );
+        assert_eq!(
+            b.node_tc_idx,
+            (mix_hash(mix_hash(4, 0x10004), 8 * 25 + 2) as usize & 16383) as u32
+        );
+        assert_ne!(a.node_tc_idx, b.node_tc_idx);
+
+        let mut g = Model::new();
+        g.scan_active = true;
+        g.scan_ext = false;
+        g.scan_end = 25;
+        g.scan_i = 0;
+        g.tc = 2;
+        let mut gp = g.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_ne!(gp.node_tc_idx, u32::MAX);
+        let old_shared = g.shared[4];
+        let old_row = g.weights[gp.sel * N_INPUTS..(gp.sel + 1) * N_INPUTS].to_vec();
+        gp.pr = 3072;
+        gp.share = 10000;
+        gp.inputs = [0; N_INPUTS];
+        gp.inputs[NODE_TC_INPUT] = 2;
+        g.update(1, &gp);
+        let base = rounddiv((4096 - 3072) * 2, 1 << LR_SHIFT);
+        let d = base * 4;
+        let gg = rounddiv(d, 4);
+        let local_diff = g.weights[gp.sel * N_INPUTS + NODE_TC_INPUT] as i64
+            - old_row[NODE_TC_INPUT] as i64;
+        let shared_diff = g.shared[4][NODE_TC_INPUT] as i64 - old_shared[NODE_TC_INPUT] as i64;
+        assert_eq!(local_diff, d - gg);
+        assert_eq!(shared_diff, gg);
+        assert_eq!(local_diff + shared_diff, d);
+        assert_eq!(d, 4 * base);
+    }
+
+    #[test]
+    fn round6_r04_low_pair_tc_phase_one() {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = 25;
+        m.scan_i = 0;
+        m.tc = 1;
+        let p1 = m.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(p1.pr, squash(-256).clamp(1, 4095));
+        m.tc = 2;
+        let p2 = m.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(p2.pr, squash(0).clamp(1, 4095));
+        m.tc = 3;
+        assert_eq!(
+            m.predict(2048, 7, 4, 4, 0x002, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+        m.tc = 2;
+        assert_eq!(
+            m.predict(2048, 7, 4, 4, 0x004, 0, 0).pr,
+            squash(-256).clamp(1, 4095)
+        );
+        m.scan_ext = true;
+        assert_eq!(
+            m.predict(2048, 7, 4, 4, 0x002, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+    }
+
+    #[test]
+    fn round6_r05_upper_pair_base_token() {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = 25;
+        m.scan_i = 0;
+        m.tc = 0;
+        let p = m.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(p.pr, squash(-512).clamp(1, 4095));
+        m.scan_ext = true;
+        let ext = m.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(ext.pr, squash(0).clamp(1, 4095));
+        assert_ne!(ext.pr, p.pr);
+
+        m.scan_ext = false;
+        assert_eq!(
+            m.predict(2048, 7, 4, 4, 0x104, 0, 0).pr,
+            squash(-256).clamp(1, 4095)
+        );
+        assert_eq!(
+            m.predict(2048, 7, 4, 4, 0x002, 0, 0).pr,
+            squash(-256).clamp(1, 4095)
+        );
+    }
+
+    #[test]
+    fn round6_r06_base_root_tc_zero() {
+        assert_eq!(r06_adjustment(true, 0, 128, 8), -160 * 65536);
+        assert_eq!(r06_adjustment(true, 0, 127, 8), 0);
+        assert_eq!(r06_adjustment(true, 0, 128, 7), 0);
+        assert_eq!(r06_adjustment(true, 1, 128, 8), 0);
+        assert_eq!(r06_adjustment(false, 0, 128, 8), 0);
+    }
+
+    #[test]
+    fn round6_r07_tc_one_below_bucket_14() {
+        assert_eq!(r07_adjustment(true, 1, 7), 160 * 65536);
+        assert_eq!(r07_adjustment(true, 1, 13), 160 * 65536);
+        assert_eq!(r07_adjustment(true, 1, 14), 0);
+        assert_eq!(r07_adjustment(true, 0, 7), 0);
+        assert_eq!(r07_adjustment(false, 1, 7), 0);
+    }
+
+    #[test]
+    fn round6_r08_soften_very_low_base_occupancy() {
+        assert_eq!(r08_adjustment(true, 7), 128 * 65536);
+        assert_eq!(r08_adjustment(true, 0), 128 * 65536);
+        assert_eq!(r08_adjustment(true, 8), 0);
+        assert_eq!(r08_adjustment(false, 7), 0);
+        assert_eq!(
+            r07_adjustment(true, 1, 7) + r08_adjustment(true, 7),
+            288 * 65536
+        );
+        assert_eq!(
+            r06_adjustment(true, 0, 128, 7) + r08_adjustment(true, 7),
+            128 * 65536
+        );
+        assert_eq!(
+            r06_adjustment(true, 0, 128, 8) + r08_adjustment(true, 8),
+            -160 * 65536
+        );
+    }
+
+    #[test]
+    fn round6_r09_tc_four_empty_neighborhood() {
+        assert_eq!(r09_adjustment(true, 4, 0), 64 * 65536);
+        assert_eq!(r09_adjustment(true, 4, 1), 0);
+        assert_eq!(r09_adjustment(true, 3, 0), 0);
+        assert_eq!(r09_adjustment(true, 5, 0), 0);
+        assert_eq!(r09_adjustment(false, 4, 0), 0);
+    }
+
+    #[test]
+    fn round6_r10_long_zero_run_end() {
+        assert_eq!(r10_adjustment(true, 127), 0);
+        assert_eq!(r10_adjustment(true, 128), 256 * 65536);
+        assert_eq!(r10_adjustment(true, 255), 256 * 65536);
+        assert_eq!(r10_adjustment(false, 128), 0);
+        assert_eq!(r10_adjustment(false, 255), 0);
+    }
+
+    #[test]
+    fn round6_r11_bool_continuation_step() {
+        assert_eq!(rounddiv(-3, 2), -2);
+        for &(bool_run, expect_d) in &[(1u32, -2i64), (0, -3)] {
+            let mut m = Model::new();
+            m.bool_run = bool_run;
+            let mut p = m.predict(2048, 7, 0, 2, 0, 0, 0);
+            assert_eq!(p.sel, if bool_run > 0 { BOOL_CONT_SEL } else { BOOL_FIRST_SEL });
+            m.visits[p.sel] = 64;
+            p.pr = 2048;
+            p.inputs = [0; N_INPUTS];
+            p.inputs[0] = 3;
+            m.update(0, &p);
+            let g = rounddiv(expect_d, 4);
+            assert_eq!(m.shared[0][0] as i64, g);
+            assert_eq!(
+                m.weights[p.sel * N_INPUTS] as i64 - (1 << 16),
+                expect_d - g
+            );
+            assert_eq!(
+                m.weights[p.sel * N_INPUTS] as i64 - (1 << 16) + m.shared[0][0] as i64,
+                expect_d
+            );
+        }
+    }
+
+    #[test]
+    fn round6_r12_three_way_cdf_step() {
+        let mut m = Model::new();
+        let mut p = m.predict(2048, 7, 4, 3, 3, 0, 0);
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 6;
+        m.update(1, &p);
+        assert_eq!(m.shared[4][0] as i64, 3);
+        assert_eq!(m.weights[p.sel * N_INPUTS] as i64 - (1 << 16), 9);
+        assert_eq!(
+            m.weights[p.sel * N_INPUTS] as i64 - (1 << 16) + m.shared[4][0] as i64,
+            12
+        );
+    }
+
+    #[test]
+    fn round6_r13_five_way_suffix_step() {
+        let mut m = Model::new();
+        let mut p = m.predict(2048, 7, 4, 5, 5, 0, 0);
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[SUFFIX_INPUT] = 2;
+        p.inputs[LAST_SYM_INPUT] = 2;
+        m.update(1, &p);
+        let base = p.sel * N_INPUTS;
+        assert_eq!(m.shared[4][SUFFIX_INPUT] as i64, 4);
+        assert_eq!(m.weights[base + SUFFIX_INPUT] as i64, 12);
+        assert_eq!(
+            m.weights[base + SUFFIX_INPUT] as i64 + m.shared[4][SUFFIX_INPUT] as i64,
+            16
+        );
+        assert_eq!(m.shared[4][LAST_SYM_INPUT] as i64, 1);
+        assert_eq!(m.weights[base + LAST_SYM_INPUT] as i64, 1);
+        assert_eq!(
+            m.weights[base + LAST_SYM_INPUT] as i64 + m.shared[4][LAST_SYM_INPUT] as i64,
+            2
+        );
+    }
+
+    #[test]
+    fn round6_r14_binary_cdf_step() {
+        let mut m = Model::new();
+        let mut p = m.predict(2048, 7, 4, 2, 2, 0, 0);
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 2;
+        m.update(1, &p);
+        assert_eq!(m.shared[4][0] as i64, 1);
+        assert_eq!(m.weights[p.sel * N_INPUTS] as i64 - (1 << 16), 3);
+        assert_eq!(
+            m.weights[p.sel * N_INPUTS] as i64 - (1 << 16) + m.shared[4][0] as i64,
+            4
+        );
+
+        let mut b = Model::new();
+        b.bool_run = 0;
+        let mut p = b.predict(2048, 7, 0, 2, 0, 0, 0);
+        b.visits[p.sel] = 64;
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 1;
+        b.update(1, &p);
+        assert_eq!(b.shared[0][0] as i64, 0);
+        assert_eq!(b.weights[p.sel * N_INPUTS] as i64 - (1 << 16), 1);
+        assert_eq!(
+            b.weights[p.sel * N_INPUTS] as i64 - (1 << 16) + b.shared[0][0] as i64,
+            1
+        );
+    }
+
+    #[test]
+    fn round6_r15_extension_share_floor() {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = true;
+        m.scan_end = 20;
+        m.scan_i = 3;
+        m.shares[4] = 12000;
+        let p = m.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(p.share, 49152);
+        assert_eq!(p.final_p, hedge_prob(49152, p.pr, 2048));
+
+        let mut h = Model::new();
+        h.scan_active = true;
+        h.scan_ext = true;
+        h.scan_end = 20;
+        h.scan_i = 3;
+        h.shares[4] = 60000;
+        let p = h.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(p.share, 60000);
+
+        let mut f = Model::new();
+        f.scan_active = true;
+        f.scan_ext = true;
+        f.scan_end = 20;
+        f.scan_i = 3;
+        f.z = 8;
+        f.shares[4] = 12000;
+        let p = f.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p.share, 57344);
+        assert!(p.share >= 57344);
+
+        let mut n = Model::new();
+        n.scan_active = true;
+        n.scan_ext = false;
+        n.scan_end = 20;
+        n.scan_i = 3;
+        n.shares[4] = 12000;
+        let p = n.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(p.share, 12000);
+    }
+
+    #[test]
+    fn round6_r16_literal_leading_bit_prior() {
+        assert_eq!(r16_adjustment(2, 2, 21), 0);
+        assert_eq!(r16_adjustment(2, 2, 22), 384_i64 * 65536);
+        assert_eq!(r16_adjustment(2, 3, 31), 0);
+        assert_eq!(r16_adjustment(4, 2, 31), 0);
+
+        let mut low = Model::new();
+        low.prev_pb = 21;
+        let p_low = low.predict(2048, 7, 2, 2, 1, 0, 0);
+        assert_eq!(p_low.pr, 2048);
+        let mut high = Model::new();
+        high.prev_pb = 22;
+        let p_high = high.predict(2048, 7, 2, 2, 1, 0, 0);
+        let expect = squash((r16_adjustment(2, 2, 22) >> 16) as i32).clamp(1, 4095);
+        assert_eq!(p_high.pr, expect);
+        assert!(p_high.pr > p_low.pr);
+
+        let mut st = EncState { enc: BitEncoder::new(), model: Model::new() };
+        st.model.prev_pb = 22;
+        enc_literal_impl(&mut st, 0, 2, 9);
+        let trace = &st.model.trace;
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].pr, expect);
+        assert_eq!(st.model.prev_pb, 16);
+        assert_eq!(r16_adjustment(2, 2, st.model.prev_pb), 0);
+    }
+
+    #[test]
+    fn round6_r17_eight_way_prior_drop() {
+        assert_eq!(r17_adjustment(4, 8, 0x408, 9, 14), 384_i64 * 65536);
+        assert_eq!(r17_adjustment(4, 8, 0x408, 10, 14), 0);
+        assert_eq!(r17_adjustment(4, 8, 0x408, 9, 13), 0);
+        assert_eq!(r17_adjustment(4, 8, 8, 9, 14), 0);
+        assert_eq!(r17_adjustment(4, 7, 0x408, 9, 14), 0);
+        assert_eq!(r17_adjustment(4, 9, 0x408, 9, 14), 0);
+        assert_eq!(r17_adjustment(2, 8, 0x408, 9, 14), 0);
+
+        let mut gated = Model::new();
+        gated.prev_pb = 14;
+        assert_eq!(p_bucket(193), 9);
+        let p_gate = gated.predict(193, 7, 4, 8, 0x408, 0, 0);
+        let x0 = stretch(193);
+        let raw = 57344_i64 * i64::from(x0);
+        let base_dot = raw + wide_cdf_departure_gain(4, 8, raw, x0);
+        let expect = squash(((base_dot + r17_adjustment(4, 8, 0x408, 9, 14)) >> 16) as i32)
+            .clamp(1, 4095);
+        let base_pr = squash((base_dot >> 16) as i32).clamp(1, 4095);
+        assert_eq!(p_gate.pr, expect);
+        assert!(p_gate.pr > base_pr);
+
+        let mut off_pb = Model::new();
+        off_pb.prev_pb = 14;
+        assert_eq!(p_bucket(194), 10);
+        let p_pb10 = off_pb.predict(194, 7, 4, 8, 0x408, 0, 0);
+        let x10 = stretch(194);
+        let raw10 = 57344_i64 * i64::from(x10);
+        let base10 = raw10 + wide_cdf_departure_gain(4, 8, raw10, x10);
+        assert_eq!(p_pb10.pr, squash((base10 >> 16) as i32).clamp(1, 4095));
+
+        let mut off_prev = Model::new();
+        off_prev.prev_pb = 13;
+        let p_prev13 = off_prev.predict(193, 7, 4, 8, 0x408, 0, 0);
+        assert_eq!(p_prev13.pr, base_pr);
+
+        let mut off_node = Model::new();
+        off_node.prev_pb = 14;
+        let p_node8 = off_node.predict(193, 7, 4, 8, 8, 0, 0);
+        assert_eq!(p_node8.pr, base_pr);
+    }
+
+    #[test]
+    fn round6_r18_confident_bool_after_six_way() {
+        assert_eq!(r18_adjustment(0, 26, 1), -384_i64 * 65536);
+        assert_eq!(r18_adjustment(0, 25, 1), 0);
+        assert_eq!(r18_adjustment(0, 26, 0), 0);
+        assert_eq!(r18_adjustment(2, 26, 1), 0);
+
+        let x0 = stretch(4069);
+        let base_dot = 24576_i64 * i64::from(x0);
+        let base_pr = squash((base_dot >> 16) as i32).clamp(1, 4095);
+        let mut off_zero = Model::new();
+        assert_eq!(p_bucket(4069), 26);
+        let p_zero = off_zero.predict(4069, 7, 0, 2, 0, 0, 0);
+        assert_eq!(p_zero.pr, base_pr);
+
+        let mut gated = Model::new();
+        gated.six = 1;
+        let p_gate = gated.predict(4069, 7, 0, 2, 0, 0, 0);
+        let expect = squash(((base_dot + r18_adjustment(0, 26, 1)) >> 16) as i32)
+            .clamp(1, 4095);
+        assert_eq!(p_gate.pr, expect);
+        assert!(p_gate.pr < p_zero.pr);
+
+        let mut off_pb = Model::new();
+        off_pb.six = 1;
+        assert_eq!(p_bucket(4068), 25);
+        let p_pb25 = off_pb.predict(4068, 7, 0, 2, 0, 0, 0);
+        let x25 = stretch(4068);
+        assert_eq!(
+            p_pb25.pr,
+            squash(((24576_i64 * i64::from(x25)) >> 16) as i32).clamp(1, 4095)
+        );
+
+        let mut reset = Model::new();
+        reset.six = 5;
+        reset.sym_end(3, 0, 0);
+        assert_eq!(reset.six, 0);
+        let p_reset = reset.predict(4069, 7, 0, 2, 0, 0, 0);
+        assert_eq!(p_reset.pr, base_pr);
+    }
+
+    #[test]
+    fn round6_r19_bool_suffix_initial_vote() {
+        assert_eq!(r19_adjustment(0, 512), 4_194_304);
+        assert_eq!(r19_adjustment(0, -256), -2_097_152);
+        assert_eq!(r19_adjustment(0, 0), 0);
+        assert_eq!(r19_adjustment(2, 512), 0);
+
+        let mut hit = Model::new();
+        hit.hist = 0x0000_1234;
+        let idx = (mix_hash(0, hit.hist) as usize) & (SUFFIX_ENTRIES - 1);
+        hit.suffix[idx] = SuffixEntry { valid: true, sig: hit.hist as u64, pos: 32 };
+        hit.bit_pos = 50;
+        hit.set_ring_bit(32, 1);
+        let p_hit = hit.predict(2048, 9, 0, 2, 0, 0, 0);
+        assert_eq!(p_hit.inputs[SUFFIX_INPUT], 512);
+        let expect_hit = squash((r19_adjustment(0, 512) >> 16) as i32).clamp(1, 4095);
+        assert_eq!(p_hit.pr, expect_hit);
+        assert!(p_hit.pr > 2048);
+
+        let mut miss = Model::new();
+        miss.hist = 0x0000_1234;
+        let p_miss = miss.predict(2048, 9, 0, 2, 0, 0, 0);
+        assert_eq!(p_miss.inputs[SUFFIX_INPUT], 0);
+        assert_eq!(p_miss.pr, 2048);
+
+        let mut zero_stored = Model::new();
+        zero_stored.hist = 0x0000_1234;
+        let idx = (mix_hash(0, zero_stored.hist) as usize) & (SUFFIX_ENTRIES - 1);
+        zero_stored.suffix[idx] =
+            SuffixEntry { valid: true, sig: zero_stored.hist as u64, pos: 32 };
+        zero_stored.bit_pos = 50;
+        let p_zero = zero_stored.predict(2048, 9, 0, 2, 0, 0, 0);
+        assert_eq!(p_zero.inputs[SUFFIX_INPUT], -512);
+        let expect_zero = squash((r19_adjustment(0, -512) >> 16) as i32).clamp(1, 4095);
+        assert_eq!(p_zero.pr, expect_zero);
+        assert!(p_zero.pr < 2048);
+    }
+
+    #[test]
+    fn round6_r20_large_cdf_node_motif_seed() {
+        assert_eq!(r20_adjustment(4, 7, -256), -2_097_152);
+        assert_eq!(r20_adjustment(4, 7, 256), 2_097_152);
+        assert_eq!(r20_adjustment(4, 6, -256), 0);
+        assert_eq!(r20_adjustment(2, 7, -256), 0);
+        assert_eq!(r20_adjustment(4, 16, 0), 0);
+
+        let hist = 0x0000_1234u32;
+        let node = 0x0000_0007u32;
+        for &(bit, positive) in &[(1u32, true), (0u32, false)] {
+            let mut m = Model::new();
+            m.hist = hist;
+            let idx =
+                (k9_key(7, node, hist) as usize) & m.counts[NODE_MOTIF_COUNTER].mask();
+            m.counts[NODE_MOTIF_COUNTER].update_premasked(idx, bit);
+            let p = m.predict(2048, 9, 4, 7, node, 0, 0);
+            let motif = p.inputs[NODE_MOTIF_INPUT];
+            assert!(if positive { motif > 0 } else { motif < 0 });
+            let expect = squash((r20_adjustment(4, 7, motif) >> 16) as i32).clamp(1, 4095);
+            assert_eq!(p.pr, expect);
+            if positive {
+                assert!(p.pr > 2048);
+            } else {
+                assert!(p.pr < 2048);
+            }
+        }
+
+        let mut cold = Model::new();
+        cold.hist = hist;
+        let p_cold = cold.predict(2048, 9, 4, 7, node, 0, 0);
+        assert_eq!(p_cold.inputs[NODE_MOTIF_INPUT], 0);
+        assert_eq!(p_cold.pr, 2048);
+
+        let mut small = Model::new();
+        small.hist = hist;
+        let idx =
+            (k9_key(6, 0x0006, hist) as usize) & small.counts[NODE_MOTIF_COUNTER].mask();
+        small.counts[NODE_MOTIF_COUNTER].update_premasked(idx, 1);
+        let p_six = small.predict(2048, 9, 4, 6, 0x0006, 0, 0);
+        assert!(p_six.inputs[NODE_MOTIF_INPUT] > 0);
+        assert_eq!(p_six.pr, 2048);
+    }
+
+    #[test]
+    fn round6_r21_root_edge_seed() {
+        let mut m = Model::new();
+        m.scan_end = 20;
+        m.scan_i = 2;
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.plane[32 * 3 + 3] = 1;
+        let (x, y) = XY[17];
+        let (x, y) = (u32::from(x), u32::from(y));
+        let d = scan_diag_level(&m.plane, x, y);
+        let idx = (mix_hash(2 * x.min(y) + u32::from(x > y), d) as usize)
+            & m.newcts[0].mask();
+        let base = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(base.pr, squash(56));
+
+        m.newcts[0].update_premasked(idx, 1);
+        let pos_edge = stretch(m.newcts[0].p_premasked(idx)).clamp(-768, 768);
+        assert!(pos_edge > 0);
+        let pos = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        let pos_dot = (56_i64 << 16) + 8192_i64 * i64::from(pos_edge);
+        assert_eq!(pos.pr, squash((pos_dot >> 16) as i32).clamp(1, 4095));
+
+        m.scan_ext = true;
+        let ext = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(ext.pr, squash(56));
+        m.scan_ext = false;
+
+        let mut n = Model::new();
+        n.scan_end = 20;
+        n.scan_i = 2;
+        n.scan_active = true;
+        n.scan_ext = false;
+        n.plane[32 * 3 + 3] = 1;
+        n.newcts[0].update_premasked(idx, 0);
+        let neg_edge = stretch(n.newcts[0].p_premasked(idx)).clamp(-768, 768);
+        assert!(neg_edge < 0);
+        let neg = n.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        let neg_dot = (56_i64 << 16) + 8192_i64 * i64::from(neg_edge);
+        assert_eq!(neg.pr, squash((neg_dot >> 16) as i32).clamp(1, 4095));
+    }
+
+    #[test]
+    fn round6_r22_inner_empty_neighborhood() {
+        let mut m = Model::new();
+        m.scan_end = 20;
+        m.scan_i = 2;
+        m.scan_active = true;
+        let empty = m.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(empty.pr, squash(-256));
+
+        m.plane[32 * 3 + 3] = 1;
+        let mass = m.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(mass.pr, squash(0));
+
+        let mut n = Model::new();
+        n.scan_end = 20;
+        n.scan_i = 2;
+        n.scan_active = true;
+        n.tc = 2;
+        let child_empty = n.predict(2048, 7, 4, 4, 2, 55, 0);
+        assert_eq!(child_empty.pr, squash(0));
+        n.plane[32 * 3 + 3] = 1;
+        let child_mass = n.predict(2048, 7, 4, 4, 2, 55, 0);
+        assert_eq!(child_mass.pr, squash(256));
+
+        let mut f = Model::new();
+        f.scan_end = 20;
+        f.scan_i = 2;
+        f.scan_active = true;
+        f.plane[32 * 3 + 3] = 1;
+        let flagged = f.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(flagged.pr, squash(56));
+
+        let mut e = Model::new();
+        e.scan_end = 20;
+        e.scan_i = 2;
+        e.scan_active = true;
+        e.scan_ext = true;
+        let ext = e.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(ext.pr, squash(56));
+    }
+
+    #[test]
+    fn round6_r23_short_scan_empty_mass() {
+        let mut m = Model::new();
+        m.scan_end = 127;
+        m.scan_i = 0;
+        m.scan_active = true;
+        m.at[127] = 1;
+        let short_empty = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(short_empty.pr, squash(-8));
+
+        m.scan_end = 128;
+        m.scan_i = 1;
+        let long_empty = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(long_empty.pr, squash(56 - 160));
+
+        let (x, y) = XY[126];
+        let (x, y) = (x as usize, y as usize);
+        m.scan_end = 127;
+        m.scan_i = 0;
+        m.plane[32 * (x + 1) + y] = 1;
+        let short_mass = m.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(short_mass.pr, squash(56));
+
+        let mut e = Model::new();
+        e.scan_end = 127;
+        e.scan_i = 0;
+        e.scan_active = true;
+        e.scan_ext = true;
+        e.at[127] = 1;
+        let ext = e.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(ext.pr, squash(56));
+
+        let mut inner = Model::new();
+        inner.scan_end = 127;
+        inner.scan_i = 0;
+        inner.scan_active = true;
+        inner.at[127] = 1;
+        let inner_p = inner.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(inner_p.pr, squash(-256));
+    }
+
+    #[test]
+    fn round6_r24_non_four_k2_typed_calls() {
+        let mut a = Model::new();
+        a.prev_kind = 2;
+        a.hist = 0x1234;
+        a.typed_calls = 0x1111_2222;
+        let pa = a.predict(2048, 7, 4, 6, 0x408, 55, 0);
+        let mask = a.counts[1].mask();
+        assert_eq!(
+            pa.idxs[1],
+            (mix_hash(mix_hash(6, 0x408), a.typed_calls) as usize) & mask
+        );
+
+        let mut b = Model::new();
+        b.prev_kind = 2;
+        b.hist = 0x1234;
+        b.typed_calls = 0x3333_4444;
+        let pb = b.predict(2048, 7, 4, 6, 0x408, 55, 0);
+        assert_eq!(
+            pb.idxs[1],
+            (mix_hash(mix_hash(6, 0x408), b.typed_calls) as usize) & mask
+        );
+        assert_ne!(pa.idxs[1], pb.idxs[1]);
+
+        let p2 = a.predict(2048, 7, 4, 2, 0x2, 55, 0);
+        assert_eq!(
+            p2.idxs[1],
+            (mix_hash(mix_hash(2, 0x2), a.typed_calls) as usize) & mask
+        );
+
+        let mut c = Model::new();
+        c.prev_kind = 2;
+        c.hist = 0x1234;
+        c.typed_calls = 0x1111_2222;
+        let pc = c.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        let pbucket = p_bucket(2048);
+        let tail = (c.prev_kind << 8) | (c.hist & 255);
+        let expect = (mix_hash(mix_hash(4, pbucket), tail) as usize) & c.counts[1].mask();
+        assert_eq!(pc.idxs[1], expect);
+
+        let mut d = Model::new();
+        d.prev_kind = 2;
+        d.hist = 0x1234;
+        d.typed_calls = 0xdead_beef;
+        let pd = d.predict(2048, 7, 4, 4, 0x10004, 55, 0);
+        assert_eq!(pd.idxs[1], expect);
+    }
+
+    #[test]
+    fn round6_r25_bool_burst_lower_branch() {
+        let mut m = Model::new();
+        m.bool_run = 2;
+        let p2 = m.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert_eq!(p2.pr, squash(0));
+        m.bool_run = 3;
+        let p3 = m.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert_eq!(p3.pr, squash(-128));
+        m.bool_run = 7;
+        let p7 = m.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert_eq!(p7.pr, squash(-128));
+
+        let mut four = Model::new();
+        four.bool_run = 3;
+        let pf = four.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(pf.pr, squash(0));
+
+        let mut r = Model::new();
+        r.bool_run = 3;
+        let first = r.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert_eq!(first.pr, squash(-128));
+        r.update(1, &first);
+        assert_eq!(r.bool_run, 0);
+        let next0 = r.predict(2048, 7, 4, 6, 4, 55, 0);
+        r.bool_run = 2;
+        let next2 = r.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert_eq!(next0.pr, next2.pr);
+        r.bool_run = 3;
+        let next3 = r.predict(2048, 7, 4, 6, 4, 55, 0);
+        assert!(next3.pr < next0.pr);
+
+        let ic6 = make_icdf(6);
+        let ev = vec![
+            TestEvent { kind: 0, val: 1, param: 2, site: 1, icdf: [0; 16], p12: 2048 },
+            TestEvent { kind: 0, val: 1, param: 2, site: 1, icdf: [0; 16], p12: 2048 },
+            TestEvent { kind: 0, val: 0, param: 2, site: 1, icdf: [0; 16], p12: 2048 },
+            TestEvent { kind: 4, val: 3, param: 6, site: 2, icdf: ic6, p12: 2048 },
+            TestEvent { kind: 4, val: 5, param: 6, site: 2, icdf: ic6, p12: 2048 },
+        ];
+        let (_, decoded, _) = run_events(&ev);
+        assert_eq!(decoded, vec![1, 1, 0, 3, 5]);
+
+        let mut h = EncState { enc: BitEncoder::new(), model: Model::new() };
+        for i in 0..3u32 {
+            encode_event(
+                &mut h,
+                &TestEvent {
+                    kind: 0,
+                    val: (i & 1) as usize,
+                    param: 2,
+                    site: 1,
+                    icdf: [0; 16],
+                    p12: 2048,
+                },
+            );
+        }
+        assert_eq!(h.model.bool_run, 3);
+        encode_event(
+            &mut h,
+            &TestEvent { kind: 4, val: 0, param: 6, site: 2, icdf: ic6, p12: 2048 },
+        );
+        assert_eq!(h.model.bool_run, 0);
     }
 }
