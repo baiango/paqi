@@ -1372,12 +1372,12 @@ impl Default for SourceCache {
     }
 }
 
-/// Round-9 local bounded-step ring: last 64 pixels (or samples) whose
+/// Round-9 local bounded-step ring: last N pixels (or samples) whose
 /// wrapped raw steps are all in 0..15, with a pooled 16-bit value mask
-/// recomputed once every 64 pushes.
+/// recomputed once every N pushes.
 #[derive(Clone, Copy)]
-struct R9Ring {
-    entries: [[u8; 3]; 64],
+struct R9Ring<const N: usize> {
+    entries: [[u8; 3]; N],
     pos: u8,
     filled: u8,
     valid: u8,
@@ -1386,10 +1386,10 @@ struct R9Ring {
     active: bool,
 }
 
-impl R9Ring {
+impl<const N: usize> R9Ring<N> {
     fn new() -> Self {
         Self {
-            entries: [[0xff; 3]; 64],
+            entries: [[0xff; 3]; N],
             pos: 0,
             filled: 0,
             valid: 0,
@@ -1405,24 +1405,25 @@ impl R9Ring {
         let p = self.pos as usize;
         let old = self.entries[p];
         let old_ok = old[0] < 16 && old[1] < 16 && old[2] < 16;
-        if self.filled == 64 && old_ok {
+        let full = self.filled as usize == N;
+        if full && old_ok {
             self.valid -= 1;
         }
         if ok {
-            if self.filled < 64 {
-                self.valid += 1;
-            } else {
-                self.valid += 1;
-            }
+            self.valid += 1;
             self.entries[p] = steps;
         } else {
             self.entries[p] = [0xff; 3];
         }
-        self.pos = (self.pos + 1) & 63;
-        if self.filled < 64 {
+        self.pos = if p + 1 == N { 0 } else { (p + 1) as u8 };
+        if !full {
             self.filled += 1;
         }
-        let rc = (self.recomp + 1) & 63;
+        let rc = if self.recomp as usize + 1 == N {
+            0
+        } else {
+            self.recomp + 1
+        };
         if rc == 0 {
             let mut seen = 0u16;
             for e in self.entries.iter() {
@@ -1435,7 +1436,8 @@ impl R9Ring {
             self.seen = seen;
         }
         self.recomp = rc;
-        self.active = self.filled == 64 && self.valid == 64 && self.seen.count_ones() >= 14;
+        self.active =
+            self.filled as usize == N && self.valid as usize == N && self.seen.count_ones() >= 14;
     }
 }
 
@@ -2011,8 +2013,10 @@ pub struct Model<
     bias_pos: usize,
     config: ModelConfig,
     /// Round-9 v18 bounded raw step state.
-    r9_h: R9Ring,
-    r9_s: [R9Ring; 4],
+    r9_h: R9Ring<64>,
+    r9_v: R9Ring<128>,
+    r9_s: [R9Ring<64>; 4],
+    r9_sv: [R9Ring<128>; 4],
     r9_kind: [u8; 2],
     r9_base: [u8; 2],
     r9_len: [u8; 2],
@@ -2023,6 +2027,7 @@ pub struct Model<
     r9_cur_g: u8,
     r9_scalar_lane: u8,
     r9_scalar_left: u8,
+    r9_scalar_up: u8,
 }
 
 impl Model<20, 17, N_INPUTS> {
@@ -2514,8 +2519,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_base,
             bias_pos,
             config,
-            r9_h: R9Ring::new(),
-            r9_s: [R9Ring::new(); 4],
+            r9_h: R9Ring::<64>::new(),
+            r9_v: R9Ring::<128>::new(),
+            r9_s: [R9Ring::<64>::new(); 4],
+            r9_sv: [R9Ring::<128>::new(); 4],
             r9_kind: [0; 2],
             r9_base: [0; 2],
             r9_len: [0; 2],
@@ -2526,6 +2533,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r9_cur_g: 0,
             r9_scalar_lane: 0,
             r9_scalar_left: 0,
+            r9_scalar_up: 0,
         }
     }
 
@@ -4119,31 +4127,53 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ((u >> 8) & 0xff) as u8,
                 ((u >> 16) & 0xff) as u8,
             ];
+            let uraw = self.r9_uraw;
+            let mut add = |kind: u8, base: u8, len: u8| {
+                let k = self.r9_n as usize;
+                if k < 2 {
+                    self.r9_kind[k] = kind;
+                    self.r9_base[k] = base;
+                    self.r9_len[k] = len;
+                    self.r9_n += 1;
+                }
+            };
+            let h_on = self.r9_h.active;
+            let v_on = self.r9_v.active;
             if c == 0 {
-                if self.r9_h.active {
-                    let la = lr.wrapping_sub(lg);
-                    self.r9_kind[0] = 2;
-                    self.r9_base[0] = la.wrapping_sub(15);
-                    self.r9_len[0] = 31;
-                    self.r9_n = 1;
+                let la = lr.wrapping_sub(lg);
+                let ua = uraw[0].wrapping_sub(uraw[1]);
+                if h_on {
+                    add(2, la.wrapping_sub(15), 31);
+                }
+                if v_on {
+                    add(2, ua.wrapping_sub(15), 31);
                 }
             } else if c == 1 {
                 let a_cur = img.samples[(y * w + x) * ch] as u8;
                 let la = lr.wrapping_sub(lg);
-                let di = a_cur.wrapping_sub(la) as i8 as i32;
-                if self.r9_h.active && (-15..=15).contains(&di) {
-                    let lo = if di < 0 { -di } else { 0 } as u32;
-                    let hi = if di > 0 { 15 - di } else { 15 } as u32;
-                    self.r9_kind[0] = 1;
-                    self.r9_base[0] = lg.wrapping_add(lo as u8);
-                    self.r9_len[0] = (hi - lo + 1) as u8;
-                    self.r9_n = 1;
+                let ua = uraw[0].wrapping_sub(uraw[1]);
+                for (on, anchor_a, anchor_g) in [(h_on, la, lg), (v_on, ua, uraw[1])] {
+                    if !on {
+                        continue;
+                    }
+                    let di = a_cur.wrapping_sub(anchor_a) as i8 as i32;
+                    if (-15..=15).contains(&di) {
+                        let lo = if di < 0 { -di } else { 0 } as u32;
+                        let hi = if di > 0 { 15 - di } else { 15 } as u32;
+                        add(
+                            1,
+                            anchor_g.wrapping_add(lo as u8),
+                            (hi - lo + 1) as u8,
+                        );
+                    }
                 }
-            } else if self.r9_h.active {
-                self.r9_kind[0] = 1;
-                self.r9_base[0] = lb.wrapping_sub(self.r9_cur_g);
-                self.r9_len[0] = 16;
-                self.r9_n = 1;
+            } else {
+                if h_on {
+                    add(1, lb.wrapping_sub(self.r9_cur_g), 16);
+                }
+                if v_on {
+                    add(1, uraw[2].wrapping_sub(self.r9_cur_g), 16);
+                }
             }
         } else if c < 4 {
             let left = if x > 0 {
@@ -4151,13 +4181,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 0
             };
+            let up = if y > 0 {
+                img.samples[((y - 1) * w + x) * ch + c] as u8
+            } else {
+                0
+            };
             self.r9_scalar_lane = c as u8;
             self.r9_scalar_left = left;
+            self.r9_scalar_up = up;
             if self.r9_s[c].active {
                 self.r9_kind[0] = 1;
                 self.r9_base[0] = left;
                 self.r9_len[0] = 16;
                 self.r9_n = 1;
+            }
+            if self.r9_sv[c].active {
+                let k = self.r9_n as usize;
+                if k < 2 {
+                    self.r9_kind[k] = 1;
+                    self.r9_base[k] = up;
+                    self.r9_len[k] = 16;
+                    self.r9_n += 1;
+                }
             }
         }
     }
@@ -4185,11 +4230,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rb.wrapping_sub(l[2]),
                     ]);
                 }
+                if self.cur_y > 0 {
+                    let u = self.r9_uraw;
+                    self.r9_v.push([
+                        ra.wrapping_sub(u[0]),
+                        rg.wrapping_sub(u[1]),
+                        rb.wrapping_sub(u[2]),
+                    ]);
+                }
             }
         } else if c < 4 && c == self.r9_scalar_lane as usize {
             let step = byte.wrapping_sub(self.r9_scalar_left);
             if self.cur_x > 0 {
                 self.r9_s[c].push([step, step, step]);
+            }
+            if self.cur_y > 0 {
+                let vstep = byte.wrapping_sub(self.r9_scalar_up);
+                self.r9_sv[c].push([vstep, vstep, vstep]);
             }
         }
     }
@@ -9894,8 +9951,22 @@ mod tests {
     }
 
     #[test]
+    fn r9_vertical_ring_pools_128_samples_and_skips_top_row() {
+        let mut ring = R9Ring::<128>::new();
+        for i in 0..128u32 {
+            ring.push([(i % 16) as u8, ((i + 3) % 16) as u8, ((i * 5 + 1) % 16) as u8]);
+        }
+        assert!(ring.active);
+        assert_eq!(ring.filled, 128);
+        assert_eq!(ring.pos, 0);
+        ring.push([20, 0, 0]);
+        assert!(!ring.active);
+        assert_eq!(ring.pos, 1);
+    }
+
+    #[test]
     fn r9_ring_certifies_and_invalidates() {
-        let mut ring = R9Ring::new();
+        let mut ring = R9Ring::<64>::new();
         for i in 0..64u32 {
             ring.push([(i % 16) as u8, ((i + 5) % 16) as u8, ((i * 3 + 7) % 16) as u8]);
         }
