@@ -9554,7 +9554,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.mixer
                 .predict_with_logit_bounded(&self.inputs[..end], bias, 256)
         };
-        pr.clamp(1, 4095)
         let q = pr.clamp(1, 4095);
         if self.tuning.format_version >= 18 && self.r9_n != 0 {
             let bpos = self.bitpos;
