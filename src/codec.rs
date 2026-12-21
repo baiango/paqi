@@ -1630,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v8_to_v16_fixtures_decode_and_reencode_unchanged() {
+    fn legacy_v8_to_v17_fixtures_decode_and_reencode_unchanged() {
         let rgb = fixture_rgb(24, 20);
         for (v, bytes) in [
             (8u8, &include_bytes!("../tests/data/fixtures/v8.paq")[..]),
@@ -1714,6 +1714,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(coded16, f16, "v16 re-encode");
+        // Frozen v17 stream must keep decoding on the v17 semantics.
+        let f17 = &include_bytes!("../tests/data/fixtures/v17.paq")[..];
+        let (back17, h17) = decode(f17).unwrap();
+        assert_eq!(back17, rgb, "v17 decode");
+        assert_eq!(h17.tuning.format_version, 17);
+        let mut t17 = Tuning::level(2);
+        t17.format_version = 17;
+        let coded17 = encode_with(&rgb, EncodeOptions::default(), "png", t17).unwrap();
+        assert_eq!(coded17, f17, "v17 re-encode");
         // Frozen v15 stream must keep decoding on the legacy semantics.
         let f15 = &include_bytes!("../tests/data/fixtures/v15.paq")[..];
         let (back15, h15) = decode(f15).unwrap();
