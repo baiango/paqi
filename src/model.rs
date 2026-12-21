@@ -1250,6 +1250,22 @@ impl Default for R11V18Bucket {
     }
 }
 
+/// v18 R20 per-half four-step phase key bucket holding up to four offsets.
+#[derive(Clone, Copy)]
+struct R20VHalf {
+    offs: [u16; 4],
+    n: u8,
+}
+
+impl Default for R20VHalf {
+    fn default() -> Self {
+        Self {
+            offs: [0; 4],
+            n: 0,
+        }
+    }
+}
+
 /// v18 R18 four-nonzero-step cursor table entry.
 #[derive(Clone, Copy, Default)]
 struct R18VEntry {
@@ -2006,6 +2022,15 @@ pub struct Model<
     r19v_cur_n: u8,
     r19v_cur_b: [u8; 4],
     r19v_cur_w: [u16; 4],
+    /// v18 R20 split four-step half indexes and partial-anchor certificate.
+    r20v_half_a: Vec<R20VHalf>,
+    r20v_half_b: Vec<R20VHalf>,
+    r20v_cand_valid: bool,
+    r20v_cand_s: i32,
+    r20v_row_recovered: bool,
+    r20v_commit_recovered: bool,
+    r20v_mask: u32,
+    r20v_n: u8,
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2626,6 +2651,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r19v_cur_n: 0,
             r19v_cur_b: [0; 4],
             r19v_cur_w: [0; 4],
+            r20v_half_a: Vec::new(),
+            r20v_half_b: Vec::new(),
+            r20v_cand_valid: false,
+            r20v_cand_s: 0,
+            r20v_row_recovered: false,
+            r20v_commit_recovered: false,
+            r20v_mask: 0,
+            r20v_n: 0,
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -4541,6 +4574,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r11v_short_table[idx] = 0xFFFE;
                 }
             }
+            for e in self.r20v_half_a.iter_mut() {
+                *e = R20VHalf::default();
+            }
+            for e in self.r20v_half_b.iter_mut() {
+                *e = R20VHalf::default();
+            }
+            for s in 0..w {
+                let mut ka = 0u32;
+                let mut kb = 0u32;
+                for k in 0..4usize {
+                    let ta = (s + 1 + k) % w;
+                    let tb = (s + 5 + k) % w;
+                    ka |= ((self.r11v_t[phase_lane * w + ta] & 7) as u32) << (3 * k);
+                    kb |= ((self.r11v_t[phase_lane * w + tb] & 7) as u32) << (3 * k);
+                }
+                let ba = &mut self.r20v_half_a[(ka & 4095) as usize];
+                if ba.n < 4 {
+                    ba.offs[ba.n as usize] = s as u16;
+                    ba.n += 1;
+                } else {
+                    ba.n = 5;
+                }
+                let bb = &mut self.r20v_half_b[(kb & 4095) as usize];
+                if bb.n < 4 {
+                    bb.offs[bb.n as usize] = s as u16;
+                    bb.n += 1;
+                } else {
+                    bb.n = 5;
+                }
+            }
             self.r11v_inited = true;
             return;
         }
@@ -4633,6 +4696,139 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             None
         }
+    }
+
+    /// v18 R20: split-key candidate query at x=9, rescoring up to eight
+    /// deduplicated offsets over the first eight residues and accepting a
+    /// unique >=7/8 match.
+    fn r20v_query_partial(
+        &self,
+        img: &ImageData,
+        w: usize,
+        ch: usize,
+        y: usize,
+    ) -> Option<i32> {
+        if self.r11v_t.is_empty()
+            || self.r20v_half_a.len() != 4096
+            || self.r20v_half_b.len() != 4096
+            || w != self.r11v_w
+            || ch == 0
+            || y == 0
+            || y >= img.height as usize
+        {
+            return None;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return None;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let mut actual = [0u8; 8];
+        for k in 0..8usize {
+            let x = 1 + k;
+            let cur = unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+            let left = unsafe {
+                (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8
+            };
+            actual[k] = cur.wrapping_sub(left) & 7;
+        }
+        let mut ka = 0u32;
+        let mut kb = 0u32;
+        for k in 0..4usize {
+            ka |= (actual[k] as u32) << (3 * k);
+            kb |= (actual[4 + k] as u32) << (3 * k);
+        }
+        let ba = self.r20v_half_a[(ka & 4095) as usize];
+        let bb = self.r20v_half_b[(kb & 4095) as usize];
+        if ba.n > 4 || bb.n > 4 {
+            return None;
+        }
+        let mut cands = [0u16; 8];
+        let mut nc = 0usize;
+        for half in [ba, bb] {
+            for i in 0..half.n as usize {
+                let s = half.offs[i];
+                if !cands[..nc].contains(&s) {
+                    cands[nc] = s;
+                    nc += 1;
+                }
+            }
+        }
+        let mut found = None;
+        let mut count = 0usize;
+        let base = phase_lane * w;
+        for i in 0..nc {
+            let s = cands[i] as i32;
+            if s >= w as i32 {
+                continue;
+            }
+            let mut matches = 0u32;
+            for k in 0..8usize {
+                let x = 1 + k;
+                let t = ((x as i32 + s).rem_euclid(w as i32)) as usize;
+                if actual[k] == (self.r11v_t[base + t] & 7) {
+                    matches += 1;
+                }
+            }
+            if matches >= 7 {
+                found = Some(s);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            found
+        } else {
+            None
+        }
+    }
+
+    /// v18 R20: validate a pending 7/8 anchor on the next four decoded steps
+    /// (x=9..12), requiring at least three low-three-bit agreements.
+    fn r20v_validate_four(
+        &self,
+        img: &ImageData,
+        w: usize,
+        ch: usize,
+        y: usize,
+        s: i32,
+    ) -> bool {
+        if self.r11v_t.is_empty()
+            || w != self.r11v_w
+            || ch == 0
+            || y == 0
+            || y >= img.height as usize
+        {
+            return false;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return false;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let base = phase_lane * w;
+        let mut hits = 0u32;
+        for k in 0..4usize {
+            let x = 9 + k;
+            if x >= w {
+                return false;
+            }
+            let cur = unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+            let left = unsafe {
+                (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8
+            };
+            let actual = cur.wrapping_sub(left) & 7;
+            let t = ((x as i32 + s).rem_euclid(w as i32)) as usize;
+            if actual == (self.r11v_t[base + t] & 7) {
+                hits += 1;
+            }
+        }
+        hits >= 3
     }
 
     /// v18 R13: look up the five-step low-three-bit key in the 32768-entry
@@ -5381,6 +5577,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r18v_ref.clear();
                 self.r18v_table.clear();
                 self.r18v_table.resize(4096, R18VEntry::default());
+                self.r20v_half_a.clear();
+                self.r20v_half_a.resize(4096, R20VHalf::default());
+                self.r20v_half_b.clear();
+                self.r20v_half_b.resize(4096, R20VHalf::default());
             } else {
                 self.r11v_t.clear();
                 self.r11v_c.clear();
@@ -5390,6 +5590,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r16v_occ.clear();
                 self.r18v_ref.clear();
                 self.r18v_table.clear();
+                self.r20v_half_a.clear();
+                self.r20v_half_b.clear();
             }
             self.r11v_inited = false;
             self.r11v_short_valid = false;
@@ -5435,6 +5637,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r19v_prop_step = [0; 3];
             self.r19v_prop_run = [0; 3];
             self.r19v_cur_n = 0;
+            self.r20v_cand_valid = false;
+            self.r20v_cand_s = 0;
+            self.r20v_row_recovered = false;
+            self.r20v_commit_recovered = false;
+            self.r20v_mask = 0;
+            self.r20v_n = 0;
         }
     }
 
@@ -5982,6 +6190,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r11v_row_valid = false;
                 self.r11v_commit_valid = false;
                 self.r11v_short_valid = false;
+                self.r20v_cand_valid = false;
+                self.r20v_row_recovered = false;
+                self.r20v_commit_recovered = false;
+                self.r20v_mask = 0;
+                self.r20v_n = 0;
                 self.r11v_hit = [[0; 2]; 4];
                 self.r11v_med = [[0; 2]; 4];
                 self.r11v_short_hit = [[0; 2]; 4];
@@ -6014,6 +6227,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
                 let w = img.width as usize;
                 let chn = img.channels as usize;
+                if self.r20v_commit_recovered
+                    && !(self.r20v_n >= 32 && self.r20v_mask.count_ones() >= 30)
+                {
+                    self.r11v_commit_valid = false;
+                }
+                self.r20v_commit_recovered = false;
+                self.r20v_row_recovered = false;
+                self.r20v_cand_valid = false;
+                self.r20v_mask = 0;
+                self.r20v_n = 0;
                 let prev_s = if self.r11v_commit_valid {
                     Some(self.r11v_commit_s.rem_euclid(w as i32) as u16)
                 } else {
@@ -6178,7 +6401,34 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r11v_row_valid = true;
                     self.r11v_commit_s = s;
                     self.r11v_commit_valid = true;
+                    self.r20v_cand_valid = false;
+                } else if let Some(s) = self.r20v_query_partial(img, w, chn, y) {
+                    self.r20v_cand_s = s;
+                    self.r20v_cand_valid = true;
                 }
+            }
+            if x == 13
+                && c == 0
+                && y >= 1
+                && self.r11v_inited
+                && !self.r11v_t.is_empty()
+                && self.r20v_cand_valid
+                && !self.r11v_row_valid
+            {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                let s = self.r20v_cand_s;
+                if self.r20v_validate_four(img, w, chn, y, s) {
+                    self.r11v_row_s = s;
+                    self.r11v_row_valid = true;
+                    self.r11v_commit_s = s;
+                    self.r11v_commit_valid = true;
+                    self.r20v_row_recovered = true;
+                    self.r20v_commit_recovered = true;
+                    self.r20v_mask = 0;
+                    self.r20v_n = 0;
+                }
+                self.r20v_cand_valid = false;
             }
         }
         if self.tuning.format_version >= 17
@@ -9506,6 +9756,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (self.r17v_full[lane] << 1) | full_hit as u64;
                 if self.r17v_n[lane] < 64 {
                     self.r17v_n[lane] += 1;
+                }
+            }
+            if self.r20v_row_recovered && self.r11v_cur_ok {
+                let hit = (self.r11v_cur_pred == byte) as u32;
+                self.r20v_mask = (self.r20v_mask << 1) | hit;
+                if self.r20v_n < 32 {
+                    self.r20v_n += 1;
                 }
             }
             self.r11v_trial = false;
