@@ -31,6 +31,10 @@ pub const N_PRED_EXPERTS_V11: usize = 30;
 pub const N_PRED_EXPERTS_V14: usize = 34;
 const PRED_CONF_BITS: u32 = 11;
 const PRED_CONF_LIMIT: u32 = 63;
+/// R47: packed expert update descriptor flags.
+const DESC_CONF: u16 = 1 << 12;
+const DESC_INVERT: u16 = 1 << 13;
+const DESC_SKIP: u16 = 1 << 14;
 const REF_LAGS: usize = 64;
 const REF_MIN_SAMPLES: u32 = 16;
 
@@ -713,6 +717,9 @@ struct PredExpert {
     /// Sparse table used after the known prefix stops matching the proposal.
     rescue: CounterTable,
     rescue_idx: usize,
+    /// R47: live-path update descriptor (index in bits 0..11, confidence bit
+    /// 12, inverted bit 13, skip bit 14).
+    desc: u16,
 }
 
 impl PredExpert {
@@ -728,6 +735,7 @@ impl PredExpert {
             mode: 0,
             rescue: CounterTable::with_limit(12, 31),
             rescue_idx: 0,
+            desc: DESC_SKIP,
         }
     }
 
@@ -735,6 +743,7 @@ impl PredExpert {
     fn reset(&mut self) {
         self.valid = false;
         self.mode = 0;
+        self.desc = DESC_SKIP;
     }
 
     #[inline]
@@ -745,6 +754,7 @@ impl PredExpert {
         self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
+        self.desc = DESC_SKIP;
     }
 
     /// R10: install a slot-26 proposal whose confidence table pools by
@@ -757,11 +767,13 @@ impl PredExpert {
         self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
+        self.desc = DESC_SKIP;
     }
 
     #[inline(always)]
     fn predict(&mut self, bitpos: u32, prefix: u32, rescue: bool) -> Option<i32> {
         self.mode = 0;
+        self.desc = DESC_SKIP;
         if !self.valid {
             return None;
         }
@@ -776,6 +788,7 @@ impl PredExpert {
                 & self.rescue.mask();
             self.rescue_idx = idx;
             self.mode = 2;
+            self.desc = idx as u16;
             return Some(self.rescue.p_premasked(idx));
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
@@ -784,6 +797,7 @@ impl PredExpert {
         self.idx = idx;
         self.pbit = pbit as u8;
         self.mode = 1;
+        self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
         Some(if pbit == 1 { pc } else { 4096 - pc })
     }
 
@@ -816,16 +830,13 @@ impl PredExpert {
             h ^= h >> 15;
             h = h.wrapping_mul(0x2545_F491);
             let idx = (h ^ (h >> 13)) as usize & self.rescue.mask();
-            self.rescue_idx = idx;
-            self.mode = 2;
+            self.desc = idx as u16;
             return self.rescue.p_premasked(idx);
         }
         let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
         let idx = (bitpos as usize * 256) + self.conf_lo as usize;
         let pc = self.conf.p_premasked(idx);
-        self.idx = idx;
-        self.pbit = pbit as u8;
-        self.mode = 1;
+        self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
         if pbit == 1 {
             pc
         } else {
@@ -841,6 +852,22 @@ impl PredExpert {
                 .update_premasked(self.idx, (bit == self.pbit as u32) as u32),
             2 => self.rescue.update_premasked(self.rescue_idx, bit),
             _ => {}
+        }
+    }
+
+    /// R47: update using the packed live-path descriptor.
+    #[inline(always)]
+    fn update_desc(&mut self, bit: u32) {
+        let d = self.desc;
+        if d & DESC_SKIP != 0 {
+            return;
+        }
+        let idx = (d & 0x0fff) as usize;
+        if d & DESC_CONF != 0 {
+            let b = bit ^ ((d >> 13) & 1) as u32;
+            self.conf.update_premasked(idx, b);
+        } else {
+            self.rescue.update_premasked(idx, bit);
         }
     }
 }
@@ -9006,6 +9033,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pbit = (self.v33_suffix_pred as u32 >> (7 - self.bitpos)) & 1;
             self.inputs[self.pred_base + 33] = if pbit == 1 { 1024 } else { -1024 };
             self.preds[33].mode = 3;
+            self.preds[33].desc = DESC_SKIP;
         }
         self.inputs[self.bias_pos] = 256; // bias
 
@@ -9620,15 +9648,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e2 = chunk[2] as usize;
                 let e3 = chunk[3] as usize;
                 unsafe {
-                    preds.get_unchecked_mut(e0).update(bit);
-                    preds.get_unchecked_mut(e1).update(bit);
-                    preds.get_unchecked_mut(e2).update(bit);
-                    preds.get_unchecked_mut(e3).update(bit);
+                    preds.get_unchecked_mut(e0).update_desc(bit);
+                    preds.get_unchecked_mut(e1).update_desc(bit);
+                    preds.get_unchecked_mut(e2).update_desc(bit);
+                    preds.get_unchecked_mut(e3).update_desc(bit);
                 }
             }
             for &e in chunks.remainder() {
                 let e = e as usize;
-                unsafe { preds.get_unchecked_mut(e) }.update(bit);
+                unsafe { preds.get_unchecked_mut(e) }.update_desc(bit);
             }
         }
         let r49_bit = self.tuning.format_version >= 17
@@ -11473,6 +11501,7 @@ mod tests {
                 assert_eq!(a.preds[e].idx, b.preds[e].idx, "n={n} e={e}");
                 assert_eq!(a.preds[e].rescue_idx, b.preds[e].rescue_idx, "n={n} e={e}");
                 assert_eq!(a.preds[e].pbit, b.preds[e].pbit, "n={n} e={e}");
+                assert_eq!(a.preds[e].desc, b.preds[e].desc, "n={n} e={e} desc");
                 assert_eq!(
                     a.inputs[a.pred_base + e],
                     b.inputs[b.pred_base + e],
@@ -11716,6 +11745,9 @@ mod tests {
                 pred.idx = (e * 17 + 1) & pred.conf.mask();
                 pred.pbit = (e & 1) as u8;
                 pred.rescue_idx = (e * 19 + 2) & pred.rescue.mask();
+                pred.desc = DESC_CONF
+                    | pred.idx as u16
+                    | (((pred.pbit == 0) as u16) << 13);
             }
         }
         for n in 0..=34usize {
@@ -11729,6 +11761,8 @@ mod tests {
                 if i % 2 == 1 {
                     a.preds[i].mode = 2;
                     b.preds[i].mode = 2;
+                    a.preds[i].desc = a.preds[i].rescue_idx as u16;
+                    b.preds[i].desc = b.preds[i].rescue_idx as u16;
                 }
             }
             a.n_live_preds = n;
@@ -11801,13 +11835,15 @@ mod tests {
         b.set_pooled(0x1f, 2);
         a.predict_rescue(4, 0x11);
         b.predict_rescue(4, 0x11);
-        assert_eq!(a.idx, b.idx);
-        assert_eq!(a.idx, 4 * 256 + 16 * 2 + 1);
-        assert_eq!(a.mode, 1);
-        assert_eq!(a.pbit, 0);
+        assert_eq!(a.desc & 0x0fff, b.desc & 0x0fff);
+        assert_eq!(a.desc & 0x0fff, 4 * 256 + 16 * 2 + 1);
+        assert_eq!(a.desc & DESC_CONF, DESC_CONF);
+        assert_eq!(a.desc & DESC_INVERT, DESC_INVERT);
+        assert_eq!(a.desc & DESC_SKIP, 0);
         // Rescue path is preserved on a prefix mismatch.
         a.predict_rescue(4, 0x10);
-        assert_eq!(a.mode, 2);
+        assert_eq!(a.desc & DESC_CONF, 0);
+        assert_eq!(a.desc & DESC_SKIP, 0);
     }
 
     #[test]
