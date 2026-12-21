@@ -1785,6 +1785,9 @@ pub struct Model<
     raw_h_raw: [u8; 2],
     raw_h_pc: [u8; 2],
     raw_h_lane: u8,
+    /// R41: per-byte cache of raw-horizontal mass eligibility and center.
+    raw_mass_ok: bool,
+    raw_mass_center: u8,
     /// R24 v17: per-lane 24-trial exact / near / MED masks for the two-row
     /// raw gradient hypothesis, plus the pending stored-byte proposal.
     raw_2r_mask: [u32; 2],
@@ -2450,6 +2453,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_h_raw: [0; 2],
             raw_h_pc: [0; 2],
             raw_h_lane: 2,
+            raw_mass_ok: false,
+            raw_mass_center: 0,
             raw_2r_mask: [0; 2],
             raw_2r_near: [0; 2],
             raw_2r_med: [0; 2],
@@ -8822,6 +8827,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *self.hashes.get_unchecked(slot);
             }
         }
+        self.raw_mass_ok = false;
+        if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
+            let lane = self.raw_h_lane as usize;
+            let h = &self.raw_sr_hist[lane];
+            let total: u32 = h.iter().map(|&v| v as u32).sum();
+            if total >= 32
+                && (h[3] as u32) * 32 <= total
+                && self.raw_h_med[lane].count_ones() <= 6
+            {
+                self.raw_mass_ok = true;
+                self.raw_mass_center =
+                    self.raw_h_raw[lane].wrapping_sub(self.raw_h_pc[lane]);
+            }
+        }
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -9099,40 +9118,34 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 r8_bias -= 896;
             }
         }
-        if self.tuning.format_version >= 17 && self.raw_h_lane < 2 {
+        if self.raw_mass_ok {
             let lane = self.raw_h_lane as usize;
             let h = &self.raw_sr_hist[lane];
-            let total: u32 = h.iter().map(|&v| v as u32).sum();
-            if total >= 32
-                && (h[3] as u32) * 32 <= total
-                && self.raw_h_med[lane].count_ones() <= 6
-            {
-                let center = self.raw_h_raw[lane].wrapping_sub(self.raw_h_pc[lane]);
-                let bitpos = self.bitpos;
-                let mut m0 = 0u32;
-                let mut m1 = 0u32;
-                for k in 0..3usize {
-                    let cnt = h[k] as u32;
-                    if cnt == 0 {
-                        continue;
-                    }
-                    let cand = center
-                        .wrapping_add(k as u8)
-                        .wrapping_sub(1) as u32;
-                    let expected = (1u32 << bitpos) | (cand >> (8 - bitpos));
-                    if self.prefix == expected {
-                        if (cand >> (7 - bitpos)) & 1 != 0 {
-                            m1 += cnt;
-                        } else {
-                            m0 += cnt;
-                        }
+            let center = self.raw_mass_center;
+            let bitpos = self.bitpos;
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            for k in 0..3usize {
+                let cnt = h[k] as u32;
+                if cnt == 0 {
+                    continue;
+                }
+                let cand = center
+                    .wrapping_add(k as u8)
+                    .wrapping_sub(1) as u32;
+                let expected = (1u32 << bitpos) | (cand >> (8 - bitpos));
+                if self.prefix == expected {
+                    if (cand >> (7 - bitpos)) & 1 != 0 {
+                        m1 += cnt;
+                    } else {
+                        m0 += cnt;
                     }
                 }
-                if m0 + m1 != 0 {
-                    let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095);
-                    let add = (self.stretch_p(p as i32) / 2).clamp(-1024, 1024);
-                    r8_bias += add;
-                }
+            }
+            if m0 + m1 != 0 {
+                let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095);
+                let add = (self.stretch_p(p as i32) / 2).clamp(-1024, 1024);
+                r8_bias += add;
             }
         }
         if self.tuning.format_version >= 17 && self.r30_ok {
