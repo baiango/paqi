@@ -1819,8 +1819,19 @@ pub struct Model<
     r21_cand_valid: bool,
     r21_cand_byte: u8,
     r21_cand_tmod: u8,
+    r21_cand_t: u32,
     r21_cand_lane: u8,
     r21_vote: bool,
+    /// v18 R22 multiscale seam miss masks and squared-error scale selection.
+    r22_pt_mask: Vec<u32>,
+    r22_pt_cnt: Vec<u8>,
+    r22_fold_mask: Vec<u32>,
+    r22_fold_cnt: Vec<u8>,
+    r22_sq_ring: Vec<u32>,
+    r22_sq_sum: [[u64; 5]; 4],
+    r22_trial_n: [u32; 4],
+    r22_p8: [u16; 5],
+    r22_mag: i32,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2269,8 +2280,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r21_cand_valid: false,
             r21_cand_byte: 0,
             r21_cand_tmod: 0,
+            r21_cand_t: 0,
             r21_cand_lane: 0,
             r21_vote: false,
+            r22_pt_mask: Vec::new(),
+            r22_pt_cnt: Vec::new(),
+            r22_fold_mask: Vec::new(),
+            r22_fold_cnt: Vec::new(),
+            r22_sq_ring: Vec::new(),
+            r22_sq_sum: [[0; 5]; 4],
+            r22_trial_n: [0; 4],
+            r22_p8: [0; 5],
+            r22_mag: 0,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -3922,6 +3943,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r21_vote = false;
             self.r21_hit = [0; 16];
             self.r21_med_mask = [0; 16];
+            self.r22_pt_mask.clear();
+            self.r22_pt_mask.resize(total, 0);
+            self.r22_pt_cnt.clear();
+            self.r22_pt_cnt.resize(total, 0);
+            self.r22_fold_mask.clear();
+            self.r22_fold_mask.resize(lanes * 60, 0);
+            self.r22_fold_cnt.clear();
+            self.r22_fold_cnt.resize(lanes * 60, 0);
+            self.r22_sq_ring.clear();
+            self.r22_sq_ring.resize(lanes * 5 * 64, 0);
+            self.r22_sq_sum = [[0; 5]; 4];
+            self.r22_trial_n = [0; 4];
+            self.r22_p8 = [0; 5];
+            self.r22_mag = 0;
         }
     }
 
@@ -4081,6 +4116,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 18 {
             self.r21_cand_valid = false;
             self.r21_vote = false;
+            self.r22_mag = 0;
             if x == 0 && c == 0 {
                 self.r21_aligned = false;
                 self.r21_shift = 0;
@@ -4129,11 +4165,47 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r21_cand_byte = pred;
                     self.r21_cand_valid = true;
                     self.r21_cand_tmod = (t & 3) as u8;
+                    self.r21_cand_t = t as u32;
                     self.r21_cand_lane = lane as u8;
                     let idx = (t & 3) * 4 + lane;
                     let chits = self.r21_hit[idx].count_ones();
                     let mhits = self.r21_med_mask[idx].count_ones();
                     self.r21_vote = chits >= 30 && chits >= mhits + 4;
+                    const OFF: [usize; 5] = [0, 0, 4, 12, 28];
+                    const MODS: [usize; 5] = [0, 4, 8, 16, 32];
+                    let fbase = lane * 60;
+                    let mut masks = [0u32; 5];
+                    let mut cnts = [0u8; 5];
+                    masks[0] = self.r22_pt_mask[base + t];
+                    cnts[0] = self.r22_pt_cnt[base + t];
+                    for k in 1..5usize {
+                        let idx2 = fbase + OFF[k] + (t % MODS[k]);
+                        masks[k] = self.r22_fold_mask[idx2];
+                        cnts[k] = self.r22_fold_cnt[idx2];
+                    }
+                    let mut best_scale = 0usize;
+                    let mut best_score = u64::MAX;
+                    for k in 0..5usize {
+                        let errs = masks[k].count_ones() as u64;
+                        let trials = cnts[k] as u64;
+                        let p8 = ((errs + 1) * 256) / (trials + 2);
+                        self.r22_p8[k] = p8 as u16;
+                        let score = self.r22_sq_sum[lane][k];
+                        if score < best_score {
+                            best_score = score;
+                            best_scale = k;
+                        }
+                    }
+                    let sel_errs = masks[best_scale].count_ones() as u64;
+                    let sel_trials = cnts[best_scale] as u64;
+                    let denom = sel_trials + 2;
+                    self.r22_mag = if sel_trials >= 32 && (sel_errs + 1) * 32 < denom {
+                        1536
+                    } else if sel_trials >= 32 && (sel_errs + 1) * 4 < denom {
+                        640
+                    } else {
+                        0
+                    };
                 }
             }
         }
@@ -6837,14 +6909,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.tuning.format_version >= 18 && self.r21_vote {
-            let bitpos = self.bitpos;
-            let pred = self.r21_cand_byte as u32;
-            if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
-                if (pred >> (7 - bitpos)) & 1 != 0 {
-                    bias += 1280;
-                } else {
-                    bias -= 1280;
+        if self.tuning.format_version >= 18 {
+            if self.r21_vote {
+                let bitpos = self.bitpos;
+                let pred = self.r21_cand_byte as u32;
+                if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                    if (pred >> (7 - bitpos)) & 1 != 0 {
+                        bias += 1280;
+                    } else {
+                        bias -= 1280;
+                    }
+                }
+            }
+            if self.r22_mag != 0 && self.r21_cand_valid {
+                let bitpos = self.bitpos;
+                let pred = self.r21_cand_byte as u32;
+                if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                    if (pred >> (7 - bitpos)) & 1 != 0 {
+                        bias += self.r22_mag;
+                    } else {
+                        bias -= self.r22_mag;
+                    }
                 }
             }
         }
@@ -6933,6 +7018,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let mhit = (self.med_cur == byte) as u32;
                 self.r21_hit[idx] = (self.r21_hit[idx] << 1) | chit;
                 self.r21_med_mask[idx] = (self.r21_med_mask[idx] << 1) | mhit;
+                let miss = (self.r21_cand_byte != byte) as u32;
+                let lane = self.r21_cand_lane as usize;
+                let t = self.r21_cand_t as usize;
+                let w = self.r21_w;
+                let base = lane * w;
+                self.r22_pt_mask[base + t] = (self.r22_pt_mask[base + t] << 1) | miss;
+                if self.r22_pt_cnt[base + t] < 32 {
+                    self.r22_pt_cnt[base + t] += 1;
+                }
+                const OFF: [usize; 5] = [0, 0, 4, 12, 28];
+                const MODS: [usize; 5] = [0, 4, 8, 16, 32];
+                let fbase = lane * 60;
+                for k in 1..5usize {
+                    let idx2 = fbase + OFF[k] + (t % MODS[k]);
+                    self.r22_fold_mask[idx2] =
+                        (self.r22_fold_mask[idx2] << 1) | miss;
+                    if self.r22_fold_cnt[idx2] < 32 {
+                        self.r22_fold_cnt[idx2] += 1;
+                    }
+                }
+                let slot = (self.r22_trial_n[lane] as usize) & 63;
+                for k in 0..5usize {
+                    let target = if miss != 0 { 256i32 } else { 0i32 };
+                    let diff = self.r22_p8[k] as i32 - target;
+                    let sq = (diff * diff) as u32;
+                    let ridx = (lane * 5 + k) * 64 + slot;
+                    let old = self.r22_sq_ring[ridx];
+                    self.r22_sq_ring[ridx] = sq;
+                    self.r22_sq_sum[lane][k] =
+                        self.r22_sq_sum[lane][k] + sq as u64 - old as u64;
+                }
+                self.r22_trial_n[lane] = self.r22_trial_n[lane].wrapping_add(1);
                 self.r21_cand_valid = false;
             }
             if lane + 1 == self.r21_ch && x + 1 == self.r21_w {
