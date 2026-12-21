@@ -101,39 +101,39 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 ```
 
 ## Results
-Kodak lossless image set, 768×512 RGB, 8 bit (smaller is better; bytes):
+Kodak lossless image set, 768×512 RGB, 8 bit (all sizes in bytes; smaller is
+better):
 
-| image | paqi | PNG | xz -9 on raw | vs PNG |
-| --- | ---: | ---: | ---: | ---: |
-| kodim05 | 459,647 | 785,610 | 769,772 | 58.5 % |
-| kodim15 | 345,035 | 612,582 | 569,012 | 56.3 % |
-| kodim19 | 370,147 | 671,476 | 614,820 | 55.1 % |
-| kodim23 | 351,847 | 557,596 | 631,680 | 63.1 % |
-| **total** | **1,526,676** | **2,627,264** | **2,585,284** | **58.1 %** |
+| image | paqi | PNG | JXL | xz -9 on raw | paqi / PNG | paqi / JXL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| kodim05 | 462,993 | 785,610 | 502,560 | 767,032 | 58.9 % | 92.1 % |
+| kodim15 | 334,600 | 612,582 | 383,243 | 566,384 | 54.6 % | 87.3 % |
+| kodim19 | 370,363 | 671,476 | 443,864 | 612,192 | 55.2 % | 83.4 % |
+| kodim23 | 346,230 | 557,596 | 384,810 | 629,048 | 62.1 % | 90.0 % |
+| **total** | **1,514,186** | **2,627,264** | **1,714,477** | **2,574,656** | **57.6 %** | **88.3 %** |
 
 Other content:
 
-| image | paqi | PNG | ratio |
-| --- | ---: | ---: | ---: |
-| 1024×576 photo (macOS wallpaper) | 553,415 | 855,236 | 64.7 % |
-| 2560×1440 desktop screenshot, RGBA | 109,737 | 382,973 | 28.7 % |
-| 1024×768 screenshot crop, RGBA | 19,299 | 128,756 | 15.0 % |
-| 800×600 synthetic UI graphics | 19,522 | 219,788 | 8.9 % |
-| 512×512 16-bit grey gradient | 47,216 | 380,595 | 12.4 % |
-| 1024×576 16-bit RGB photo | 1,106,488 | — | — |
+| image | paqi | PNG | JXL | paqi / PNG | paqi / JXL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1024×576 photo (macOS wallpaper) | 552,070 | 855,236 | 554,249 | 64.6 % | 99.6 % |
+| 2560×1440 desktop screenshot, RGBA | 112,985 | 382,973 | 179,139 | 29.5 % | 63.1 % |
+| 1024×768 screenshot crop, RGBA | 22,752 | 128,756 | 23,339 | 17.7 % | 97.5 % |
+| 800×600 synthetic UI graphics | 18,945 | 219,788 | 37,812 | 8.6 % | 50.1 % |
+| 512×512 16-bit grey gradient | 29,071 | 380,595 | 71,939 | 7.6 % | 40.4 % |
+| 512×512 8-bit RGB synthetic plasma | 22,626 | 200,890 | 30,498 | 11.3 % | 74.2 % |
 
-Full 24-image Kodak set: **8,799,804 bytes** (57.2% of PNG, 7.46 bpp).
+Full 24-image Kodak set: **8,741,532 bytes** (56.8% of PNG, 85.6% of
+JXL, 7.41 bpp).
 
-The 16-bit grey image is 47,216 bytes vs 71,939 for JXL `-e9`; the 16-bit
-RGB photo is 1,106,488 vs 1,332,722 for JXL `-e9`.
-
-The 1024×576 wallpaper is 553,415 bytes vs 553,475 for JXL `-e9` (−0.01%);
-before the predictor experts it was 561,126 (+1.4%).
+The 16-bit grey image is 29,071 bytes vs 71,939 for JXL `-d 0 -e 9`; the
+1024×576 wallpaper is 552,070 bytes vs 554,249 for the same JXL settings.
+JXL numbers were measured with `cjxl` 0.11.2 (`-d 0 -e 9`).
 
 The PNG baseline is the smaller of the source file and a re-encode with the
 Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
-Ratios are content dependent, but the full model has consistently beaten PNG
-and xz on the photos and graphics used here.
+Ratios are content dependent, but the fixed model beats PNG and xz on the
+photos and graphics used here and is competitive with JXL on the photo set.
 
 Speed is the usual context-mixing trade-off: roughly **0.06–0.15 megapixels per
 second** on an Apple M4, single-threaded (a 768×512 RGB image takes a few
