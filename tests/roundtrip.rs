@@ -602,3 +602,28 @@ fn frozen_v16_fixture_decodes_on_legacy_path() {
     let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
     assert_eq!(coded, bytes, "frozen v16 re-encode");
 }
+
+#[test]
+fn frozen_v17_fixture_decodes_on_v17_path() {
+    let img = make_image(24, 20, 3, 8, |x, y, c| {
+        let idx = y * 24 + x;
+        let mut seed = 0x51f1_2026u32;
+        for _ in 0..=idx {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1013904223);
+        }
+        let n = ((seed >> 24) & 7) as u32;
+        match c {
+            0 => ((x as u32 * 9 + y as u32 * 3 + n) & 0xff) as u16,
+            1 => ((x as u32 * 4 + y as u32 * 7 + (n >> 1)) & 0xff) as u16,
+            _ => (((x ^ y) as u32 * 5 + n) & 0xff) as u16,
+        }
+    });
+    let bytes = include_bytes!("data/fixtures/v17.paq");
+    let (back, header) = codec::decode(bytes).unwrap();
+    assert_eq!(header.tuning.format_version, 17);
+    assert_eq!(back, img, "frozen v17 decode");
+    let mut tuning = Tuning::level(2);
+    tuning.format_version = 17;
+    let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(coded, bytes, "frozen v17 re-encode");
+}

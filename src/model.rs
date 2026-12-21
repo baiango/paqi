@@ -50,6 +50,8 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// colour evidence. Version 17 adds round-8 causal raw evidence. Version 18
 /// adds round-9 aligned-tile gradient and seam evidence. v8..v17 decode
 /// behaviour stays frozen.
+/// adds round-9 bounded raw step distributions. v8..v17 decode behaviour
+/// stays frozen.
 pub const CURRENT_FORMAT_VERSION: u8 = 18;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
@@ -1370,6 +1372,132 @@ impl Default for SourceCache {
     }
 }
 
+/// Round-9 local bounded-step ring: last 64 pixels (or samples) whose
+/// wrapped raw steps are all in 0..15, with a pooled 16-bit value mask
+/// recomputed once every 64 pushes.
+#[derive(Clone, Copy)]
+struct R9Ring {
+    entries: [[u8; 3]; 64],
+    pos: u8,
+    filled: u8,
+    valid: u8,
+    recomp: u8,
+    seen: u16,
+    active: bool,
+}
+
+impl R9Ring {
+    fn new() -> Self {
+        Self {
+            entries: [[0xff; 3]; 64],
+            pos: 0,
+            filled: 0,
+            valid: 0,
+            recomp: 0,
+            seen: 0,
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, steps: [u8; 3]) {
+        let ok = steps[0] < 16 && steps[1] < 16 && steps[2] < 16;
+        let p = self.pos as usize;
+        let old = self.entries[p];
+        let old_ok = old[0] < 16 && old[1] < 16 && old[2] < 16;
+        if self.filled == 64 && old_ok {
+            self.valid -= 1;
+        }
+        if ok {
+            if self.filled < 64 {
+                self.valid += 1;
+            } else {
+                self.valid += 1;
+            }
+            self.entries[p] = steps;
+        } else {
+            self.entries[p] = [0xff; 3];
+        }
+        self.pos = (self.pos + 1) & 63;
+        if self.filled < 64 {
+            self.filled += 1;
+        }
+        let rc = (self.recomp + 1) & 63;
+        if rc == 0 {
+            let mut seen = 0u16;
+            for e in self.entries.iter() {
+                if e[0] < 16 && e[1] < 16 && e[2] < 16 {
+                    seen |= 1u16 << e[0];
+                    seen |= 1u16 << e[1];
+                    seen |= 1u16 << e[2];
+                }
+            }
+            self.seen = seen;
+        }
+        self.recomp = rc;
+        self.active = self.filled == 64 && self.valid == 64 && self.seen.count_ones() >= 14;
+    }
+}
+
+const fn r9_tri_cum() -> [u32; 32] {
+    let mut a = [0u32; 32];
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i < 31 {
+        let w = if i < 16 { i + 1 } else { 31 - i };
+        sum += w as u32 * 256;
+        a[i + 1] = sum;
+        i += 1;
+    }
+    a
+}
+
+/// Triangular weights 16-|d| for d=-15..15, scaled by 256.
+const R9_TRI_CUM: [u32; 32] = r9_tri_cum();
+
+/// Prefix weight of the first `i` support entries. Uniform entries weigh
+/// 256 each; triangular entries use the precomputed cumulative table.
+#[inline]
+fn r9_prefix_mass(kind: u8, i: u32) -> u32 {
+    if kind == 1 {
+        i * 256
+    } else {
+        R9_TRI_CUM[i as usize]
+    }
+}
+
+/// Total mass in the half-open byte interval [a, b) for a wrapped support
+/// beginning at `base` with `len` entries.
+#[inline]
+fn r9_seg_mass(kind: u8, base: u8, len: u8, a: u32, b: u32) -> u32 {
+    if a >= b || len == 0 {
+        return 0;
+    }
+    let start = base as u32;
+    let end = start + len as u32;
+    let mut total = 0u32;
+    // First (possibly only) segment [start, min(end, 256)).
+    if start < 256 {
+        let e = end.min(256);
+        let lo = a.max(start);
+        let hi = b.min(e);
+        if lo < hi {
+            total += r9_prefix_mass(kind, hi - start) - r9_prefix_mass(kind, lo - start);
+        }
+    }
+    // Wrapped tail [0, end - 256).
+    if end > 256 {
+        let e = end - 256;
+        let lo = a;
+        let hi = b.min(e);
+        if lo < hi {
+            let off = 256 - start;
+            total += r9_prefix_mass(kind, off + hi) - r9_prefix_mass(kind, off + lo);
+        }
+    }
+    total
+}
+
 pub struct Model<
     const NM: usize = N_MODELS,
     const NP: usize = N_PRED_EXPERTS,
@@ -1882,6 +2010,19 @@ pub struct Model<
     pred_base: usize,
     bias_pos: usize,
     config: ModelConfig,
+    /// Round-9 v18 bounded raw step state.
+    r9_h: R9Ring,
+    r9_s: [R9Ring; 4],
+    r9_kind: [u8; 2],
+    r9_base: [u8; 2],
+    r9_len: [u8; 2],
+    r9_n: u8,
+    r9_lraw: [u8; 3],
+    r9_uraw: [u8; 3],
+    r9_cur_a: u8,
+    r9_cur_g: u8,
+    r9_scalar_lane: u8,
+    r9_scalar_left: u8,
 }
 
 impl Model<20, 17, N_INPUTS> {
@@ -2373,6 +2514,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_base,
             bias_pos,
             config,
+            r9_h: R9Ring::new(),
+            r9_s: [R9Ring::new(); 4],
+            r9_kind: [0; 2],
+            r9_base: [0; 2],
+            r9_len: [0; 2],
+            r9_n: 0,
+            r9_lraw: [0; 3],
+            r9_uraw: [0; 3],
+            r9_cur_a: 0,
+            r9_cur_g: 0,
+            r9_scalar_lane: 0,
+            r9_scalar_left: 0,
         }
     }
 
@@ -3943,6 +4096,104 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.preds[15].set(b_left);
     }
 
+    /// Round-9 v18: prepare the bounded raw-step distribution for the
+    /// current byte. `left`/`up` raw pixels come from the source cache (zero
+    /// at borders); prior lanes are decoded values, never lookahead.
+    fn r9_prepare(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
+        self.r9_n = 0;
+        if self.tuning.format_version < 18 {
+            return;
+        }
+        let ch = img.channels as usize;
+        let w = img.width as usize;
+        let joint = self.config.lifted_rgb && !self.channel_planar && ch >= 3 && c < 3;
+        if joint {
+            let l = self.src_cache.l;
+            let u = self.src_cache.u;
+            let lr = (l & 0xff) as u8;
+            let lg = ((l >> 8) & 0xff) as u8;
+            let lb = ((l >> 16) & 0xff) as u8;
+            self.r9_lraw = [lr, lg, lb];
+            self.r9_uraw = [
+                (u & 0xff) as u8,
+                ((u >> 8) & 0xff) as u8,
+                ((u >> 16) & 0xff) as u8,
+            ];
+            if c == 0 {
+                if self.r9_h.active {
+                    let la = lr.wrapping_sub(lg);
+                    self.r9_kind[0] = 2;
+                    self.r9_base[0] = la.wrapping_sub(15);
+                    self.r9_len[0] = 31;
+                    self.r9_n = 1;
+                }
+            } else if c == 1 {
+                let a_cur = img.samples[(y * w + x) * ch] as u8;
+                let la = lr.wrapping_sub(lg);
+                let di = a_cur.wrapping_sub(la) as i8 as i32;
+                if self.r9_h.active && (-15..=15).contains(&di) {
+                    let lo = if di < 0 { -di } else { 0 } as u32;
+                    let hi = if di > 0 { 15 - di } else { 15 } as u32;
+                    self.r9_kind[0] = 1;
+                    self.r9_base[0] = lg.wrapping_add(lo as u8);
+                    self.r9_len[0] = (hi - lo + 1) as u8;
+                    self.r9_n = 1;
+                }
+            } else if self.r9_h.active {
+                self.r9_kind[0] = 1;
+                self.r9_base[0] = lb.wrapping_sub(self.r9_cur_g);
+                self.r9_len[0] = 16;
+                self.r9_n = 1;
+            }
+        } else if c < 4 {
+            let left = if x > 0 {
+                img.samples[(y * w + x - 1) * ch + c] as u8
+            } else {
+                0
+            };
+            self.r9_scalar_lane = c as u8;
+            self.r9_scalar_left = left;
+            if self.r9_s[c].active {
+                self.r9_kind[0] = 1;
+                self.r9_base[0] = left;
+                self.r9_len[0] = 16;
+                self.r9_n = 1;
+            }
+        }
+    }
+
+    /// Round-9 v18: update ring certificates after the last required lane.
+    #[inline]
+    fn r9_finish_byte(&mut self, byte: u8) {
+        let ch = self.layout_channels as usize;
+        let c = self.cur_c as usize;
+        let joint = self.config.lifted_rgb && !self.channel_planar && ch >= 3 && c < 3;
+        if joint {
+            if c == 0 {
+                self.r9_cur_a = byte;
+            } else if c == 1 {
+                self.r9_cur_g = byte;
+            } else if c == 2 {
+                let ra = self.r9_cur_a.wrapping_add(self.r9_cur_g);
+                let rg = self.r9_cur_g;
+                let rb = byte.wrapping_add(self.r9_cur_g);
+                let l = self.r9_lraw;
+                if self.cur_x > 0 {
+                    self.r9_h.push([
+                        ra.wrapping_sub(l[0]),
+                        rg.wrapping_sub(l[1]),
+                        rb.wrapping_sub(l[2]),
+                    ]);
+                }
+            }
+        } else if c < 4 && c == self.r9_scalar_lane as usize {
+            let step = byte.wrapping_sub(self.r9_scalar_left);
+            if self.cur_x > 0 {
+                self.r9_s[c].push([step, step, step]);
+            }
+        }
+    }
+
     /// Configure raster layout state for the version-13 match domains.
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.layout_channels = channels as u8;
@@ -5135,6 +5386,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } = nb;
         if c == 0 && self.tuning.format_version >= 13 && !self.channel_planar {
             self.fill_source_cache(&f, x, y, interior, l);
+        }
+        if self.tuning.format_version >= 18 {
+            self.r9_prepare(img, x, y, c);
         }
 
         let ch = c as u32 + 1;
@@ -7303,7 +7557,45 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.mixer
                 .predict_with_bias(&self.inputs[..self.mix_n], bias)
         };
-        pr.clamp(1, 4095)
+        let q = pr.clamp(1, 4095);
+        if self.tuning.format_version >= 18 && self.r9_n != 0 {
+            let bpos = self.bitpos;
+            let plow = self.prefix ^ (1u32 << bpos);
+            let lo = plow << (8 - bpos);
+            let width = 1u32 << (8 - bpos);
+            let mid = lo + width / 2;
+            let hi = lo + width;
+            let mut sum = 0i32;
+            let mut count = 0i32;
+            for k in 0..self.r9_n as usize {
+                let m0 = r9_seg_mass(
+                    self.r9_kind[k],
+                    self.r9_base[k],
+                    self.r9_len[k],
+                    lo,
+                    mid,
+                );
+                let m1 = r9_seg_mass(
+                    self.r9_kind[k],
+                    self.r9_base[k],
+                    self.r9_len[k],
+                    mid,
+                    hi,
+                );
+                if m0 + m1 == 0 {
+                    continue;
+                }
+                let p = (4096u32 * (m1 + 1) / (m0 + m1 + 2)).clamp(1, 4095) as i32;
+                sum += p;
+                count += 1;
+            }
+            if count != 0 {
+                let p = (sum + count / 2) / count;
+                let out = (63 * p + q + 32) >> 6;
+                return out.clamp(1, 4095);
+            }
+        }
+        q
     }
 
     #[inline]
@@ -7469,6 +7761,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let y = self.cur_y as usize;
                 self.r21_finish_row(y);
             }
+        if self.tuning.format_version >= 18 {
+            self.r9_finish_byte(byte);
         }
         if self.tuning.format_version >= 17 {
             if !self.r16_ring.is_empty() && (self.cur_c as usize) < 4 {
@@ -9562,6 +9856,56 @@ mod tests {
         ms.configure_layout(13, 3, false);
         ms.row_dir_probe(&short, 13, 1, 0);
         assert!(!ms.dir2_active);
+    }
+
+    #[test]
+    fn r9_triangular_mass_split_wraps_all_bases() {
+        for base in 0..=255u8 {
+            let mut base_tri = [0u32; 256];
+            let mut total = 0u32;
+            for i in 0..31usize {
+                let v = ((base as usize + i) & 255) as usize;
+                let w = if i < 16 { i + 1 } else { 31 - i };
+                base_tri[v] += w as u32 * 256;
+                total += w as u32 * 256;
+            }
+            assert_eq!(total, 65536);
+            for bpos in 0..=7u32 {
+                for plow in 0..(1u32 << bpos) {
+                    let lo = plow << (8 - bpos);
+                    let width = 1u32 << (8 - bpos);
+                    let mid = lo + width / 2;
+                    let hi = lo + width;
+                    let mut e0 = 0u32;
+                    let mut e1 = 0u32;
+                    for v in 0..256usize {
+                        let vu = v as u32;
+                        if vu >= lo && vu < mid {
+                            e0 += base_tri[v];
+                        } else if vu >= mid && vu < hi {
+                            e1 += base_tri[v];
+                        }
+                    }
+                    assert_eq!(r9_seg_mass(2, base, 31, lo, mid), e0);
+                    assert_eq!(r9_seg_mass(2, base, 31, mid, hi), e1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r9_ring_certifies_and_invalidates() {
+        let mut ring = R9Ring::new();
+        for i in 0..64u32 {
+            ring.push([(i % 16) as u8, ((i + 5) % 16) as u8, ((i * 3 + 7) % 16) as u8]);
+        }
+        assert!(ring.active);
+        assert_eq!(ring.filled, 64);
+        assert_eq!(ring.valid, 64);
+        ring.push([16, 0, 0]);
+        assert!(!ring.active);
+        ring.push([0, 0, 0]);
+        assert!(!ring.active, "recomputed mask is only refreshed per 64 pushes");
     }
 
 }
