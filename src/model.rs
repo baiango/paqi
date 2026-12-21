@@ -1535,6 +1535,18 @@ pub struct Model<
     r29_base: u8,
     r29_leaders: [u8; 4],
     r29_counts: [u8; 4],
+    /// R30 v17: consecutive raw horizontal steps in {0,1} per lane, rolling
+    /// MED 16-trial mask, and pending two-candidate byte state at c1/c2.
+    r30_run: [u8; 2],
+    r30_armed: [bool; 2],
+    r30_med: [u16; 2],
+    r30_trials: [u8; 2],
+    r30_valid: bool,
+    r30_ok: bool,
+    r30_lane: u8,
+    r30_pc: u8,
+    r30_b0: u8,
+    r30_b1: u8,
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1871,6 +1883,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r29_base: 0,
             r29_leaders: [0; 4],
             r29_counts: [0; 4],
+            r30_run: [0; 2],
+            r30_armed: [false; 2],
+            r30_med: [0; 2],
+            r30_trials: [0; 2],
+            r30_valid: false,
+            r30_ok: false,
+            r30_lane: 2,
+            r30_pc: 0,
+            r30_b0: 0,
+            r30_b1: 0,
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3300,6 +3322,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r28_valid = false;
             self.r28_pred_ok = false;
             self.r29_ok = false;
+            self.r30_valid = false;
+            self.r30_ok = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4843,6 +4867,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            // R30 (v17): binary raw horizontal steps (0/1) leave two equally
+            // likely candidates S_L and S_L+1 translated by pc_cur.
+            if self.tuning.format_version >= 17
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && img.channels >= 3
+                && x >= 1
+                && (c == 1 || c == 2)
+            {
+                let lane = c - 1;
+                let shift = if c == 1 { 0 } else { 16 };
+                self.r30_lane = lane as u8;
+                self.r30_pc = pc_cur as u8;
+                self.r30_valid = true;
+                if self.r30_run[lane] >= 12 {
+                    if !self.r30_armed[lane]
+                        && self.r30_trials[lane] >= 16
+                        && self.r30_med[lane].count_ones() <= 6
+                    {
+                        self.r30_armed[lane] = true;
+                    }
+                    if self.r30_armed[lane] {
+                        let s_l = (self.src_cache.l >> shift) & 0xff;
+                        let base = s_l.wrapping_sub(pc_cur);
+                        self.r30_b0 = base as u8;
+                        self.r30_b1 = base.wrapping_add(1) as u8;
+                        self.r30_ok = true;
+                    }
+                }
+            }
             // R26 (v17): infer the low two bits of leading A from the raw R
             // horizontal gradient and a confirmed raw-G step residue mod 4.
             if self.tuning.format_version >= 17
@@ -5169,6 +5223,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 17 && self.r30_ok {
+            let bitpos = self.bitpos;
+            let b0 = self.r30_b0 as u32;
+            let b1 = self.r30_b1 as u32;
+            let e0 = (1u32 << bitpos) | (b0 >> (8 - bitpos));
+            let e1 = (1u32 << bitpos) | (b1 >> (8 - bitpos));
+            let m0 = self.prefix == e0;
+            let m1 = self.prefix == e1;
+            if m0 || m1 {
+                let bit0 = (b0 >> (7 - bitpos)) & 1;
+                let bit1 = (b1 >> (7 - bitpos)) & 1;
+                if (!m0 || !m1 || bit0 == bit1) {
+                    let bit = if m0 { bit0 } else { bit1 };
+                    if bit != 0 {
+                        r8_bias += 768;
+                    } else {
+                        r8_bias -= 768;
+                    }
+                }
+            }
+        }
         if self.tuning.format_version >= 17 && self.r29_ok {
             let bitpos = self.bitpos;
             let mut m0 = 0u32;
@@ -5338,6 +5413,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.raw_h_lane = 2;
             }
             if self.tuning.format_version >= 17 {
+                if self.r30_valid {
+                    let lane = self.r30_lane as usize;
+                    let shift = if lane == 0 { 0 } else { 16 };
+                    let actual_raw = byte.wrapping_add(self.r30_pc);
+                    let s_l = ((self.src_cache.l >> shift) & 0xff) as u8;
+                    let h = actual_raw.wrapping_sub(s_l);
+                    if h == 0 || h == 1 {
+                        if self.r30_run[lane] < 255 {
+                            self.r30_run[lane] += 1;
+                        }
+                    } else {
+                        self.r30_run[lane] = 0;
+                        self.r30_armed[lane] = false;
+                    }
+                    let med_hit = self.med_cur == byte;
+                    self.r30_med[lane] =
+                        (self.r30_med[lane] << 1) | med_hit as u16;
+                    if self.r30_trials[lane] < 16 {
+                        self.r30_trials[lane] += 1;
+                    }
+                    self.r30_valid = false;
+                }
                 if self.r28_valid {
                     let lane = self.r28_lane as usize;
                     let actual_raw = byte.wrapping_add(self.r28_pc);
