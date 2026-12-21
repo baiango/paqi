@@ -15,8 +15,11 @@ cargo run --release --example avm_residual_study -- residual.bin
 
 The dump records, per transform block: plane, coefficient width/height,
 transform type, EOB length, plane sample position, nonzero count, and the
-raster coefficient grid. The Rust study uses PAQI's `CounterTable`,
-`stretch`/`squash` and a logistic mixer over four context models.
+raster coefficient grid. The Rust study models the 32x32 DCT_DCT subset in
+AVM's causal reverse-scan order (EOB known, coefficients decoded from EOB-1
+down to 0; EOB-1 is implied nonzero). Context features only use already
+decoded higher-scan coefficients, earlier blocks, and the current block's
+partial statistics.
 
 ## Dataset (q210 still)
 
@@ -24,10 +27,8 @@ raster coefficient grid. The Rust study uses PAQI's `CounterTable`,
   11,326,592 coefficient slots.
 - 10,528 blocks are 32x32 DCT_DCT; 3,290 are active (EOB > 0) with EOB sum
   16,760 and 12,450 nonzero coefficients (87% of all nonzero coefficients).
-  The study reports this 32x32 subset with the AV2 diagonal scan order.
 - Residual is very low-frequency: 12,035 of 14,315 nonzero values are DC
-  (top-left coefficient), 689 are at frequency (0,1), 287 at (1,0); only a
-  handful of blocks have higher-frequency coefficients.
+  (top-left coefficient), 689 are at frequency (0,1), 287 at (1,0).
 - Plane dequant steps observed as GCDs: luma 264, chroma 528. Results code
   levels `|dqcoeff| / step`, preserving signs and exact magnitudes.
 - Neighbour-support predictor (co-located support from already-decoded left
@@ -37,23 +38,33 @@ raster coefficient grid. The Rust study uses PAQI's `CounterTable`,
 
 ## Model comparison
 
-Three causal models code, in decode order and EOB-given scan order:
-significance (zero/nonzero), sign for nonzeros, and magnitude level bits.
-`zero/static` uses only plane/bit-position priors; `freq-context` adds
-frequency/EOB/scan-position contexts; `PAQI mixed` mixes frequency, within-block
-causal neighbour coefficients, co-located neighbouring-block coefficients and
-block-state contexts through a logistic mixer.
+Three causal models code, in reverse scan order: significance (zero/nonzero,
+except the implied EOB-1 coefficient), sign for nonzeros, and magnitude level
+bits. `zero/static` uses only plane/bit-position priors; `freq-context` adds
+frequency/EOB/scan-position contexts; `PAQI mixed` uses hierarchical backoff
+context chains and a logistic mixer combining:
+
+- frequency/position and EOB contexts,
+- causal in-block higher-scan coefficients (predecessors, right/down raster
+  neighbours) and partial block energy/nonzero/max-level state,
+- co-located left/top neighbour-block coefficient support and levels,
+- EOB/pattern/bit-history contexts (previous significance mask, zero run).
+
+Signs are coded as raw 1-bit bypass (the data shows no compressible sign
+bias).
 
 | component | zero/static | freq-context | PAQI mixed |
 | --- | ---: | ---: | ---: |
-| significance | 12,784.1 b (1,598.0 B) | 11,474.0 b (1,434.3 B) | **11,167.6 b (1,395.9 B)** |
-| sign | 12,516.3 b (1,564.5 B) | 12,553.7 b (1,569.2 B) | 12,538.0 b (1,567.3 B) |
-| magnitude | 25,878.5 b (3,234.8 B) | 26,327.8 b (3,291.0 B) | **24,130.0 b (3,016.3 B)** |
-| **total** | **6,397.4 B** | **6,294.4 B** | **5,979.4 B** |
+| significance | 1,421.7 B | 1,326.0 B | **1,255.0 B** |
+| sign | 1,556.2 B | 1,556.2 B | 1,556.2 B |
+| magnitude | 3,245.0 B | 3,300.3 B | **2,450.6 B** |
+| **total** | **6,223.0 B** | **6,182.5 B** | **5,261.9 B** |
 
-PAQI mixed saves **417.9 B (6.5%)** over the zero/static model and **315.0 B
-(5.0%)** over the frequency-only context model on this residual subset.
-Signs are essentially random (about one bit each), while support and level
-magnitudes carry the predictable structure. The full AVM q210 OBU is about
-10.8 KB including headers, syntax, EOB/block metadata and the remaining
-transform-block geometries outside this 32x32 subset.
+PAQI mixed saves **961.1 B (15.4%)** over the zero/static model and **920.6 B
+(14.9%)** over the frequency-only context model on this residual subset. This
+is 717.5 B (12.0%) smaller than the earlier forward-order four-context mixer
+(5,979.4 B).
+
+The full AVM q210 OBU is about 10.8 KB including headers, syntax, EOB/block
+metadata and the remaining transform-block geometries outside this 32x32
+subset.
