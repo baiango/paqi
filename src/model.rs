@@ -1949,6 +1949,10 @@ pub struct Model<
     r19_res_mask: Vec<u16>,
     r19_cur_armed: bool,
     r19_cnt: CounterTable,
+    /// R49: cached predict-bit update eligibility for r19 and raw-low counters
+    /// (low nibble index, bit 4 predicted bit, 0x20 sentinel for skip).
+    r19_upd: u8,
+    raw_low_upd: u8,
     /// v17 R16 per-lane 256-bin ring histogram of last 32 signed V.
     r16_ring: Vec<u8>,
     r16_cnt: Box<[[u16; 256]; 4]>,
@@ -2593,6 +2597,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r19_res_mask: Vec::new(),
             r19_cur_armed: false,
             r19_cnt: CounterTable::with_limit(4, 31),
+            r19_upd: 0x20,
+            raw_low_upd: 0x20,
             r16_ring: Vec::new(),
             r16_cnt: Box::new([[0u16; 256]; 4]),
             r16_last: Box::new([[0u32; 256]; 4]),
@@ -9061,11 +9067,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             0
         };
+        self.r19_upd = if r19_armed {
+            (r19_idx as u8) | ((r19_bit as u8) << 4)
+        } else {
+            0x20
+        };
         let r19_s = if r19_armed {
             self.stretch_p(self.r19_cnt.p(r19_idx)).clamp(0, 1152)
         } else {
             0
         };
+        self.raw_low_upd = 0x20;
         let mut raw_same = false;
         let mut bias = 0;
         let mut r8_bias = 0i32;
@@ -9089,6 +9101,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 raw_same = true;
             }
             let idx = self.raw_low_lane as usize * 6 + (bitpos - 2) as usize;
+            if self.raw_low_lane < 2 {
+                self.raw_low_upd = (idx as u8) | ((rawbit as u8) << 4);
+            }
             let s = self.stretch_p(self.raw_low_cnt.p(idx)).clamp(-1856, 1856);
             if rawbit != 0 {
                 bias += s;
@@ -9659,29 +9674,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe { preds.get_unchecked_mut(e) }.update_desc(bit);
             }
         }
-        let r49_bit = self.tuning.format_version >= 17
-            && self.r49_armed
-            && self.bitpos >= 8 - self.r49_k as u32;
-        if self.tuning.format_version >= 16
-            && self.raw_low_armed
-            && self.bitpos >= 2
-            && !r49_bit
-        {
-            let idx = self.raw_low_lane as usize * 6 + (self.bitpos - 2) as usize;
-            let pred_bit = ((self.raw_low_pred >> (7 - self.bitpos)) & 1) as u32;
-            self.raw_low_cnt.update(idx, (pred_bit == bit) as u32);
+        let raw_upd = self.raw_low_upd;
+        if raw_upd < 0x20 {
+            let pred_bit = (raw_upd >> 4) as u32;
+            self.raw_low_cnt.update(
+                (raw_upd & 0x0f) as usize,
+                (pred_bit == bit) as u32,
+            );
         }
-        if self.tuning.format_version >= 17
-            && self.r19_cur_armed
-            && self.r11_cur_ok
-            && (4..8).contains(&self.bitpos)
-            && ((self.r11_cur_pred as u32 >> (8 - self.bitpos))
-                != (self.prefix ^ (1u32 << self.bitpos)))
-        {
-            let lane = (self.cur_c as usize).min(3);
-            let idx = lane * 4 + (self.bitpos - 4) as usize;
-            let pred_bit = ((self.r11_cur_pred >> (7 - self.bitpos)) & 1) as u32;
-            self.r19_cnt.update(idx, (pred_bit == bit) as u32);
+        let r19 = self.r19_upd;
+        if r19 < 0x20 {
+            let pred_bit = (r19 >> 4) as u32;
+            self.r19_cnt
+                .update((r19 & 0x0f) as usize, (pred_bit == bit) as u32);
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
