@@ -1,4 +1,6 @@
 use std::io::Read;
+
+mod av2;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,7 +14,9 @@ paqi - a 2D context-mixing lossless image compressor
 
 USAGE:
   paqi compress <image> [-o <out.paq>] [--pixels] [--verify] [--compare-png]
+  paqi compress <input.obu> --config av2 [-o <out.paqi>] [--verify]
   paqi decompress <file.paq> [-o <out>]
+  paqi decompress <file.paqi> [-o <out.y4m>]
   paqi info <file.paq>
 
 Every image is encoded through the same fixed path: G / R-G / B-G transform
@@ -23,7 +27,14 @@ OPTIONS:
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
+      --config <name>   input profile: default (image) or av2 (AVM OBU -> PAQI)
   -h, --help            show this help
+
+The AV2 profile uses patched dav2d to convert an unmodified avmenc OBU into a
+PAQI entropy-coded .paqi stream; decompression of .paqi also uses patched
+dav2d. Set PAQI_DAV2D (or DAV2D) to the patched dav2d CLI, optionally
+PAQI_DAV2D_LIBDIR/DAV2D_LIBDIR for libdav2d, and PAQI_ENTROPY_LIB if
+libpaqi.dylib is not next to the paqi executable.
 
 JPEG inputs are transcoded losslessly: the quantised DCT coefficients are
 entropy-coded and the original JPEG file is rebuilt bit-for-bit on
@@ -60,6 +71,12 @@ fn run() -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigKind {
+    Default,
+    Av2,
+}
+
 struct CompressArgs {
     input: PathBuf,
     output: PathBuf,
@@ -67,6 +84,7 @@ struct CompressArgs {
     pixels: bool,
     verify: bool,
     compare_png: bool,
+    config: ConfigKind,
 }
 
 fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
@@ -75,6 +93,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
+    let mut config = ConfigKind::Default;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -88,6 +107,17 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
             "--pixels" => pixels = true,
             "--verify" => verify = true,
             "--compare-png" | "--stats" => compare_png = true,
+            "--config" | "--profile" => {
+                i += 1;
+                config = match args.get(i).map(String::as_str) {
+                    Some("default") => ConfigKind::Default,
+                    Some("av2") => ConfigKind::Av2,
+                    Some(other) => {
+                        return Err(format!("unknown config '{other}' (expected default or av2)"))
+                    }
+                    None => return Err("--config needs a name (default or av2)".into()),
+                };
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
             s => {
                 if input.is_some() {
@@ -99,7 +129,16 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         i += 1;
     }
     let input = input.ok_or("no input image given")?;
-    let output = output.unwrap_or_else(|| input.with_extension("paq"));
+    let output = output.unwrap_or_else(|| {
+        if config == ConfigKind::Av2 {
+            input.with_extension("paqi")
+        } else {
+            input.with_extension("paq")
+        }
+    });
+    if config == ConfigKind::Av2 && (pixels || compare_png) {
+        return Err("--pixels and --compare-png are only valid for image input".into());
+    }
     Ok(CompressArgs {
         input,
         output,
@@ -107,6 +146,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         pixels,
         verify,
         compare_png,
+        config,
     })
 }
 
@@ -114,6 +154,9 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let a = parse_compress_args(args)?;
     if same_file(&a.input, &a.output) {
         return Err("input and output refer to the same file".into());
+    }
+    if a.config == ConfigKind::Av2 {
+        return compress_av2(&a);
     }
     if !a.pixels && is_jpeg_file(&a.input) {
         let raw = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
@@ -204,6 +247,30 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn compress_av2(a: &CompressArgs) -> Result<(), String> {
+    let t0 = Instant::now();
+    let stats = av2::transcode_obu(&a.input, &a.output, a.verify)?;
+    println!(
+        "input   {}  ({} bytes, AVM OBU bitstream)",
+        a.input.display(),
+        stats.raw_obu
+    );
+    println!("model   AV2 profile: PAQI entropy stream via patched dav2d");
+    println!(
+        "output  {}  {} bytes  (PAQI stream {} bytes; saved {:+} bytes vs OBU, {:.1}% of OBU)",
+        a.output.display(),
+        stats.output,
+        stats.stream,
+        stats.raw_obu as i64 - stats.output as i64,
+        100.0 * stats.output as f64 / stats.raw_obu as f64
+    );
+    if let Some(md5) = stats.verify_md5 {
+        println!("verify  ok, dav2d decoded output identical (md5 {md5})");
+    }
+    println!("time    transcode {:.2}s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn compress_jpeg(a: &CompressArgs, raw: Vec<u8>) -> Result<(), String> {
     let info = jpeg::info(&raw)?;
     let t0 = Instant::now();
@@ -279,6 +346,25 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let input = input.ok_or("no input file given")?;
+    if input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("paqi"))
+    {
+        let output = output.unwrap_or_else(|| input.with_extension("y4m"));
+        if same_file(&input, &output) {
+            return Err("input and output refer to the same file".into());
+        }
+        let t0 = Instant::now();
+        av2::decompress_paqi(&input, &output)?;
+        println!(
+            "decoded {} -> {} (AV2/PAQI bitstream via patched dav2d)",
+            input.display(),
+            output.display()
+        );
+        println!("time    {:.2}s", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let data = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
     if jpeg::is_container(&data) || jpeg::is_jpeg(&data) {
         let t0 = Instant::now();

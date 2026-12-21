@@ -30,15 +30,20 @@ For `deblk_q210.obu`, the raw YUV also matches `avmdec` byte-for-byte.
 ## Usage
 
 ```sh
-# encoder stays avmenc; produce normal OBU, then:
-DAV2D=/path/to/dav2d/build/tools/dav2d \
-DAV2D_LIBDIR=/path/to/dav2d/build/src \
+# encoder stays unmodified avmenc -> stream.obu
+# PAQI --config av2 transcodes OBU -> .paqi and verifies via dav2d:
+PAQI_DAV2D=/path/to/dav2d/build/tools/dav2d \
+PAQI_DAV2D_LIBDIR=/path/to/dav2d/build/src \
 PAQI_ENTROPY_LIB=$PWD/target/release/libpaqi.dylib \
-  python3 scripts/dav2d_paqi_recompress.py stream.obu
+  ./target/release/paqi compress stream.obu --config av2 -o stream.paqi --verify
 
-# decode .paqi directly with patched dav2d
+# decode .paqi via patched dav2d:
+PAQI_DAV2D=/path/to/dav2d/build/tools/dav2d \
+PAQI_DAV2D_LIBDIR=/path/to/dav2d/build/src \
 PAQI_ENTROPY_LIB=$PWD/target/release/libpaqi.dylib \
-PAQI_DECODE=inline \
-DYLD_LIBRARY_PATH=/path/to/dav2d/build/src \
-  /path/to/dav2d/build/tools/dav2d -i stream.obu.paqi -o out.y4m
+  ./target/release/paqi decompress stream.paqi -o stream.y4m
 ```
+
+The equivalent standalone Python helper remains
+`scripts/dav2d_paqi_recompress.py`; `PAQI_ENTROPY_LIB` defaults to the
+`libpaqi.dylib` beside the `paqi` executable when available.
