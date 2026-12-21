@@ -2033,6 +2033,11 @@ pub struct Model<
     r9_ep_n: u8,
     r9_ep_cand: [u8; 8],
     r9_ep_extra: u32,
+    r9_lane: u8,
+    r9_test_n: [u16; 4],
+    r9_test_miss: [u16; 4],
+    r9_test_pos: [u16; 4],
+    r9_test_ring: [[u64; 16]; 4],
 }
 
 impl Model<20, 17, N_INPUTS> {
@@ -2544,6 +2549,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r9_ep_n: 0,
             r9_ep_cand: [0; 8],
             r9_ep_extra: 0,
+            r9_lane: 0,
+            r9_test_n: [0; 4],
+            r9_test_miss: [0; 4],
+            r9_test_pos: [0; 4],
+            r9_test_ring: [[0; 16]; 4],
         }
     }
 
@@ -4124,6 +4134,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version < 18 {
             return;
         }
+        self.r9_lane = c.min(3) as u8;
         let ch = img.channels as usize;
         let w = img.width as usize;
         let joint = self.config.lifted_rgb && !self.channel_planar && ch >= 3 && c < 3;
@@ -4270,6 +4281,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Round-9 v18: update ring certificates after the last required lane.
     #[inline]
     fn r9_finish_byte(&mut self, byte: u8) {
+        if self.r9_n != 0 {
+            let lane = self.r9_lane as usize;
+            let mut hit = false;
+            for k in 0..self.r9_n as usize {
+                let off = byte.wrapping_sub(self.r9_base[k]);
+                if (off as u16) < self.r9_len[k] as u16 {
+                    hit = true;
+                }
+            }
+            if self.r9_ep_active {
+                for i in 0..self.r9_ep_n as usize {
+                    if self.r9_ep_cand[i] == byte {
+                        hit = true;
+                    }
+                }
+            }
+            let miss = !hit;
+            let pos = self.r9_test_pos[lane] as usize & 1023;
+            let old_n = self.r9_test_n[lane];
+            if old_n == 1024 {
+                let old = (self.r9_test_ring[lane][pos >> 6] >> (pos & 63)) & 1;
+                if old != 0 {
+                    self.r9_test_miss[lane] -= 1;
+                }
+            }
+            if miss {
+                self.r9_test_ring[lane][pos >> 6] |= 1u64 << (pos & 63);
+                self.r9_test_miss[lane] += 1;
+            } else {
+                self.r9_test_ring[lane][pos >> 6] &= !(1u64 << (pos & 63));
+            }
+            self.r9_test_pos[lane] = ((pos + 1) & 1023) as u16;
+            if old_n < 1024 {
+                self.r9_test_n[lane] = old_n + 1;
+            }
+        }
         let ch = self.layout_channels as usize;
         let c = self.cur_c as usize;
         let joint = self.config.lifted_rgb && !self.channel_planar && ch >= 3 && c < 3;
@@ -7730,8 +7777,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if count != 0 {
                 let p = (sum + count / 2) / count;
-                let out = (63 * p + q + 32) >> 6;
-                return out.clamp(1, 4095);
+                let lane = self.r9_lane as usize;
+                let n = self.r9_test_n[lane] as u32;
+                let mut num = self.r9_test_miss[lane] as u32 + 1;
+                let mut den = n + 64;
+                if num * 1024 < den {
+                    num = 1;
+                    den = 1024;
+                } else if num * 8 > den {
+                    num = 1;
+                    den = 8;
+                }
+                let out = ((p as u32) * (den - num)
+                    + (q as u32) * num
+                    + den / 2)
+                    / den;
+                return (out as i32).clamp(1, 4095);
             }
         }
         q
