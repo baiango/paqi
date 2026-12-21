@@ -1,0 +1,258 @@
+--- a/src/msac.h
++++ b/src/msac.h
+@@ -61,6 +61,7 @@
+ 
+ void dav2d_msac_init(MsacContext *s, const uint8_t *data, size_t sz,
+                      int disable_cdf_update_flag);
++int dav2d_paqi_dec_active(void);
+ unsigned dav2d_msac_decode_symbol_adapt_c(MsacContext *s, uint16_t *cdf,
+                                           size_t n_symbols);
+ unsigned dav2d_msac_decode_bool_adapt_c(MsacContext *s, uint16_t *cdf);
+--- a/src/msac.c
++++ b/src/msac.c
+@@ -33,6 +33,133 @@
+ 
+ #include "src/msac.h"
+ 
++#include <dlfcn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++
++// PAQI entropy backend integration hook.
++// PAQI_ENCODE=<stream> records dav2d's decoded msac decisions through PAQI;
++// PAQI_DECODE=inline consumes a PAQI entropy stream in msac_init instead of
++// range-decoding the tile payload. PAQI_ENTROPY_LIB selects libpaqi.dylib.
++static int g_paqi_mode = 0; // 0 off, 1 encode, 2 decode
++static int g_paqi_booted = 0;
++static void *g_paqi_lib = NULL;
++static void *g_paqi_enc = NULL;
++static void *g_paqi_dec = NULL;
++static char g_paqi_encode_path[4096];
++static size_t g_paqi_tile_size = 0;
++
++typedef void *(*paqi_new_fn)(void);
++typedef void *(*paqi_dec_new_fn)(const uint8_t *, size_t);
++typedef void (*paqi_enc_cdf_fn)(void *, int, const uint16_t *, int, uint32_t);
++typedef int (*paqi_dec_cdf_fn)(void *, const uint16_t *, int, uint32_t);
++typedef void (*paqi_enc_bypass_fn)(void *, int, uint32_t);
++typedef int (*paqi_dec_bypass_fn)(void *, uint32_t);
++typedef void (*paqi_enc_bool_fn)(void *, int, int, uint32_t);
++typedef int (*paqi_dec_bool_fn)(void *, int, uint32_t);
++typedef void (*paqi_enc_lit_fn)(void *, int, int, uint32_t);
++typedef int (*paqi_dec_lit_fn)(void *, int, uint32_t);
++typedef void (*paqi_enc_unary_fn)(void *, int, int, uint32_t);
++typedef int (*paqi_dec_unary_fn)(void *, int, uint32_t);
++typedef size_t (*paqi_finish_fn)(void *);
++typedef size_t (*paqi_data_fn)(uint8_t *, size_t);
++typedef void (*paqi_clear_fn)(void);
++typedef void (*paqi_free_fn)(void *);
++
++static paqi_new_fn g_enc_new;
++static paqi_dec_new_fn g_dec_new;
++static paqi_enc_cdf_fn g_enc_cdf;
++static paqi_dec_cdf_fn g_dec_cdf;
++static paqi_enc_bypass_fn g_enc_bypass;
++static paqi_dec_bypass_fn g_dec_bypass;
++static paqi_enc_bool_fn g_enc_bool;
++static paqi_dec_bool_fn g_dec_bool;
++static paqi_enc_lit_fn g_enc_lit;
++static paqi_dec_lit_fn g_dec_lit;
++static paqi_enc_unary_fn g_enc_unary;
++static paqi_dec_unary_fn g_dec_unary;
++static paqi_finish_fn g_enc_finish;
++static paqi_data_fn g_enc_data;
++static paqi_clear_fn g_enc_clear;
++static paqi_free_fn g_dec_free;
++
++#define LOAD(field, sym) do { *(void **)(&field) = dlsym(g_paqi_lib, sym); if (!field) { fprintf(stderr, "PAQI missing symbol %s\n", sym); abort(); } } while (0)
++
++static void dav2d_paqi_flush(void) {
++  if (g_paqi_mode != 1 || !g_paqi_enc) return;
++  size_t n = g_enc_finish(g_paqi_enc);
++  g_paqi_enc = NULL;
++  uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
++  if (n) g_enc_data(buf, n);
++  FILE *fp = fopen(g_paqi_encode_path, "wb");
++  if (fp) { if (n) fwrite(buf, 1, n, fp); fclose(fp); }
++  fprintf(stderr, "PAQI_ENCODE stream bytes=%zu tile=%zu\n", n, g_paqi_tile_size);
++  free(buf);
++  g_enc_clear();
++}
++
++static void dav2d_paqi_boot(size_t tile_size) {
++  if (g_paqi_booted) return;
++  g_paqi_booted = 1;
++  const char *enc = getenv("PAQI_ENCODE");
++  const char *dec = getenv("PAQI_DECODE");
++  if ((!enc || !*enc) && (!dec || !*dec)) return;
++  const char *libpath = getenv("PAQI_ENTROPY_LIB");
++  if (!libpath || !*libpath) libpath = "libpaqi.dylib";
++  g_paqi_lib = dlopen(libpath, RTLD_NOW);
++  if (!g_paqi_lib) { fprintf(stderr, "dlopen %s: %s\n", libpath, dlerror()); abort(); }
++  LOAD(g_enc_new, "paqi_avm_enc_new"); LOAD(g_dec_new, "paqi_avm_dec_new");
++  LOAD(g_enc_cdf, "paqi_avm_enc_cdf"); LOAD(g_dec_cdf, "paqi_avm_dec_cdf");
++  LOAD(g_enc_bypass, "paqi_avm_enc_bypass"); LOAD(g_dec_bypass, "paqi_avm_dec_bypass");
++  LOAD(g_enc_bool, "paqi_avm_enc_bool"); LOAD(g_dec_bool, "paqi_avm_dec_bool");
++  LOAD(g_enc_lit, "paqi_avm_enc_literal"); LOAD(g_dec_lit, "paqi_avm_dec_literal");
++  LOAD(g_enc_unary, "paqi_avm_enc_unary"); LOAD(g_dec_unary, "paqi_avm_dec_unary");
++  LOAD(g_enc_finish, "paqi_avm_enc_finish"); LOAD(g_enc_data, "paqi_avm_enc_data");
++  LOAD(g_enc_clear, "paqi_avm_enc_clear"); LOAD(g_dec_free, "paqi_avm_dec_free");
++  g_paqi_tile_size = tile_size;
++  if (enc && *enc) {
++    g_paqi_mode = 1;
++    strncpy(g_paqi_encode_path, enc, sizeof(g_paqi_encode_path) - 1);
++    g_paqi_enc = g_enc_new();
++    atexit(dav2d_paqi_flush);
++  } else if (strcmp(dec, "inline") == 0) {
++    g_paqi_mode = 2;
++    g_paqi_dec = NULL;
++  } else {
++    g_paqi_mode = 2;
++    FILE *fp = fopen(dec, "rb");
++    if (!fp) { fprintf(stderr, "PAQI decode stream open failed: %s\n", dec); abort(); }
++    fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
++    uint8_t *buf = (uint8_t *)malloc(n > 0 ? (size_t)n : 1);
++    if (n > 0) { size_t got = fread(buf, 1, (size_t)n, fp); (void)got; }
++    fclose(fp);
++    g_paqi_dec = g_dec_new(buf, (size_t)(n > 0 ? n : 0));
++    free(buf);
++  }
++}
++
++static int paqi_build_icdf(const uint16_t *cdf, size_t n_symbols, uint16_t *icdf) {
++  const uint16_t *min_prob = dav2d_msac_min_prob[n_symbols - 1];
++  for (size_t i = 0; i < n_symbols; i++) {
++    int p = (int)(cdf[i] | 127) - (int)min_prob[i];
++    if (p < 0) p = 0;
++    icdf[i] = (uint16_t)p;
++  }
++  icdf[n_symbols] = 0;
++  return (int)n_symbols + 1;
++}
++
++static uint32_t paqi_site_id(const char *tag) {
++  uint32_t x = 0x5EED1234u;
++  for (const char *p = tag; *p; ++p) x = x * 33u + (uint8_t)*p;
++  return x;
++}
++
++int dav2d_paqi_dec_active(void) { return g_paqi_mode == 2; }
++
++
+ const uint16_t ALIGN(dav2d_msac_min_prob[7][8], 16) = {
+     {    63, 65535, 65535, 65535, 65535, 65535, 65535, 65535 },
+     {    47,    87, 65535, 65535, 65535, 65535, 65535, 65535 },
+@@ -62,6 +189,9 @@
+                                           const unsigned n_bits)
+ {
+     assert(n_bits > 0 && n_bits <= 32);
++    if (g_paqi_mode == 2) {
++        return (unsigned)g_dec_lit(g_paqi_dec, (int)n_bits, paqi_site_id("byp"));
++    }
+     if ((unsigned)s->cnt < n_bits)
+         ctx_refill(s);
+ 
+@@ -81,6 +211,7 @@
+     }
+     s->dif = ((dif + 1) << n_bits) - 1;
+     s->cnt -= n_bits;
++    if (g_paqi_mode == 1) g_enc_lit(g_paqi_enc, (int)ret, (int)n_bits, paqi_site_id("byp"));
+     return ret;
+ }
+ 
+@@ -88,6 +219,9 @@
+                                           const unsigned max_bits)
+ {
+     assert(max_bits == 5 || max_bits == 6 || max_bits == 21);
++    if (g_paqi_mode == 2) {
++        return (unsigned)g_dec_unary(g_paqi_dec, (int)max_bits, paqi_site_id("una"));
++    }
+     if ((unsigned)s->cnt < max_bits)
+         ctx_refill(s);
+ 
+@@ -109,6 +243,7 @@
+     }
+     s->dif = ((dif + 1) << bit) - 1;
+     s->cnt -= bit;
++    if (g_paqi_mode == 1) g_enc_unary(g_paqi_enc, (int)ret, max_bits, paqi_site_id("una"));
+     return ret;
+ }
+ 
+@@ -165,20 +300,25 @@
+     const unsigned c = s->dif >> 48, r = s->rng >> 8;
+     unsigned u, v = s->rng, val = -1;
+     const uint16_t *const min_prob = dav2d_msac_min_prob[n_symbols - 1];
+-
++    uint16_t icdf[16];
++    int nsyms_paqi = 0;
++    if (g_paqi_mode) nsyms_paqi = paqi_build_icdf(cdf, n_symbols, icdf);
+     assert(n_symbols <= 7);
+ 
+-    do {
+-        val++;
+-        u = v;
+-        const unsigned p = imax((cdf[val] | 127) - min_prob[val], 0);
+-        v = (r * p >> 10) << 3;
+-    } while (c < v);
++    if (g_paqi_mode == 2) {
++        val = (unsigned)g_dec_cdf(g_paqi_dec, icdf, nsyms_paqi, paqi_site_id("sym"));
++    } else {
++        do {
++            val++;
++            u = v;
++            const unsigned p = imax((cdf[val] | 127) - min_prob[val], 0);
++            v = (r * p >> 10) << 3;
++        } while (c < v);
++        assert(u <= s->rng);
++        ctx_norm(s, s->dif - ((uint64_t)v << 48), u - v);
++        if (g_paqi_mode == 1) g_enc_cdf(g_paqi_enc, (int)val, icdf, nsyms_paqi, paqi_site_id("sym"));
++    }
+ 
+-    assert(u <= s->rng);
+-
+-    ctx_norm(s, s->dif - ((uint64_t)v << 48), u - v);
+-
+     if (s->allow_update_cdf) {
+         const unsigned pc = cdf[n_symbols];
+         const unsigned count = (uint8_t)pc;
+@@ -197,7 +337,16 @@
+ unsigned dav2d_msac_decode_bool_adapt_c(MsacContext *const s,
+                                         uint16_t *const cdf)
+ {
+-    const unsigned bit = dav2d_msac_decode_bool_c(s, *cdf);
++    unsigned bit;
++    int p12 = (int)((*cdf) >> 3);
++    if (p12 < 1) p12 = 1;
++    if (p12 > 4095) p12 = 4095;
++    if (g_paqi_mode == 2) {
++        bit = (unsigned)g_dec_bool(g_paqi_dec, p12, paqi_site_id("bool"));
++    } else {
++        bit = dav2d_msac_decode_bool_c(s, *cdf);
++        if (g_paqi_mode == 1) g_enc_bool(g_paqi_enc, (int)bit, p12, paqi_site_id("bool"));
++    }
+ 
+     if (s->allow_update_cdf) {
+         // update_cdf() specialized for boolean CDFs
+@@ -217,6 +366,10 @@
+ void dav2d_msac_init(MsacContext *const s, const uint8_t *const data,
+                      const size_t sz, const int disable_cdf_update_flag)
+ {
++    dav2d_paqi_boot(sz);
++    if (g_paqi_mode == 2 && g_paqi_dec == NULL) {
++        g_paqi_dec = g_dec_new(data, sz);
++    }
+     s->buf_pos = data;
+     s->buf_end = data + sz;
+     s->dif = (~(uint64_t)0) >> 1;
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -4815,6 +4815,7 @@
+     memcpy(&f->lf.tx_db_right_edge[1][align_h * tile_col + (t->by >> ss_ver)],
+            &t->l.tx_lpf_uv[(t->by & 0x30) >> ss_ver], sb_step >> ss_ver);
+ 
++    if (dav2d_paqi_dec_active()) return 0;
+     // error out on symbol decoder overread
+     if (ts->msac.cnt <= -15) return 1;
+ 
