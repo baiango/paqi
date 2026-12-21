@@ -24,7 +24,8 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 15 keeps the fixed v14 geometry with causal local-shift predictors.
 /// version 16 adds fixed-lift raw low-bit colour evidence behind the same
 /// all-zero feature header. Version 17 adds round-8 causal raw evidence.
-pub(crate) const VERSION: u8 = 17;
+/// Version 18 adds round-9 aligned-tile gradient and seam evidence.
+pub(crate) const VERSION: u8 = 18;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
@@ -411,7 +412,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 17 && v10.is_zero() && !v10.needs_v11() {
+    if tuning.format_version >= 18 && v10.is_zero() && !v10.needs_v11() {
+        18
+    } else if tuning.format_version >= 17 && v10.is_zero() && !v10.needs_v11() {
         17
     } else if tuning.format_version >= 16 && v10.is_zero() && !v10.needs_v11() {
         16
@@ -1163,7 +1166,7 @@ mod tests {
             };
             let coded =
                 encode_with(&img, EncodeOptions::default(), "png", Tuning::default()).unwrap();
-            assert_eq!(coded[5], 17, "ch={channels} bits={bits}");
+            assert_eq!(coded[5], 18, "ch={channels} bits={bits}");
             let hdr = read_header(&coded).unwrap();
             assert!(hdr.v10.is_zero());
             assert!(!hdr.channel_planar);
@@ -1173,7 +1176,7 @@ mod tests {
                 ColorMode::None
             };
             assert_eq!(hdr.color, expected);
-            assert_eq!(hdr.tuning.format_version, 17);
+            assert_eq!(hdr.tuning.format_version, 18);
             let (back, _) = decode(&coded).unwrap();
             assert_eq!(back, img);
         }
@@ -1636,6 +1639,7 @@ mod tests {
             (13, &include_bytes!("../tests/data/fixtures/v13.paq")[..]),
             (15, &include_bytes!("../tests/data/fixtures/v15.paq")[..]),
             (16, &include_bytes!("../tests/data/fixtures/v16.paq")[..]),
+            (17, &include_bytes!("../tests/data/fixtures/v17.paq")[..]),
         ] {
             let (back, _) = decode(bytes).unwrap();
             assert_eq!(back, rgb, "v{v} decode");
@@ -1719,6 +1723,15 @@ mod tests {
         t15.format_version = 15;
         let coded15 = encode_with(&rgb, EncodeOptions::default(), "png", t15).unwrap();
         assert_eq!(coded15, f15, "v15 re-encode");
+        // Frozen v17 stream must keep decoding on the v17 semantics.
+        let f17 = &include_bytes!("../tests/data/fixtures/v17.paq")[..];
+        let (back17, h17) = decode(f17).unwrap();
+        assert_eq!(back17, rgb, "v17 decode");
+        assert_eq!(h17.tuning.format_version, 17);
+        let mut t17 = Tuning::level(2);
+        t17.format_version = 17;
+        let coded17 = encode_with(&rgb, EncodeOptions::default(), "png", t17).unwrap();
+        assert_eq!(coded17, f17, "v17 re-encode");
         // Frozen v16 stream must keep decoding on the v16 semantics.
         let f16 = &include_bytes!("../tests/data/fixtures/v16.paq")[..];
         let (back16, h16) = decode(f16).unwrap();

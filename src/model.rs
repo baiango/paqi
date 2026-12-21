@@ -47,9 +47,10 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// version 14 keeps that header and adds four certified predictor slots plus
 /// the round-5 match domains. Version 15 keeps the same header and geometry
 /// with causal local-shift predictors. Version 16 adds fixed-lift raw low-bit
-/// colour evidence. Version 17 adds round-8 causal raw evidence. v8..v16
-/// decode behaviour stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 17;
+/// colour evidence. Version 17 adds round-8 causal raw evidence. Version 18
+/// adds round-9 aligned-tile gradient and seam evidence. v8..v17 decode
+/// behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 18;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]
@@ -1329,6 +1330,14 @@ impl Default for R28Col {
     }
 }
 
+/// R21 two-way tagged slot for the completed row-zero circular G H&7
+/// keys of length 8.
+#[derive(Clone, Copy, Default)]
+struct R21AlignEntry {
+    tag: u32,
+    pos: u32,
+}
+
 #[derive(Clone, Copy)]
 struct SourceCache {
     valid: bool,
@@ -1790,6 +1799,28 @@ pub struct Model<
     pending_y: u32,
     pending_c: u8,
     has_pending: bool,
+    /// v18 R21 own local alignment and aligned-row gradient buffers.
+    r21_tbl: Vec<R21AlignEntry>,
+    r21_row: Vec<u8>,
+    r21_p_cur: Vec<u8>,
+    r21_p_next: Vec<u8>,
+    r21_c_cur: Vec<u8>,
+    r21_c_next: Vec<u8>,
+    r21_p_valid_cur: Vec<u8>,
+    r21_p_valid_next: Vec<u8>,
+    r21_hit: [u32; 16],
+    r21_med_mask: [u32; 16],
+    r21_w: usize,
+    r21_ch: usize,
+    r21_tbl_ready: bool,
+    r21_aligned: bool,
+    r21_shift: usize,
+    r21_prev_shift: usize,
+    r21_cand_valid: bool,
+    r21_cand_byte: u8,
+    r21_cand_tmod: u8,
+    r21_cand_lane: u8,
+    r21_vote: bool,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2219,6 +2250,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pending_y: 0,
             pending_c: 0,
             has_pending: false,
+            r21_tbl: Vec::new(),
+            r21_row: Vec::new(),
+            r21_p_cur: Vec::new(),
+            r21_p_next: Vec::new(),
+            r21_c_cur: Vec::new(),
+            r21_c_next: Vec::new(),
+            r21_p_valid_cur: Vec::new(),
+            r21_p_valid_next: Vec::new(),
+            r21_hit: [0; 16],
+            r21_med_mask: [0; 16],
+            r21_w: 0,
+            r21_ch: 0,
+            r21_tbl_ready: false,
+            r21_aligned: false,
+            r21_shift: 0,
+            r21_prev_shift: 0,
+            r21_cand_valid: false,
+            r21_cand_byte: 0,
+            r21_cand_tmod: 0,
+            r21_cand_lane: 0,
+            r21_vote: false,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -3841,6 +3893,179 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r16_ring.clear();
             self.r16_ring.resize(4 * 32, 0);
         }
+        if self.tuning.format_version >= 18 {
+            let lanes = channels.min(4);
+            let total = width.saturating_mul(lanes);
+            self.r21_w = width;
+            self.r21_ch = lanes;
+            self.r21_tbl.clear();
+            self.r21_tbl.resize(4096, R21AlignEntry::default());
+            self.r21_row.clear();
+            self.r21_row.resize(total, 0);
+            self.r21_p_cur.clear();
+            self.r21_p_cur.resize(total, 0);
+            self.r21_p_next.clear();
+            self.r21_p_next.resize(total, 0);
+            self.r21_c_cur.clear();
+            self.r21_c_cur.resize(total, 0);
+            self.r21_c_next.clear();
+            self.r21_c_next.resize(total, 0);
+            self.r21_p_valid_cur.clear();
+            self.r21_p_valid_cur.resize(width, 0);
+            self.r21_p_valid_next.clear();
+            self.r21_p_valid_next.resize(width, 0);
+            self.r21_tbl_ready = false;
+            self.r21_aligned = false;
+            self.r21_shift = 0;
+            self.r21_prev_shift = 0;
+            self.r21_cand_valid = false;
+            self.r21_vote = false;
+            self.r21_hit = [0; 16];
+            self.r21_med_mask = [0; 16];
+        }
+    }
+
+    #[inline]
+    fn r21_insert(&mut self, key: u32, pos: u32) {
+        let tag = key.wrapping_add(1);
+        let b = (((key.wrapping_mul(0x9E37_79B1) >> 21) as usize) & 2047) * 2;
+        let e = &mut self.r21_tbl[b..b + 2];
+        if e[0].tag == tag {
+            if e[0].pos != pos {
+                e[1] = R21AlignEntry { tag, pos };
+            }
+            return;
+        }
+        if e[1].tag == tag {
+            if e[1].pos != pos {
+                e[0] = R21AlignEntry { tag, pos };
+            }
+            return;
+        }
+        if e[0].tag == 0 {
+            e[0] = R21AlignEntry { tag, pos };
+        } else if e[1].tag == 0 {
+            e[1] = R21AlignEntry { tag, pos };
+        } else {
+            e[0] = e[1];
+            e[1] = R21AlignEntry { tag, pos };
+        }
+    }
+
+    #[inline]
+    fn r21_probe(&self, key: u32) -> Option<u32> {
+        let tag = key.wrapping_add(1);
+        let b = (((key.wrapping_mul(0x9E37_79B1) >> 21) as usize) & 2047) * 2;
+        let e0 = self.r21_tbl[b];
+        let e1 = self.r21_tbl[b + 1];
+        let m0 = e0.tag == tag;
+        let m1 = e1.tag == tag;
+        if m0 && m1 {
+            if e0.pos == e1.pos {
+                Some(e0.pos)
+            } else {
+                None
+            }
+        } else if m0 {
+            Some(e0.pos)
+        } else if m1 {
+            Some(e1.pos)
+        } else {
+            None
+        }
+    }
+
+    fn r21_build_row0(&mut self) {
+        let w = self.r21_w;
+        if w < 10 || self.r21_ch == 0 {
+            self.r21_tbl_ready = false;
+            return;
+        }
+        let key_lane = if self.config.lifted_rgb && self.r21_ch >= 2 {
+            1usize
+        } else {
+            0usize
+        };
+        let base = key_lane * w;
+        let mut h = vec![0u8; w];
+        for x in 0..w {
+            let prev = if x == 0 {
+                self.r21_row[base + w - 1]
+            } else {
+                self.r21_row[base + x - 1]
+            };
+            h[x] = self.r21_row[base + x].wrapping_sub(prev) & 7;
+        }
+        self.r21_tbl.fill(R21AlignEntry::default());
+        for t in 0..w {
+            let mut key = 0u32;
+            for k in 0..8usize {
+                key |= (h[(t + k) % w] as u32) << (3 * k);
+            }
+            self.r21_insert(key, t as u32);
+        }
+        self.r21_tbl_ready = true;
+    }
+
+    fn r21_finish_row(&mut self, y: usize) {
+        let w = self.r21_w;
+        let ch = self.r21_ch;
+        if w == 0 || ch == 0 {
+            return;
+        }
+        if y == 0 {
+            self.r21_build_row0();
+            for lane in 0..ch {
+                let base = lane * w;
+                for x in 0..w {
+                    let p = if x > 0 {
+                        self.r21_row[base + x].wrapping_sub(self.r21_row[base + x - 1])
+                    } else {
+                        0
+                    };
+                    self.r21_p_cur[base + x] = p;
+                    self.r21_c_cur[base + x] = 0;
+                }
+            }
+            self.r21_p_valid_cur.fill(0);
+            for t in 1..w {
+                self.r21_p_valid_cur[t] = 1;
+            }
+            self.r21_prev_shift = 0;
+            return;
+        }
+        if !self.r21_aligned {
+            return;
+        }
+        let s = self.r21_shift;
+        let prev_s = self.r21_prev_shift;
+        for lane in 0..ch {
+            let base = lane * w;
+            for x in 0..w {
+                let t = (x + s) % w;
+                if x == 0 {
+                    self.r21_p_next[base + s] = 0;
+                    self.r21_c_next[base + x] = 0;
+                } else {
+                    let h = self.r21_row[base + x].wrapping_sub(self.r21_row[base + x - 1]);
+                    self.r21_p_next[base + t] = h.wrapping_sub(self.r21_c_cur[base + x]);
+                    let xprev = (t + w - prev_s) % w;
+                    self.r21_c_next[base + x] = if x % 4 == 0 && xprev % 4 != 0 {
+                        h.wrapping_sub(self.r21_p_cur[base + t])
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        self.r21_p_valid_next.fill(1);
+        if s < w {
+            self.r21_p_valid_next[s] = 0;
+        }
+        std::mem::swap(&mut self.r21_p_cur, &mut self.r21_p_next);
+        std::mem::swap(&mut self.r21_c_cur, &mut self.r21_c_next);
+        std::mem::swap(&mut self.r21_p_valid_cur, &mut self.r21_p_valid_next);
+        self.r21_prev_shift = s;
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -3852,6 +4077,65 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_x = x as u32;
             self.cur_y = y as u32;
             self.cur_c = c as u8;
+        }
+        if self.tuning.format_version >= 18 {
+            self.r21_cand_valid = false;
+            self.r21_vote = false;
+            if x == 0 && c == 0 {
+                self.r21_aligned = false;
+                self.r21_shift = 0;
+            }
+            if y > 0
+                && x == 9
+                && c == 0
+                && self.r21_tbl_ready
+                && self.r21_w >= 10
+                && self.r21_ch > 0
+            {
+                let w = self.r21_w;
+                let key_lane = if self.config.lifted_rgb && self.r21_ch >= 2 {
+                    1usize
+                } else {
+                    0usize
+                };
+                let base = key_lane * w;
+                let mut key = 0u32;
+                for k in 0..8usize {
+                    let xi = 1 + k;
+                    let h = self.r21_row[base + xi]
+                        .wrapping_sub(self.r21_row[base + xi - 1])
+                        & 7;
+                    key |= (h as u32) << (3 * k);
+                }
+                if let Some(t0) = self.r21_probe(key) {
+                    self.r21_aligned = true;
+                    self.r21_shift = ((t0 as usize) + w - 1) % w;
+                }
+            }
+            if self.r21_aligned
+                && x >= 9
+                && x < self.r21_w
+                && c < self.r21_ch
+            {
+                let w = self.r21_w;
+                let t = (x + self.r21_shift) % w;
+                if self.r21_p_valid_cur[t] != 0 {
+                    let lane = c;
+                    let base = lane * w;
+                    let l = self.r21_row[base + x - 1];
+                    let pred = l
+                        .wrapping_add(self.r21_p_cur[base + t])
+                        .wrapping_add(self.r21_c_cur[base + x]);
+                    self.r21_cand_byte = pred;
+                    self.r21_cand_valid = true;
+                    self.r21_cand_tmod = (t & 3) as u8;
+                    self.r21_cand_lane = lane as u8;
+                    let idx = (t & 3) * 4 + lane;
+                    let chits = self.r21_hit[idx].count_ones();
+                    let mhits = self.r21_med_mask[idx].count_ones();
+                    self.r21_vote = chits >= 30 && chits >= mhits + 4;
+                }
+            }
         }
         if self.tuning.format_version >= 16 {
             self.raw_low_armed = false;
@@ -6553,6 +6837,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 18 && self.r21_vote {
+            let bitpos = self.bitpos;
+            let pred = self.r21_cand_byte as u32;
+            if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                if (pred >> (7 - bitpos)) & 1 != 0 {
+                    bias += 1280;
+                } else {
+                    bias -= 1280;
+                }
+            }
+        }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
@@ -6626,6 +6921,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.tuning.format_version >= 18 && self.r21_w > 0 {
+            let lane = self.cur_c as usize;
+            let x = self.cur_x as usize;
+            if lane < self.r21_ch && x < self.r21_w {
+                self.r21_row[lane * self.r21_w + x] = byte;
+            }
+            if self.r21_cand_valid {
+                let idx = (self.r21_cand_tmod as usize) * 4 + self.r21_cand_lane as usize;
+                let chit = (self.r21_cand_byte == byte) as u32;
+                let mhit = (self.med_cur == byte) as u32;
+                self.r21_hit[idx] = (self.r21_hit[idx] << 1) | chit;
+                self.r21_med_mask[idx] = (self.r21_med_mask[idx] << 1) | mhit;
+                self.r21_cand_valid = false;
+            }
+            if lane + 1 == self.r21_ch && x + 1 == self.r21_w {
+                let y = self.cur_y as usize;
+                self.r21_finish_row(y);
+            }
+        }
         if self.tuning.format_version >= 17 {
             if !self.r16_ring.is_empty() && (self.cur_c as usize) < 4 {
                 let lane = self.cur_c as usize;
