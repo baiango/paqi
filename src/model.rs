@@ -9493,12 +9493,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
-        let pr = if bias == 0 {
-            self.mixer.predict_with(&self.inputs[..self.mix_n])
-        } else {
-            self.mixer
-                .predict_with_bias(&self.inputs[..self.mix_n], bias)
-        };
+        let pr = self
+            .mixer
+            .predict_with_logit(&self.inputs[..self.mix_n], bias);
         let q = pr.clamp(1, 4095);
         if self.tuning.format_version >= 18 && self.r9_n != 0 {
             let bpos = self.bitpos;
