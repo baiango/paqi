@@ -21,19 +21,19 @@ streams.
 
 | OBU | original OBU | PAQI stream | `.paqi` file | saved |
 | --- | ---: | ---: | ---: | ---: |
-| `deblk_q210.obu` | 10,855 B | 10,737 B | 10,770 B | +85 B |
-| `no_lf_q210.obu` | 10,839 B | 10,713 B | 10,745 B | +94 B |
-| `q210.obu` | 10,911 B | 10,748 B | 10,831 B | +80 B |
+| `deblk_q210.obu` | 10,855 B | 10,732 B | 10,765 B | +90 B |
+| `no_lf_q210.obu` | 10,839 B | 10,710 B | 10,742 B | +97 B |
+| `q210.obu` | 10,911 B | 10,743 B | 10,826 B | +85 B |
 | `cu2_q210.obu` | 11,062 B | 10,883 B | 10,975 B | +87 B |
 
 Current integrated AV2 entropy model results across the fixed 144-OBU corpus:
 
 | corpus | n | original OBU | PAQI stream | `.paqi` | saved |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| q210 stills | 4 | 43,667 B | 43,081 B | 43,321 B | +346 B |
-| adversarial clips | 5 | 13,094 B | 5,884 B | 6,097 B | +6,997 B |
-| `image_benchmark` adversarial images | 135 | 36,328 B | 30,307 B | 34,063 B | +2,265 B |
-| **total** | **144** | **93,089 B** | **79,272 B** | **83,481 B** | **+9,608 B** |
+| q210 stills | 4 | 43,667 B | 43,068 B | 43,308 B | +359 B |
+| adversarial clips | 5 | 13,094 B | 5,723 B | 5,936 B | +7,158 B |
+| `image_benchmark` adversarial images | 135 | 36,328 B | 29,848 B | 33,604 B | +2,724 B |
+| **total** | **144** | **93,089 B** | **78,639 B** | **82,848 B** | **+10,241 B** |
 
 Each `.paqi` file decoded with `PAQI_DECODE=inline` patches dav2d to y4m output
 whose MD5 exactly matches decoding the original OBU with the same dav2d build.
