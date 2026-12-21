@@ -12,11 +12,23 @@ use crate::counter::CounterTable;
 use crate::tables::{squash, stretch};
 
 const CTX_BITS: u32 = 18;
-const CTX_LIMIT: u32 = 31;
-const N_COUNTERS: usize = 7;
-const N_INPUTS: usize = N_COUNTERS + 1;
+const CTX_LIMIT: u32 = 63;
+const BASE_COUNTERS: usize = 7;
+const N_COUNTERS: usize = BASE_COUNTERS + 1;
+const LAST_SYM_INPUT: usize = BASE_COUNTERS + 1;
+const SUFFIX_INPUT: usize = BASE_COUNTERS + 2;
+const SYM_INPUT: usize = BASE_COUNTERS + 3;
+const N_INPUTS: usize = BASE_COUNTERS + 4;
 const N_SETS: usize = 256;
 const LR_SHIFT: u32 = 12;
+const LR_SHIFT_LITERAL: u32 = 9;
+const LR_SHIFT_UNARY: u32 = 9;
+const COUNTER_LOGIT_CAP: i32 = 768;
+const SYM_ENTRIES: usize = 1024;
+const SYM_HALVE: u16 = 128;
+const SUFFIX_ENTRIES: usize = 16_384;
+const SUFFIX_RING_BITS: usize = 65_536;
+const SUFFIX_MAX_DIST: u64 = 65_536 - 64;
 
 #[inline]
 fn mix_hash(a: u32, b: u32) -> u32 {
@@ -27,6 +39,52 @@ fn mix_hash(a: u32, b: u32) -> u32 {
     x ^= x >> 15;
     x = x.wrapping_mul(0x2545_F491);
     x ^ (x >> 13)
+}
+
+#[inline]
+fn rounddiv(a: i64, b: i64) -> i64 {
+    debug_assert!(b > 0);
+    let a = a as i128;
+    let b = b as i128;
+    let r = if a >= 0 {
+        (a + b / 2) / b
+    } else {
+        -(((-a) + b / 2) / b)
+    };
+    r as i64
+}
+
+#[inline]
+fn hedge_prob(a: i32, m: i32, b: i32) -> i32 {
+    rounddiv(
+        a as i64 * m as i64 + (65536 - a) as i64 * b as i64,
+        65536,
+    )
+    .clamp(1, 4095) as i32
+}
+
+#[inline]
+fn hedge_update(a: i32, bit: u32, m: i32, b: i32) -> i32 {
+    let a = a as i64;
+    let lm = if bit != 0 { m as i64 } else { 4096 - m as i64 };
+    let lb = if bit != 0 { b as i64 } else { 4096 - b as i64 };
+    let post = rounddiv(65536 * a * lm, a * lm + (65536 - a) * lb);
+    let next = post + rounddiv(57344 - post, 256);
+    next.clamp(1024, 64512) as i32
+}
+
+#[inline]
+fn k1_key(site: u32, hist: u32) -> u32 {
+    mix_hash(site, hist & 3)
+}
+
+#[inline]
+fn k4_key(kind: u32, nsym: u32, node: u32, tag: u32) -> u32 {
+    if kind == 4 {
+        mix_hash(tag, node)
+    } else {
+        mix_hash(mix_hash(kind, nsym), node)
+    }
 }
 
 #[inline]
@@ -70,10 +128,10 @@ impl BitEncoder {
         }
     }
     fn finish(mut self) -> Vec<u8> {
-        for _ in 0..4 {
-            self.out.push((self.x1 >> 24) as u8);
-            self.x1 <<= 8;
-        }
+        let q = (u64::from(self.x1) + 0x00ff_ffff) >> 24;
+        assert!(q <= 255);
+        assert!((q << 24) <= u64::from(self.x2));
+        self.out.push(q as u8);
         self.out
     }
 }
@@ -130,10 +188,83 @@ impl BitDecoder {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SymbolEntry {
+    valid: bool,
+    key: u32,
+    counts: [u16; 16],
+    total: u16,
+}
+
+impl SymbolEntry {
+    const EMPTY: Self = Self { valid: false, key: 0, counts: [0; 16], total: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct SuffixEntry {
+    valid: bool,
+    sig: u64,
+    pos: u64,
+}
+
+#[inline]
+fn sym_node_residual(
+    counts: &[u16; 16],
+    lo: usize,
+    hi: usize,
+    mid: usize,
+    pbase12: i32,
+) -> i32 {
+    let mut a = 0u32;
+    let mut n = 0u32;
+    for s in lo..hi {
+        let c = counts[s] as u32;
+        n += c;
+        if s >= mid {
+            a += c;
+        }
+    }
+    let q = rounddiv(4096 * a as i64 + 16 * pbase12 as i64, n as i64 + 16);
+    (stretch(q as i32) - stretch(pbase12)).clamp(-768, 768)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prediction {
+    pr: i32,
+    final_p: i32,
+    share: i32,
+    base_p: i32,
+    sel: usize,
+    kind: u32,
+    pb: u32,
+    idxs: [usize; N_COUNTERS],
+    inputs: [i32; N_INPUTS],
+    suffix_idx: usize,
+    #[allow(dead_code)]
+    match_pos: Option<u64>,
+}
+
 struct Model {
     hist: u32,
+    kind_hist: [u8; 5],
+    prev_kind: u32,
+    prev_pb: u32,
+    lit_hist: u8,
+    lit_run: u32,
     counts: [CounterTable; N_COUNTERS],
     weights: Vec<i32>,
+    shared: [[i32; N_INPUTS]; 5],
+    bias: [i32; N_SETS],
+    shares: [i32; 5],
+    last_sym: [u8; 17],
+    bit_ring: Vec<u64>,
+    bit_pos: u64,
+    suffix: Vec<SuffixEntry>,
+    sym_entries: Vec<SymbolEntry>,
+    sym_active_counts: [u16; 16],
+    sym_active_index: usize,
+    #[cfg(test)]
+    trace: Vec<Prediction>,
 }
 
 impl Model {
@@ -146,12 +277,93 @@ impl Model {
             CounterTable::with_limit(CTX_BITS, CTX_LIMIT),
             CounterTable::with_limit(CTX_BITS, CTX_LIMIT),
             CounterTable::with_limit(CTX_BITS, CTX_LIMIT),
+            CounterTable::with_limit(14, 31),
         ];
         let mut weights = vec![0i32; N_SETS * N_INPUTS];
         for s in 0..N_SETS {
             weights[s * N_INPUTS] = 1 << 16;
+            weights[s * N_INPUTS + 3] = 8192;
         }
-        Self { hist: 0, counts, weights }
+        let suffix = vec![SuffixEntry { valid: false, sig: 0, pos: 0 }; SUFFIX_ENTRIES];
+        Self {
+            hist: 0,
+            kind_hist: [0; 5],
+            prev_kind: 5,
+            prev_pb: 0,
+            lit_hist: 0,
+            lit_run: 0,
+            counts,
+            weights,
+            shared: [[0; N_INPUTS]; 5],
+            bias: [0; N_SETS],
+            shares: [57344; 5],
+            last_sym: [16; 17],
+            bit_ring: vec![0u64; SUFFIX_RING_BITS / 64],
+            bit_pos: 0,
+            suffix,
+            sym_entries: vec![SymbolEntry::EMPTY; SYM_ENTRIES],
+            sym_active_counts: [0; 16],
+            sym_active_index: 0,
+            #[cfg(test)]
+            trace: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ring_bit(&self, pos: u64) -> u32 {
+        let p = (pos & (SUFFIX_RING_BITS as u64 - 1)) as usize;
+        ((self.bit_ring[p >> 6] >> (p & 63)) & 1) as u32
+    }
+
+    #[inline]
+    fn set_ring_bit(&mut self, pos: u64, bit: u32) {
+        let p = (pos & (SUFFIX_RING_BITS as u64 - 1)) as usize;
+        let mask = 1u64 << (p & 63);
+        if bit != 0 {
+            self.bit_ring[p >> 6] |= mask;
+        } else {
+            self.bit_ring[p >> 6] &= !mask;
+        }
+    }
+
+    #[inline]
+    fn suffix_predict(&self, kind: u32, idx: usize) -> (i32, Option<u64>) {
+        if self.bit_pos < 32 {
+            return (0, None);
+        }
+        let sig = ((kind as u64) << 32) | u64::from(self.hist);
+        let e = self.suffix[idx];
+        if !e.valid || e.sig != sig {
+            return (0, None);
+        }
+        let t = self.bit_pos;
+        let j = e.pos;
+        if j < 32 || t <= j || t - j > SUFFIX_MAX_DIST {
+            return (0, None);
+        }
+        let mut extra = 0u32;
+        for age in 33u64..=64 {
+            if j < age {
+                break;
+            }
+            if self.ring_bit(t - age) != self.ring_bit(j - age) {
+                break;
+            }
+            extra += 1;
+        }
+        let mag = 256 + 16 * extra as i32;
+        let stored = self.ring_bit(j);
+        let input = if stored != 0 { mag } else { -mag };
+        (input, Some(j))
+    }
+
+    #[inline]
+    fn suffix_commit(&mut self, kind: u32, bit: u32, idx: usize) {
+        let sig = ((kind as u64) << 32) | u64::from(self.hist);
+        let pos = self.bit_pos;
+        self.suffix[idx] = SuffixEntry { valid: true, sig, pos };
+        self.set_ring_bit(pos, bit);
+        self.bit_pos = pos + 1;
     }
 
     #[inline]
@@ -163,56 +375,181 @@ impl Model {
         nsym: u32,
         node: u32,
         tag: u32,
-    ) -> (i32, usize, [usize; N_COUNTERS], [i32; N_INPUTS]) {
+        shape: u32,
+    ) -> Prediction {
         let x0 = stretch(pbase12);
         let h16 = self.hist & 0xffff;
         let pb = p_bucket(pbase12);
-        let k1 = mix_hash(site, h16);
-        let k2 = mix_hash(tag, h16);
+        let k1 = k1_key(site, self.hist);
+        let mut k2 = mix_hash(tag, h16);
+        if kind == 0 {
+            k2 = mix_hash(pb, self.prev_pb);
+        } else if kind == 2 && nsym == 1 {
+            k2 = mix_hash(1234 + self.lit_run, self.lit_hist as u32);
+        } else if kind == 2 && nsym > 1 {
+            let d = (nsym - 1).saturating_sub(node).min(6);
+            let prefix = self.hist & ((1u32 << d) - 1);
+            k2 = mix_hash(mix_hash(nsym, node), prefix);
+        } else if kind == 4 {
+            let tail = (self.prev_kind << 8) | (self.hist & 255);
+            k2 = mix_hash(mix_hash(kind, pb), tail);
+        } else if (kind as usize) < self.kind_hist.len() {
+            k2 = mix_hash(mix_hash(kind, pb), u32::from(self.kind_hist[kind as usize]));
+        }
         let k3 = mix_hash(mix_hash(kind, nsym), mix_hash(node, pb));
-        let k4 = mix_hash(tag, node);
-        let k5 = mix_hash(mix_hash(site, tag), pb);
+        let k4 = k4_key(kind, nsym, node, tag);
+        let k5 = if kind == 4 {
+            mix_hash(shape, pb)
+        } else {
+            mix_hash(mix_hash(site, tag), pb)
+        };
         let k6 = mix_hash(site, self.hist & 0xffffff);
         let k7 = mix_hash(site, self.hist);
         let keys = [k1, k2, k3, k4, k5, k6, k7];
         let mut idxs = [0usize; N_COUNTERS];
         let mut inputs = [0i32; N_INPUTS];
         inputs[0] = x0;
-        for i in 0..N_COUNTERS {
+        for i in 0..BASE_COUNTERS {
             let idx = (keys[i] as usize) & self.counts[i].mask();
             idxs[i] = idx;
-            inputs[i + 1] = stretch(self.counts[i].p_premasked(idx));
+            inputs[i + 1] = stretch(self.counts[i].p_premasked(idx)).clamp(
+                -COUNTER_LOGIT_CAP,
+                COUNTER_LOGIT_CAP,
+            );
+        }
+        if kind == 4 {
+            let last = self.last_sym[nsym as usize] as u32;
+            let key = mix_hash(mix_hash(nsym, node), (last << 5) | pb);
+            let idx = (key as usize) & self.counts[BASE_COUNTERS].mask();
+            idxs[BASE_COUNTERS] = idx;
+            inputs[LAST_SYM_INPUT] = stretch(self.counts[BASE_COUNTERS].p_premasked(idx))
+                .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+        }
+        let suffix_idx = (mix_hash(kind, self.hist) as usize) & (SUFFIX_ENTRIES - 1);
+        let (suffix_input, match_pos) = self.suffix_predict(kind, suffix_idx);
+        inputs[SUFFIX_INPUT] = suffix_input;
+        if kind == 4 {
+            let lo = ((node >> 8) & 0xff) as usize;
+            let hi = (node & 0xff) as usize;
+            let alt_root = (node & (1 << 16)) != 0;
+            let mid = if alt_root { 1 } else { (lo + hi) / 2 };
+            inputs[SYM_INPUT] =
+                sym_node_residual(&self.sym_active_counts, lo, hi, mid, pbase12);
         }
         let sel = (mix_hash(mix_hash(kind, nsym), node) as usize) & (N_SETS - 1);
         let base = sel * N_INPUTS;
+        let ki = kind as usize;
         let mut dot: i64 = 0;
         for i in 0..N_INPUTS {
-            dot += (self.weights[base + i] as i64) * (inputs[i] as i64);
+            let w = (self.weights[base + i] as i64) + (self.shared[ki][i] as i64);
+            dot += w * (inputs[i] as i64);
         }
+        dot += 256_i64 * (self.bias[sel] as i64);
         let pr = squash((dot >> 16) as i32).clamp(1, 4095);
-        (pr, sel, idxs, inputs)
+        let base_p = pbase12.clamp(1, 4095);
+        let share = self.shares[kind as usize];
+        let final_p = hedge_prob(share, pr, base_p);
+        let pred = Prediction {
+            pr,
+            final_p,
+            share,
+            base_p,
+            sel,
+            kind,
+            pb,
+            idxs,
+            inputs,
+            suffix_idx,
+            match_pos,
+        };
+        #[cfg(test)]
+        self.trace.push(pred);
+        pred
     }
 
     #[inline]
-    fn update(
-        &mut self,
-        bit: u32,
-        pr: i32,
-        sel: usize,
-        idxs: [usize; N_COUNTERS],
-        inputs: [i32; N_INPUTS],
-    ) {
-        let err = (bit as i32) * 4096 - pr;
-        let base = sel * N_INPUTS;
+    fn update(&mut self, bit: u32, pred: &Prediction) {
+        let err = (bit as i64) * 4096 - pred.pr as i64;
+        let shift = if pred.kind == 2 {
+            LR_SHIFT_LITERAL
+        } else if pred.kind == 3 {
+            LR_SHIFT_UNARY
+        } else {
+            LR_SHIFT
+        };
+        let base = pred.sel * N_INPUTS;
+        let ki = pred.kind as usize;
         for i in 0..N_INPUTS {
-            let d = (err * inputs[i]) >> LR_SHIFT;
-            self.weights[base + i] =
-                (self.weights[base + i] + d).clamp(-(1 << 22), 1 << 22);
+            let d = rounddiv(err * pred.inputs[i] as i64, 1i64 << shift);
+            let g = rounddiv(d, 4);
+            self.shared[ki][i] =
+                (self.shared[ki][i] as i64 + g).clamp(-(1 << 22), 1 << 22) as i32;
+            self.weights[base + i] = (self.weights[base + i] as i64 + (d - g))
+                .clamp(-(1 << 22), 1 << 22) as i32;
         }
-        for i in 0..N_COUNTERS {
-            self.counts[i].update_premasked(idxs[i], bit);
+        let b = self.bias[pred.sel] as i64;
+        let nb = b + rounddiv(err * 256, 1 << 13) - b / 4096;
+        self.bias[pred.sel] = nb.clamp(-32768, 32768) as i32;
+        self.shares[ki] = hedge_update(pred.share, bit, pred.pr, pred.base_p);
+        for i in 0..BASE_COUNTERS {
+            self.counts[i].update_premasked(pred.idxs[i], bit);
         }
+        if pred.kind == 4 {
+            self.counts[BASE_COUNTERS].update_premasked(pred.idxs[BASE_COUNTERS], bit);
+        }
+        if pred.kind == 2 {
+            self.lit_hist = (self.lit_hist << 1) | (bit as u8 & 1);
+            self.lit_run = (self.lit_run + 1).min(4);
+        } else {
+            self.lit_run = 0;
+        }
+        if (pred.kind as usize) < self.kind_hist.len() {
+            let kh = &mut self.kind_hist[pred.kind as usize];
+            *kh = (*kh << 1) | bit as u8;
+        }
+        self.prev_pb = pred.pb;
+        self.prev_kind = pred.kind;
+        self.suffix_commit(pred.kind, bit, pred.suffix_idx);
         self.hist = (self.hist << 1) | bit;
+    }
+
+    #[inline]
+    fn sym_begin(&mut self, w: &[u32; 16], nsyms: usize) {
+        let sum: u32 = w[..nsyms].iter().sum();
+        let bin = ((16u64 * w[0] as u64) / sum.max(1) as u64).min(15) as u32;
+        let mut argmax = 0usize;
+        for s in 1..nsyms {
+            if w[s] > w[argmax] {
+                argmax = s;
+            }
+        }
+        let key = ((nsyms as u32) << 8) | (bin << 4) | argmax as u32;
+        let idx = (mix_hash(nsyms as u32, (bin << 4) | argmax as u32) as usize)
+            & (SYM_ENTRIES - 1);
+        let entry = &mut self.sym_entries[idx];
+        if !entry.valid || entry.key != key {
+            *entry = SymbolEntry { valid: true, key, ..SymbolEntry::EMPTY };
+        }
+        self.sym_active_counts = entry.counts;
+        self.sym_active_index = idx;
+    }
+
+    #[inline]
+    fn sym_finish(&mut self, symb: usize) {
+        if symb >= 16 {
+            return;
+        }
+        let entry = &mut self.sym_entries[self.sym_active_index];
+        entry.counts[symb] = entry.counts[symb].saturating_add(1);
+        entry.total = entry.total.saturating_add(1);
+        if entry.total >= SYM_HALVE {
+            let mut total = 0u32;
+            for c in entry.counts.iter_mut() {
+                *c >>= 1;
+                total += *c as u32;
+            }
+            entry.total = total as u16;
+        }
     }
 }
 
@@ -237,11 +574,11 @@ impl EncState {
         nsym: u32,
         node: u32,
         tag: u32,
+        shape: u32,
     ) {
-        let (pr, sel, idxs, inputs) =
-            self.model.predict(pbase, site, kind, nsym, node, tag);
-        self.enc.encode(bit, pr as u32);
-        self.model.update(bit, pr, sel, idxs, inputs);
+        let pred = self.model.predict(pbase, site, kind, nsym, node, tag, shape);
+        self.enc.encode(bit, pred.final_p as u32);
+        self.model.update(bit, &pred);
     }
 }
 
@@ -255,11 +592,11 @@ impl DecState {
         nsym: u32,
         node: u32,
         tag: u32,
+        shape: u32,
     ) -> u32 {
-        let (pr, sel, idxs, inputs) =
-            self.model.predict(pbase, site, kind, nsym, node, tag);
-        let bit = self.dec.decode(pr as u32);
-        self.model.update(bit, pr, sel, idxs, inputs);
+        let pred = self.model.predict(pbase, site, kind, nsym, node, tag, shape);
+        let bit = self.dec.decode(pred.final_p as u32);
+        self.model.update(bit, &pred);
         bit
     }
 }
@@ -281,35 +618,77 @@ fn cdf_node_prob(w: &[u32; 16], lo: usize, hi: usize, mid: usize) -> i32 {
     p.clamp(1, 4095)
 }
 
+/// Coarse 4-bit shape for a CDF: symbol count followed by the cumulative mass
+/// (in sixteenths) at the first, middle and penultimate cuts.
+fn cdf_shape(w: &[u32; 16], nsyms: usize) -> u32 {
+    let total: u64 = w[..nsyms].iter().map(|&x| x as u64).sum();
+    let mut shape = nsyms as u32;
+    let cuts = [1usize, (nsyms + 1) / 2, nsyms - 1];
+    for &j in &cuts {
+        let part: u64 = w[..j].iter().map(|&x| x as u64).sum();
+        let q = if total == 0 { 0 } else { (16 * part / total).min(15) as u32 };
+        shape = (shape << 4) | q;
+    }
+    shape
+}
+
+/// Binary tree split point for a CDF range. Skewed four-symbol CDFs isolate
+/// symbol zero at the root so the common leaf costs one decision.
+fn split(w: &[u32; 16], nsym: usize, lo: usize, hi: usize) -> usize {
+    if nsym == 4 && lo == 0 && hi == 4 {
+        let total: u64 = w[..4].iter().map(|&x| x as u64).sum();
+        if 4 * (w[0] as u64) >= 3 * total {
+            return 1;
+        }
+    }
+    (lo + hi) / 2
+}
+
 fn enc_cdf_impl(st: &mut EncState, symb: u32, icdf: &[u16], nsyms: usize, site: u32) {
     let mut w = [0u32; 16];
     cdf_probs(icdf, nsyms, &mut w);
     let tag = cdf_tag(icdf, nsyms);
+    let shape = cdf_shape(&w, nsyms);
+    st.model.sym_begin(&w, nsyms);
     let mut lo = 0usize;
     let mut hi = nsyms;
     while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
+        let mid = split(&w, nsyms, lo, hi);
         let p1 = cdf_node_prob(&w, lo, hi, mid);
         let bit = if symb as usize >= mid { 1 } else { 0 };
-        let node = ((lo as u32) << 8) | hi as u32;
-        st.code_bit(bit, p1, site, 4, nsyms as u32, node, tag);
+        let alt_root = nsyms == 4 && lo == 0 && hi == 4 && mid == 1;
+        let mut node = ((lo as u32) << 8) | hi as u32;
+        if alt_root {
+            node |= 1 << 16;
+        }
+        st.code_bit(bit, p1, site, 4, nsyms as u32, node, tag, shape);
         if bit != 0 { lo = mid; } else { hi = mid; }
     }
+    st.model.last_sym[nsyms] = lo as u8;
+    st.model.sym_finish(lo);
 }
 
 fn dec_cdf_impl(st: &mut DecState, icdf: &[u16], nsyms: usize, site: u32) -> u32 {
     let mut w = [0u32; 16];
     cdf_probs(icdf, nsyms, &mut w);
     let tag = cdf_tag(icdf, nsyms);
+    let shape = cdf_shape(&w, nsyms);
+    st.model.sym_begin(&w, nsyms);
     let mut lo = 0usize;
     let mut hi = nsyms;
     while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
+        let mid = split(&w, nsyms, lo, hi);
         let p1 = cdf_node_prob(&w, lo, hi, mid);
-        let node = ((lo as u32) << 8) | hi as u32;
-        let bit = st.code_bit(p1, site, 4, nsyms as u32, node, tag);
+        let alt_root = nsyms == 4 && lo == 0 && hi == 4 && mid == 1;
+        let mut node = ((lo as u32) << 8) | hi as u32;
+        if alt_root {
+            node |= 1 << 16;
+        }
+        let bit = st.code_bit(p1, site, 4, nsyms as u32, node, tag, shape);
         if bit != 0 { lo = mid; } else { hi = mid; }
     }
+    st.model.last_sym[nsyms] = lo as u8;
+    st.model.sym_finish(lo);
     lo as u32
 }
 
@@ -317,7 +696,7 @@ fn enc_literal_impl(st: &mut EncState, value: u32, bits: i32, site: u32) {
     let bits = bits.max(0).min(24) as u32;
     for k in (0..bits).rev() {
         let bit = (value >> k) & 1;
-        st.code_bit(bit, 2048, site, 2, bits, k, 0);
+        st.code_bit(bit, 2048, site, 2, bits, k, 0, 0);
     }
 }
 
@@ -325,7 +704,7 @@ fn dec_literal_impl(st: &mut DecState, bits: i32, site: u32) -> u32 {
     let bits = bits.max(0).min(24) as u32;
     let mut v = 0u32;
     for k in (0..bits).rev() {
-        let bit = st.code_bit(2048, site, 2, bits, k, 0);
+        let bit = st.code_bit(2048, site, 2, bits, k, 0, 0);
         v = (v << 1) | bit;
     }
     v
@@ -336,7 +715,7 @@ fn enc_unary_impl(st: &mut EncState, value: u32, max_bits: i32, site: u32) {
     let nbits = if value < max_bits { value + 1 } else { max_bits };
     for k in 0..nbits {
         let bit = if value < max_bits && k == value { 1 } else { 0 };
-        st.code_bit(bit, 2048, site, 3, max_bits, k, 0);
+        st.code_bit(bit, 2048, site, 3, max_bits, k, 0, 0);
     }
 }
 
@@ -344,7 +723,7 @@ fn dec_unary_impl(st: &mut DecState, max_bits: i32, site: u32) -> u32 {
     let max_bits = max_bits.max(0).min(24) as u32;
     let mut k = 0u32;
     while k < max_bits {
-        let bit = st.code_bit(2048, site, 3, max_bits, k, 0);
+        let bit = st.code_bit(2048, site, 3, max_bits, k, 0, 0);
         if bit != 0 { return k; }
         k += 1;
     }
@@ -377,13 +756,13 @@ pub unsafe extern "C" fn paqi_avm_enc_cdf(
 #[no_mangle]
 pub unsafe extern "C" fn paqi_avm_enc_bypass(st: *mut EncState, bit: i32, site: u32) {
     let st = &mut *st;
-    st.code_bit((bit != 0) as u32, 2048, site, 1, 1, 0, 0);
+    st.code_bit((bit != 0) as u32, 2048, site, 1, 1, 0, 0, 0);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn paqi_avm_enc_bool(st: *mut EncState, bit: i32, p12: i32, site: u32) {
     let st = &mut *st;
-    st.code_bit((bit != 0) as u32, p12.clamp(1, 4095), site, 0, 2, 0, 0);
+    st.code_bit((bit != 0) as u32, p12.clamp(1, 4095), site, 0, 2, 0, 0, 0);
 }
 
 #[no_mangle]
@@ -474,13 +853,13 @@ pub unsafe extern "C" fn paqi_avm_dec_cdf(
 #[no_mangle]
 pub unsafe extern "C" fn paqi_avm_dec_bypass(st: *mut DecState, site: u32) -> i32 {
     let st = &mut *st;
-    st.code_bit(2048, site, 1, 1, 0, 0) as i32
+    st.code_bit(2048, site, 1, 1, 0, 0, 0) as i32
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn paqi_avm_dec_bool(st: *mut DecState, p12: i32, site: u32) -> i32 {
     let st = &mut *st;
-    st.code_bit(p12.clamp(1, 4095), site, 0, 2, 0, 0) as i32
+    st.code_bit(p12.clamp(1, 4095), site, 0, 2, 0, 0, 0) as i32
 }
 
 #[no_mangle]
@@ -509,60 +888,373 @@ pub unsafe extern "C" fn paqi_avm_dec_free(st: *mut DecState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone)]
+    struct TestEvent {
+        kind: usize,
+        val: usize,
+        param: u32,
+        site: u32,
+        icdf: [u16; 16],
+        p12: i32,
+    }
+
+    fn make_icdf(ns: usize) -> [u16; 16] {
+        let mut ic = [0u16; 16];
+        let mut rem = 32768u32;
+        for s in 0..ns {
+            let left = (ns - s) as u32;
+            let w = if left == 1 {
+                rem
+            } else {
+                (rem / left).max(1).min(rem - (left - 1))
+            };
+            rem -= w;
+            ic[s] = rem as u16;
+        }
+        ic
+    }
+
+    fn encode_event(st: &mut EncState, e: &TestEvent) {
+        match e.kind {
+            0 => st.code_bit(e.val as u32, e.p12, e.site, 0, 2, 0, 0, 0),
+            1 => st.code_bit(e.val as u32, 2048, e.site, 1, 1, 0, 0, 0),
+            2 => enc_literal_impl(st, e.val as u32, e.param as i32, e.site),
+            3 => enc_unary_impl(st, e.val as u32, e.param as i32, e.site),
+            _ => enc_cdf_impl(
+                st,
+                e.val as u32,
+                &e.icdf[..e.param as usize],
+                e.param as usize,
+                e.site,
+            ),
+        }
+    }
+
+    fn decode_event(st: &mut DecState, e: &TestEvent) -> usize {
+        match e.kind {
+            0 => st.code_bit(e.p12, e.site, 0, 2, 0, 0, 0) as usize,
+            1 => st.code_bit(2048, e.site, 1, 1, 0, 0, 0) as usize,
+            2 => dec_literal_impl(st, e.param as i32, e.site) as usize,
+            3 => dec_unary_impl(st, e.param as i32, e.site) as usize,
+            _ => dec_cdf_impl(
+                st,
+                &e.icdf[..e.param as usize],
+                e.param as usize,
+                e.site,
+            ) as usize,
+        }
+    }
+
+    fn run_events(ev: &[TestEvent]) -> (Vec<u8>, Vec<usize>, Vec<Prediction>) {
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: Model::new() };
+        for e in ev {
+            encode_event(&mut enc_state, e);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let bytes = enc_state.enc.finish();
+
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
+        let mut decoded = Vec::with_capacity(ev.len());
+        for (idx, e) in ev.iter().enumerate() {
+            let got = decode_event(&mut dec_state, e);
+            assert_eq!(got, e.val, "event {idx} kind {}", e.kind);
+            decoded.push(got);
+        }
+        assert_eq!(enc_trace, dec_state.model.trace, "prediction traces differ");
+        (bytes, decoded, enc_trace)
+    }
+
     #[test]
     fn roundtrip_events() {
-        let mut seed = 1u64;
         let mut ev = Vec::new();
-        for _ in 0..500 {
+        for &(site, p12) in &[(10u32, 1i32), (11, 4095), (12, 2048)] {
+            for bit in 0..=1usize {
+                ev.push(TestEvent { kind: 0, val: bit, param: 2, site, icdf: [0; 16], p12 });
+            }
+        }
+        for site in [20u32, 21] {
+            for bit in 0..=1usize {
+                ev.push(TestEvent { kind: 1, val: bit, param: 1, site, icdf: [0; 16], p12: 2048 });
+            }
+        }
+        for &(site, bits, val) in &[
+            (30u32, 1u32, 0usize),
+            (30, 1, 1),
+            (31, 24, 0),
+            (31, 24, 0x00ff_ffffusize),
+            (32, 24, 0x00a5_a55a),
+        ] {
+            ev.push(TestEvent { kind: 2, val, param: bits, site, icdf: [0; 16], p12: 2048 });
+        }
+        for &(site, cap, val) in &[
+            (40u32, 5u32, 0usize),
+            (40, 5, 4),
+            (40, 5, 5),
+            (41, 6, 0),
+            (41, 6, 5),
+            (41, 6, 6),
+            (42, 21, 0),
+            (42, 21, 20),
+            (42, 21, 21),
+        ] {
+            ev.push(TestEvent { kind: 3, val, param: cap, site, icdf: [0; 16], p12: 2048 });
+        }
+        for ns in 2..=16usize {
+            let ic = make_icdf(ns);
+            for &val in &[0usize, ns / 2, ns - 1] {
+                ev.push(TestEvent {
+                    kind: 4,
+                    val,
+                    param: ns as u32,
+                    site: 100 + ns as u32,
+                    icdf: ic,
+                    p12: 2048,
+                });
+            }
+        }
+        let mut seed = 1u64;
+        for _ in 0..800 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let kind = (seed >> 33) % 3;
+            let kind = (seed >> 33) % 5;
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let site = ((seed >> 33) % 20) as u32;
-            if kind == 0 {
-                let ns = 2 + ((seed >> 40) % 4) as usize;
-                let mut ic = [0u16; 16];
-                let mut prev = 32768u32;
-                for i in 0..ns {
-                    let p = 1000 + ((seed >> (i * 5)) & 0xff) as u32 * 20;
-                    prev = prev.saturating_sub(p);
-                    ic[i] = prev.min(32767) as u16;
+            match kind {
+                0 => ev.push(TestEvent {
+                    kind: 0,
+                    val: ((seed >> 48) & 1) as usize,
+                    param: 2,
+                    site,
+                    icdf: [0; 16],
+                    p12: 1 + ((seed >> 20) % 4094) as i32,
+                }),
+                1 => ev.push(TestEvent {
+                    kind: 1,
+                    val: ((seed >> 48) & 1) as usize,
+                    param: 1,
+                    site,
+                    icdf: [0; 16],
+                    p12: 2048,
+                }),
+                2 => {
+                    let bits = 1 + ((seed >> 44) % 7) as u32;
+                    let val = ((seed >> 20) as u32) & ((1u32 << bits) - 1);
+                    ev.push(TestEvent {
+                        kind: 2,
+                        val: val as usize,
+                        param: bits,
+                        site,
+                        icdf: [0; 16],
+                        p12: 2048,
+                    });
                 }
-                ic[ns - 1] = 0;
-                let symb = ((seed >> 48) as usize) % ns;
-                ev.push((0usize, symb, ns as u32, site, ic));
-            } else if kind == 1 {
-                let bits = 1 + ((seed >> 44) % 7) as u32;
-                let val = ((seed >> 20) as u32) & ((1 << bits) - 1);
-                ev.push((1, val as usize, bits, site, [0u16; 16]));
-            } else {
-                let maxb = 1 + ((seed >> 44) % 5) as u32;
-                let val = ((seed >> 20) as u32) % (maxb + 1);
-                ev.push((2, val as usize, maxb, site, [0u16; 16]));
+                3 => {
+                    let maxb = 1 + ((seed >> 44) % 5) as u32;
+                    let val = ((seed >> 20) as u32) % (maxb + 1);
+                    ev.push(TestEvent {
+                        kind: 3,
+                        val: val as usize,
+                        param: maxb,
+                        site,
+                        icdf: [0; 16],
+                        p12: 2048,
+                    });
+                }
+                _ => {
+                    let ns = 2 + ((seed >> 40) % 15) as usize;
+                    let ic = make_icdf(ns);
+                    let symb = ((seed >> 48) as usize) % ns;
+                    ev.push(TestEvent {
+                        kind: 4,
+                        val: symb,
+                        param: ns as u32,
+                        site,
+                        icdf: ic,
+                        p12: 2048,
+                    });
+                }
             }
         }
-        let mut enc_state = EncState { enc: BitEncoder::new(), model: Model::new() };
-        for e in &ev {
-            match e.0 {
-                0 => enc_cdf_impl(
-                    &mut enc_state,
-                    e.1 as u32,
-                    &e.4[..e.2 as usize],
-                    e.2 as usize,
-                    e.3,
-                ),
-                1 => enc_literal_impl(&mut enc_state, e.1 as u32, e.2 as i32, e.3),
-                _ => enc_unary_impl(&mut enc_state, e.1 as u32, e.2 as i32, e.3),
+        let (bytes, decoded, trace) = run_events(&ev);
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded.len(), ev.len());
+        assert!(!trace.is_empty());
+        let again = run_events(&ev);
+        assert_eq!(bytes, again.0);
+    }
+
+    #[test]
+    fn finish_one_byte_bounds() {
+        assert_eq!(BitEncoder::new().finish(), vec![0]);
+        for bit in 0..=1u32 {
+            let mut e = BitEncoder::new();
+            e.encode(bit, 2048);
+            let out = e.finish();
+            assert_eq!(out.len(), 1);
+        }
+    }
+
+    #[test]
+    fn context_keys_and_initial_state() {
+        assert_eq!(k1_key(7, 0x03), k1_key(7, 0xf3));
+        assert_ne!(k1_key(7, 0x03), k1_key(7, 0x02));
+        assert_ne!(k4_key(0, 2, 0, 0), k4_key(1, 1, 0, 0));
+        assert_ne!(k4_key(2, 1, 0, 0), k4_key(3, 5, 0, 0));
+        assert_eq!(k4_key(4, 4, 0x10004, 55), mix_hash(55, 0x10004));
+
+        let m = Model::new();
+        assert_eq!(m.prev_pb, 0);
+        assert_eq!(m.prev_kind, 5);
+        assert_eq!(m.kind_hist, [0; 5]);
+        assert_eq!(m.lit_hist, 0);
+        assert_eq!(m.lit_run, 0);
+        assert_eq!(m.last_sym, [16; 17]);
+        assert_eq!(m.shares, [57344; 5]);
+        assert!(m.bias.iter().all(|&b| b == 0));
+        assert_eq!(m.bit_pos, 0);
+        for s in 0..N_SETS {
+            assert_eq!(m.weights[s * N_INPUTS], 1 << 16);
+            assert_eq!(m.weights[s * N_INPUTS + 3], 8192);
+        }
+    }
+
+    #[test]
+    fn rounding_shared_update_and_bias() {
+        assert_eq!(rounddiv(2047, 4096), 0);
+        assert_eq!(rounddiv(2048, 4096), 1);
+        assert_eq!(rounddiv(-2047, 4096), 0);
+        assert_eq!(rounddiv(-2048, 4096), -1);
+
+        let mut m = Model::new();
+        let pred = m.predict(2048, 5, 0, 2, 0, 0, 0);
+        assert_eq!(pred.pr, 2048);
+        let sel = pred.sel;
+        let mut p = pred;
+        p.inputs = [0; N_INPUTS];
+        m.update(1, &p);
+        let expect = rounddiv((4096 - 2048) * 256, 1 << 13);
+        assert_eq!(m.bias[sel] as i64, expect);
+
+        let mut m = Model::new();
+        let p = m.predict(1234, 7, 4, 4, 4, 123, 0);
+        let w0 = m.weights[p.sel * N_INPUTS..(p.sel + 1) * N_INPUTS].to_vec();
+        let s0 = m.shared[4];
+        m.update(1, &p);
+        for i in 0..N_INPUTS {
+            let d = rounddiv((4096 - p.pr) as i64 * p.inputs[i] as i64, 1 << LR_SHIFT);
+            let g = rounddiv(d, 4);
+            assert_eq!(m.shared[4][i] as i64, s0[i] as i64 + g);
+            assert_eq!(m.weights[p.sel * N_INPUTS + i] as i64, w0[i] as i64 + d - g);
+        }
+    }
+
+    #[test]
+    fn cdf_shape_and_split() {
+        assert_eq!(CTX_LIMIT, 63);
+        let mut w = [0u32; 16];
+        w[0] = 3000;
+        w[1] = 500;
+        w[2] = 300;
+        w[3] = 200;
+        assert_eq!(split(&w, 4, 0, 4), 1);
+        w[0] = 2000;
+        w[1] = 1000;
+        w[2] = 500;
+        w[3] = 500;
+        assert_eq!(split(&w, 4, 0, 4), 2);
+        assert_eq!(split(&w, 4, 0, 2), 1);
+        let shape = cdf_shape(&w, 4);
+        assert_eq!(shape >> 12, 4);
+        assert_eq!(cdf_shape(&w, 2), cdf_shape(&w, 2));
+    }
+
+    #[test]
+    fn hedge_prior_and_share_update() {
+        for &a in &[1024i32, 57344, 64512] {
+            for p in 1..=4095 {
+                assert_eq!(hedge_prob(a, p, p), p);
             }
         }
-        let bytes = enc_state.enc.finish();
-        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
-        for (idx, e) in ev.iter().enumerate() {
-            let got = match e.0 {
-                0 => dec_cdf_impl(&mut dec_state, &e.4[..e.2 as usize], e.2 as usize, e.3) as usize,
-                1 => dec_literal_impl(&mut dec_state, e.2 as i32, e.3) as usize,
-                _ => dec_unary_impl(&mut dec_state, e.2 as i32, e.3) as usize,
-            };
-            assert_eq!(got, e.1, "event {idx} kind {}", e.0);
+        for &a in &[1024i32, 20000, 57344, 64512] {
+            for &m in &[1i32, 512, 2048, 3500, 4095] {
+                for &b in &[1i32, 777, 2048, 3001, 4095] {
+                    assert_eq!(hedge_update(a, 1, m, b), hedge_update(a, 0, 4096 - m, 4096 - b));
+                }
+            }
         }
+        let mut m = Model::new();
+        let pred = m.predict(3072, 4, 0, 2, 0, 0, 0);
+        assert_eq!(pred.share, 57344);
+        assert_eq!(pred.final_p, hedge_prob(57344, pred.pr, 3072));
+        m.update(1, &pred);
+        assert_ne!(m.shares[0], 57344);
+        assert_eq!(m.shares[1..], [57344; 4]);
+    }
+
+    #[test]
+    fn symbol_posterior_projection() {
+        fn reference(counts: &[u16; 16], lo: usize, hi: usize, pbase: i32) -> i32 {
+            let mid = (lo + hi) / 2;
+            let mut a = 0u32;
+            let mut n = 0u32;
+            for s in lo..hi {
+                let c = counts[s] as u32;
+                n += c;
+                if s >= mid {
+                    a += c;
+                }
+            }
+            let q = rounddiv(4096 * a as i64 + 16 * pbase as i64, n as i64 + 16);
+            (stretch(q as i32) - stretch(pbase)).clamp(-768, 768)
+        }
+        let mut m = Model::new();
+        let mut w = [0u32; 16];
+        for (i, slot) in w.iter_mut().enumerate() {
+            *slot = (16 - i) as u32;
+        }
+        m.sym_begin(&w, 16);
+        let idx = m.sym_active_index;
+        assert_eq!(m.predict(1234, 3, 4, 16, 16, 55, 0).inputs[SYM_INPUT], 0);
+        m.sym_finish(2);
+        assert_eq!(m.sym_entries[idx].counts[2], 1);
+        m.sym_begin(&w, 16);
+        assert_eq!(m.sym_active_counts[2], 1);
+        let unseen = (8u32 << 8) | 16u32;
+        assert_eq!(m.predict(1234, 3, 4, 16, unseen, 55, 0).inputs[SYM_INPUT], 0);
+        assert_eq!(
+            m.predict(1234, 3, 4, 16, 8u32, 55, 0).inputs[SYM_INPUT],
+            reference(&m.sym_active_counts, 0, 8, 1234)
+        );
+        let loaded = [5u16, 3, 2, 1, 4, 0, 7, 2, 1, 1, 0, 3, 2, 4, 1, 6];
+        m.sym_entries[idx].counts = loaded;
+        m.sym_entries[idx].total = loaded.iter().sum();
+        m.sym_begin(&w, 16);
+        for lo in 0..16usize {
+            for hi in (lo + 2)..=16usize {
+                let node = ((lo as u32) << 8) | hi as u32;
+                let got = m.predict(777, 3, 4, 16, node, 55, 0).inputs[SYM_INPUT];
+                assert_eq!(got, reference(&loaded, lo, hi, 777));
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_predictor_bounds() {
+        let mut m = Model::new();
+        let idx = 3usize;
+        let sig = (4u64 << 32) | 0x1234u64;
+        m.suffix[idx] = SuffixEntry { valid: true, sig, pos: 10 };
+        m.bit_pos = 50;
+        m.hist = 0x1234;
+        assert_eq!(m.suffix_predict(4, idx), (0, None));
+        m.suffix[idx].pos = 32;
+        m.bit_pos = 50;
+        m.set_ring_bit(32, 1);
+        m.set_ring_bit(49, 0);
+        let (input, pos) = m.suffix_predict(4, idx);
+        assert_eq!(pos, Some(32));
+        assert!(input > 0);
+        m.hist = 0x9999;
+        assert_eq!(m.suffix_predict(4, idx), (0, None));
     }
 }
