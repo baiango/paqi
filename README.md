@@ -342,10 +342,10 @@ clips, 135 `image_benchmark` adversarial images):
 
 | corpus | OBU | PAQI stream | `.paqi` | `.paqi` saving vs OBU |
 | --- | ---: | ---: | ---: | ---: |
-| q210 stills (4) | 43,667 B | 43,201 B | 43,441 B | +226 B |
-| adversarial clips (5) | 13,094 B | 10,337 B | 10,550 B | +2,544 B |
-| image_benchmark (135) | 36,328 B | 31,720 B | 35,476 B | +852 B |
-| **total** | **93,089 B** | **85,258 B** | **89,467 B** | **+3,622 B** |
+| q210 stills (4) | 43,667 B | 43,197 B | 43,437 B | +230 B |
+| adversarial clips (5) | 13,094 B | 9,091 B | 9,304 B | +3,790 B |
+| image_benchmark (135) | 36,328 B | 31,494 B | 35,250 B | +1,078 B |
+| **total** | **93,089 B** | **83,782 B** | **87,991 B** | **+5,098 B** |
 
 All 144 files decode-exact through patched dav2d. See `docs/dav2d-paqi.md`
 and `integrations/dav2d/README.md` for build and usage details.
