@@ -10,6 +10,7 @@ pub mod jpeg;
 pub mod match_model;
 pub mod mixer;
 pub mod model;
+pub mod residual_model;
 pub mod tables;
 
 pub use codec::{decode, encode, EncodeOptions, Header};

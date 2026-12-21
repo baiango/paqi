@@ -68,3 +68,28 @@ is 717.5 B (12.0%) smaller than the earlier forward-order four-context mixer
 The full AVM q210 OBU is about 10.8 KB including headers, syntax, EOB/block
 metadata and the remaining transform-block geometries outside this 32x32
 subset.
+
+## Reusable PAQI residual model API
+
+`src/residual_model.rs` packages the hierarchical backoff + logistic-mixer
+residual model as a PAQI library component, compiled into
+`target/release/libpaqi.dylib` with a C ABI for the patched dav2d coefficient
+reader:
+
+- `paqi_residual_enc_new`, `paqi_residual_dec_new`
+- `paqi_residual_enc_sig` / `paqi_residual_dec_sig`
+- `paqi_residual_enc_mag` / `paqi_residual_dec_mag`
+  (6-bit magnitude-level tree, MSB-first, `bitpos` and `prefix`)
+- `paqi_residual_enc_sign` / `paqi_residual_dec_sign` (raw bypass bit)
+- `paqi_residual_enc_finish`, `paqi_residual_enc_data`,
+  `paqi_residual_enc_clear`, `paqi_residual_dec_free`
+
+Context is passed per event as a `ResidualContext` struct matching the causal
+reverse-scan features used in the offline study: plane, coefficient position,
+scan index, EOB, partial block state, significance mask/zero run, darker
+neighbour support/levels and block energy buckets. The model uses the same
+four significance chains and five magnitude chains as the best offline model
+(5,261.9 B on the studied 32x32 subset) and has an arithmetic-coder roundtrip
+test. It is ready to be called from dav2d's coefficient parsing hooks; dav2d
+still needs call-site wiring that supplies the feature struct per residual
+event.
