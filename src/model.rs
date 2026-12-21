@@ -1941,6 +1941,11 @@ pub struct Model<
     r16v_cur_n: u8,
     r16v_cur_b: [u8; 4],
     r16v_cur_w: [u16; 4],
+    /// v18 R17 per-lane mod-8 low-match and full-byte hit masks.
+    r17v_low: [u64; 4],
+    r17v_full: [u64; 4],
+    r17v_n: [u8; 4],
+    r17v_cur_armed: bool,
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2527,6 +2532,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r16v_cur_n: 0,
             r16v_cur_b: [0; 4],
             r16v_cur_w: [0; 4],
+            r17v_low: [0; 4],
+            r17v_full: [0; 4],
+            r17v_n: [0; 4],
+            r17v_cur_armed: false,
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -5080,6 +5089,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11v_commit_valid = false;
             self.r11v_hit = [[0; 2]; 4];
             self.r11v_med = [[0; 2]; 4];
+            self.r17v_low = [0; 4];
+            self.r17v_full = [0; 4];
+            self.r17v_n = [0; 4];
+            self.r17v_cur_armed = false;
         }
     }
 
@@ -5612,6 +5625,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11v_trial = false;
             self.r11v_short_ok = false;
             self.r11v_short_trial = false;
+            self.r17v_cur_armed = false;
             self.r16v_cur_n = 0;
             if x == 0 && c == 0 {
                 self.r16v_ncand = 0;
@@ -5628,6 +5642,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r11v_med = [[0; 2]; 4];
                 self.r11v_short_hit = [[0; 2]; 4];
                 self.r11v_short_med_mask = [[0; 2]; 4];
+                self.r17v_low = [0; 4];
+                self.r17v_full = [0; 4];
+                self.r17v_n = [0; 4];
             }
             if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
                 let w = img.width as usize;
@@ -6295,6 +6312,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     & 0xff;
                 self.r11v_cur_pred = pred as u8;
                 self.r11v_cur_ok = true;
+                let lane = c;
+                self.r17v_cur_armed = lane < 4
+                    && self.r17v_n[lane] >= 64
+                    && self.r17v_low[lane].count_ones() >= 63
+                    && self.r17v_full[lane].count_ones() <= 60;
             }
         }
         if self.tuning.format_version >= 18
@@ -8503,7 +8525,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let pred = self.r11v_cur_pred as u32;
                     let bitpos = self.bitpos;
                     let prefix_low = self.prefix ^ (1u32 << bitpos);
-                    if (pred >> (8 - bitpos)) == prefix_low {
+                    if (pred >> (8 - bitpos)) == prefix_low
+                        && !(self.r17v_cur_armed && bitpos >= 5)
+                    {
                         let b = (pred >> (7 - bitpos)) & 1;
                         if b != 0 {
                             bias += 1280;
@@ -8511,6 +8535,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             bias -= 1280;
                         }
                     }
+                }
+            }
+        }
+        if self.tuning.format_version >= 18
+            && self.r17v_cur_armed
+            && self.r11v_cur_ok
+            && (5..=7).contains(&self.bitpos)
+        {
+            let bitpos = self.bitpos;
+            let pred = self.r11v_cur_pred as u32;
+            let nlow = bitpos - 5;
+            let mask = if nlow == 0 { 0 } else { (1u32 << nlow) - 1 };
+            let prefix_low = self.prefix ^ (1u32 << bitpos);
+            let expected = (pred >> (8 - bitpos)) & mask;
+            if (prefix_low & mask) == expected {
+                let b = (pred >> (7 - bitpos)) & 1;
+                if b != 0 {
+                    bias += 1024;
+                } else {
+                    bias -= 1024;
                 }
             }
         }
@@ -8825,6 +8869,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (self.r11v_hit[lane][bucket] << 1) | hit as u32;
                 self.r11v_med[lane][bucket] =
                     (self.r11v_med[lane][bucket] << 1) | med as u32;
+            }
+            if lane < 4 {
+                let low_hit = self.r11v_cur_ok
+                    && ((self.r11v_cur_pred ^ byte) & 7) == 0;
+                let full_hit = self.r11v_cur_ok && self.r11v_cur_pred == byte;
+                self.r17v_low[lane] =
+                    (self.r17v_low[lane] << 1) | low_hit as u64;
+                self.r17v_full[lane] =
+                    (self.r17v_full[lane] << 1) | full_hit as u64;
+                if self.r17v_n[lane] < 64 {
+                    self.r17v_n[lane] += 1;
+                }
             }
             self.r11v_trial = false;
         }
