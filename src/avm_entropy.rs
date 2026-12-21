@@ -14,13 +14,23 @@ use crate::tables::{squash, stretch};
 const CTX_BITS: u32 = 18;
 const CTX_LIMIT: u32 = 63;
 const BASE_COUNTERS: usize = 7;
-const N_COUNTERS: usize = BASE_COUNTERS + 1;
+const LAST_SYM_COUNTER: usize = BASE_COUNTERS;
+const RUN_COUNTER: usize = BASE_COUNTERS + 1;
+const NODE_MOTIF_COUNTER: usize = BASE_COUNTERS + 2;
+const PROB_TRANS_COUNTER: usize = BASE_COUNTERS + 3;
+const N_COUNTERS: usize = BASE_COUNTERS + 4;
 const LAST_SYM_INPUT: usize = BASE_COUNTERS + 1;
 const SUFFIX_INPUT: usize = BASE_COUNTERS + 2;
 const SYM_INPUT: usize = BASE_COUNTERS + 3;
-const N_INPUTS: usize = BASE_COUNTERS + 4;
-const N_SETS: usize = 256;
+const RUN_INPUT: usize = BASE_COUNTERS + 4;
+const NODE_MOTIF_INPUT: usize = BASE_COUNTERS + 5;
+const PROB_TRANS_INPUT: usize = BASE_COUNTERS + 6;
+const N_INPUTS: usize = BASE_COUNTERS + 7;
+const HASH_SETS: usize = 256;
+const N_SETS: usize = HASH_SETS + 5;
 const LR_SHIFT: u32 = 12;
+const LR_SHIFT_BOOL: u32 = 11;
+const LR_SHIFT_LITERAL_WIDE: u32 = 8;
 const LR_SHIFT_LITERAL: u32 = 9;
 const LR_SHIFT_UNARY: u32 = 9;
 const COUNTER_LOGIT_CAP: i32 = 768;
@@ -79,12 +89,42 @@ fn k1_key(site: u32, hist: u32) -> u32 {
 }
 
 #[inline]
-fn k4_key(kind: u32, nsym: u32, node: u32, tag: u32) -> u32 {
+fn k4_key(kind: u32, nsym: u32, node: u32, prev_pb: u32, pb: u32, _tag: u32) -> u32 {
     if kind == 4 {
-        mix_hash(tag, node)
+        mix_hash(mix_hash(nsym, node), (prev_pb << 5) | pb)
     } else {
         mix_hash(mix_hash(kind, nsym), node)
     }
+}
+
+#[inline]
+fn bool_k4_key(pb: u32, kind_hist: u8) -> u32 {
+    mix_hash(pb, u32::from(kind_hist) & 15)
+}
+
+#[inline]
+fn width_one_literal_k5_key(site: u32, hist: u32) -> u32 {
+    mix_hash(site, hist & 0xffff)
+}
+
+#[inline]
+fn wide_literal_k4_key(nsyms: u32, node: u32, hist: u32) -> u32 {
+    mix_hash(mix_hash(2, nsyms), node * 256 + (hist & 3))
+}
+
+#[inline]
+fn k6_key(site: u32, hist: u32) -> u32 {
+    mix_hash(site, hist & 0xfff)
+}
+
+#[inline]
+fn k9_key(nsym: u32, node: u32, hist: u32) -> u32 {
+    mix_hash(mix_hash(nsym, node), hist & 0xffff)
+}
+
+#[inline]
+fn k10_key(pb: u32, prev_pb: u32, hist: u32) -> u32 {
+    mix_hash((pb << 5) | prev_pb, hist & 15)
 }
 
 #[inline]
@@ -224,7 +264,7 @@ fn sym_node_residual(
             a += c;
         }
     }
-    let q = rounddiv(4096 * a as i64 + 16 * pbase12 as i64, n as i64 + 16);
+    let q = rounddiv(4096 * a as i64 + pbase12 as i64, n as i64 + 1);
     (stretch(q as i32) - stretch(pbase12)).clamp(-768, 768)
 }
 
@@ -236,6 +276,7 @@ struct Prediction {
     base_p: i32,
     sel: usize,
     kind: u32,
+    nsym: u32,
     pb: u32,
     idxs: [usize; N_COUNTERS],
     inputs: [i32; N_INPUTS],
@@ -249,13 +290,17 @@ struct Model {
     kind_hist: [u8; 5],
     prev_kind: u32,
     prev_pb: u32,
+    z: u8,
     lit_hist: u8,
     lit_run: u32,
+    one_run: u8,
     counts: [CounterTable; N_COUNTERS],
     weights: Vec<i32>,
     shared: [[i32; N_INPUTS]; 5],
     bias: [i32; N_SETS],
     shares: [i32; 5],
+    gain: [i32; 32],
+    r: i32,
     last_sym: [u8; 17],
     bit_ring: Vec<u64>,
     bit_pos: u64,
@@ -278,6 +323,9 @@ impl Model {
             CounterTable::with_limit(CTX_BITS, CTX_LIMIT),
             CounterTable::with_limit(CTX_BITS, CTX_LIMIT),
             CounterTable::with_limit(14, 31),
+            CounterTable::with_limit(16, 31),
+            CounterTable::with_limit(16, 31),
+            CounterTable::with_limit(16, 31),
         ];
         let mut weights = vec![0i32; N_SETS * N_INPUTS];
         for s in 0..N_SETS {
@@ -290,13 +338,17 @@ impl Model {
             kind_hist: [0; 5],
             prev_kind: 5,
             prev_pb: 0,
+            z: 0,
             lit_hist: 0,
             lit_run: 0,
+            one_run: 0,
             counts,
             weights,
             shared: [[0; N_INPUTS]; 5],
             bias: [0; N_SETS],
             shares: [57344; 5],
+            gain: [0; 32],
+            r: 0,
             last_sym: [16; 17],
             bit_ring: vec![0u64; SUFFIX_RING_BITS / 64],
             bit_pos: 0,
@@ -367,6 +419,30 @@ impl Model {
     }
 
     #[inline]
+    fn raw_dot(
+        &self,
+        sel: usize,
+        ki: usize,
+        kind: u32,
+        x0: i32,
+        inputs: &[i32; N_INPUTS],
+    ) -> i64 {
+        let base = sel * N_INPUTS;
+        let mut dot: i64 = 0;
+        for i in 0..N_INPUTS {
+            let w = (self.weights[base + i] as i64) + (self.shared[ki][i] as i64);
+            dot += w * (inputs[i] as i64);
+        }
+        dot += 256_i64 * (self.bias[sel] as i64);
+        dot += 16384_i64 * (inputs[SYM_INPUT] as i64);
+        dot += 8192_i64 * (inputs[LAST_SYM_INPUT] as i64);
+        if kind == 4 {
+            dot -= 8192_i64 * (x0 as i64);
+        }
+        dot
+    }
+
+    #[inline]
     fn predict(
         &mut self,
         pbase12: i32,
@@ -397,13 +473,21 @@ impl Model {
             k2 = mix_hash(mix_hash(kind, pb), u32::from(self.kind_hist[kind as usize]));
         }
         let k3 = mix_hash(mix_hash(kind, nsym), mix_hash(node, pb));
-        let k4 = k4_key(kind, nsym, node, tag);
+        let k4 = if kind == 0 {
+            bool_k4_key(pb, self.kind_hist[0])
+        } else if kind == 2 && nsym > 1 {
+            wide_literal_k4_key(nsym, node, self.hist)
+        } else {
+            k4_key(kind, nsym, node, self.prev_pb, pb, tag)
+        };
         let k5 = if kind == 4 {
-            mix_hash(shape, pb)
+            mix_hash(shape, u32::from(self.z))
+        } else if kind == 2 && nsym == 1 {
+            width_one_literal_k5_key(site, self.hist)
         } else {
             mix_hash(mix_hash(site, tag), pb)
         };
-        let k6 = mix_hash(site, self.hist & 0xffffff);
+        let k6 = k6_key(site, self.hist);
         let k7 = mix_hash(site, self.hist);
         let keys = [k1, k2, k3, k4, k5, k6, k7];
         let mut idxs = [0usize; N_COUNTERS];
@@ -420,10 +504,28 @@ impl Model {
         if kind == 4 {
             let last = self.last_sym[nsym as usize] as u32;
             let key = mix_hash(mix_hash(nsym, node), (last << 5) | pb);
-            let idx = (key as usize) & self.counts[BASE_COUNTERS].mask();
-            idxs[BASE_COUNTERS] = idx;
-            inputs[LAST_SYM_INPUT] = stretch(self.counts[BASE_COUNTERS].p_premasked(idx))
+            let idx = (key as usize) & self.counts[LAST_SYM_COUNTER].mask();
+            idxs[LAST_SYM_COUNTER] = idx;
+            inputs[LAST_SYM_INPUT] =
+                stretch(self.counts[LAST_SYM_COUNTER].p_premasked(idx))
+                    .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+            let run_key = mix_hash(u32::from(self.z), (self.prev_pb << 5) | pb);
+            let run_idx = (run_key as usize) & self.counts[RUN_COUNTER].mask();
+            idxs[RUN_COUNTER] = run_idx;
+            inputs[RUN_INPUT] = stretch(self.counts[RUN_COUNTER].p_premasked(run_idx))
                 .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+            let motif_key = k9_key(nsym, node, self.hist);
+            let motif_idx = (motif_key as usize) & self.counts[NODE_MOTIF_COUNTER].mask();
+            idxs[NODE_MOTIF_COUNTER] = motif_idx;
+            inputs[NODE_MOTIF_INPUT] =
+                stretch(self.counts[NODE_MOTIF_COUNTER].p_premasked(motif_idx))
+                    .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+            let trans_key = k10_key(pb, self.prev_pb, self.hist);
+            let trans_idx = (trans_key as usize) & self.counts[PROB_TRANS_COUNTER].mask();
+            idxs[PROB_TRANS_COUNTER] = trans_idx;
+            inputs[PROB_TRANS_INPUT] =
+                stretch(self.counts[PROB_TRANS_COUNTER].p_premasked(trans_idx))
+                    .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
         }
         let suffix_idx = (mix_hash(kind, self.hist) as usize) & (SUFFIX_ENTRIES - 1);
         let (suffix_input, match_pos) = self.suffix_predict(kind, suffix_idx);
@@ -436,18 +538,21 @@ impl Model {
             inputs[SYM_INPUT] =
                 sym_node_residual(&self.sym_active_counts, lo, hi, mid, pbase12);
         }
-        let sel = (mix_hash(mix_hash(kind, nsym), node) as usize) & (N_SETS - 1);
-        let base = sel * N_INPUTS;
+        let sel = if kind == 2 && nsym == 1 {
+            256 + self.one_run as usize
+        } else {
+            (mix_hash(mix_hash(kind, nsym), node) as usize) & (HASH_SETS - 1)
+        };
         let ki = kind as usize;
-        let mut dot: i64 = 0;
-        for i in 0..N_INPUTS {
-            let w = (self.weights[base + i] as i64) + (self.shared[ki][i] as i64);
-            dot += w * (inputs[i] as i64);
+        let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
+        if kind == 4 {
+            dot += (self.gain[pb as usize] as i64) * (x0 as i64);
+            let delta = (dot >> 16) - x0 as i64;
+            dot += (self.r as i64) * delta;
         }
-        dot += 256_i64 * (self.bias[sel] as i64);
         let pr = squash((dot >> 16) as i32).clamp(1, 4095);
         let base_p = pbase12.clamp(1, 4095);
-        let share = self.shares[kind as usize];
+        let share = self.shares[ki];
         let final_p = hedge_prob(share, pr, base_p);
         let pred = Prediction {
             pr,
@@ -456,6 +561,7 @@ impl Model {
             base_p,
             sel,
             kind,
+            nsym,
             pb,
             idxs,
             inputs,
@@ -470,8 +576,14 @@ impl Model {
     #[inline]
     fn update(&mut self, bit: u32, pred: &Prediction) {
         let err = (bit as i64) * 4096 - pred.pr as i64;
-        let shift = if pred.kind == 2 {
-            LR_SHIFT_LITERAL
+        let shift = if pred.kind == 0 {
+            LR_SHIFT_BOOL
+        } else if pred.kind == 2 {
+            if pred.nsym > 1 {
+                LR_SHIFT_LITERAL_WIDE
+            } else {
+                LR_SHIFT_LITERAL
+            }
         } else if pred.kind == 3 {
             LR_SHIFT_UNARY
         } else {
@@ -480,8 +592,14 @@ impl Model {
         let base = pred.sel * N_INPUTS;
         let ki = pred.kind as usize;
         for i in 0..N_INPUTS {
-            let d = rounddiv(err * pred.inputs[i] as i64, 1i64 << shift);
-            let g = rounddiv(d, 4);
+            let mut d = rounddiv(err * pred.inputs[i] as i64, 1i64 << shift);
+            if i == SUFFIX_INPUT {
+                d *= 4;
+            }
+            if pred.kind == 4 && (pred.nsym != 4 || pred.share >= 32768) {
+                d *= 2;
+            }
+            let g = if pred.kind == 2 { rounddiv(d, 2) } else { rounddiv(d, 4) };
             self.shared[ki][i] =
                 (self.shared[ki][i] as i64 + g).clamp(-(1 << 22), 1 << 22) as i32;
             self.weights[base + i] = (self.weights[base + i] as i64 + (d - g))
@@ -491,17 +609,38 @@ impl Model {
         let nb = b + rounddiv(err * 256, 1 << 13) - b / 4096;
         self.bias[pred.sel] = nb.clamp(-32768, 32768) as i32;
         self.shares[ki] = hedge_update(pred.share, bit, pred.pr, pred.base_p);
+        if pred.kind == 4 {
+            let idx = pred.pb as usize;
+            let g = self.gain[idx] as i64;
+            let ng = g + rounddiv(err * pred.inputs[0] as i64, 8192) - g / 1024;
+            self.gain[idx] = ng.clamp(-16384, 16384) as i32;
+            let gap = stretch(pred.pr) as i64 - pred.inputs[0] as i64;
+            let nr = self.r as i64 + rounddiv(err * gap, 2048) - (self.r / 1024) as i64;
+            self.r = nr.clamp(-16384, 16384) as i32;
+        }
         for i in 0..BASE_COUNTERS {
             self.counts[i].update_premasked(pred.idxs[i], bit);
         }
         if pred.kind == 4 {
-            self.counts[BASE_COUNTERS].update_premasked(pred.idxs[BASE_COUNTERS], bit);
+            self.counts[LAST_SYM_COUNTER]
+                .update_premasked(pred.idxs[LAST_SYM_COUNTER], bit);
+            self.counts[RUN_COUNTER].update_premasked(pred.idxs[RUN_COUNTER], bit);
+            self.counts[NODE_MOTIF_COUNTER]
+                .update_premasked(pred.idxs[NODE_MOTIF_COUNTER], bit);
+            self.counts[PROB_TRANS_COUNTER]
+                .update_premasked(pred.idxs[PROB_TRANS_COUNTER], bit);
         }
         if pred.kind == 2 {
             self.lit_hist = (self.lit_hist << 1) | (bit as u8 & 1);
             self.lit_run = (self.lit_run + 1).min(4);
+            if pred.nsym == 1 {
+                self.one_run = (self.one_run + 1).min(4);
+            } else {
+                self.one_run = 0;
+            }
         } else {
             self.lit_run = 0;
+            self.one_run = 0;
         }
         if (pred.kind as usize) < self.kind_hist.len() {
             let kh = &mut self.kind_hist[pred.kind as usize];
@@ -515,17 +654,14 @@ impl Model {
 
     #[inline]
     fn sym_begin(&mut self, w: &[u32; 16], nsyms: usize) {
-        let sum: u32 = w[..nsyms].iter().sum();
-        let bin = ((16u64 * w[0] as u64) / sum.max(1) as u64).min(15) as u32;
         let mut argmax = 0usize;
         for s in 1..nsyms {
             if w[s] > w[argmax] {
                 argmax = s;
             }
         }
-        let key = ((nsyms as u32) << 8) | (bin << 4) | argmax as u32;
-        let idx = (mix_hash(nsyms as u32, (bin << 4) | argmax as u32) as usize)
-            & (SYM_ENTRIES - 1);
+        let key = ((nsyms as u32) << 8) | argmax as u32;
+        let idx = (mix_hash(nsyms as u32, argmax as u32) as usize) & (SYM_ENTRIES - 1);
         let entry = &mut self.sym_entries[idx];
         if !entry.valid || entry.key != key {
             *entry = SymbolEntry { valid: true, key, ..SymbolEntry::EMPTY };
@@ -549,6 +685,15 @@ impl Model {
                 total += *c as u32;
             }
             entry.total = total as u16;
+        }
+    }
+
+    #[inline]
+    fn sym_end(&mut self, nsyms: usize, lo: usize) {
+        self.last_sym[nsyms] = lo as u8;
+        self.sym_finish(lo);
+        if nsyms == 4 {
+            self.z = if lo == 0 { self.z.saturating_add(1) } else { 0 };
         }
     }
 }
@@ -637,7 +782,7 @@ fn cdf_shape(w: &[u32; 16], nsyms: usize) -> u32 {
 fn split(w: &[u32; 16], nsym: usize, lo: usize, hi: usize) -> usize {
     if nsym == 4 && lo == 0 && hi == 4 {
         let total: u64 = w[..4].iter().map(|&x| x as u64).sum();
-        if 4 * (w[0] as u64) >= 3 * total {
+        if 4 * (w[0] as u64) >= total {
             return 1;
         }
     }
@@ -664,8 +809,7 @@ fn enc_cdf_impl(st: &mut EncState, symb: u32, icdf: &[u16], nsyms: usize, site: 
         st.code_bit(bit, p1, site, 4, nsyms as u32, node, tag, shape);
         if bit != 0 { lo = mid; } else { hi = mid; }
     }
-    st.model.last_sym[nsyms] = lo as u8;
-    st.model.sym_finish(lo);
+    st.model.sym_end(nsyms, lo);
 }
 
 fn dec_cdf_impl(st: &mut DecState, icdf: &[u16], nsyms: usize, site: u32) -> u32 {
@@ -687,8 +831,7 @@ fn dec_cdf_impl(st: &mut DecState, icdf: &[u16], nsyms: usize, site: u32) -> u32
         let bit = st.code_bit(p1, site, 4, nsyms as u32, node, tag, shape);
         if bit != 0 { lo = mid; } else { hi = mid; }
     }
-    st.model.last_sym[nsyms] = lo as u8;
-    st.model.sym_finish(lo);
+    st.model.sym_end(nsyms, lo);
     lo as u32
 }
 
@@ -1098,16 +1241,32 @@ mod tests {
     fn context_keys_and_initial_state() {
         assert_eq!(k1_key(7, 0x03), k1_key(7, 0xf3));
         assert_ne!(k1_key(7, 0x03), k1_key(7, 0x02));
-        assert_ne!(k4_key(0, 2, 0, 0), k4_key(1, 1, 0, 0));
-        assert_ne!(k4_key(2, 1, 0, 0), k4_key(3, 5, 0, 0));
-        assert_eq!(k4_key(4, 4, 0x10004, 55), mix_hash(55, 0x10004));
+        assert_ne!(k4_key(0, 2, 0, 0, 0, 0), k4_key(1, 1, 0, 0, 0, 0));
+        assert_ne!(k4_key(2, 1, 0, 0, 0, 0), k4_key(3, 5, 0, 0, 0, 0));
+        assert_eq!(
+            k4_key(4, 4, 0x10004, 7, 11, 55),
+            mix_hash(mix_hash(4, 0x10004), (7 << 5) | 11)
+        );
+        assert_eq!(k4_key(4, 4, 0x10004, 7, 11, 55), k4_key(4, 4, 0x10004, 7, 11, 99));
+        assert_ne!(k4_key(4, 4, 0x10004, 7, 11, 55), k4_key(4, 4, 0x10004, 6, 11, 55));
+        assert_eq!(bool_k4_key(11, 0b1010_0110), bool_k4_key(11, 0b0000_0110));
+        assert_ne!(
+            wide_literal_k4_key(3, 2, 0b0001),
+            wide_literal_k4_key(3, 2, 0b0010)
+        );
+        assert_eq!(k6_key(9, 0xabc0_1234), k6_key(9, 0xdef1_1234));
+        assert_ne!(k6_key(9, 0x0000_1234), k6_key(9, 0x0000_0c34));
 
         let m = Model::new();
         assert_eq!(m.prev_pb, 0);
         assert_eq!(m.prev_kind, 5);
+        assert_eq!(m.z, 0);
         assert_eq!(m.kind_hist, [0; 5]);
         assert_eq!(m.lit_hist, 0);
         assert_eq!(m.lit_run, 0);
+        assert_eq!(m.one_run, 0);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
         assert_eq!(m.last_sym, [16; 17]);
         assert_eq!(m.shares, [57344; 5]);
         assert!(m.bias.iter().all(|&b| b == 0));
@@ -1141,7 +1300,13 @@ mod tests {
         let s0 = m.shared[4];
         m.update(1, &p);
         for i in 0..N_INPUTS {
-            let d = rounddiv((4096 - p.pr) as i64 * p.inputs[i] as i64, 1 << LR_SHIFT);
+            let mut d = rounddiv((4096 - p.pr) as i64 * p.inputs[i] as i64, 1 << LR_SHIFT);
+            if i == SUFFIX_INPUT {
+                d *= 4;
+            }
+            if p.share >= 32768 {
+                d *= 2;
+            }
             let g = rounddiv(d, 4);
             assert_eq!(m.shared[4][i] as i64, s0[i] as i64 + g);
             assert_eq!(m.weights[p.sel * N_INPUTS + i] as i64, w0[i] as i64 + d - g);
@@ -1161,8 +1326,13 @@ mod tests {
         w[1] = 1000;
         w[2] = 500;
         w[3] = 500;
-        assert_eq!(split(&w, 4, 0, 4), 2);
+        assert_eq!(split(&w, 4, 0, 4), 1);
         assert_eq!(split(&w, 4, 0, 2), 1);
+        w[0] = 999;
+        w[1] = 1001;
+        w[2] = 1000;
+        w[3] = 1000;
+        assert_eq!(split(&w, 4, 0, 4), 2);
         let shape = cdf_shape(&w, 4);
         assert_eq!(shape >> 12, 4);
         assert_eq!(cdf_shape(&w, 2), cdf_shape(&w, 2));
@@ -1204,7 +1374,7 @@ mod tests {
                     a += c;
                 }
             }
-            let q = rounddiv(4096 * a as i64 + 16 * pbase as i64, n as i64 + 16);
+            let q = rounddiv(4096 * a as i64 + pbase as i64, n as i64 + 1);
             (stretch(q as i32) - stretch(pbase)).clamp(-768, 768)
         }
         let mut m = Model::new();
@@ -1256,5 +1426,135 @@ mod tests {
         assert!(input > 0);
         m.hist = 0x9999;
         assert_eq!(m.suffix_predict(4, idx), (0, None));
+    }
+
+    #[test]
+    fn round2_run_shape_and_extra_counters() {
+        let ic4 = make_icdf(4);
+        let ic6 = make_icdf(6);
+        let mut st = EncState { enc: BitEncoder::new(), model: Model::new() };
+        assert_eq!(st.model.z, 0);
+        encode_event(&mut st, &TestEvent { kind: 4, val: 0, param: 4, site: 1, icdf: ic4, p12: 2048 });
+        assert_eq!(st.model.z, 1);
+        assert_eq!(st.model.last_sym[4], 0);
+        encode_event(&mut st, &TestEvent { kind: 4, val: 2, param: 4, site: 2, icdf: ic4, p12: 2048 });
+        assert_eq!(st.model.z, 0);
+        encode_event(&mut st, &TestEvent { kind: 4, val: 0, param: 6, site: 3, icdf: ic6, p12: 2048 });
+        assert_eq!(st.model.z, 0);
+
+        let mut m = Model::new();
+        let mut wa = [0u32; 16];
+        wa[0] = 10; wa[1] = 20; wa[2] = 5; wa[3] = 5;
+        let mut wb = [0u32; 16];
+        wb[0] = 1; wb[1] = 30; wb[2] = 5; wb[3] = 5;
+        m.sym_begin(&wa, 4);
+        let idx = m.sym_active_index;
+        m.sym_entries[idx].counts[1] = 7;
+        m.sym_begin(&wb, 4);
+        assert_eq!(m.sym_active_index, idx);
+        assert_eq!(m.sym_active_counts[1], 7);
+
+        let mut m = Model::new();
+        let site = 9u32;
+        let p = m.predict(2048, site, 4, 4, 4, 55, 0x1234);
+        let k5 = mix_hash(0x1234, 0);
+        assert_eq!(p.idxs[4], (k5 as usize) & m.counts[4].mask());
+        let k6 = mix_hash(site, 0);
+        assert_eq!(p.idxs[5], (k6 as usize) & m.counts[5].mask());
+        let k4 = k4_key(4, 4, 4, 0, p.pb, 55);
+        assert_eq!(p.idxs[3], (k4 as usize) & m.counts[3].mask());
+        assert_eq!(p.idxs[RUN_COUNTER], (mix_hash(0, p.pb) as usize) & m.counts[RUN_COUNTER].mask());
+        assert_eq!(p.idxs[NODE_MOTIF_COUNTER], (k9_key(4, 4, 0) as usize) & m.counts[NODE_MOTIF_COUNTER].mask());
+        assert_eq!(p.idxs[PROB_TRANS_COUNTER], (k10_key(p.pb, 0, 0) as usize) & m.counts[PROB_TRANS_COUNTER].mask());
+        let b = m.predict(2048, site, 0, 2, 0, 0, 0);
+        assert_eq!(b.idxs[RUN_COUNTER], 0);
+        assert_eq!(b.inputs[RUN_INPUT], 0);
+        assert_eq!(b.inputs[NODE_MOTIF_INPUT], 0);
+        assert_eq!(b.inputs[PROB_TRANS_INPUT], 0);
+    }
+
+    #[test]
+    fn round2_mixer_seeds_shifts_and_gain() {
+        let mut m = Model::new();
+        let mut inputs = [0i32; N_INPUTS];
+        inputs[SYM_INPUT] = 256;
+        inputs[LAST_SYM_INPUT] = -256;
+        assert_eq!(m.raw_dot(0, 0, 0, 0, &inputs), 16384 * 256 - 8192 * 256);
+        let mut cdf_inputs = [0i32; N_INPUTS];
+        assert_eq!(m.raw_dot(0, 4, 4, 1024, &cdf_inputs), -8192 * 1024);
+        inputs[SYM_INPUT] = 0;
+        inputs[LAST_SYM_INPUT] = 0;
+        let x0 = stretch(2048);
+        cdf_inputs[0] = x0;
+        assert_eq!(m.raw_dot(0, 4, 4, x0, &cdf_inputs), 57344 * x0 as i64);
+
+        let mut b = Model::new();
+        let mut p = b.predict(2048, 9, 0, 2, 0, 0, 0);
+        p.pr = 3072;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 4;
+        b.update(1, &p);
+        assert_eq!(
+            (b.weights[p.sel * N_INPUTS] as i64 - (1 << 16)) + b.shared[0][0] as i64,
+            2
+        );
+
+        let mut w = Model::new();
+        let mut p = w.predict(2048, 9, 2, 2, 1, 0, 0);
+        p.pr = 3072;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 1;
+        w.update(1, &p);
+        assert_eq!(
+            (w.weights[p.sel * N_INPUTS] as i64 - (1 << 16)) + w.shared[2][0] as i64,
+            4
+        );
+        let mut w1 = Model::new();
+        let mut p = w1.predict(2048, 9, 2, 1, 0, 0, 0);
+        p.pr = 3072;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 1;
+        w1.update(1, &p);
+        assert_eq!(
+            (w1.weights[p.sel * N_INPUTS] as i64 - (1 << 16)) + w1.shared[2][0] as i64,
+            2
+        );
+
+        let mut s = Model::new();
+        let mut p = s.predict(2048, 9, 4, 4, 4, 0, 0);
+        p.share = 10000;
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[SUFFIX_INPUT] = 2;
+        s.update(1, &p);
+        assert_eq!(
+            (s.weights[p.sel * N_INPUTS + SUFFIX_INPUT] as i64)
+                + s.shared[4][SUFFIX_INPUT] as i64, 4
+        );
+
+        let mut cdf = Model::new();
+        let mut p = cdf.predict(2048, 9, 4, 6, 6, 0, 0);
+        p.share = 10000;
+        p.pr = 2048;
+        p.inputs = [0; N_INPUTS];
+        p.inputs[0] = 4;
+        cdf.update(1, &p);
+        let err = (4096 - p.pr) as i64;
+        assert_eq!(cdf.gain[p.pb as usize], rounddiv(err * p.inputs[0] as i64, 8192) as i32);
+        let gap = stretch(p.pr) as i64 - p.inputs[0] as i64;
+        assert_eq!(cdf.r as i64, rounddiv(err * gap, 2048));
+
+        let mut rows = Model::new();
+        let mut sels = Vec::new();
+        for _ in 0..6 {
+            let p = rows.predict(2048, 30, 2, 1, 0, 0, 0);
+            sels.push(p.sel);
+            rows.update(0, &p);
+        }
+        assert_eq!(sels, [256, 257, 258, 259, 260, 260]);
+        let p = rows.predict(2048, 30, 2, 3, 2, 0, 0);
+        assert!(p.sel < HASH_SETS);
+        rows.update(0, &p);
+        assert_eq!(rows.one_run, 0);
     }
 }
