@@ -2028,6 +2028,11 @@ pub struct Model<
     r9_scalar_lane: u8,
     r9_scalar_left: u8,
     r9_scalar_up: u8,
+    r9_ep_run: u8,
+    r9_ep_active: bool,
+    r9_ep_n: u8,
+    r9_ep_cand: [u8; 8],
+    r9_ep_extra: u32,
 }
 
 impl Model<20, 17, N_INPUTS> {
@@ -2534,6 +2539,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r9_scalar_lane: 0,
             r9_scalar_left: 0,
             r9_scalar_up: 0,
+            r9_ep_run: 0,
+            r9_ep_active: false,
+            r9_ep_n: 0,
+            r9_ep_cand: [0; 8],
+            r9_ep_extra: 0,
         }
     }
 
@@ -4109,6 +4119,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// at borders); prior lanes are decoded values, never lookahead.
     fn r9_prepare(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
         self.r9_n = 0;
+        self.r9_ep_active = false;
+        self.r9_ep_n = 0;
         if self.tuning.format_version < 18 {
             return;
         }
@@ -4127,6 +4139,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ((u >> 8) & 0xff) as u8,
                 ((u >> 16) & 0xff) as u8,
             ];
+            if c == 0 && x == 0 {
+                self.r9_ep_run = 0;
+            }
             let uraw = self.r9_uraw;
             let mut add = |kind: u8, base: u8, len: u8| {
                 let k = self.r9_n as usize;
@@ -4139,6 +4154,51 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let h_on = self.r9_h.active;
             let v_on = self.r9_v.active;
+            if h_on && self.r9_ep_run >= 2 {
+                let la = lr.wrapping_sub(lg);
+                let mut cand = [0u8; 8];
+                let mut cn = 0usize;
+                let extra = if c == 0 {
+                    57344u32
+                } else if c == 1 {
+                    57344u32
+                } else {
+                    917504u32
+                };
+                let a_cur = if c == 0 {
+                    0u8
+                } else if c == 1 {
+                    img.samples[(y * w + x) * ch] as u8
+                } else {
+                    self.r9_cur_a
+                };
+                let g_cur = self.r9_cur_g;
+                for mask in 0..8usize {
+                    let r = if mask & 1 != 0 { 15u8 } else { 0u8 };
+                    let g = if mask & 2 != 0 { 15u8 } else { 0u8 };
+                    let b = if mask & 4 != 0 { 15u8 } else { 0u8 };
+                    if c == 0 {
+                        cand[cn] = la.wrapping_add(r).wrapping_sub(g);
+                        cn += 1;
+                    } else if c == 1 {
+                        if la.wrapping_add(r).wrapping_sub(g) == a_cur {
+                            cand[cn] = lg.wrapping_add(g);
+                            cn += 1;
+                        }
+                    } else if la.wrapping_add(r).wrapping_sub(g) == a_cur
+                        && lg.wrapping_add(g) == g_cur
+                    {
+                        cand[cn] = lb.wrapping_sub(g_cur).wrapping_add(b);
+                        cn += 1;
+                    }
+                }
+                if cn != 0 {
+                    self.r9_ep_active = true;
+                    self.r9_ep_n = cn as u8;
+                    self.r9_ep_cand = cand;
+                    self.r9_ep_extra = extra;
+                }
+            }
             if c == 0 {
                 let la = lr.wrapping_sub(lg);
                 let ua = uraw[0].wrapping_sub(uraw[1]);
@@ -4238,6 +4298,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rb.wrapping_sub(u[2]),
                     ]);
                 }
+                let sr = ra.wrapping_sub(l[0]);
+                let sg = rg.wrapping_sub(l[1]);
+                let sb = rb.wrapping_sub(l[2]);
+                let ep = (sr == 0 || sr == 15)
+                    && (sg == 0 || sg == 15)
+                    && (sb == 0 || sb == 15);
+                self.r9_ep_run = if ep {
+                    self.r9_ep_run.saturating_add(1).min(2)
+                } else {
+                    0
+                };
             }
         } else if c < 4 && c == self.r9_scalar_lane as usize {
             let step = byte.wrapping_sub(self.r9_scalar_left);
@@ -7625,24 +7696,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mut sum = 0i32;
             let mut count = 0i32;
             for k in 0..self.r9_n as usize {
-                let m0 = r9_seg_mass(
+                let mut m0 = r9_seg_mass(
                     self.r9_kind[k],
                     self.r9_base[k],
                     self.r9_len[k],
                     lo,
                     mid,
                 );
-                let m1 = r9_seg_mass(
+                let mut m1 = r9_seg_mass(
                     self.r9_kind[k],
                     self.r9_base[k],
                     self.r9_len[k],
                     mid,
                     hi,
                 );
+                if k == 0 && self.r9_ep_active {
+                    for i in 0..self.r9_ep_n as usize {
+                        let v = self.r9_ep_cand[i] as u32;
+                        if v >= lo && v < mid {
+                            m0 += self.r9_ep_extra;
+                        } else if v >= mid && v < hi {
+                            m1 += self.r9_ep_extra;
+                        }
+                    }
+                }
                 if m0 + m1 == 0 {
                     continue;
                 }
-                let p = (4096u32 * (m1 + 1) / (m0 + m1 + 2)).clamp(1, 4095) as i32;
+                let p = ((4096u64 * (m1 as u64 + 1)) / (m0 as u64 + m1 as u64 + 2))
+                    .clamp(1, 4095) as i32;
                 sum += p;
                 count += 1;
             }
