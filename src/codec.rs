@@ -1704,7 +1704,7 @@ mod tests {
         assert_eq!(back16, rgb, "v16 decode");
         assert_eq!(h16.tuning.format_version, 16);
         let coded16 = encode_with(&rgb, EncodeOptions::default(), "png", {
-            let mut t = Tuning::default();
+            let mut t = Tuning::level(2);
             t.format_version = 16;
             t
         })
