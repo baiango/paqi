@@ -1,0 +1,72 @@
+diff --git a/av2/decoder/decodetxb.c b/av2/decoder/decodetxb.c
+index cfb2669466..7ceb0f4dc9 100644
+--- a/av2/decoder/decodetxb.c
++++ b/av2/decoder/decodetxb.c
+@@ -11,6 +11,50 @@
+  */
+ 
+ #include "av2/decoder/decodetxb.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static FILE *g_res_fp = NULL;
++static int g_res_init = 0;
++static void res_close(void) { if (g_res_fp) { fclose(g_res_fp); g_res_fp = NULL; } }
++static void res_open(void) {
++  if (g_res_init) return;
++  g_res_init = 1;
++  const char *p = getenv("AVM_RESIDUAL_DUMP");
++  if (!p || !*p) return;
++  g_res_fp = fopen(p, "wb");
++  if (!g_res_fp) return;
++  atexit(res_close);
++  fwrite("AVMRES1\0", 1, 8, g_res_fp);
++  unsigned int ver = 1;
++  fwrite(&ver, 4, 1, g_res_fp);
++}
++static void res_dump_block(int plane,
++                           int tx_w, int tx_h, int tx_type, unsigned x,
++                           unsigned y, unsigned eob, const void *coeffs_v) {
++  res_open();
++  if (!g_res_fp) return;
++  const int *coeffs = (const int *)coeffs_v;
++  unsigned n = (unsigned)(tx_w * tx_h);
++  unsigned nz = 0;
++  for (unsigned i = 0; i < n; ++i) if (coeffs[i] != 0) ++nz;
++  unsigned char hdr[24];
++  hdr[0] = (unsigned char)plane;
++  hdr[1] = (unsigned char)tx_w;
++  hdr[2] = (unsigned char)tx_h;
++  hdr[3] = 0;
++  hdr[4] = (unsigned char)(tx_type & 0xff);
++  hdr[5] = (unsigned char)((tx_type >> 8) & 0xff);
++  hdr[6] = (unsigned char)(eob & 0xff);
++  hdr[7] = (unsigned char)((eob >> 8) & 0xff);
++  unsigned vals[4] = { x, y, nz, n };
++  memcpy(hdr + 8, vals, 16);
++  fwrite(hdr, 1, 24, g_res_fp);
++  for (unsigned i = 0; i < n; ++i) {
++    int v = (int)coeffs[i];
++    fwrite(&v, 4, 1, g_res_fp);
++  }
++}
+ 
+ #include "avm_ports/mem.h"
+ #include "av2/common/hr_coding.h"
+@@ -1021,6 +1065,16 @@ void av2_read_coeffs_txb_facade(const AV2_COMMON *const cm,
+     av2_update_txk_skip_array(cm, xd->mi_row, xd->mi_col, xd->tree_type,
+                               &mbmi->chroma_ref_info, plane, row, col, tx_size);
+   }
++  if (getenv("AVM_RESIDUAL_DUMP")) {
++    if (!g_res_init) res_open();
++    const int tx_w = get_txb_wide(tx_size);
++    const int tx_h = get_txb_high(tx_size);
++    const tran_low_t *tcoeffs = dcb->dqcoeff_block[plane] + dcb->cb_offset[plane];
++    const unsigned gx = ((unsigned)xd->mi_col * 4u >> pd->subsampling_x) + (unsigned)col * 4u;
++    const unsigned gy = ((unsigned)xd->mi_row * 4u >> pd->subsampling_y) + (unsigned)row * 4u;
++    const unsigned eob = dcb->eob_data[plane] ? (unsigned)dcb->eob_data[plane][dcb->txb_offset[plane]].eob : 0u;
++    res_dump_block(plane, tx_w, tx_h, (int)tx_type.primary_tx, gx, gy, eob, tcoeffs);
++  }
+   av2_set_entropy_contexts(xd, pd, plane, plane_bsize, tx_size, cul_level, col,
+                            row);
+   if (is_inter_block(mbmi, xd->tree_type) && (plane == 0)) {
