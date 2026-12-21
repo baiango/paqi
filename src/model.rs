@@ -1859,6 +1859,14 @@ pub struct Model<
     r25_pending_shift: usize,
     r25_pending_x0: usize,
     r25_pending_x: usize,
+    /// v18 R26 per-lane last-32 accuracy by earlier-lane R21 misses.
+    r26_mask: [u32; 12],
+    r26_trials: [u8; 12],
+    r26_pix_miss: [bool; 3],
+    r26_cur_idx: u8,
+    r26_cur_trial: bool,
+    r26_mag: i32,
+    r26_boost: bool,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2343,6 +2351,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r25_pending_shift: 0,
             r25_pending_x0: 0,
             r25_pending_x: 0,
+            r26_mask: [0; 12],
+            r26_trials: [0; 12],
+            r26_pix_miss: [false; 3],
+            r26_cur_idx: 0,
+            r26_cur_trial: false,
+            r26_mag: 1280,
+            r26_boost: false,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -4032,6 +4047,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r25_pending_shift = 0;
             self.r25_pending_x0 = 0;
             self.r25_pending_x = 0;
+            self.r26_mask = [0; 12];
+            self.r26_trials = [0; 12];
+            self.r26_pix_miss = [false; 3];
+            self.r26_cur_idx = 0;
+            self.r26_cur_trial = false;
+            self.r26_mag = 1280;
+            self.r26_boost = false;
         }
     }
 
@@ -4266,6 +4288,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r23_active = false;
             self.r23_vote = false;
             self.r24_on = false;
+            self.r26_mag = 1280;
+            self.r26_cur_trial = false;
+            self.r26_boost = false;
+            if c == 0 {
+                self.r26_pix_miss = [false; 3];
+            }
             if x == 0 && c == 0 {
                 self.r21_aligned = false;
                 self.r21_shift = 0;
@@ -4374,6 +4402,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     self.r24_on =
                         self.r24_n[lane] >= 64 && self.r24_mult[lane] >= 62;
+                    if c == 1 || c == 2 {
+                        let mut mc = 0usize;
+                        for k in 0..c {
+                            if self.r26_pix_miss[k] {
+                                mc += 1;
+                            }
+                        }
+                        let ridx = c * 3 + mc;
+                        self.r26_cur_idx = ridx as u8;
+                        self.r26_cur_trial = true;
+                        if self.r26_trials[ridx] >= 32 {
+                            let hits = self.r26_mask[ridx].count_ones();
+                            if hits >= 31 {
+                                self.r26_mag = 1536;
+                                self.r26_boost = true;
+                            } else if 32 - hits >= 8 {
+                                self.r26_mag = 320;
+                            }
+                        }
+                    }
                     const OFF: [usize; 5] = [0, 0, 4, 12, 28];
                     const MODS: [usize; 5] = [0, 4, 8, 16, 32];
                     let fbase = lane * 60;
@@ -7118,9 +7166,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let pred = self.r21_cand_byte as u32;
                 if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
                     if (pred >> (7 - bitpos)) & 1 != 0 {
-                        bias += 1280;
+                        bias += self.r26_mag;
                     } else {
-                        bias -= 1280;
+                        bias -= self.r26_mag;
+                    }
+                }
+            } else if self.r26_boost && self.r21_cand_valid {
+                let bitpos = self.bitpos;
+                let pred = self.r21_cand_byte as u32;
+                if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                    if (pred >> (7 - bitpos)) & 1 != 0 {
+                        bias += 1536;
+                    } else {
+                        bias -= 1536;
                     }
                 }
             }
@@ -7334,6 +7392,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.r24_mult[lane] += 1;
                     }
                     self.r24_pos[lane] = ((pos + 1) & 63) as u8;
+                }
+                let cc = self.r21_cand_lane as usize;
+                if cc < 3 {
+                    self.r26_pix_miss[cc] = self.r21_cand_byte != byte;
+                }
+                if self.r26_cur_trial {
+                    let ridx = self.r26_cur_idx as usize;
+                    let hit = (self.r21_cand_byte == byte) as u32;
+                    self.r26_mask[ridx] = (self.r26_mask[ridx] << 1) | hit;
+                    if self.r26_trials[ridx] < 32 {
+                        self.r26_trials[ridx] += 1;
+                    }
+                    self.r26_cur_trial = false;
                 }
                 self.r21_cand_valid = false;
             }
