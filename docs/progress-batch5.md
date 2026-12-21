@@ -9,3 +9,4 @@ Baseline at d89eb56: adv15=993,702 B; controls=384,799 B; Kodak K4=1,514,188 B; 
 - R45 REVERTED (regression): four-lane chunks defeated LLVM's existing NEON vectorization; 24 files byte-identical but paired instruction count ~+1.85G (~+5.7%), far over gate.
 - R46 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.11G (byte-identical; -300M vs R44f; kept original update_premasked untouched, added precomputed-target helper for batched loop)
 - R47 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.04G (byte-identical; -70M vs R46d; packed u16 expert update descriptor, legacy fields kept for v8/predict tests)
+- R48 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.02G (byte-identical; ~-25M vs R47; cached match calibration base at final latch)

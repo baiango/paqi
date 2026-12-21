@@ -145,6 +145,8 @@ pub struct MatchModel {
     sm_idx: usize,
     pbit: u8,
     bit_valid: bool,
+    /// R48: precomputed 8 * min(len, 15) + origin offset calibration base.
+    match_base: usize,
     /// Rolling last-eight-byte window; newest byte in the low 8 bits.
     window: u64,
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
@@ -285,6 +287,7 @@ impl MatchModel {
             sm_idx: 0,
             pbit: 0,
             bit_valid: false,
+            match_base: 0,
             window: 0,
             v9: format_version >= 9,
             v16,
@@ -1134,6 +1137,14 @@ impl MatchModel {
             self.len = 0;
             self.origin = 0;
         }
+        let offset = if self.v16 && self.origin == 6 {
+            768
+        } else if self.v15 && self.origin == 5 {
+            640
+        } else {
+            0
+        };
+        self.match_base = (self.len.min(15) as usize) * 8 + offset;
     }
 
     /// Match length bucket for the mixer / APM selectors.
@@ -1163,14 +1174,7 @@ impl MatchModel {
             return None;
         }
         let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
-        let base = (self.len.min(15) as usize) * 8 + bitpos as usize;
-        let idx = if self.v16 && self.origin == 6 {
-            6 * 128 + base
-        } else if self.v15 && self.origin == 5 {
-            5 * 128 + base
-        } else {
-            base
-        };
+        let idx = self.match_base + bitpos as usize;
         let pc = self.sm.p(idx);
         self.sm_idx = idx;
         self.pbit = pbit as u8;
@@ -2008,11 +2012,13 @@ mod tests {
         let prefix7 = (1u32 << 7) | (0xa5u32 >> 1);
         for origin in 0..=4u8 {
             m.origin = origin;
+            m.match_base = 15 * 8;
             assert!(m.predict_bit(7, prefix7).is_some());
             assert_eq!(m.sm_idx, 15 * 8 + 7);
             m.update_bit(1);
         }
         m.origin = 5;
+        m.match_base = 5 * 128 + 15 * 8;
         assert!(m.predict_bit(7, prefix7).is_some());
         assert_eq!(m.sm_idx, 5 * 128 + 15 * 8 + 7);
         assert_eq!(m.sm_idx, 767);
