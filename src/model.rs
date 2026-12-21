@@ -1271,6 +1271,7 @@ struct R28Col {
     pos: u8,
     samples: u32,
     leaders: [u8; 4],
+    counts: [u8; 4],
     cover: u8,
 }
 
@@ -1281,6 +1282,7 @@ impl Default for R28Col {
             pos: 0,
             samples: 0,
             leaders: [0; 4],
+            counts: [0; 4],
             cover: 0,
         }
     }
@@ -1528,6 +1530,11 @@ pub struct Model<
     r28_lane: u8,
     r28_pc: u8,
     r28_col: usize,
+    /// R29 v17: pending four-mode vertical alphabet distribution at c1/c2.
+    r29_ok: bool,
+    r29_base: u8,
+    r29_leaders: [u8; 4],
+    r29_counts: [u8; 4],
     /// R25: previous-row 32-difference success counts and new-row fresh
     /// confirmation state per lane.
     raw_row_mask: [u32; 2],
@@ -1860,6 +1867,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r28_lane: 2,
             r28_pc: 0,
             r28_col: 0,
+            r29_ok: false,
+            r29_base: 0,
+            r29_leaders: [0; 4],
+            r29_counts: [0; 4],
             raw_row_mask: [0; 2],
             raw_row_nz: [0; 2],
             raw_row_cnt: [0; 2],
@@ -3288,6 +3299,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r27_ok = false;
             self.r28_valid = false;
             self.r28_pred_ok = false;
+            self.r29_ok = false;
         }
         self.revalidate_row(img, x, y, c);
         if self.tuning.format_version >= 16 {
@@ -4798,22 +4810,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r28_valid = true;
                 if let Some(col) = self.r28_cols.get(col_idx) {
                     if col.samples >= 64 {
+                        let leaders = col.leaders;
+                        let counts = col.counts;
+                        let cover = col.cover;
                         let s_u = (self.src_cache.u >> shift) & 0xff;
                         let pred = s_u
-                            .wrapping_add(col.leaders[0] as u32)
+                            .wrapping_add(leaders[0] as u32)
                             .wrapping_sub(pc_cur)
                             & 0xff;
                         self.r28_pred = pred as u8;
                         self.r28_pred_ok = true;
                         let hits = self.r28_mask[lane].count_ones();
                         let med_hits = self.r28_med[lane].count_ones();
-                        if col.cover >= 62
+                        if cover >= 62
                             && self.r28_trials[lane] >= 32
                             && hits >= 12
                             && med_hits <= 4
                             && !self.preds[26].valid
                         {
                             self.preds[26].set_pooled(pred, c as u32);
+                        }
+                        if cover >= 63
+                            && self.r28_trials[lane] >= 32
+                            && med_hits <= 6
+                        {
+                            self.r29_base =
+                                s_u.wrapping_sub(pc_cur) as u8;
+                            self.r29_leaders = leaders;
+                            self.r29_counts = counts;
+                            self.r29_ok = true;
                         }
                     }
                 }
@@ -5144,6 +5169,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 17 && self.r29_ok {
+            let bitpos = self.bitpos;
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            for k in 0..4usize {
+                let cnt = self.r29_counts[k] as u32;
+                if cnt == 0 {
+                    continue;
+                }
+                let cand = self.r29_base.wrapping_add(self.r29_leaders[k]) as u32;
+                let expected = (1u32 << bitpos) | (cand >> (8 - bitpos));
+                if self.prefix == expected {
+                    if (cand >> (7 - bitpos)) & 1 != 0 {
+                        m1 += cnt;
+                    } else {
+                        m0 += cnt;
+                    }
+                }
+            }
+            if m0 + m1 != 0 {
+                let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095);
+                r8_bias += (self.stretch_p(p as i32) / 2).clamp(-1152, 1152);
+            }
+        }
         bias += r8_bias.clamp(-1536, 1536);
         let pr = if bias == 0 {
             self.mixer.predict_with(&self.inputs[..self.mix_n])
@@ -5331,6 +5380,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 }
                             }
                             col.leaders = leaders;
+                            let mut counts = [0u8; 4];
+                            for k in 0..4 {
+                                counts[k] = best[k].min(64) as u8;
+                            }
+                            col.counts = counts;
                             col.cover = best
                                 .iter()
                                 .map(|&v| v as u32)
