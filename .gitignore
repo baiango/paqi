@@ -1,3 +1,6 @@
 /target
-/bench
+/bench/*
+!/bench/image_benchmark/
 *.paq
+.DS_Store
+__pycache__/
