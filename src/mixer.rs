@@ -74,6 +74,26 @@ impl Mixer {
         self.pr
     }
 
+    /// R44: bounded dot-product prediction over a truncated live input slice,
+    /// with the final bias input handled separately as `tail_x`.
+    #[inline(always)]
+    pub fn predict_with_logit_bounded(
+        &mut self,
+        inputs: &[i32],
+        extra: i32,
+        tail_x: i32,
+    ) -> i32 {
+        let base = self.sel * self.n;
+        let ws = &self.w[base..base + self.n];
+        let mut dot: i64 = 0;
+        for (&w, &x) in ws.iter().zip(inputs.iter()) {
+            dot += (w as i64) * (x as i64);
+        }
+        dot += (ws[self.n - 1] as i64) * (tail_x as i64);
+        self.pr = self.squash_logit((dot >> 16) as i32 + extra);
+        self.pr
+    }
+
     /// Dot-product prediction with an extra logit-domain bias added before
     /// the single squash; the resulting probability is what `update_with`
     /// trains against. A zero bias is bit-identical to `predict_with`.
@@ -99,6 +119,22 @@ impl Mixer {
             let d = (err * x) >> self.lr_shift;
             *w = (*w + d).clamp(-(1 << 22), 1 << 22);
         }
+    }
+
+    /// R44: bounded weight update over a truncated live input slice plus the
+    /// separate bias input.
+    #[inline(always)]
+    pub fn update_with_bounded(&mut self, bit: u32, inputs: &[i32], tail_x: i32) {
+        let err = (bit as i32) * 4096 - self.pr;
+        let base = self.sel * self.n;
+        let lr_shift = self.lr_shift;
+        let ws = &mut self.w[base..base + self.n];
+        for (w, &x) in ws.iter_mut().zip(inputs.iter()) {
+            let d = (err * x) >> lr_shift;
+            *w = (*w + d).clamp(-(1 << 22), 1 << 22);
+        }
+        let d = (err * tail_x) >> lr_shift;
+        ws[self.n - 1] = (ws[self.n - 1] + d).clamp(-(1 << 22), 1 << 22);
     }
 
     #[inline]

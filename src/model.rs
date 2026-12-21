@@ -2187,6 +2187,8 @@ pub struct Model<
     indirect_pos: usize,
     pred_base: usize,
     bias_pos: usize,
+    /// R44: exclusive end of the contiguous live mixer inputs before bias.
+    mix_end: usize,
     config: ModelConfig,
     /// Round-9 v18 bounded raw step state.
     r9_h: R9Ring<24>,
@@ -2799,6 +2801,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             indirect_pos,
             pred_base,
             bias_pos,
+            mix_end: bias_pos,
             config,
             r9_h: {
                 let mut r = R9Ring::<24>::new();
@@ -8841,6 +8844,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.raw_h_raw[lane].wrapping_sub(self.raw_h_pc[lane]);
             }
         }
+        self.mix_end = if self.n_live_preds == 0 {
+            self.pred_base
+        } else {
+            self.pred_base + 1 + self.live_preds[self.n_live_preds - 1] as usize
+        };
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -9493,9 +9501,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
-        let pr = self
-            .mixer
-            .predict_with_logit(&self.inputs[..self.mix_n], bias);
+        let pr = if self.mix_end >= self.bias_pos {
+            self.mixer
+                .predict_with_logit(&self.inputs[..self.mix_n], bias)
+        } else {
+            let end = ((self.mix_end + 3) & !3).min(self.bias_pos);
+            self.mixer
+                .predict_with_logit_bounded(&self.inputs[..end], bias, 256)
+        };
+        pr.clamp(1, 4095)
         let q = pr.clamp(1, 4095);
         if self.tuning.format_version >= 18 && self.r9_n != 0 {
             let bpos = self.bitpos;
@@ -9574,7 +9588,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.indirect_on() {
             self.indirect.update_bit(bit);
         }
-        self.mixer.update_with(bit, &self.inputs[..self.mix_n]);
+        if self.mix_end >= self.bias_pos {
+            self.mixer.update_with(bit, &self.inputs[..self.mix_n]);
+        } else {
+            let end = ((self.mix_end + 3) & !3).min(self.bias_pos);
+            self.mixer
+                .update_with_bounded(bit, &self.inputs[..end], 256);
+        }
         {
             let live = &self.live_preds[..self.n_live_preds];
             let preds = &mut self.preds;

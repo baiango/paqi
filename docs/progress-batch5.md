@@ -5,3 +5,4 @@ Baseline at d89eb56: adv15=993,702 B; controls=384,799 B; Kodak K4=1,514,188 B; 
 - R41 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr=32.73G (byte-identical; -0.43%)
 - R42 REVERTED (no gain): 24 files byte-identical but paired instruction measurements vs R41 were consistently ~+35..49M; reverted per gate.
 - R43 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.71G (byte-identical; paired -25M vs R41)
+- R44 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.40G (byte-identical; -350M vs R43; live-end loop rounded up to 4-lane boundary, bias separate)
