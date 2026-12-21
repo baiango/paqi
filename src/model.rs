@@ -1633,6 +1633,8 @@ pub struct Model<
     sel_base: usize,
     ch: usize,
     med_q: u32,
+    /// R50: cached mixer gate base from final sel_base / med_q.
+    mix_gate: usize,
     pred_state: usize,
     /// R40: causal source-domain neighbourhood cache for the current pixel,
     /// backed by rolling rows of already-decoded raw pixels.
@@ -2348,6 +2350,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             sel_base: 0,
             ch: 0,
             med_q: 0,
+            mix_gate: 0,
             pred_state: 0,
             src_cache: SourceCache::default(),
             cert: [Cert16V::default(); 4],
@@ -8877,6 +8880,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.raw_h_raw[lane].wrapping_sub(self.raw_h_pc[lane]);
             }
         }
+        self.inputs[self.bias_pos] = 256; // bias
+        self.mix_gate = if self.tuning.mix_med {
+            (self.sel_base * 16 + self.med_q as usize) * 8
+        } else {
+            self.sel_base * 8
+        };
         self.mix_end = if self.n_live_preds == 0 {
             self.pred_base
         } else {
@@ -9041,14 +9050,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[33].mode = 3;
             self.preds[33].desc = DESC_SKIP;
         }
-        self.inputs[self.bias_pos] = 256; // bias
-
-        self.mixer.sel = if self.tuning.mix_med {
-            (self.sel_base * 16 + self.med_q as usize) * 8 + self.bitpos as usize
-        } else {
-            self.sel_base * 8 + self.bitpos as usize
-        };
-        self.mixer.sel = self.mixer.sel.min(self.mixer.n_sets - 1);
+        self.mixer.sel = (self.mix_gate + self.bitpos as usize).min(self.mixer.n_sets - 1);
         let bitpos = self.bitpos;
         let r19_armed = self.tuning.format_version >= 17
             && self.r19_cur_armed

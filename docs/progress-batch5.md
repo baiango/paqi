@@ -11,3 +11,4 @@ Baseline at d89eb56: adv15=993,702 B; controls=384,799 B; Kodak K4=1,514,188 B; 
 - R47 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.04G (byte-identical; -70M vs R46d; packed u16 expert update descriptor, legacy fields kept for v8/predict tests)
 - R48 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~32.02G (byte-identical; ~-25M vs R47; cached match calibration base at final latch)
 - R49 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~31.98G (byte-identical; ~-40M vs R48; packed one-byte update descriptors for r19/raw-low)
+- R50 ACCEPTED adv=993702 ctl=384799 kodak=1514188 instr~31.95G (byte-identical; ~-25M vs R49; cached mixer gate and bias input once per byte)
