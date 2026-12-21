@@ -67,7 +67,11 @@ const R4_R10_INPUT: usize = BASE_COUNTERS + 24;
 const R11_INPUT: usize = BASE_COUNTERS + 25;
 const R13_INPUT: usize = BASE_COUNTERS + 26;
 const R14_INPUT: usize = BASE_COUNTERS + 27;
-const N_INPUTS: usize = BASE_COUNTERS + 28;
+const SCAN_EDGE_INPUT: usize = 35;
+const SCAN_MASS_INPUT: usize = 36;
+const SCAN_TC_INPUT: usize = 37;
+const N_INPUTS: usize = 38;
+const NEW_COUNTERS: usize = 3;
 const CDF_SHAPE_INPUT: usize = 5;
 const ESTABLISHED_COLUMN_LAST: usize = PROB_TRANS_INPUT;
 const EXTRA_COUNTERS: [usize; 11] = [
@@ -88,7 +92,11 @@ const EXTRA2_COUNTERS: [usize; 10] = [
     R14_COUNTER,
 ];
 const HASH_SETS: usize = 256;
-const N_SETS: usize = HASH_SETS + 11;
+const ACTIVE_ROOT_ROWS: usize = 32 * 4;
+const SIGN_LITERAL_SEL: usize = 391;
+const BOOL_CONT_SEL: usize = 411;
+const BOOL_FIRST_SEL: usize = 412;
+const N_SETS: usize = BOOL_FIRST_SEL + 1;
 const FLAGGED_ROOT_ZERO_SEL: usize = 261;
 const FLAGGED_ROOT_ACTIVE_SEL: usize = 263;
 const LR_SHIFT: u32 = 12;
@@ -102,6 +110,262 @@ const SYM_HALVE: u16 = 128;
 const SUFFIX_ENTRIES: usize = 16_384;
 const SUFFIX_RING_BITS: usize = 65_536;
 const SUFFIX_MAX_DIST: u64 = 65_536 - 64;
+
+const fn scan_coords() -> [(u8, u8); 1024] {
+    let mut table = [(0u8, 0u8); 1024];
+    let mut idx = 0usize;
+    let mut d = 0u32;
+    while d <= 62 {
+        let start = d.saturating_sub(31);
+        let end = if d < 31 { d } else { 31 };
+        let mut x = start;
+        while x <= end {
+            table[idx] = (x as u8, (d - x) as u8);
+            idx += 1;
+            x += 1;
+        }
+        d += 1;
+    }
+    table
+}
+const XY: [(u8, u8); 1024] = scan_coords();
+
+#[inline]
+fn scan_plane_at(plane: &[u8; 1024], x: u32, y: u32) -> u32 {
+    if x < 32 && y < 32 {
+        u32::from(plane[(32 * x + y) as usize])
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn scan_diag_level(plane: &[u8; 1024], x: u32, y: u32) -> u32 {
+    if y == 0 {
+        0
+    } else {
+        scan_plane_at(plane, x + 1, y - 1)
+    }
+}
+
+#[inline]
+fn scan_mass(plane: &[u8; 1024], x: u32, y: u32) -> u32 {
+    scan_plane_at(plane, x + 1, y)
+        + scan_plane_at(plane, x, y + 1)
+        + scan_plane_at(plane, x + 1, y + 1)
+        + scan_plane_at(plane, x + 2, y)
+        + scan_plane_at(plane, x, y + 2)
+}
+
+#[inline]
+fn scan_r(scan_end: u32, scan_i: u32) -> u32 {
+    scan_end.saturating_sub(scan_i).min(1023)
+}
+
+#[inline]
+fn active_root_sel(m: u32, side: u32, mass: u32, at_nonzero: bool, z: u8) -> usize {
+    let group = 2 * m.min(7) + side + 16 * u32::from(mass != 0);
+    FLAGGED_ROOT_ACTIVE_SEL
+        + 4 * group as usize
+        + 2 * usize::from(at_nonzero)
+        + usize::from(z > 7)
+}
+
+#[inline]
+fn active_root_transition_adjustment(flagged: bool, inputs: &[i32; N_INPUTS]) -> i64 {
+    if flagged {
+        -16384_i64 * inputs[R09_INPUT] as i64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn wide_compact_seed(kind: u32, nsym: u32, compact_input: i32) -> i64 {
+    if kind == 2 && nsym > 1 {
+        32768_i64 * compact_input as i64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn bool_compact_seed(kind: u32, input: i32) -> i64 {
+    if kind == 0 {
+        16384_i64 * input as i64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn bool_stage_seed(kind: u32, input: i32) -> i64 {
+    if kind == 0 {
+        16384_i64 * input as i64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn bool_short_suffix_seed(kind: u32, input: i32) -> i64 {
+    if kind == 0 {
+        16384_i64 * input as i64
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn unary_stop_seed(kind: u32) -> i64 {
+    if kind == 3 {
+        128_i64 * 65536
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn binary_cdf_share(kind: u32, nsym: u32, share: i32) -> i32 {
+    if kind == 4 && nsym == 2 {
+        (65536 + share) / 2
+    } else {
+        share
+    }
+}
+
+#[inline]
+fn bool_typed_k4_key(bool_run: u32, typed_calls: u32) -> u32 {
+    mix_hash(bool_run, typed_calls)
+}
+
+#[inline]
+fn unary_bracket_key(node: u32, last_sign_tok: u32, next_entry: u16) -> u32 {
+    let next_tok = u32::from(next_entry & 7);
+    mix_hash(node, (last_sign_tok << 3) | next_tok)
+}
+
+#[inline]
+fn sign_literal_gate(
+    kind: u32,
+    nsym: u32,
+    prev_kind: u32,
+    scan_cursor: usize,
+    scan_len: usize,
+) -> bool {
+    kind == 2 && nsym == 1 && prev_kind != 3 && scan_cursor < scan_len
+}
+
+#[inline]
+fn sign_literal_sel(loc: u32, one_run: u8) -> usize {
+    let (sx, sy) = XY[(loc as usize).min(1023)];
+    let par = 2 * u32::from(sx & 1) + u32::from(sy & 1);
+    SIGN_LITERAL_SEL + 5 * par as usize + one_run as usize
+}
+
+#[inline]
+fn six_way_posterior_cancel(kind: u32, nsym: u32, sym_input: i32) -> i64 {
+    if kind == 4 && nsym == 6 {
+        -16384_i64 * (sym_input as i64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn non_four_call_seed(kind: u32, nsym: u32, call_seq_input: i32) -> i64 {
+    if kind == 4 && nsym != 4 {
+        16384_i64 * (call_seq_input as i64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn wide_cdf_departure_gain(kind: u32, nsym: u32, dot: i64, x0: i32) -> i64 {
+    if kind == 4 && nsym >= 7 {
+        8192_i64 * ((dot >> 16) - i64::from(x0))
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn inactive_four_way_base_slope(
+    kind: u32,
+    nsym: u32,
+    scan_active: bool,
+    x0: i32,
+) -> i64 {
+    if kind == 4 && nsym == 4 && !scan_active {
+        16384_i64 * (x0 as i64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn six_way_learning_step(d: i64, kind: u32, nsym: u32) -> i64 {
+    if kind == 4 && nsym == 6 {
+        rounddiv(d, 2)
+    } else {
+        d
+    }
+}
+
+const OCCUPANCY_PRIOR: i64 = 256_i64 * 65536;
+
+#[inline]
+fn r21_adjustment(flag: bool, at_zero: bool, scan_end: u32, x: u32, z: u8) -> i64 {
+    if flag && at_zero && scan_end >= 128 && x == 0 && z > 7 {
+        OCCUPANCY_PRIOR
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r22_share_floor(flag: bool, z: u8, share: i32) -> i32 {
+    if flag && z > 7 {
+        share.max(57344)
+    } else {
+        share
+    }
+}
+
+#[inline]
+fn r23_shrink_adjustment(active: bool, dot: i64, x0: i32) -> i64 {
+    if active {
+        let delta = (dot >> 16) - i64::from(x0);
+        -8192_i64 * delta
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r24_adjustment(flag: bool, at_zero: bool, scan_end: u32, m: u32) -> i64 {
+    if flag && at_zero && scan_end >= 128 && m >= 6 {
+        -OCCUPANCY_PRIOR
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn r25_adjustment(
+    flag: bool,
+    at_zero: bool,
+    scan_end: u32,
+    m: u32,
+    mass: u32,
+) -> i64 {
+    if flag && at_zero && scan_end >= 128 && m > 0 && mass == 0 {
+        -OCCUPANCY_PRIOR
+    } else {
+        0
+    }
+}
 
 #[inline]
 fn mix_hash(a: u32, b: u32) -> u32 {
@@ -424,6 +688,7 @@ struct Prediction {
     suffix_idx: usize,
     extra: [Option<usize>; 11],
     extra2: [Option<usize>; 10],
+    scan_idxs: [u32; NEW_COUNTERS],
     scan_sign_loc: Option<usize>,
     #[allow(dead_code)]
     match_pos: Option<u64>,
@@ -466,7 +731,12 @@ struct Model {
     compact: u32,
     bool_run: u32,
     last_n: u32,
+    tc: u32,
+    plane: [u8; 1024],
+    last_sign_tok: u32,
+    typed_calls: u32,
     counts: [CounterTable; N_COUNTERS],
+    newcts: [CounterTable; NEW_COUNTERS],
     weights: Vec<i32>,
     shared: [[i32; N_INPUTS]; 5],
     bias: [i32; N_SETS],
@@ -522,6 +792,11 @@ impl Model {
             CounterTable::with_limit(14, 31),
             CounterTable::with_limit(14, 31),
         ];
+        let newcts = [
+            CounterTable::with_limit(10, 31),
+            CounterTable::with_limit(8, 31),
+            CounterTable::with_limit(14, 31),
+        ];
         let mut weights = vec![0i32; N_SETS * N_INPUTS];
         for s in 0..N_SETS {
             weights[s * N_INPUTS] = 1 << 16;
@@ -565,7 +840,12 @@ impl Model {
             compact: 0,
             bool_run: 0,
             last_n: 0,
+            tc: 0,
+            plane: [0; 1024],
+            last_sign_tok: 0,
+            typed_calls: 0,
             counts,
+            newcts,
             weights,
             shared: [[0; N_INPUTS]; 5],
             bias: [0; N_SETS],
@@ -681,7 +961,15 @@ impl Model {
         let x0 = stretch(pbase12);
         let h16 = self.hist & 0xffff;
         let pb = p_bucket(pbase12);
-        let k1 = k1_key(site, self.hist);
+        let k1 = if kind == 3 {
+            unary_bracket_key(
+                node,
+                self.last_sign_tok,
+                self.scan_list[self.scan_cursor.min(1023)],
+            )
+        } else {
+            k1_key(site, self.hist)
+        };
         let mut k2 = mix_hash(tag, h16);
         if kind == 0 {
             k2 = mix_hash(pb, self.prev_pb);
@@ -699,7 +987,7 @@ impl Model {
         }
         let k3 = mix_hash(mix_hash(kind, nsym), mix_hash(node, pb));
         let k4 = if kind == 0 {
-            bool_k4_key(pb, self.kind_hist[0])
+            bool_typed_k4_key(self.bool_run, self.typed_calls)
         } else if kind == 2 && nsym > 1 {
             wide_literal_k4_key(nsym, node, self.hist)
         } else if kind == 2 && nsym == 1 {
@@ -935,6 +1223,38 @@ impl Model {
                 .clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
             extra2[9] = Some(widx);
         }
+        let mut geo_r = 0u32;
+        let mut geo_x = 0u32;
+        let mut geo_m = 0u32;
+        let mut geo_side = 0u32;
+        let mut geo_mass = 0u32;
+        let mut scan_idxs = [u32::MAX; NEW_COUNTERS];
+        if active {
+            let r = scan_r(self.scan_end, self.scan_i);
+            geo_r = r;
+            let (x8, y8) = XY[r.saturating_sub(1) as usize];
+            let x = u32::from(x8);
+            let y = u32::from(y8);
+            geo_x = x;
+            let m = x.min(y);
+            geo_m = m;
+            geo_side = u32::from(x > y);
+            let d = scan_diag_level(&self.plane, x, y);
+            let idx0 = (mix_hash(2 * m + geo_side, d) as usize) & self.newcts[0].mask();
+            scan_idxs[0] = idx0 as u32;
+            inputs[SCAN_EDGE_INPUT] =
+                stretch(self.newcts[0].p_premasked(idx0)).clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+            let mass = scan_mass(&self.plane, x, y);
+            geo_mass = mass;
+            let idx1 = (mix_hash(mass, 0) as usize) & self.newcts[1].mask();
+            scan_idxs[1] = idx1 as u32;
+            inputs[SCAN_MASS_INPUT] =
+                stretch(self.newcts[1].p_premasked(idx1)).clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+            let idx2 = (mix_hash(r, self.tc) as usize) & self.newcts[2].mask();
+            scan_idxs[2] = idx2 as u32;
+            inputs[SCAN_TC_INPUT] =
+                stretch(self.newcts[2].p_premasked(idx2)).clamp(-COUNTER_LOGIT_CAP, COUNTER_LOGIT_CAP);
+        }
         let suffix_idx = (mix_hash(kind, self.hist) as usize) & (SUFFIX_ENTRIES - 1);
         let (mut suffix_input, match_pos) = self.suffix_predict(kind, suffix_idx);
         if kind == 4 && h16 == 0 {
@@ -952,14 +1272,31 @@ impl Model {
             inputs[SYM_INPUT] =
                 sym_node_residual(&self.sym_active_counts, lo, hi, mid, pbase12);
         }
-        let flagged = kind == 4 && nsym == 4 && self.scan_active && node == 0x0001_0004;
+        let flagged = active && node == 0x0001_0004;
+        let sign = sign_literal_gate(
+            kind,
+            nsym,
+            self.prev_kind,
+            self.scan_cursor,
+            self.scan_len,
+        );
         let sel = if kind == 2 && nsym == 1 {
-            256 + self.one_run as usize
+            if sign {
+                let loc = u32::from(self.scan_list[self.scan_cursor.min(1023)] >> 3);
+                sign_literal_sel(loc, self.one_run)
+            } else {
+                256 + self.one_run as usize
+            }
+        } else if kind == 0 {
+            BOOL_CONT_SEL + usize::from(self.bool_run == 0)
         } else if flagged {
-            let r = self.scan_end.saturating_sub(self.scan_i).min(1023) as usize;
-            FLAGGED_ROOT_ACTIVE_SEL
-                + 2 * usize::from(self.at[r] != 0)
-                + usize::from(self.z > 7)
+            active_root_sel(
+                geo_m,
+                geo_side,
+                geo_mass,
+                self.at[geo_r as usize] != 0,
+                self.z,
+            )
         } else if kind == 4 && nsym == 4 && node == 0x0001_0004 {
             FLAGGED_ROOT_ZERO_SEL + usize::from(self.z > 7)
         } else {
@@ -996,6 +1333,23 @@ impl Model {
             dot += 16384_i64 * (inputs[CDF_SHAPE_INPUT] as i64);
             dot -= 40960_i64 * (x0 as i64);
         }
+        dot += active_root_transition_adjustment(flagged, &inputs);
+        dot += wide_compact_seed(kind, nsym, inputs[R14_INPUT]);
+        dot += unary_stop_seed(kind);
+        dot += bool_compact_seed(kind, inputs[R11_INPUT]);
+        dot += bool_stage_seed(kind, inputs[R13_INPUT]);
+        dot += bool_short_suffix_seed(kind, inputs[6]);
+        dot += six_way_posterior_cancel(kind, nsym, inputs[SYM_INPUT]);
+        dot += non_four_call_seed(kind, nsym, inputs[CALL_SEQ_INPUT]);
+        dot += wide_cdf_departure_gain(kind, nsym, dot, x0);
+        dot += inactive_four_way_base_slope(kind, nsym, self.scan_active, x0);
+        if active {
+            let at_zero = self.at[geo_r as usize] == 0;
+            dot += r21_adjustment(flagged, at_zero, self.scan_end, geo_x, self.z);
+            dot += r23_shrink_adjustment(active, dot, inputs[0]);
+            dot += r24_adjustment(flagged, at_zero, self.scan_end, geo_m);
+            dot += r25_adjustment(flagged, at_zero, self.scan_end, geo_m, geo_mass);
+        }
         let pr = squash((dot >> 16) as i32).clamp(1, 4095);
         let base_p = pbase12.clamp(1, 4095);
         let share = if kind == 2 && nsym > 1 {
@@ -1003,6 +1357,8 @@ impl Model {
         } else {
             self.shares[ki]
         };
+        let share = binary_cdf_share(kind, nsym, share);
+        let share = r22_share_floor(flagged, self.z, share);
         let final_p = hedge_prob(share, pr, base_p);
         let pred = Prediction {
             pr,
@@ -1019,6 +1375,7 @@ impl Model {
             suffix_idx,
             extra,
             extra2,
+            scan_idxs,
             scan_sign_loc,
             match_pos,
         };
@@ -1037,6 +1394,11 @@ impl Model {
         for (slot, &counter) in EXTRA2_COUNTERS.iter().enumerate() {
             if let Some(idx) = pred.extra2[slot] {
                 self.counts[counter].update_premasked(idx, bit);
+            }
+        }
+        for (j, &idx) in pred.scan_idxs.iter().enumerate() {
+            if idx != u32::MAX {
+                self.newcts[j].update_premasked(idx as usize, bit);
             }
         }
         if let Some(loc) = pred.scan_sign_loc {
@@ -1083,10 +1445,14 @@ impl Model {
             {
                 d *= 2;
             }
+            if i == SCAN_EDGE_INPUT || i == SCAN_MASS_INPUT || i == SCAN_TC_INPUT {
+                d *= 4;
+            }
             if warm_bool {
                 d *= 4;
             }
             d = slow_established_step(d, pred.kind, pred.nsym, i);
+            d = six_way_learning_step(d, pred.kind, pred.nsym);
             let g = if pred.kind == 2 { rounddiv(d, 2) } else { rounddiv(d, 4) };
             self.shared[ki][i] =
                 (self.shared[ki][i] as i64 + g).clamp(-(1 << 22), 1 << 22) as i32;
@@ -1155,6 +1521,15 @@ impl Model {
             self.compact = (self.compact << 4) | (8 + 2 * pred.kind + bit);
         }
         if pred.kind == 0 {
+            self.typed_calls = (self.typed_calls << 5) | (17 + bit);
+        } else if pred.kind == 1 {
+            self.typed_calls = (self.typed_calls << 5) | (19 + bit);
+        } else if pred.kind == 2 && pred.node == 0 {
+            self.typed_calls = (self.typed_calls << 5) | (20 + pred.nsym.min(9));
+        } else if pred.kind == 3 && (bit == 1 || pred.node + 1 == pred.nsym) {
+            self.typed_calls = (self.typed_calls << 5) | 31;
+        }
+        if pred.kind == 0 {
             self.bool_run = self.bool_run.saturating_add(1);
         } else {
             self.bool_run = 0;
@@ -1182,6 +1557,10 @@ impl Model {
             self.byte = ((self.hist << 1) | bit) & 255;
         }
         if pred.kind == 2 && pred.nsym == 1 {
+            if self.prev_kind != 3 && self.scan_cursor < self.scan_len {
+                self.last_sign_tok =
+                    u32::from(self.scan_list[self.scan_cursor.min(1023)] & 7);
+            }
             if self.scan_cursor < self.scan_len {
                 self.prev_entry = u32::from(self.scan_list[self.scan_cursor.min(1023)]);
             }
@@ -1241,6 +1620,23 @@ impl Model {
 
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
+        let s = lo as u32;
+        if nsyms == 3 {
+            self.plane = [0; 1024];
+            let (x, y) = XY[self.scan_end.min(1023) as usize];
+            self.plane[32 * usize::from(x) + usize::from(y)] = s as u8 + 1;
+            self.tc = ((s + 1) & 1) << 2;
+        } else if nsyms == 4 && self.scan_active {
+            if self.scan_ext {
+                self.tc ^= (s & 1) << 2;
+            } else {
+                let r = scan_r(self.scan_end, self.scan_i);
+                let (x, y) = XY[r.saturating_sub(1) as usize];
+                self.plane[32 * usize::from(x) + usize::from(y)] = s as u8;
+                let t = self.tc;
+                self.tc = (t >> 1) | ((t & 4) ^ (((t ^ s) & 1) << 2));
+            }
+        }
         self.last_sym[nsyms] = lo as u8;
         self.ev = (self.ev << 8) | ((nsyms as u32) << 4) | lo as u32;
         self.prev_shape = shape;
@@ -1248,6 +1644,7 @@ impl Model {
         self.alphabets = (self.alphabets << 4) | nsyms as u32;
         self.compact = (self.compact << 4) | nsyms as u32;
         self.last_n = nsyms as u32;
+        self.typed_calls = (self.typed_calls << 5) | nsyms as u32;
         self.sym_finish(lo);
         if nsyms == 4 {
             if lo != 0 {
@@ -1266,6 +1663,7 @@ impl Model {
             self.scan_cursor = 0;
             self.scan_ext_ok = true;
             self.prev_entry = 0;
+            self.last_sign_tok = 0;
             self.six = 0;
         } else if nsyms == 4 {
             if self.scan_active {
@@ -2175,8 +2573,8 @@ mod tests {
         assert_eq!(wide_literal_prefix_seed(2, 3, 256), 8192 * 256);
         assert_eq!(wide_literal_prefix_seed(2, 1, 256), 0);
         assert_eq!(N_COUNTERS, 32);
-        assert_eq!(N_INPUTS, 35);
-        assert_eq!(N_SETS, 267);
+        assert_eq!(N_INPUTS, 38);
+        assert_eq!(N_SETS, 413);
 
         let m = Model::new();
         assert_eq!(m.gap, 0);
@@ -2210,6 +2608,13 @@ mod tests {
         assert_eq!(m.bool_run, 0);
         assert_eq!(m.last_n, 0);
         assert_eq!(m.counts[SCAN_SIGN_COUNTER].mask(), 65535);
+        assert_eq!(m.tc, 0);
+        assert!(m.plane.iter().all(|&x| x == 0));
+        assert_eq!(m.last_sign_tok, 0);
+        assert_eq!(m.typed_calls, 0);
+        assert_eq!(m.newcts[0].mask(), 1023);
+        assert_eq!(m.newcts[1].mask(), 255);
+        assert_eq!(m.newcts[2].mask(), 16383);
         for s in 0..N_SETS {
             assert_eq!(m.weights[s * N_INPUTS], 1 << 16);
             assert_eq!(m.weights[s * N_INPUTS + 3], 8192);
@@ -2519,7 +2924,7 @@ mod tests {
         rows.scan_end = 40;
         rows.scan_i = 23;
         rows.scan_active = true;
-        for &(at, z, expect) in &[(0u8, 7u8, 263usize), (0, 8, 264), (4, 7, 265), (4, 8, 266)] {
+        for &(at, z, expect) in &[(0u8, 7u8, 271usize), (0, 8, 272), (4, 7, 273), (4, 8, 274)] {
             rows.at[17] = at;
             rows.z = z;
             assert_eq!(rows.predict(2048, 7, 4, 4, 0x10004, 0, 0).sel, expect);
@@ -2566,5 +2971,160 @@ mod tests {
         assert_eq!(h.model.alphabets, 6);
         assert_eq!(h.model.last_n, 6);
         assert_eq!(h.model.origin, 4);
+    }
+
+    #[test]
+    fn round5_geometry_scan_counters_and_terms() {
+        assert_eq!(XY[0], (0, 0));
+        assert_eq!(XY[1], (0, 1));
+        assert_eq!(XY[2], (1, 0));
+        assert_eq!(XY[10], (0, 4));
+        assert_eq!(XY[527], (31, 0));
+        assert_eq!(XY[528], (1, 31));
+        assert_eq!(XY[1023], (31, 31));
+
+        let mut m = Model::new();
+        m.scan_end = 20;
+        m.scan_i = 2;
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.tc = 2;
+        m.hist = 0x1234;
+        m.plane[32 * 3 + 2] = 3;
+        m.plane[32 * 3 + 3] = 1;
+        m.plane[32 * 2 + 4] = 2;
+        m.plane[32 * 3 + 4] = 3;
+        m.plane[32 * 4 + 3] = 2;
+        m.plane[32 * 2 + 5] = 1;
+        let p = m.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(p.scan_idxs[0] as usize, (mix_hash(4, 3) as usize) & 1023);
+        assert_eq!(p.scan_idxs[1] as usize, (mix_hash(9, 0) as usize) & 255);
+        assert_eq!(p.scan_idxs[2] as usize, (mix_hash(18, 2) as usize) & 16383);
+        assert_eq!(scan_mass(&m.plane, 2, 3), 9);
+        assert_eq!(scan_diag_level(&m.plane, 2, 3), 3);
+        m.scan_active = false;
+        let q = m.predict(2048, 7, 4, 4, 4, 55, 0);
+        assert_eq!(q.scan_idxs, [u32::MAX; 3]);
+        assert_eq!(q.inputs[SCAN_EDGE_INPUT], 0);
+        assert_eq!(q.inputs[SCAN_MASS_INPUT], 0);
+        assert_eq!(q.inputs[SCAN_TC_INPUT], 0);
+
+        let mut inp = [0i32; N_INPUTS];
+        inp[R09_INPUT] = 256;
+        assert_eq!(active_root_transition_adjustment(true, &inp), -16384 * 256);
+        assert_eq!(active_root_transition_adjustment(false, &inp), 0);
+
+        assert_eq!(wide_compact_seed(2, 3, -128), -4194304);
+        assert_eq!(wide_compact_seed(2, 1, 128), 0);
+        assert_eq!(unary_stop_seed(3), 128 * 65536);
+        assert_eq!(unary_stop_seed(2), 0);
+        assert_eq!(bool_compact_seed(0, 128), 2097152);
+        assert_eq!(bool_stage_seed(0, -256), -4194304);
+        assert_eq!(bool_short_suffix_seed(0, 256), 4194304);
+        assert_eq!(bool_compact_seed(4, 128), 0);
+        assert_eq!(six_way_posterior_cancel(4, 6, 256), -16384 * 256);
+        assert_eq!(six_way_posterior_cancel(4, 4, 256), 0);
+        assert_eq!(non_four_call_seed(4, 6, 256), 16384 * 256);
+        assert_eq!(non_four_call_seed(4, 4, 256), 0);
+        assert_eq!(
+            wide_cdf_departure_gain(4, 7, 100 << 16, 64),
+            8192 * (100 - 64)
+        );
+        assert_eq!(wide_cdf_departure_gain(4, 6, 100 << 16, 64), 0);
+        assert_eq!(inactive_four_way_base_slope(4, 4, false, 256), 16384 * 256);
+        assert_eq!(inactive_four_way_base_slope(4, 4, true, 256), 0);
+        assert_eq!(six_way_learning_step(3, 4, 6), 2);
+        assert_eq!(six_way_learning_step(3, 4, 4), 3);
+        assert_eq!(binary_cdf_share(4, 2, 57344), 61440);
+        assert_eq!(binary_cdf_share(4, 2, 32769), 49152);
+        assert_eq!(binary_cdf_share(0, 2, 32769), 32769);
+    }
+
+    #[test]
+    fn round5_plane_tc_and_context_selection() {
+        let mut m = Model::new();
+        m.scan_end = 0;
+        m.sym_end(3, 0, 0);
+        assert_eq!(m.tc, 4);
+        assert_eq!(m.plane[0], 1);
+        m.sym_end(4, 3, 0);
+        assert_eq!(m.tc, 2);
+        assert_eq!(m.plane[0], 3);
+        assert_eq!(m.scan_i, 1);
+        assert!(m.scan_ext);
+        let before = m.plane;
+        m.sym_end(4, 1, 0);
+        assert_eq!(m.tc, 6);
+        assert_eq!(m.plane, before);
+        m.sym_end(4, 0, 0);
+        assert_eq!(m.tc, 7);
+        assert_eq!(m.plane[0], 0);
+
+        let mut s = Model::new();
+        s.scan_active = true;
+        s.scan_end = 20;
+        s.scan_i = 3;
+        s.plane[32 * 3 + 2] = 3;
+        s.at[17] = 0;
+        s.z = 0;
+        let p = s.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let expect = active_root_sel(1, 0, 0, false, 0);
+        assert_eq!(p.sel, expect);
+
+        let mut b = Model::new();
+        b.bool_run = 0;
+        assert_eq!(b.predict(2048, 7, 0, 2, 0, 0, 0).sel, BOOL_FIRST_SEL);
+        b.bool_run = 1;
+        assert_eq!(b.predict(2048, 7, 0, 2, 0, 0, 0).sel, BOOL_CONT_SEL);
+
+        assert_eq!(sign_literal_sel(0, 2), 393);
+        assert_eq!(sign_literal_sel(1, 2), 398);
+        assert_eq!(sign_literal_sel(2, 2), 403);
+        assert_eq!(sign_literal_sel(4, 2), 408);
+
+        let mut u = Model::new();
+        u.last_sign_tok = 6;
+        u.scan_list[0] = 2;
+        u.scan_len = 1;
+        u.scan_cursor = 0;
+        let up = u.predict(2048, 7, 3, 5, 1, 0, 0);
+        let key = unary_bracket_key(1, 6, 2);
+        assert_eq!(up.idxs[0], (key as usize) & u.counts[0].mask());
+        assert_eq!(key, mix_hash(1, 50));
+    }
+
+    #[test]
+    fn round5_calibration_share_and_typed_history() {
+        assert_eq!(r21_adjustment(true, true, 128, 0, 8), 256 * 65536);
+        assert_eq!(r21_adjustment(true, true, 128, 0, 7), 0);
+        assert_eq!(r21_adjustment(true, false, 128, 0, 8), 0);
+        assert_eq!(r22_share_floor(true, 8, 12000), 57344);
+        assert_eq!(r22_share_floor(true, 7, 12000), 12000);
+        assert_eq!(r22_share_floor(false, 8, 12000), 12000);
+        assert_eq!(r23_shrink_adjustment(true, 100 << 16, 64), -8192 * (100 - 64));
+        assert_eq!(r23_shrink_adjustment(false, 100 << 16, 64), 0);
+        assert_eq!(r24_adjustment(true, true, 128, 6), -256 * 65536);
+        assert_eq!(r24_adjustment(true, true, 128, 5), 0);
+        assert_eq!(r25_adjustment(true, true, 128, 2, 0), -256 * 65536);
+        assert_eq!(r25_adjustment(true, true, 128, 2, 1), 0);
+
+        let mut c = Model::new();
+        let pc = c.predict(2048, 7, 4, 2, 2, 0, 0);
+        assert_eq!(pc.share, 61440);
+        assert_eq!(pc.final_p, hedge_prob(61440, pc.pr, 2048));
+
+        let mut h = EncState { enc: BitEncoder::new(), model: Model::new() };
+        encode_event(&mut h, &TestEvent { kind: 0, val: 1, param: 2, site: 1, icdf: [0; 16], p12: 2048 });
+        assert_eq!(h.model.typed_calls, 18);
+        encode_event(&mut h, &TestEvent { kind: 2, val: 5, param: 3, site: 2, icdf: [0; 16], p12: 2048 });
+        assert_eq!(h.model.typed_calls, (18 << 5) | 23);
+        encode_event(&mut h, &TestEvent { kind: 3, val: 0, param: 5, site: 3, icdf: [0; 16], p12: 2048 });
+        assert_eq!(h.model.typed_calls, (18 << 10) | (23 << 5) | 31);
+        let ic6 = make_icdf(6);
+        encode_event(&mut h, &TestEvent { kind: 4, val: 0, param: 6, site: 4, icdf: ic6, p12: 2048 });
+        assert_eq!(
+            h.model.typed_calls,
+            ((((18 << 5) | 23) << 5) | 31) << 5 | 6
+        );
     }
 }
