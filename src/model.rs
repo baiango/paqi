@@ -1832,6 +1832,20 @@ pub struct Model<
     r22_trial_n: [u32; 4],
     r22_p8: [u16; 5],
     r22_mag: i32,
+    /// v18 R23 two-row aligned corrected-H extrapolation and certificates.
+    r23_p2: Vec<u8>,
+    r23_valid2: Vec<u8>,
+    r23_ext_mask: [u16; 64],
+    r23_p1_mask: [u16; 64],
+    r23_trials: [u8; 64],
+    r23_last1: i32,
+    r23_last2: i32,
+    r23_active: bool,
+    r23_class: u8,
+    r23_lane: u8,
+    r23_pred: u8,
+    r23_base: u8,
+    r23_vote: bool,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2292,6 +2306,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r22_trial_n: [0; 4],
             r22_p8: [0; 5],
             r22_mag: 0,
+            r23_p2: Vec::new(),
+            r23_valid2: Vec::new(),
+            r23_ext_mask: [0; 64],
+            r23_p1_mask: [0; 64],
+            r23_trials: [0; 64],
+            r23_last1: -1,
+            r23_last2: -1,
+            r23_active: false,
+            r23_class: 0,
+            r23_lane: 0,
+            r23_pred: 0,
+            r23_base: 0,
+            r23_vote: false,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -3957,6 +3984,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r22_trial_n = [0; 4];
             self.r22_p8 = [0; 5];
             self.r22_mag = 0;
+            self.r23_p2.clear();
+            self.r23_p2.resize(total, 0);
+            self.r23_valid2.clear();
+            self.r23_valid2.resize(width, 0);
+            self.r23_ext_mask = [0; 64];
+            self.r23_p1_mask = [0; 64];
+            self.r23_trials = [0; 64];
+            self.r23_last1 = -1;
+            self.r23_last2 = -1;
+            self.r23_active = false;
+            self.r23_vote = false;
         }
     }
 
@@ -4067,6 +4105,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r21_p_valid_cur[t] = 1;
             }
             self.r21_prev_shift = 0;
+            self.r23_p2.fill(0);
+            self.r23_valid2.fill(0);
+            self.r23_last1 = 0;
+            self.r23_last2 = -1;
             return;
         }
         if !self.r21_aligned {
@@ -4074,6 +4116,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let s = self.r21_shift;
         let prev_s = self.r21_prev_shift;
+        let old_last1 = self.r23_last1;
+        self.r23_p2.copy_from_slice(&self.r21_p_cur);
+        self.r23_valid2.copy_from_slice(&self.r21_p_valid_cur);
         for lane in 0..ch {
             let base = lane * w;
             for x in 0..w {
@@ -4085,10 +4130,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let h = self.r21_row[base + x].wrapping_sub(self.r21_row[base + x - 1]);
                     self.r21_p_next[base + t] = h.wrapping_sub(self.r21_c_cur[base + x]);
                     let xprev = (t + w - prev_s) % w;
-                    self.r21_c_next[base + x] = if x % 4 == 0 && xprev % 4 != 0 {
+                    self.r21_c_next[base + x] = if x % 4 != 0 {
+                        0
+                    } else if xprev % 4 != 0 {
                         h.wrapping_sub(self.r21_p_cur[base + t])
                     } else {
-                        0
+                        self.r21_c_cur[base + x]
                     };
                 }
             }
@@ -4101,6 +4148,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         std::mem::swap(&mut self.r21_c_cur, &mut self.r21_c_next);
         std::mem::swap(&mut self.r21_p_valid_cur, &mut self.r21_p_valid_next);
         self.r21_prev_shift = s;
+        self.r23_last2 = old_last1;
+        self.r23_last1 = y as i32;
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -4117,6 +4166,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r21_cand_valid = false;
             self.r21_vote = false;
             self.r22_mag = 0;
+            self.r23_active = false;
+            self.r23_vote = false;
             if x == 0 && c == 0 {
                 self.r21_aligned = false;
                 self.r21_shift = 0;
@@ -4171,6 +4222,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let chits = self.r21_hit[idx].count_ones();
                     let mhits = self.r21_med_mask[idx].count_ones();
                     self.r21_vote = chits >= 30 && chits >= mhits + 4;
+                    if self.r23_last1 == y as i32 - 1
+                        && self.r23_last2 == y as i32 - 2
+                        && self.r23_last2 >= 0
+                        && self.r23_valid2[t] != 0
+                    {
+                        let p1 = self.r21_p_cur[base + t];
+                        let p2 = self.r23_p2[base + t];
+                        let slope = p1.wrapping_sub(p2);
+                        let ext = p1.wrapping_add(slope);
+                        let pred_ext = l
+                            .wrapping_add(ext)
+                            .wrapping_add(self.r21_c_cur[base + x]);
+                        let class = (slope != 0) as usize;
+                        let ridx = (((t & 7) * 4 + lane) * 2) + class;
+                        self.r23_active = true;
+                        self.r23_class = class as u8;
+                        self.r23_lane = lane as u8;
+                        self.r23_pred = pred_ext;
+                        self.r23_base = pred;
+                        let eh = self.r23_ext_mask[ridx].count_ones();
+                        let ph = self.r23_p1_mask[ridx].count_ones();
+                        let _ = self.r23_trials[ridx];
+                        self.r23_vote = class == 1 && eh >= 14 && eh >= ph + 3;
+                    }
                     const OFF: [usize; 5] = [0, 0, 4, 12, 28];
                     const MODS: [usize; 5] = [0, 4, 8, 16, 32];
                     let fbase = lane * 60;
@@ -6932,6 +7007,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            if self.r23_vote && self.r21_cand_valid {
+                let bitpos = self.bitpos;
+                let pred = self.r23_pred as u32;
+                if (pred >> (8 - bitpos)) == (self.prefix ^ (1u32 << bitpos)) {
+                    if (pred >> (7 - bitpos)) & 1 != 0 {
+                        bias += 1280;
+                    } else {
+                        bias -= 1280;
+                    }
+                }
+            }
         }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
@@ -7050,6 +7136,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.r22_sq_sum[lane][k] + sq as u64 - old as u64;
                 }
                 self.r22_trial_n[lane] = self.r22_trial_n[lane].wrapping_add(1);
+                if self.r23_active {
+                    let ridx = (((self.r21_cand_t as usize & 7) * 4
+                        + self.r23_lane as usize)
+                        * 2)
+                        + self.r23_class as usize;
+                    let eh = (self.r23_pred == byte) as u16;
+                    let ph = (self.r23_base == byte) as u16;
+                    self.r23_ext_mask[ridx] = (self.r23_ext_mask[ridx] << 1) | eh;
+                    self.r23_p1_mask[ridx] = (self.r23_p1_mask[ridx] << 1) | ph;
+                    if self.r23_trials[ridx] < 16 {
+                        self.r23_trials[ridx] += 1;
+                    }
+                    self.r23_active = false;
+                }
                 self.r21_cand_valid = false;
             }
             if lane + 1 == self.r21_ch && x + 1 == self.r21_w {
