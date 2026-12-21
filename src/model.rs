@@ -1384,6 +1384,7 @@ struct R9Ring<const N: usize> {
     recomp: u8,
     seen: u16,
     active: bool,
+    min_seen: u16,
 }
 
 impl<const N: usize> R9Ring<N> {
@@ -1396,7 +1397,21 @@ impl<const N: usize> R9Ring<N> {
             recomp: 0,
             seen: 0,
             active: false,
+            min_seen: 14,
         }
+    }
+
+    #[inline]
+    fn recompute_seen(&mut self) {
+        let mut seen = 0u16;
+        for e in self.entries.iter() {
+            if e[0] < 16 && e[1] < 16 && e[2] < 16 {
+                seen |= 1u16 << e[0];
+                seen |= 1u16 << e[1];
+                seen |= 1u16 << e[2];
+            }
+        }
+        self.seen = seen;
     }
 
     #[inline]
@@ -1425,19 +1440,12 @@ impl<const N: usize> R9Ring<N> {
             self.recomp + 1
         };
         if rc == 0 {
-            let mut seen = 0u16;
-            for e in self.entries.iter() {
-                if e[0] < 16 && e[1] < 16 && e[2] < 16 {
-                    seen |= 1u16 << e[0];
-                    seen |= 1u16 << e[1];
-                    seen |= 1u16 << e[2];
-                }
-            }
-            self.seen = seen;
+            self.recompute_seen();
         }
         self.recomp = rc;
-        self.active =
-            self.filled as usize == N && self.valid as usize == N && self.seen.count_ones() >= 14;
+        self.active = self.filled as usize == N
+            && self.valid as usize == N
+            && self.seen.count_ones() >= self.min_seen as u32;
     }
 }
 
@@ -2013,9 +2021,9 @@ pub struct Model<
     bias_pos: usize,
     config: ModelConfig,
     /// Round-9 v18 bounded raw step state.
-    r9_h: R9Ring<64>,
+    r9_h: R9Ring<24>,
     r9_v: R9Ring<128>,
-    r9_s: [R9Ring<64>; 4],
+    r9_s: [R9Ring<24>; 4],
     r9_sv: [R9Ring<128>; 4],
     r9_kind: [u8; 2],
     r9_base: [u8; 2],
@@ -2038,6 +2046,13 @@ pub struct Model<
     r9_test_miss: [u16; 4],
     r9_test_pos: [u16; 4],
     r9_test_ring: [[u64; 16]; 4],
+    r9_h_clean: u16,
+    r9_h_slow_mask: [u64; 2],
+    r9_h_slow_pos: u8,
+    r9_h_slow_n: u16,
+    r9_h_slow_hits: u16,
+    r9_h_had_full: bool,
+    r9_weight: u8,
 }
 
 impl Model<20, 17, N_INPUTS> {
@@ -2529,9 +2544,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_base,
             bias_pos,
             config,
-            r9_h: R9Ring::<64>::new(),
+            r9_h: {
+                let mut r = R9Ring::<24>::new();
+                r.min_seen = 13;
+                r
+            },
             r9_v: R9Ring::<128>::new(),
-            r9_s: [R9Ring::<64>::new(); 4],
+            r9_s: {
+                let mut a = [R9Ring::<24>::new(); 4];
+                for r in a.iter_mut() {
+                    r.min_seen = 13;
+                }
+                a
+            },
             r9_sv: [R9Ring::<128>::new(); 4],
             r9_kind: [0; 2],
             r9_base: [0; 2],
@@ -2554,6 +2579,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r9_test_miss: [0; 4],
             r9_test_pos: [0; 4],
             r9_test_ring: [[0; 16]; 4],
+            r9_h_clean: 0,
+            r9_h_slow_mask: [0; 2],
+            r9_h_slow_pos: 0,
+            r9_h_slow_n: 0,
+            r9_h_slow_hits: 0,
+            r9_h_had_full: false,
+            r9_weight: 4,
         }
     }
 
@@ -4131,6 +4163,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.r9_n = 0;
         self.r9_ep_active = false;
         self.r9_ep_n = 0;
+        self.r9_weight = 4;
         if self.tuning.format_version < 18 {
             return;
         }
@@ -4163,7 +4196,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r9_n += 1;
                 }
             };
-            let h_on = self.r9_h.active;
+            let h_full = self.r9_h_clean >= 24
+                && self.r9_h.filled == 24
+                && self.r9_h.valid == 24
+                && self.r9_h.seen.count_ones() >= 13
+                && (self.r9_h_slow_n < 128 || self.r9_h_slow_hits >= 126);
+            let h_partial = !h_full
+                && self.r9_h_had_full
+                && self.r9_h_clean >= 8
+                && self.r9_h_slow_n == 128
+                && self.r9_h_slow_hits >= 126;
+            let h_on = h_full || h_partial;
+            if h_partial {
+                self.r9_weight = 3;
+            }
             let v_on = self.r9_v.active;
             if h_on && self.r9_ep_run >= 2 {
                 let la = lr.wrapping_sub(lg);
@@ -4331,11 +4377,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let rb = byte.wrapping_add(self.r9_cur_g);
                 let l = self.r9_lraw;
                 if self.cur_x > 0 {
-                    self.r9_h.push([
+                    let steps = [
                         ra.wrapping_sub(l[0]),
                         rg.wrapping_sub(l[1]),
                         rb.wrapping_sub(l[2]),
-                    ]);
+                    ];
+                    let valid = steps[0] < 16 && steps[1] < 16 && steps[2] < 16;
+                    self.r9_h.push(steps);
+                    let pos = self.r9_h_slow_pos as usize;
+                    if self.r9_h_slow_n == 128 {
+                        let old = (self.r9_h_slow_mask[pos >> 6] >> (pos & 63)) & 1;
+                        if old != 0 {
+                            self.r9_h_slow_hits -= 1;
+                        }
+                    }
+                    if valid {
+                        self.r9_h_slow_mask[pos >> 6] |= 1u64 << (pos & 63);
+                        self.r9_h_slow_hits += 1;
+                    } else {
+                        self.r9_h_slow_mask[pos >> 6] &= !(1u64 << (pos & 63));
+                    }
+                    self.r9_h_slow_pos = ((pos + 1) & 127) as u8;
+                    if self.r9_h_slow_n < 128 {
+                        self.r9_h_slow_n += 1;
+                    }
+                    self.r9_h_clean = if valid {
+                        self.r9_h_clean.saturating_add(1).min(1024)
+                    } else {
+                        0
+                    };
+                    if self.r9_h_clean == 24 {
+                        self.r9_h.recompute_seen();
+                    }
+                    if self.r9_h_clean >= 24
+                        && self.r9_h.filled == 24
+                        && self.r9_h.valid == 24
+                        && self.r9_h.seen.count_ones() >= 13
+                        && (self.r9_h_slow_n < 128 || self.r9_h_slow_hits >= 126)
+                    {
+                        self.r9_h_had_full = true;
+                    }
                 }
                 if self.cur_y > 0 {
                     let u = self.r9_uraw;
@@ -7776,7 +7857,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 count += 1;
             }
             if count != 0 {
-                let p = (sum + count / 2) / count;
+                let mut p = (sum + count / 2) / count;
+                if self.r9_weight == 3 {
+                    p = (3 * p + 2048 + 2) >> 2;
+                }
                 let lane = self.r9_lane as usize;
                 let n = self.r9_test_n[lane] as u32;
                 let mut num = self.r9_test_miss[lane] as u32 + 1;
