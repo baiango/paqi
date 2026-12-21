@@ -1,6 +1,7 @@
 //! A 2D context-mixing (PAQ-style) lossless image compressor.
 
 pub mod arith;
+pub mod avm_entropy;
 pub mod codec;
 pub mod counter;
 pub mod image;

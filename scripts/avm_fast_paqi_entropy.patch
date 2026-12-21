@@ -1,0 +1,292 @@
+diff --git a/av2/decoder/decodeframe.c b/av2/decoder/decodeframe.c
+index caeb50230a..a846cdba3a 100644
+--- a/av2/decoder/decodeframe.c
++++ b/av2/decoder/decodeframe.c
+@@ -4574,6 +4574,7 @@ static AVM_INLINE void decode_tile_sb_row(AV2Decoder *pbi, ThreadData *const td,
+ }
+ 
+ static int check_trailing_bits_after_symbol_coder(avm_reader *r) {
++  if (avm_paqi_mode == 2) return 0;
+   if (avm_reader_has_overflowed(r)) return -1;
+ 
+   uint32_t nb_bits = avm_reader_tell(r);
+diff --git a/avm_dsp/bitreader.c b/avm_dsp/bitreader.c
+index 222141a931..4305298610 100644
+--- a/avm_dsp/bitreader.c
++++ b/avm_dsp/bitreader.c
+@@ -12,7 +12,150 @@
+ 
+ #include "avm_dsp/bitreader.h"
+ 
++#include <dlfcn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++
++int avm_paqi_mode = 0;
++static void *g_paqi_lib = NULL;
++static void *g_paqi_enc = NULL;
++static void *g_paqi_dec = NULL;
++static char g_paqi_encode_path[4096];
++static int g_paqi_booted = 0;
++static const uint16_t *g_paqi_first_cdf = NULL;
++static size_t g_paqi_tile_size = 0;
++static uint32_t paqi_cdf_site(uint32_t site, const uint16_t *cdf) {
++  if (!g_paqi_first_cdf) g_paqi_first_cdf = cdf;
++  uintptr_t diff = (uintptr_t)cdf - (uintptr_t)g_paqi_first_cdf;
++  uint32_t x = (uint32_t)(diff >> 1) ^ site;
++  x ^= x >> 15; x *= 0x2545F491u; return x ^ (x >> 13);
++}
++
++typedef void *(*new_fn)(void);
++typedef void *(*dec_new_fn)(const uint8_t *, size_t);
++typedef void (*enc_cdf_fn)(void *, int, const uint16_t *, int, uint32_t);
++typedef int (*dec_cdf_fn)(void *, const uint16_t *, int, uint32_t);
++typedef void (*enc_bypass_fn)(void *, int, uint32_t);
++typedef int (*dec_bypass_fn)(void *, uint32_t);
++typedef void (*enc_bool_fn)(void *, int, int, uint32_t);
++typedef int (*dec_bool_fn)(void *, int, uint32_t);
++typedef void (*enc_lit_fn)(void *, int, int, uint32_t);
++typedef int (*dec_lit_fn)(void *, int, uint32_t);
++typedef void (*enc_unary_fn)(void *, int, int, uint32_t);
++typedef int (*dec_unary_fn)(void *, int, uint32_t);
++typedef size_t (*enc_finish_fn)(void *);
++typedef size_t (*enc_data_fn)(uint8_t *, size_t);
++typedef void (*enc_clear_fn)(void);
++typedef void (*dec_free_fn)(void *);
++
++static new_fn g_enc_new;
++static dec_new_fn g_dec_new;
++static enc_cdf_fn g_enc_cdf;
++static dec_cdf_fn g_dec_cdf;
++static enc_bypass_fn g_enc_bypass;
++static dec_bypass_fn g_dec_bypass;
++static enc_bool_fn g_enc_bool;
++static dec_bool_fn g_dec_bool;
++static enc_lit_fn g_enc_lit;
++static dec_lit_fn g_dec_lit;
++static enc_unary_fn g_enc_unary;
++static dec_unary_fn g_dec_unary;
++static enc_finish_fn g_enc_finish;
++static enc_data_fn g_enc_data;
++static enc_clear_fn g_enc_clear;
++static dec_free_fn g_dec_free;
++
++#define LOAD(field, sym) do { *(void **)(&field) = dlsym(g_paqi_lib, sym); if (!field) { fprintf(stderr, "PAQI missing symbol %s\n", sym); abort(); } } while (0)
++
++static void avm_paqi_flush(void) {
++  if (avm_paqi_mode != 1 || !g_paqi_enc) return;
++  size_t n = g_enc_finish(g_paqi_enc);
++  g_paqi_enc = NULL;
++  uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
++  if (n) g_enc_data(buf, n);
++  FILE *fp = fopen(g_paqi_encode_path, "wb");
++  if (fp) { if (n) fwrite(buf, 1, n, fp); fclose(fp); }
++  fprintf(stderr, "PAQI_ENCODE stream bytes=%zu tile=%zu\n", n, g_paqi_tile_size);
++  free(buf);
++  g_enc_clear();
++}
++
++static void avm_paqi_boot(void) {
++  if (g_paqi_booted) return;
++  g_paqi_booted = 1;
++  const char *enc = getenv("PAQI_ENCODE");
++  const char *dec = getenv("PAQI_DECODE");
++  if ((!enc || !*enc) && (!dec || !*dec)) return;
++  const char *libpath = getenv("PAQI_ENTROPY_LIB");
++  if (!libpath || !*libpath) libpath = "libpaqi.dylib";
++  g_paqi_lib = dlopen(libpath, RTLD_NOW);
++  if (!g_paqi_lib) { fprintf(stderr, "dlopen %s: %s\n", libpath, dlerror()); abort(); }
++  LOAD(g_enc_new, "paqi_avm_enc_new"); LOAD(g_dec_new, "paqi_avm_dec_new");
++  LOAD(g_enc_cdf, "paqi_avm_enc_cdf"); LOAD(g_dec_cdf, "paqi_avm_dec_cdf");
++  LOAD(g_enc_bypass, "paqi_avm_enc_bypass"); LOAD(g_dec_bypass, "paqi_avm_dec_bypass");
++  LOAD(g_enc_bool, "paqi_avm_enc_bool"); LOAD(g_dec_bool, "paqi_avm_dec_bool");
++  LOAD(g_enc_lit, "paqi_avm_enc_literal"); LOAD(g_dec_lit, "paqi_avm_dec_literal");
++  LOAD(g_enc_unary, "paqi_avm_enc_unary"); LOAD(g_dec_unary, "paqi_avm_dec_unary");
++  LOAD(g_enc_finish, "paqi_avm_enc_finish"); LOAD(g_enc_data, "paqi_avm_enc_data");
++  LOAD(g_enc_clear, "paqi_avm_enc_clear"); LOAD(g_dec_free, "paqi_avm_dec_free");
++  if (enc && *enc) {
++    avm_paqi_mode = 1;
++    strncpy(g_paqi_encode_path, enc, sizeof(g_paqi_encode_path) - 1);
++    g_paqi_enc = g_enc_new();
++    atexit(avm_paqi_flush);
++  } else if (strcmp(dec, "inline") == 0) {
++    avm_paqi_mode = 2;
++    g_paqi_dec = NULL;
++  } else {
++    avm_paqi_mode = 2;
++    FILE *fp = fopen(dec, "rb");
++    if (!fp) { fprintf(stderr, "PAQI decode stream open failed: %s\n", dec); abort(); }
++    fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
++    uint8_t *buf = (uint8_t *)malloc(n > 0 ? (size_t)n : 1);
++    if (n > 0) { size_t got = fread(buf, 1, (size_t)n, fp); (void)got; }
++    fclose(fp);
++    g_paqi_dec = g_dec_new(buf, (size_t)(n > 0 ? n : 0));
++    free(buf);
++  }
++}
++
++__attribute__((noinline)) uint32_t avm_paqi_site(void) {
++  uintptr_t ra = (uintptr_t)__builtin_return_address(0);
++  uintptr_t base = (uintptr_t)&avm_paqi_site;
++  uint32_t x = (uint32_t)((ra - base) >> 2);
++  x ^= x >> 15;
++  x *= 0x2545F491u;
++  return x ^ (x >> 13);
++}
++
++void avm_paqi_hook_enc_cdf(int symb, const uint16_t *cdf, int nsyms, uint32_t site) {
++  if (avm_paqi_mode == 1) {
++    uint32_t cs = paqi_cdf_site(site, cdf);
++    g_enc_cdf(g_paqi_enc, symb, cdf, nsyms, cs);
++  }
++}
++int avm_paqi_hook_dec_cdf(const uint16_t *cdf, int nsyms, uint32_t site) {
++  if (avm_paqi_mode == 2) {
++    uint32_t cs = paqi_cdf_site(site, cdf);
++    return g_dec_cdf(g_paqi_dec, cdf, nsyms, cs);
++  }
++  return 0;
++}
++void avm_paqi_hook_enc_bypass(int bit, uint32_t site) { if (avm_paqi_mode == 1) g_enc_bypass(g_paqi_enc, bit, site); }
++int avm_paqi_hook_dec_bypass(uint32_t site) { return avm_paqi_mode == 2 ? g_dec_bypass(g_paqi_dec, site) : 0; }
++void avm_paqi_hook_enc_bool(int bit, int p12, uint32_t site) { if (avm_paqi_mode == 1) g_enc_bool(g_paqi_enc, bit, p12, site); }
++int avm_paqi_hook_dec_bool(int p12, uint32_t site) { return avm_paqi_mode == 2 ? g_dec_bool(g_paqi_dec, p12, site) : 0; }
++void avm_paqi_hook_enc_lit(int v, int bits, uint32_t site) { if (avm_paqi_mode == 1) g_enc_lit(g_paqi_enc, v, bits, site); }
++int avm_paqi_hook_dec_lit(int bits, uint32_t site) { return avm_paqi_mode == 2 ? g_dec_lit(g_paqi_dec, bits, site) : 0; }
++void avm_paqi_hook_enc_unary(int v, int maxb, uint32_t site) { if (avm_paqi_mode == 1) g_enc_unary(g_paqi_enc, v, maxb, site); }
++int avm_paqi_hook_dec_unary(int maxb, uint32_t site) { return avm_paqi_mode == 2 ? g_dec_unary(g_paqi_dec, maxb, site) : 0; }
++
+ int avm_reader_init(avm_reader *r, const uint8_t *buffer, size_t size) {
++  avm_paqi_boot();
++  if (avm_paqi_mode) g_paqi_tile_size = size;
++  if (avm_paqi_mode == 2 && g_paqi_dec == NULL) { g_paqi_dec = g_dec_new(buffer, size); }
+   if (size && !buffer) {
+     return 1;
+   }
+diff --git a/avm_dsp/bitreader.h b/avm_dsp/bitreader.h
+index 9b957479eb..7b907c8c63 100644
+--- a/avm_dsp/bitreader.h
++++ b/avm_dsp/bitreader.h
+@@ -89,6 +89,18 @@ struct avm_reader {
+ typedef struct avm_reader avm_reader;
+ 
+ int avm_reader_init(avm_reader *r, const uint8_t *buffer, size_t size);
++extern int avm_paqi_mode;
++uint32_t avm_paqi_site(void);
++void avm_paqi_hook_enc_cdf(int symb, const uint16_t *cdf, int nsyms, uint32_t site);
++int avm_paqi_hook_dec_cdf(const uint16_t *cdf, int nsyms, uint32_t site);
++void avm_paqi_hook_enc_bypass(int bit, uint32_t site);
++int avm_paqi_hook_dec_bypass(uint32_t site);
++void avm_paqi_hook_enc_bool(int bit, int p12, uint32_t site);
++int avm_paqi_hook_dec_bool(int p12, uint32_t site);
++void avm_paqi_hook_enc_lit(int v, int bits, uint32_t site);
++int avm_paqi_hook_dec_lit(int bits, uint32_t site);
++void avm_paqi_hook_enc_unary(int v, int maxb, uint32_t site);
++int avm_paqi_hook_dec_unary(int maxb, uint32_t site);
+ 
+ const uint8_t *avm_reader_find_begin(avm_reader *r);
+ 
+@@ -148,7 +160,15 @@ static INLINE void avm_update_symb_counts(const avm_reader *r, int is_binary,
+ 
+ static INLINE int avm_read_(avm_reader *r, int prob ACCT_INFO_PARAM) {
+   int p = (0x7FFFFF - (prob << 15) + prob) >> 8;
+-  int bit = avm_od_ec_decode_bool_q15(&r->ec, p);
++  int bit;
++  if (avm_paqi_mode) {
++    uint32_t site = avm_paqi_site();
++    int p12 = (p >> 3) < 1 ? 1 : ((p >> 3) > 4095 ? 4095 : (p >> 3));
++    if (avm_paqi_mode == 2) bit = avm_paqi_hook_dec_bool(p12, site);
++    else { bit = avm_od_ec_decode_bool_q15(&r->ec, p); avm_paqi_hook_enc_bool(bit, p12, site); }
++  } else {
++    bit = avm_od_ec_decode_bool_q15(&r->ec, p);
++  }
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {
+@@ -236,7 +256,14 @@ static INLINE void bitstream_queue_pop_literal(int data, int bits) {
+ #endif  // CONFIG_BITSTREAM_DEBUG
+ 
+ static INLINE int avm_read_bypass_(avm_reader *r ACCT_INFO_PARAM) {
+-  int ret = od_ec_decode_literal_bypass(&r->ec, 1);
++  int ret;
++  if (avm_paqi_mode) {
++    uint32_t site = avm_paqi_site();
++    if (avm_paqi_mode == 2) ret = avm_paqi_hook_dec_bypass(site);
++    else { ret = od_ec_decode_literal_bypass(&r->ec, 1); avm_paqi_hook_enc_bypass(ret, site); }
++  } else {
++    ret = od_ec_decode_literal_bypass(&r->ec, 1);
++  }
+   if (r->count_frame_symbols) ++r->frame_symbol_count;
+ #if CONFIG_BITSTREAM_DEBUG
+   bitstream_queue_pop_literal(ret, 1);
+@@ -265,13 +292,30 @@ static INLINE int avm_read_bit_(avm_reader *r ACCT_INFO_PARAM) {
+ 
+ static INLINE int avm_read_literal_(avm_reader *r, int bits ACCT_INFO_PARAM) {
+   int literal = 0;
+-  int n_bits = bits;
+-  int n;
+-  while (n_bits > 0) {
+-    n = n_bits >= 8 ? 8 : n_bits;
+-    literal <<= n;
+-    literal += od_ec_decode_literal_bypass(&r->ec, n);
+-    n_bits -= n;
++  if (avm_paqi_mode) {
++    uint32_t site = avm_paqi_site();
++    if (avm_paqi_mode == 2) {
++      literal = avm_paqi_hook_dec_lit(bits, site);
++    } else {
++      int n_bits = bits;
++      int n;
++      while (n_bits > 0) {
++        n = n_bits >= 8 ? 8 : n_bits;
++        literal <<= n;
++        literal += od_ec_decode_literal_bypass(&r->ec, n);
++        n_bits -= n;
++      }
++      avm_paqi_hook_enc_lit(literal, bits, site);
++    }
++  } else {
++    int n_bits = bits;
++    int n;
++    while (n_bits > 0) {
++      n = n_bits >= 8 ? 8 : n_bits;
++      literal <<= n;
++      literal += od_ec_decode_literal_bypass(&r->ec, n);
++      n_bits -= n;
++    }
+   }
+   if (r->count_frame_symbols) r->frame_symbol_count += (uint64_t)bits;
+ #if CONFIG_BITSTREAM_DEBUG
+@@ -292,7 +336,14 @@ static INLINE int avm_read_literal_(avm_reader *r, int bits ACCT_INFO_PARAM) {
+ // Decode unary coded symbol with truncation at max_nbits.
+ static INLINE int avm_read_unary_(avm_reader *r,
+                                   int max_nbits ACCT_INFO_PARAM) {
+-  int ret = od_ec_decode_unary_bypass(&r->ec, max_nbits);
++  int ret;
++  if (avm_paqi_mode) {
++    uint32_t site = avm_paqi_site();
++    if (avm_paqi_mode == 2) ret = avm_paqi_hook_dec_unary(max_nbits, site);
++    else { ret = od_ec_decode_unary_bypass(&r->ec, max_nbits); avm_paqi_hook_enc_unary(ret, max_nbits, site); }
++  } else {
++    ret = od_ec_decode_unary_bypass(&r->ec, max_nbits);
++  }
+   const int n_bits = ret < max_nbits ? ret + 1 : max_nbits;
+   if (r->count_frame_symbols) r->frame_symbol_count += (uint64_t)n_bits;
+ #if CONFIG_BITSTREAM_DEBUG
+@@ -315,7 +366,13 @@ static INLINE int avm_read_cdf_(avm_reader *r, const avm_cdf_prob *cdf,
+                                 int nsymbs ACCT_INFO_PARAM) {
+   int symb;
+   assert(cdf != NULL);
+-  symb = avm_od_ec_decode_cdf_q15(&r->ec, cdf, nsymbs);
++  if (avm_paqi_mode) {
++    uint32_t site = avm_paqi_site();
++    if (avm_paqi_mode == 2) symb = avm_paqi_hook_dec_cdf(cdf, nsymbs, site);
++    else { symb = avm_od_ec_decode_cdf_q15(&r->ec, cdf, nsymbs); avm_paqi_hook_enc_cdf(symb, cdf, nsymbs, site); }
++  } else {
++    symb = avm_od_ec_decode_cdf_q15(&r->ec, cdf, nsymbs);
++  }
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {

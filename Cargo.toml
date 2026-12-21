@@ -5,6 +5,9 @@ edition = "2021"
 description = "A 2D context-mixing (PAQ-style) lossless image compressor"
 license = "MIT-0"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "pnm", "jpeg", "tga"] }
 # Pure Rust exp/log keep the probability tables bit-identical on every platform.
