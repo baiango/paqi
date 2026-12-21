@@ -19,6 +19,8 @@ result with a binary arithmetic coder.
 * **AV2/AVM OBU profile:** `paqi compress input.obu --config av2` converts an
   unmodified `avmenc` OBU into a PAQI entropy-coded `.paqi` stream using
   patched `dav2d`, and `paqi decompress` decodes `.paqi` with the same build.
+  It is aimed at high-ratio, encode-time-insensitive use cases where compact
+  size matters more than encoder throughput, while decode remains practical.
 * Self-describing pixel/JPEG containers: decompression needs no options.
 * Integer-only model arithmetic, so pixel/JPEG encoding and decoding are
   deterministic on every platform.
@@ -326,6 +328,15 @@ and a compact one-byte arithmetic termination. The current implementation is
 tested on 8-bit single-frame, single-trailing-tile OBUs and requires
 `-Denable_asm=false` when building patched dav2d.
 
+PAQI AV2 is positioned for **ratio-first offline still coding**: encoding and
+transcoding spend more time on context mixing than a plain AVM range coder, so
+it is not intended for real-time or high-throughput encoding. Decoding remains
+practical, however — in the tested build each 6000×4000 q210 still decodes in
+roughly 0.15 s and each 256×256 `image_benchmark` image in roughly 8 ms,
+including patched-dav2d output writes on this machine. Choose PAQI when smaller
+`.paqi` files matter more than encoder speed; use stock AVM where encoder
+throughput is the priority.
+
 Example results on the fixed 144-OBU corpus (4 q210 stills, 5 adversarial
 clips, 135 `image_benchmark` adversarial images):
 
@@ -432,7 +443,8 @@ cargo run --release --example jpeg_test -- tests/data/photo_420.jpg
   lossless-JPEG mode, though it is much faster and reconstructs byte-exact.
 * The AV2/OBU profile requires patched `dav2d`, is currently tested for 8-bit
   single-frame single-trailing-tile OBUs, and uses a POSIX `dlopen` hook rather
-  than a Windows loader.
+  than a Windows loader. It targets ratio-first, encode-time-insensitive
+  still-image use, not real-time encoding.
 * Very small images are dominated by the ~35-byte header and table
   initialisation.
 * Like every compressor it cannot beat PNG on absolutely every input, but it
