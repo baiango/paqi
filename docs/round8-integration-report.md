@@ -1,6 +1,6 @@
 # Round-8 integrated result
 
-Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`, branch `r3/batch2`.
+Working tree: repo checkout, branch `r3/batch2`.
 All 24 benchmark files verify bit exact.
 
 ## Totals
@@ -39,8 +39,8 @@ Single unconditional encode path preserved; legacy v8–v16 decode fixtures pass
 
 ## Cumulative persistent image benchmark (script-only, 125 images)
 
-Runner: `python3 /Users/arin/work/paq-image/scripts/image_benchmark.py` with the final
-accepted binary copied to `/Users/arin/work/paq-image/target/release/paqi`.
+Runner: `python3 scripts/image_benchmark.py` with the final
+accepted binary copied to `target/release/paqi`.
 
 ```
 Per round:

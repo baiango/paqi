@@ -1,6 +1,6 @@
 # Round-4 integrated result (single unconditional encode path)
 
-Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`, branch `r3/batch2`.
+Working tree: repo checkout, branch `r3/batch2`.
 All five round-4 batches were integrated; every benchmark file verifies `ok, bit exact`.
 
 ## Totals (round-4 set, controls, Kodak)

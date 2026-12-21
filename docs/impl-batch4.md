@@ -1,6 +1,6 @@
 # paqi implementation batch 4 — report (round 4, R31–R40)
 
-Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`,
+Working tree: repo checkout,
 branch `r3/batch2`, base `6c9048b` (accepted batch 3 on `7f71f9b`).
 One unconditional v13 encode path; legacy v8–v12 decode/encode semantics
 untouched. All 24 acceptance encodes print `verify  ok, bit exact`;

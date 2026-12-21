@@ -1,6 +1,6 @@
 # Round-6 integrated result
 
-Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2`, branch `r3/batch2`.
+Working tree: repo checkout, branch `r3/batch2`.
 All 24 benchmark files verify bit exact.
 
 ## Totals
@@ -12,7 +12,7 @@ All 24 benchmark files verify bit exact.
 | Kodak K4 | 1,515,065 B | **1,514,643 B** | −422 B |
 
 Adversarial ratio: **1.46× PNG → 0.635× PNG** (PNG 683,823 B).
-Persistent benchmark: `bench/image_benchmark` in `/Users/arin/work/paq-image` (script-only,
+Persistent benchmark: `bench/image_benchmark` in the repo (script-only,
 95 images across rounds 1–6 plus 5 controls), runner `scripts/image_benchmark.py`.
 
 ## Speed / memory (`kodim05`)

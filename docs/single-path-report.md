@@ -1,6 +1,6 @@
 # Single unconditional encoding path report
 
-Worktree `/Users/arin/.local/share/opencode/worktree/a2412e/paqi-r3-2` (branch `r3/batch2`).
+Working tree: repo checkout (branch `r3/batch2`).
 Default encoder path (`EncodeOptions::default()`), 8-bit RGB, every file `--verify`
 bit exact.
 
