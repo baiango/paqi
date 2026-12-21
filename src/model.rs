@@ -1270,6 +1270,14 @@ fn r18v_hash4(steps: &[[u8; 3]; 4]) -> u64 {
     h ^ (h >> 29)
 }
 
+/// v18 R19 per-raw-lane three-H successor entry (support 0..7).
+#[derive(Clone, Copy, Default)]
+struct R19VEntry {
+    tag: u32,
+    next: u8,
+    support: u8,
+}
+
 /// R31 direct-mapped completed 16-wide segment dictionary entry: full tag
 /// (three internal H plus channel) and absolute start pixel index.
 #[derive(Clone, Copy, Default)]
@@ -1983,6 +1991,21 @@ pub struct Model<
     r18v_cur_n: u8,
     r18v_cur_b: [u8; 2],
     r18v_cur_w: [u16; 2],
+    /// v18 R19 per-raw-lane nonzero-step successor tables and pause history.
+    r19v_table: Vec<R19VEntry>,
+    r19v_h: [[u8; 3]; 3],
+    r19v_hn: [u8; 3],
+    r19v_run: [u8; 3],
+    r19v_zc: [[u16; 4]; 3],
+    r19v_nc: [[u16; 4]; 3],
+    r19v_pair: [u32; 3],
+    r19v_n: [u8; 3],
+    r19v_prop_active: [bool; 3],
+    r19v_prop_step: [u8; 3],
+    r19v_prop_run: [u8; 3],
+    r19v_cur_n: u8,
+    r19v_cur_b: [u8; 4],
+    r19v_cur_w: [u16; 4],
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2589,6 +2612,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r18v_cur_n: 0,
             r18v_cur_b: [0; 2],
             r18v_cur_w: [0; 2],
+            r19v_table: Vec::new(),
+            r19v_h: [[0; 3]; 3],
+            r19v_hn: [0; 3],
+            r19v_run: [0; 3],
+            r19v_zc: [[0; 4]; 3],
+            r19v_nc: [[0; 4]; 3],
+            r19v_pair: [0; 3],
+            r19v_n: [0; 3],
+            r19v_prop_active: [false; 3],
+            r19v_prop_step: [0; 3],
+            r19v_prop_run: [0; 3],
+            r19v_cur_n: 0,
+            r19v_cur_b: [0; 4],
+            r19v_cur_w: [0; 4],
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -4104,6 +4141,112 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.indirect_on
     }
 
+    #[inline]
+    fn r19v_tag(h: [u8; 3]) -> u32 {
+        (h[0] as u32) | ((h[1] as u32) << 8) | ((h[2] as u32) << 16)
+    }
+
+    /// v18 R19: fold the previous pixel's raw horizontal steps into the
+    /// three-lane successor tables and conditional pause frequencies.
+    fn r19v_update(&mut self, img: &ImageData, x: usize, y: usize) {
+        if self.r19v_table.is_empty() {
+            return;
+        }
+        let px = x - 1;
+        let w = img.width as usize;
+        let ch = img.channels as usize;
+        let row = y * w * ch;
+        let ptr = img.samples.as_ptr();
+        let raw_at = |xi: usize| -> [u8; 3] {
+            let idx = row + xi * ch;
+            let s0 = unsafe { (*ptr.add(idx) & 0xff) as u8 };
+            let s1 = unsafe { (*ptr.add(idx + 1) & 0xff) as u8 };
+            let s2 = unsafe { (*ptr.add(idx + 2) & 0xff) as u8 };
+            [s0.wrapping_add(s1), s1, s2.wrapping_add(s1)]
+        };
+        let cur = raw_at(px);
+        let left = raw_at(px - 1);
+        for lane in 0..3usize {
+            let step = cur[lane].wrapping_sub(left[lane]);
+            if self.r19v_prop_active[lane] {
+                let run = (self.r19v_prop_run[lane] as usize).min(3);
+                let pair_ok = if step == 0 {
+                    let c = &mut self.r19v_zc[lane][run];
+                    *c = c.saturating_add(1);
+                    true
+                } else if step == self.r19v_prop_step[lane] {
+                    let c = &mut self.r19v_nc[lane][run];
+                    *c = c.saturating_add(1);
+                    true
+                } else {
+                    false
+                };
+                self.r19v_pair[lane] =
+                    (self.r19v_pair[lane] << 1) | pair_ok as u32;
+                if self.r19v_n[lane] < 32 {
+                    self.r19v_n[lane] += 1;
+                }
+            }
+            if step == 0 {
+                self.r19v_run[lane] =
+                    (self.r19v_run[lane] + 1).min(3);
+            } else {
+                self.r19v_run[lane] = 0;
+                if self.r19v_hn[lane] >= 3 {
+                    let tag = Self::r19v_tag(self.r19v_h[lane]);
+                    let hb = (tag.wrapping_mul(0x9E37_79B1) >> 20) as usize & 4095;
+                    let e = &mut self.r19v_table[lane * 4096 + hb];
+                    if e.tag == tag {
+                        if e.next == step {
+                            e.support = (e.support + 1).min(7);
+                        } else if e.support > 1 {
+                            e.support -= 1;
+                        } else {
+                            e.next = step;
+                            e.support = 1;
+                        }
+                    } else {
+                        *e = R19VEntry {
+                            tag,
+                            next: step,
+                            support: 1,
+                        };
+                    }
+                }
+                if self.r19v_hn[lane] < 3 {
+                    self.r19v_h[lane][self.r19v_hn[lane] as usize] = step;
+                    self.r19v_hn[lane] += 1;
+                } else {
+                    self.r19v_h[lane][0] = self.r19v_h[lane][1];
+                    self.r19v_h[lane][1] = self.r19v_h[lane][2];
+                    self.r19v_h[lane][2] = step;
+                }
+            }
+        }
+    }
+
+    /// v18 R19: look up each raw lane's three-nonzero-step key and set the
+    /// current proposal state (active at support >=4).
+    fn r19v_propose(&mut self) {
+        if self.r19v_table.is_empty() {
+            return;
+        }
+        for lane in 0..3usize {
+            self.r19v_prop_active[lane] = false;
+            if self.r19v_hn[lane] < 3 {
+                continue;
+            }
+            let tag = Self::r19v_tag(self.r19v_h[lane]);
+            let hb = (tag.wrapping_mul(0x9E37_79B1) >> 20) as usize & 4095;
+            let e = self.r19v_table[lane * 4096 + hb];
+            if e.tag == tag && e.support >= 4 {
+                self.r19v_prop_active[lane] = true;
+                self.r19v_prop_step[lane] = e.next;
+                self.r19v_prop_run[lane] = self.r19v_run[lane];
+            }
+        }
+    }
+
     /// v18 R18: build the circular nonzero raw-RGB row-zero reference and
     /// its hashed four-step cursor table.
     fn r18v_prepare(&mut self, img: &ImageData, w: usize, ch: usize) {
@@ -5279,6 +5422,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r18v_prop_active = false;
             self.r18v_prop_mass = false;
             self.r18v_cur_n = 0;
+            self.r19v_table.clear();
+            self.r19v_table.resize(3 * 4096, R19VEntry::default());
+            self.r19v_h = [[0; 3]; 3];
+            self.r19v_hn = [0; 3];
+            self.r19v_run = [0; 3];
+            self.r19v_zc = [[0; 4]; 3];
+            self.r19v_nc = [[0; 4]; 3];
+            self.r19v_pair = [0; 3];
+            self.r19v_n = [0; 3];
+            self.r19v_prop_active = [false; 3];
+            self.r19v_prop_step = [0; 3];
+            self.r19v_prop_run = [0; 3];
+            self.r19v_cur_n = 0;
         }
     }
 
@@ -5814,6 +5970,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r17v_cur_armed = false;
             self.r16v_cur_n = 0;
             self.r18v_cur_n = 0;
+            self.r19v_cur_n = 0;
             if x == 0 && c == 0 {
                 self.r16v_ncand = 0;
             }
@@ -5840,6 +5997,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r18v_n = 0;
                 self.r18v_prop_active = false;
                 self.r18v_prop_mass = false;
+                for e in self.r19v_table.iter_mut() {
+                    *e = R19VEntry::default();
+                }
+                self.r19v_h = [[0; 3]; 3];
+                self.r19v_hn = [0; 3];
+                self.r19v_run = [0; 3];
+                self.r19v_zc = [[0; 4]; 3];
+                self.r19v_nc = [[0; 4]; 3];
+                self.r19v_pair = [0; 3];
+                self.r19v_n = [0; 3];
+                self.r19v_prop_active = [false; 3];
+                self.r19v_prop_step = [0; 3];
+                self.r19v_prop_run = [0; 3];
             }
             if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
                 let w = img.width as usize;
@@ -5857,6 +6027,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r18v_hist_n = 0;
                 self.r18v_prop_active = false;
                 self.r18v_prop_mass = false;
+                self.r19v_hn = [0; 3];
+                self.r19v_run = [0; 3];
+                self.r19v_prop_active = [false; 3];
                 if let Some(s) = prev_s {
                     self.r16v_push_shift(s);
                 }
@@ -5873,6 +6046,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let w = img.width as usize;
                 let chn = img.channels as usize;
                 self.r16v_collect(img, w, chn, y);
+            }
+            if x >= 2
+                && c == 0
+                && y >= 1
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && self.layout_channels >= 3
+            {
+                self.r19v_update(img, x, y);
             }
             if x >= 2 && c == 0 && self.r18v_inited {
                 let px = x - 1;
@@ -5928,6 +6110,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.r18v_seed();
                     }
                 }
+            }
+            if x >= 1
+                && c == 0
+                && y >= 1
+                && self.config.lifted_rgb
+                && !self.channel_planar
+                && self.layout_channels >= 3
+            {
+                self.r19v_propose();
             }
             if x >= 1 && c == 0 && self.r18v_inited {
                 if !self.r18v_cursor_valid && self.r18v_hist_n >= 4 {
@@ -6699,12 +6890,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r18v_cur_w[j] = ws[j];
             }
         }
-        if self.tuning.format_version >= 14 {
-            self.med_cur = med as u8;
-        }
-        let g1 = grad8(l as i32 - ul as i32);
-        let g2 = grad8(u as i32 - ul as i32);
-
         let (pc_cur, pc_left) = if !self.channel_planar && c > 0 {
             if interior {
                 (
@@ -6729,6 +6914,86 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (l, ul)
         };
+        if self.tuning.format_version >= 18
+            && !self.r19v_table.is_empty()
+            && self.config.lifted_rgb
+            && !self.channel_planar
+            && self.layout_channels >= 3
+            && self.src_cache.valid
+            && x >= 1
+            && y >= 1
+            && c < 3
+        {
+            let mut opts = [[(0u8, 0u16); 2]; 3];
+            let mut opt_n = [0usize; 3];
+            for lane in 0..3usize {
+                if self.r19v_prop_active[lane]
+                    && self.r19v_n[lane] >= 32
+                    && self.r19v_pair[lane].count_ones() >= 30
+                {
+                    let run = (self.r19v_prop_run[lane] as usize).min(3);
+                    let wz = self.r19v_zc[lane][run];
+                    let wn = self.r19v_nc[lane][run];
+                    if wz > 0 {
+                        opts[lane][opt_n[lane]] = (0, wz);
+                        opt_n[lane] += 1;
+                    }
+                    if wn > 0 && opt_n[lane] < 2 {
+                        opts[lane][opt_n[lane]] = (self.r19v_prop_step[lane], wn);
+                        opt_n[lane] += 1;
+                    }
+                }
+            }
+            let l8 = (l & 0xff) as u8;
+            let mut bs = [0u8; 4];
+            let mut ws = [0u16; 4];
+            let mut n = 0usize;
+            let add = |bs: &mut [u8; 4], ws: &mut [u16; 4], n: &mut usize, b: u8, w: u16| {
+                for j in 0..*n {
+                    if bs[j] == b {
+                        ws[j] = ws[j].saturating_add(w);
+                        return;
+                    }
+                }
+                if *n < 4 {
+                    bs[*n] = b;
+                    ws[*n] = w;
+                    *n += 1;
+                }
+            };
+            if c == 1 || c == 2 {
+                let lane = if c == 1 { 0usize } else { 2usize };
+                if opt_n[lane] > 0 {
+                    let raw_left = if c == 1 {
+                        self.src_cache.l & 0xff
+                    } else {
+                        (self.src_cache.l >> 16) & 0xff
+                    };
+                    let pc = pc_cur & 0xff;
+                    for k in 0..opt_n[lane] {
+                        let (step, wt) = opts[lane][k];
+                        let pred = raw_left
+                            .wrapping_add(step as u32)
+                            .wrapping_sub(pc)
+                            & 0xff;
+                        add(&mut bs, &mut ws, &mut n, pred as u8, wt);
+                    }
+                }
+            }
+            if n > 0 {
+                self.r19v_cur_n = n as u8;
+                for j in 0..n {
+                    self.r19v_cur_b[j] = bs[j];
+                    self.r19v_cur_w[j] = ws[j];
+                }
+            }
+        }
+        if self.tuning.format_version >= 14 {
+            self.med_cur = med as u8;
+        }
+        let g1 = grad8(l as i32 - ul as i32);
+        let g2 = grad8(u as i32 - ul as i32);
+
         if self.tuning.format_version >= 16
             && self.config.lifted_rgb
             && !self.channel_planar
@@ -8927,6 +9192,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let b = self.r18v_cur_b[j] as u32;
                 if (b >> (8 - bitpos)) == prefix_low {
                     let wt = self.r18v_cur_w[j] as u32;
+                    if (b >> (7 - bitpos)) & 1 != 0 {
+                        m1 += wt;
+                    } else {
+                        m0 += wt;
+                    }
+                }
+            }
+            if m0 + m1 != 0 {
+                let p = ((4096u64 * (m1 as u64 + 1)) / (m0 as u64 + m1 as u64 + 2))
+                    .clamp(1, 4095) as usize;
+                bias += (self.stretch_tbl[p] as i32 / 2).clamp(-1024, 1024);
+            }
+        }
+        if self.tuning.format_version >= 18 && self.r19v_cur_n > 0 {
+            let bitpos = self.bitpos;
+            let prefix_low = self.prefix ^ (1u32 << bitpos);
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            for j in 0..self.r19v_cur_n as usize {
+                let b = self.r19v_cur_b[j] as u32;
+                if (b >> (8 - bitpos)) == prefix_low {
+                    let wt = self.r19v_cur_w[j] as u32;
                     if (b >> (7 - bitpos)) & 1 != 0 {
                         m1 += wt;
                     } else {
