@@ -1226,6 +1226,30 @@ fn r11_bucket(key: u128, x: u32) -> usize {
     (mix2(lo, hi) & 32767) as usize
 }
 
+/// v18 R11 two-way tagged bucket for the row-zero circular eight-step phase
+/// index. Offsets are u16::MAX when empty; `ambig` preserves duplicate keys
+/// and overwritten collisions so they are never silently accepted.
+#[derive(Clone, Copy)]
+struct R11V18Bucket {
+    tag0: u32,
+    off0: u16,
+    tag1: u32,
+    off1: u16,
+    ambig: bool,
+}
+
+impl Default for R11V18Bucket {
+    fn default() -> Self {
+        Self {
+            tag0: 0,
+            off0: u16::MAX,
+            tag1: 0,
+            off1: u16::MAX,
+            ambig: false,
+        }
+    }
+}
+
 /// R31 direct-mapped completed 16-wide segment dictionary entry: full tag
 /// (three internal H plus channel) and absolute start pixel index.
 #[derive(Clone, Copy, Default)]
@@ -1866,6 +1890,27 @@ pub struct Model<
     r16_lift_mask: [u32; 4],
     r16_copy_mask: [u32; 4],
     r16_trials: [u8; 4],
+    /// v18 R11 rotated horizontal-gradient template T and per-column offset C
+    /// per stored lane, the row-zero eight-step phase index, and the rolling
+    /// exact-vote masks split by boundary/interior.
+    r11v_t: Vec<u8>,
+    r11v_c: Vec<u8>,
+    r11v_buckets: Vec<R11V18Bucket>,
+    r11v_w: usize,
+    r11v_lanes: usize,
+    r11v_inited: bool,
+    r11v_row_valid: bool,
+    r11v_row_s: i32,
+    r11v_commit_valid: bool,
+    r11v_commit_s: i32,
+    r11v_cur_ok: bool,
+    r11v_cur_pred: u8,
+    r11v_cur_med: u8,
+    r11v_lane: u8,
+    r11v_bucket: u8,
+    r11v_trial: bool,
+    r11v_hit: [[u32; 2]; 4],
+    r11v_med: [[u32; 2]; 4],
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2408,6 +2453,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r16_lift_mask: [0; 4],
             r16_copy_mask: [0; 4],
             r16_trials: [0; 4],
+            r11v_t: Vec::new(),
+            r11v_c: Vec::new(),
+            r11v_buckets: Vec::new(),
+            r11v_w: 0,
+            r11v_lanes: 0,
+            r11v_inited: false,
+            r11v_row_valid: false,
+            r11v_row_s: 0,
+            r11v_commit_valid: false,
+            r11v_commit_s: 0,
+            r11v_cur_ok: false,
+            r11v_cur_pred: 0,
+            r11v_cur_med: 0,
+            r11v_lane: 0,
+            r11v_bucket: 0,
+            r11v_trial: false,
+            r11v_hit: [[0; 2]; 4],
+            r11v_med: [[0; 2]; 4],
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -3923,6 +3986,153 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.indirect_on
     }
 
+    /// v18 R11: commit the completed row (or initialise from row zero) and
+    /// prepare frozen T/C tables for the new row. Only decoded rows enter.
+    fn r11v_prepare_row(&mut self, img: &ImageData, w: usize, ch: usize, y: usize) {
+        if self.r11v_t.is_empty() || w != self.r11v_w || ch == 0 || y == 0 {
+            return;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let ptr = img.samples.as_ptr();
+        if y == 1 {
+            for lane in 0..lanes {
+                let base = lane * w;
+                for x in 0..w {
+                    let cur = unsafe { (*ptr.add(x * ch + lane) & 0xff) as u8 };
+                    let px = if x == 0 { w - 1 } else { x - 1 };
+                    let prev =
+                        unsafe { (*ptr.add(px * ch + lane) & 0xff) as u8 };
+                    self.r11v_t[base + x] = cur.wrapping_sub(prev);
+                }
+            }
+            for v in self.r11v_c.iter_mut() {
+                *v = 0;
+            }
+            for b in self.r11v_buckets.iter_mut() {
+                *b = R11V18Bucket::default();
+            }
+            for s in 0..w {
+                let mut key = 0u32;
+                for k in 0..8usize {
+                    let t = (s + 1 + k) % w;
+                    let h = (self.r11v_t[phase_lane * w + t] & 7) as u32;
+                    key |= h << (3 * k);
+                }
+                let bin = ((key.wrapping_mul(0x9E37_79B1) >> 20) as usize) & 4095;
+                let b = &mut self.r11v_buckets[bin];
+                if b.off0 == u16::MAX {
+                    b.tag0 = key;
+                    b.off0 = s as u16;
+                } else if b.tag0 == key {
+                    b.ambig = true;
+                } else if b.off1 == u16::MAX {
+                    b.tag1 = key;
+                    b.off1 = s as u16;
+                } else if b.tag1 == key {
+                    b.ambig = true;
+                } else {
+                    b.ambig = true;
+                }
+            }
+            self.r11v_inited = true;
+            return;
+        }
+        if !self.r11v_inited || !self.r11v_commit_valid {
+            return;
+        }
+        let r = y - 1;
+        let s = self.r11v_commit_s.rem_euclid(w as i32) as usize;
+        let row_base = r * stride;
+        for lane in 0..lanes {
+            let base = lane * w;
+            for x in 1..w {
+                if x & 3 == 0 {
+                    continue;
+                }
+                let cur =
+                    unsafe { (*ptr.add(row_base + x * ch + lane) & 0xff) as u8 };
+                let left = unsafe {
+                    (*ptr.add(row_base + (x - 1) * ch + lane) & 0xff) as u8
+                };
+                let h = cur.wrapping_sub(left);
+                let t = (x + s) % w;
+                self.r11v_t[base + t] = h;
+            }
+            let mut x = 4usize;
+            while x < w {
+                let t = (x + s) % w;
+                if t & 3 != 0 {
+                    let cur = unsafe {
+                        (*ptr.add(row_base + x * ch + lane) & 0xff) as u8
+                    };
+                    let left = unsafe {
+                        (*ptr.add(row_base + (x - 1) * ch + lane) & 0xff) as u8
+                    };
+                    let h = cur.wrapping_sub(left);
+                    self.r11v_c[base + x] =
+                        h.wrapping_sub(self.r11v_t[base + t]);
+                }
+                x += 4;
+            }
+        }
+    }
+
+    /// v18 R11: query the row-zero phase index with the current row's eight
+    /// decoded first steps of the phase lane and return a unique offset.
+    fn r11v_query_phase(&self, img: &ImageData, w: usize, ch: usize, y: usize) -> Option<i32> {
+        if self.r11v_t.is_empty()
+            || self.r11v_buckets.is_empty()
+            || w != self.r11v_w
+            || ch == 0
+            || y == 0
+            || y >= img.height as usize
+        {
+            return None;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return None;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let mut key = 0u32;
+        for k in 0..8usize {
+            let x = 1 + k;
+            let cur = unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+            let left = unsafe {
+                (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8
+            };
+            key |= ((cur.wrapping_sub(left) & 7) as u32) << (3 * k);
+        }
+        let bin = ((key.wrapping_mul(0x9E37_79B1) >> 20) as usize) & 4095;
+        let b = &self.r11v_buckets[bin];
+        if b.ambig {
+            return None;
+        }
+        let mut found = None;
+        let mut count = 0u8;
+        if b.off0 != u16::MAX && b.tag0 == key {
+            found = Some(b.off0 as i32);
+            count += 1;
+        }
+        if b.off1 != u16::MAX && b.tag1 == key {
+            found = Some(b.off1 as i32);
+            count += 1;
+        }
+        if count == 1 {
+            found
+        } else {
+            None
+        }
+    }
+
     /// v17 R03: maintain independent raw-lane (R,G,B) row directories keyed
     /// by the 16 raw horizontal differences at x=5..20, queried at x=21.
     fn raw_lane_step(&mut self, f: &Frame, x: usize, y: usize) {
@@ -4570,6 +4780,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r29_val.resize(total * 2, 0);
             self.r29_cnt.clear();
             self.r29_cnt.resize(total * 2, 0);
+            self.r11v_w = width;
+            self.r11v_lanes = channels.min(4);
+            if width >= 10 && width <= 4096 {
+                self.r11v_t.clear();
+                self.r11v_t.resize(4 * width, 0);
+                self.r11v_c.clear();
+                self.r11v_c.resize(4 * width, 0);
+                self.r11v_buckets.clear();
+                self.r11v_buckets.resize(4096, R11V18Bucket::default());
+            } else {
+                self.r11v_t.clear();
+                self.r11v_c.clear();
+                self.r11v_buckets.clear();
+            }
+            self.r11v_inited = false;
+            self.r11v_row_valid = false;
+            self.r11v_commit_valid = false;
+            self.r11v_hit = [[0; 2]; 4];
+            self.r11v_med = [[0; 2]; 4];
         }
     }
 
@@ -5095,6 +5324,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r16_lift_mask = [0; 4];
                 self.r16_copy_mask = [0; 4];
                 self.r16_trials = [0; 4];
+            }
+        }
+        if self.tuning.format_version >= 18 {
+            self.r11v_cur_ok = false;
+            self.r11v_trial = false;
+            if x == 0 && y == 0 && c == 0 {
+                self.r11v_inited = false;
+                self.r11v_row_valid = false;
+                self.r11v_commit_valid = false;
+                self.r11v_hit = [[0; 2]; 4];
+                self.r11v_med = [[0; 2]; 4];
+            }
+            if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                self.r11v_prepare_row(img, w, chn, y);
+                self.r11v_row_valid = false;
+                self.r11v_commit_valid = false;
+            }
+            if x == 9
+                && c == 0
+                && y >= 1
+                && self.r11v_inited
+                && !self.r11v_t.is_empty()
+            {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                if let Some(s) = self.r11v_query_phase(img, w, chn, y) {
+                    self.r11v_row_s = s;
+                    self.r11v_row_valid = true;
+                    self.r11v_commit_s = s;
+                    self.r11v_commit_valid = true;
+                }
             }
         }
         if self.tuning.format_version >= 17
@@ -5671,6 +5933,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let med = med_predict(l, u, ul);
         if self.tuning.format_version >= 17 {
             self.r16_cur_u = u as u8;
+        }
+        if self.tuning.format_version >= 18
+            && !self.r11v_t.is_empty()
+            && x >= 9
+            && y >= 1
+            && c < self.r11v_lanes
+        {
+            self.r11v_lane = c as u8;
+            self.r11v_bucket = ((x & 3) == 0) as u8;
+            self.r11v_cur_med = med as u8;
+            self.r11v_trial = true;
+            if self.r11v_row_valid {
+                let w = self.r11v_w;
+                let t = ((x as i32 + self.r11v_row_s).rem_euclid(w as i32)) as usize;
+                let base = c * w;
+                let pred = ((l & 0xff) as u32)
+                    .wrapping_add(self.r11v_t[base + t] as u32)
+                    .wrapping_add(self.r11v_c[base + x] as u32)
+                    & 0xff;
+                self.r11v_cur_pred = pred as u8;
+                self.r11v_cur_ok = true;
+            }
         }
         if self.tuning.format_version >= 14 {
             self.med_cur = med as u8;
@@ -7804,6 +8088,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if self.tuning.format_version >= 18 && self.r11v_cur_ok {
+            let lane = self.r11v_lane as usize;
+            let bucket = self.r11v_bucket as usize;
+            if lane < 4 && bucket < 2 {
+                let hit = self.r11v_hit[lane][bucket];
+                let med = self.r11v_med[lane][bucket];
+                let hc = hit.count_ones();
+                if hc >= 30 && hc >= med.count_ones() + 4 {
+                    let pred = self.r11v_cur_pred as u32;
+                    let bitpos = self.bitpos;
+                    let prefix_low = self.prefix ^ (1u32 << bitpos);
+                    if (pred >> (8 - bitpos)) == prefix_low {
+                        let b = (pred >> (7 - bitpos)) & 1;
+                        if b != 0 {
+                            bias += 1280;
+                        } else {
+                            bias -= 1280;
+                        }
+                    }
+                }
+            }
+        }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
         }
@@ -8045,8 +8351,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let y = self.cur_y as usize;
                 self.r21_finish_row(y);
             }
+        }
         if self.tuning.format_version >= 18 {
             self.r9_finish_byte(byte);
+        }
+        if self.tuning.format_version >= 18 && self.r11v_trial {
+            let lane = self.r11v_lane as usize;
+            let bucket = self.r11v_bucket as usize;
+            if lane < 4 && bucket < 2 {
+                let hit = self.r11v_cur_ok && self.r11v_cur_pred == byte;
+                let med = self.r11v_cur_med == byte;
+                self.r11v_hit[lane][bucket] =
+                    (self.r11v_hit[lane][bucket] << 1) | hit as u32;
+                self.r11v_med[lane][bucket] =
+                    (self.r11v_med[lane][bucket] << 1) | med as u32;
+            }
+            self.r11v_trial = false;
         }
         if self.tuning.format_version >= 17 {
             if !self.r16_ring.is_empty() && (self.cur_c as usize) < 4 {
