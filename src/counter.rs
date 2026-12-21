@@ -109,6 +109,27 @@ impl CounterTable {
                 s.wrapping_add(d as u32).wrapping_add(carry);
         }
     }
+
+    /// R46: precomputed `target = 65535 * bit` variant for batched updates.
+    #[inline(always)]
+    pub fn update_premasked_target(&mut self, idx: usize, target: i32) {
+        debug_assert!(idx < self.slots.len());
+        // SAFETY: see `p_premasked`.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p = (s & 0xffff) as i32;
+        let n = s >> 16;
+        debug_assert!(n < 256);
+        // SAFETY: `n` starts at zero and is capped at the row's limit, so `n`
+        // is always in 0..=255.
+        let word = unsafe { *self.update_row.get_unchecked(n as usize) };
+        let shift = (word & 0xff) as i32;
+        let d = (target - p) >> shift;
+        let carry = word & 0x0001_0000;
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) =
+                s.wrapping_add(d as u32).wrapping_add(carry);
+        }
+    }
 }
 
 #[cfg(test)]

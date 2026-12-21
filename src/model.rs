@@ -9581,8 +9581,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
-        for (counter, &idx) in self.counters.iter_mut().zip(self.idx[..self.n_active_ctx].iter()) {
-            counter.update_premasked(idx, bit);
+        let target = (bit as i32) * 65535;
+        {
+            let counters = &mut self.counters;
+            let idxs = &self.idx[..self.n_active_ctx];
+            let mut cc = counters.chunks_exact_mut(4);
+            let mut ic = idxs.chunks_exact(4);
+            for (cs, ix) in (&mut cc).zip(&mut ic) {
+                if let ([c0, c1, c2, c3], &[i0, i1, i2, i3]) = (cs, ix) {
+                    c0.update_premasked_target(i0, target);
+                    c1.update_premasked_target(i1, target);
+                    c2.update_premasked_target(i2, target);
+                    c3.update_premasked_target(i3, target);
+                }
+            }
+            for (counter, &idx) in cc.into_remainder().iter_mut().zip(ic.remainder().iter()) {
+                counter.update_premasked_target(idx, target);
+            }
         }
         self.matchm.update_bit(bit);
         if self.indirect_on() {
