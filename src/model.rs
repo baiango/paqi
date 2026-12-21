@@ -6641,7 +6641,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for s in -16i32..=16 {
                     let cost = mismatch_count_u128(
                         actual_delta.as_ptr(),
-                        unsafe { refd.as_ptr().add(s as usize + 16) },
+                        unsafe { refd.as_ptr().add((s + 16) as usize) },
                         n,
                     );
                     if q as u8 == inc_q && s == inc_s {
@@ -6658,7 +6658,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
-            let strong = best_cost * 16 <= n as u32;
+            let strong = best_cost != u32::MAX && best_cost.saturating_mul(16) <= n as u32;
             let improve = if x != 16 {
                 false
             } else if inc_q == 0 {
@@ -6777,7 +6777,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
-            let strong = best_cost * 16 <= n as u32;
+            let strong = best_cost != u32::MAX && best_cost.saturating_mul(16) <= n as u32;
             let improve = if inc_q == 0 {
                 best_q != 0 && strong
             } else if (inc_cost as u64) * 4 > n as u64 {
@@ -9298,7 +9298,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             const DELTAS: [i32; 5] = [-8, -4, 0, 4, 8];
             for k in 0..5usize {
                 let cand = (self.r32_base as i32 + DELTAS[k]) as u8;
-                if (cand >> shift) == prefix_low {
+                if cand.wrapping_shr(shift) == prefix_low {
                     let w = self.r32_w[k] as u32;
                     if (cand >> (shift - 1)) & 1 != 0 {
                         m1 += w;
