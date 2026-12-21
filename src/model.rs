@@ -1867,6 +1867,9 @@ pub struct Model<
     r26_cur_trial: bool,
     r26_mag: i32,
     r26_boost: bool,
+    /// v18 R29 two-entry column correction candidate votes per lane,x.
+    r29_val: Vec<u8>,
+    r29_cnt: Vec<u16>,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2358,6 +2361,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r26_cur_trial: false,
             r26_mag: 1280,
             r26_boost: false,
+            r29_val: Vec::new(),
+            r29_cnt: Vec::new(),
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -4054,6 +4059,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r26_cur_trial = false;
             self.r26_mag = 1280;
             self.r26_boost = false;
+            self.r29_val.clear();
+            self.r29_val.resize(total * 2, 0);
+            self.r29_cnt.clear();
+            self.r29_cnt.resize(total * 2, 0);
         }
     }
 
@@ -4249,13 +4258,61 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let h = self.r21_row[base + x].wrapping_sub(self.r21_row[base + x - 1]);
                     self.r21_p_next[base + t] = h.wrapping_sub(self.r21_c_cur[base + x]);
                     let xprev = (t + w - prev_s) % w;
-                    self.r21_c_next[base + x] = if x % 4 != 0 {
-                        0
-                    } else if xprev % 4 != 0 {
-                        h.wrapping_sub(self.r21_p_cur[base + t])
+                    if x % 4 != 0 {
+                        self.r21_c_next[base + x] = 0;
                     } else {
-                        self.r21_c_cur[base + x]
-                    };
+                        let src_li = (base + xprev) * 2;
+                        let src_votes = self.r29_cnt[src_li]
+                            .wrapping_add(self.r29_cnt[src_li + 1]);
+                        let admit = xprev % 4 != 0 || src_votes >= 8;
+                        if admit {
+                            let obs = h.wrapping_sub(self.r21_p_cur[base + t]);
+                            let ci = (base + x) * 2;
+                            let v0 = self.r29_val[ci];
+                            let v1 = self.r29_val[ci + 1];
+                            let mut c0 = self.r29_cnt[ci];
+                            let mut c1 = self.r29_cnt[ci + 1];
+                            if c0 > 0 && v0 == obs {
+                                c0 += 1;
+                            } else if c1 > 0 && v1 == obs {
+                                c1 += 1;
+                            } else if c0 == 0 {
+                                self.r29_val[ci] = obs;
+                                c0 = 1;
+                            } else if c1 == 0 {
+                                self.r29_val[ci + 1] = obs;
+                                c1 = 1;
+                            } else if c0 <= c1 {
+                                self.r29_val[ci] = obs;
+                                c0 = 1;
+                            } else {
+                                self.r29_val[ci + 1] = obs;
+                                c1 = 1;
+                            }
+                            if c0 + c1 >= 32 {
+                                c0 >>= 1;
+                                c1 >>= 1;
+                            }
+                            self.r29_cnt[ci] = c0;
+                            self.r29_cnt[ci + 1] = c1;
+                            let w0 = self.r29_val[ci];
+                            let w1 = self.r29_val[ci + 1];
+                            let c = if c0 > 0 && c1 == 0 {
+                                w0
+                            } else if c1 > 0 && c0 == 0 {
+                                w1
+                            } else if c0 >= 3 && c0 >= c1 + 2 {
+                                w0
+                            } else if c1 >= 3 && c1 >= c0 + 2 {
+                                w1
+                            } else {
+                                self.r21_c_cur[base + x]
+                            };
+                            self.r21_c_next[base + x] = c;
+                        } else {
+                            self.r21_c_next[base + x] = self.r21_c_cur[base + x];
+                        }
+                    }
                 }
             }
         }
