@@ -291,21 +291,22 @@ as-is (byte-exact passthrough, no size change). If coefficient coding does not
 make a file smaller, the original JPEG bytes are stored unchanged rather than
 expanding them.
 
-Results on baseline 4:2:0 JPEGs (bytes; “JXL” is `cjxl --lossless_jpeg=1 -e 9`):
+Results on baseline 4:2:0 JPEGs (bytes; generated with `cjpeg -quality 85
+-sample 2x2` from the corresponding `bench/*.png` sources; “JXL” is
+`cjxl --lossless_jpeg=1 -e 9`):
 
 | image | original | paqi | JXL | paqi/original | paqi/JXL |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kodak 15 | 62,648 | 55,628 | 54,444 | 88.8 % | 102.2 % |
-| 1024×576 photo | 88,299 | 74,972 | 72,356 | 84.9 % | 103.6 % |
-| 1024×768 screenshot crop | 99,430 | 81,194 | 79,752 | 81.7 % | 101.8 % |
-| synthetic UI graphics | 188,850 | 165,972 | 162,790 | 87.9 % | 102.0 % |
-| **total** | **439,227** | **377,766** | **369,342** | **86.0 %** | **102.3 %** |
+| Kodak 15 | 72,273 | 62,970 | 61,209 | 87.1 % | 102.9 % |
+| 1024×576 photo | 94,847 | 79,045 | 77,086 | 83.3 % | 102.5 % |
+| 1024×768 screenshot crop | 106,634 | 79,445 | 77,728 | 74.5 % | 102.2 % |
+| 800×600 synthetic UI graphics | 181,512 | 148,283 | 146,265 | 81.7 % | 101.4 % |
+| **total** | **455,266** | **369,743** | **362,288** | **81.2 %** | **102.1 %** |
 
-JXL’s dedicated lossless-JPEG mode is still about 1.8–3.6 % smaller (2.3 %
-total), but the paqi
-transcoder is fast (about 40 ms for a 768×512 JPEG on an M4) and restores the
-file byte-for-byte. JPEG headers (EXIF/ICC etc.) are stored verbatim rather
-than compressed; that is a small overhead for typical files.
+JXL’s dedicated lossless-JPEG mode is still about 1.3–2.9 % smaller (2.1 %
+total), but the paqi transcoder is fast (tens of milliseconds per image here)
+and restores the file byte-for-byte. JPEG headers (EXIF/ICC etc.) are stored
+verbatim rather than compressed; that is a small overhead for typical files.
 
 ## AV2 / AVM OBU profile
 
