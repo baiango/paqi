@@ -1846,6 +1846,13 @@ pub struct Model<
     r23_pred: u8,
     r23_base: u8,
     r23_vote: bool,
+    /// v18 R24 aligned-seam 16-bin modular tint error histogram.
+    r24_ring: Vec<u8>,
+    r24_pos: [u8; 4],
+    r24_n: [u8; 4],
+    r24_mult: [u8; 4],
+    r24_hist: [[u16; 16]; 4],
+    r24_on: bool,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2319,6 +2326,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r23_pred: 0,
             r23_base: 0,
             r23_vote: false,
+            r24_ring: Vec::new(),
+            r24_pos: [0; 4],
+            r24_n: [0; 4],
+            r24_mult: [0; 4],
+            r24_hist: [[0; 16]; 4],
+            r24_on: false,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -3995,6 +4008,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r23_last2 = -1;
             self.r23_active = false;
             self.r23_vote = false;
+            self.r24_ring.clear();
+            self.r24_ring.resize(lanes * 64, 0);
+            self.r24_pos = [0; 4];
+            self.r24_n = [0; 4];
+            self.r24_mult = [0; 4];
+            self.r24_hist = [[0; 16]; 4];
+            self.r24_on = false;
         }
     }
 
@@ -4168,6 +4188,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r22_mag = 0;
             self.r23_active = false;
             self.r23_vote = false;
+            self.r24_on = false;
             if x == 0 && c == 0 {
                 self.r21_aligned = false;
                 self.r21_shift = 0;
@@ -4246,6 +4267,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let _ = self.r23_trials[ridx];
                         self.r23_vote = class == 1 && eh >= 14 && eh >= ph + 3;
                     }
+                    self.r24_on =
+                        self.r24_n[lane] >= 64 && self.r24_mult[lane] >= 62;
                     const OFF: [usize; 5] = [0, 0, 4, 12, 28];
                     const MODS: [usize; 5] = [0, 4, 8, 16, 32];
                     let fbase = lane * 60;
@@ -7018,6 +7041,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            if self.r24_on && self.r21_cand_valid {
+                let bitpos = self.bitpos;
+                if bitpos < 4 {
+                    let lane = self.r21_cand_lane as usize;
+                    let base = self.r21_cand_byte as u32;
+                    let mut m0 = 0u32;
+                    let mut m1 = 0u32;
+                    for k in 0..16usize {
+                        let w = self.r24_hist[lane][k] as u32 + 1;
+                        let cand = base.wrapping_add((k as u32) << 4) & 0xff;
+                        let expected = (1u32 << bitpos) | (cand >> (8 - bitpos));
+                        if self.prefix == expected {
+                            if (cand >> (7 - bitpos)) & 1 != 0 {
+                                m1 += w;
+                            } else {
+                                m0 += w;
+                            }
+                        }
+                    }
+                    if m0 + m1 != 0 {
+                        let p = (((m1 + 1) * 4096) / (m0 + m1 + 2)).clamp(1, 4095) as usize;
+                        let s = ((self.stretch_tbl[p] as i32) / 2).clamp(-1024, 1024);
+                        bias += s;
+                    }
+                } else {
+                    if (self.r21_cand_byte >> (7 - bitpos)) & 1 != 0 {
+                        bias += 1024;
+                    } else {
+                        bias -= 1024;
+                    }
+                }
+            }
         }
         if self.tuning.format_version >= 17 {
             bias = bias.clamp(-1536, 1536);
@@ -7149,6 +7204,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.r23_trials[ridx] += 1;
                     }
                     self.r23_active = false;
+                }
+                let t = self.r21_cand_t as usize;
+                if t < self.r21_w {
+                    let lane = self.r21_cand_lane as usize;
+                    let err = byte.wrapping_sub(self.r21_cand_byte);
+                    let bin = ((err as u32) >> 4) as usize & 15;
+                    let pos = (self.r24_pos[lane] as usize) & 63;
+                    if self.r24_n[lane] >= 64 {
+                        let old = self.r24_ring[lane * 64 + pos];
+                        let obin = ((old as u32) >> 4) as usize & 15;
+                        self.r24_hist[lane][obin] =
+                            self.r24_hist[lane][obin].saturating_sub(1);
+                        if old & 15 == 0 {
+                            self.r24_mult[lane] =
+                                self.r24_mult[lane].saturating_sub(1);
+                        }
+                    } else {
+                        self.r24_n[lane] += 1;
+                    }
+                    self.r24_ring[lane * 64 + pos] = err;
+                    self.r24_hist[lane][bin] += 1;
+                    if err & 15 == 0 {
+                        self.r24_mult[lane] += 1;
+                    }
+                    self.r24_pos[lane] = ((pos + 1) & 63) as u8;
                 }
                 self.r21_cand_valid = false;
             }
