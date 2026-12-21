@@ -1853,6 +1853,12 @@ pub struct Model<
     r24_mult: [u8; 4],
     r24_hist: [[u16; 16]; 4],
     r24_on: bool,
+    /// v18 R25 delayed alignment probe state and row-zero G H&7 base.
+    r25_base_h: Vec<u8>,
+    r25_pending: bool,
+    r25_pending_shift: usize,
+    r25_pending_x0: usize,
+    r25_pending_x: usize,
     live_preds: [u8; NP],
     n_live_preds: usize,
     n_preds: usize,
@@ -2332,6 +2338,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r24_mult: [0; 4],
             r24_hist: [[0; 16]; 4],
             r24_on: false,
+            r25_base_h: Vec::new(),
+            r25_pending: false,
+            r25_pending_shift: 0,
+            r25_pending_x0: 0,
+            r25_pending_x: 0,
             live_preds: [0; NP],
             n_live_preds: 0,
             n_preds,
@@ -4015,6 +4026,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r24_mult = [0; 4];
             self.r24_hist = [[0; 16]; 4];
             self.r24_on = false;
+            self.r25_base_h.clear();
+            self.r25_base_h.resize(width, 0);
+            self.r25_pending = false;
+            self.r25_pending_shift = 0;
+            self.r25_pending_x0 = 0;
+            self.r25_pending_x = 0;
         }
     }
 
@@ -4068,6 +4085,62 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    #[inline]
+    fn r25_key_probe(&self, x: usize) -> Option<usize> {
+        let w = self.r21_w;
+        if w < 10 || x < 9 || x >= w || self.r21_ch == 0 {
+            return None;
+        }
+        let key_lane = if self.config.lifted_rgb && self.r21_ch >= 2 {
+            1usize
+        } else {
+            0usize
+        };
+        let base = key_lane * w;
+        let x0 = x - 8;
+        let mut key = 0u32;
+        for k in 0..8usize {
+            let xi = x0 + k;
+            let h = self.r21_row[base + xi]
+                .wrapping_sub(self.r21_row[base + xi - 1])
+                & 7;
+            key |= (h as u32) << (3 * k);
+        }
+        if let Some(t0) = self.r21_probe(key) {
+            Some(((t0 as usize) + w - (x0 % w)) % w)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn r25_confirm(&self, shift: usize, x0: usize) -> bool {
+        let w = self.r21_w;
+        if w < 10 || self.r21_ch == 0 || self.r25_base_h.len() != w {
+            return false;
+        }
+        let key_lane = if self.config.lifted_rgb && self.r21_ch >= 2 {
+            1usize
+        } else {
+            0usize
+        };
+        let base = key_lane * w;
+        let mut hits = 0u32;
+        for k in 8..16usize {
+            let xi = x0 + k;
+            if xi == 0 || xi >= w {
+                return false;
+            }
+            let h = self.r21_row[base + xi]
+                .wrapping_sub(self.r21_row[base + xi - 1])
+                & 7;
+            if h == self.r25_base_h[(xi + shift) % w] {
+                hits += 1;
+            }
+        }
+        hits >= 7
+    }
+
     fn r21_build_row0(&mut self) {
         let w = self.r21_w;
         if w < 10 || self.r21_ch == 0 {
@@ -4089,6 +4162,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             h[x] = self.r21_row[base + x].wrapping_sub(prev) & 7;
         }
+        if self.r25_base_h.len() != w {
+            self.r25_base_h.resize(w, 0);
+        }
+        self.r25_base_h.copy_from_slice(&h);
         self.r21_tbl.fill(R21AlignEntry::default());
         for t in 0..w {
             let mut key = 0u32;
@@ -4194,30 +4271,58 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r21_shift = 0;
             }
             if y > 0
-                && x == 9
                 && c == 0
                 && self.r21_tbl_ready
                 && self.r21_w >= 10
                 && self.r21_ch > 0
             {
-                let w = self.r21_w;
-                let key_lane = if self.config.lifted_rgb && self.r21_ch >= 2 {
-                    1usize
-                } else {
-                    0usize
-                };
-                let base = key_lane * w;
-                let mut key = 0u32;
-                for k in 0..8usize {
-                    let xi = 1 + k;
-                    let h = self.r21_row[base + xi]
-                        .wrapping_sub(self.r21_row[base + xi - 1])
-                        & 7;
-                    key |= (h as u32) << (3 * k);
-                }
-                if let Some(t0) = self.r21_probe(key) {
-                    self.r21_aligned = true;
-                    self.r21_shift = ((t0 as usize) + w - 1) % w;
+                if x == 9 {
+                    self.r25_pending = false;
+                    if let Some(sh) = self.r25_key_probe(9) {
+                        self.r21_aligned = true;
+                        self.r21_shift = sh;
+                    }
+                } else if !self.r21_aligned && (x == 17 || x == 25 || x == 33) {
+                    if x == 17 {
+                        self.r25_pending = false;
+                        if let Some(sh) = self.r25_key_probe(17) {
+                            self.r25_pending = true;
+                            self.r25_pending_shift = sh;
+                            self.r25_pending_x0 = 9;
+                            self.r25_pending_x = 17;
+                        }
+                    } else if x == 25 {
+                        let had = self.r25_pending && self.r25_pending_x == 17;
+                        let old_shift = self.r25_pending_shift;
+                        if had && self.r25_confirm(old_shift, self.r25_pending_x0) {
+                            self.r21_aligned = true;
+                            self.r21_shift = old_shift;
+                            self.r25_pending = false;
+                        } else {
+                            let cur = self.r25_key_probe(25);
+                            if had && cur == Some(old_shift) {
+                                self.r21_aligned = true;
+                                self.r21_shift = old_shift;
+                                self.r25_pending = false;
+                            } else if let Some(sh) = cur {
+                                self.r25_pending = true;
+                                self.r25_pending_shift = sh;
+                                self.r25_pending_x0 = 17;
+                                self.r25_pending_x = 25;
+                            } else {
+                                self.r25_pending = false;
+                            }
+                        }
+                    } else if x == 33
+                        && self.r25_pending
+                        && self.r25_pending_x == 25
+                    {
+                        if self.r25_confirm(self.r25_pending_shift, self.r25_pending_x0) {
+                            self.r21_aligned = true;
+                            self.r21_shift = self.r25_pending_shift;
+                        }
+                        self.r25_pending = false;
+                    }
                 }
             }
             if self.r21_aligned
