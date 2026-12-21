@@ -21,7 +21,10 @@ ninja -C build
 ```
 
 `-Denable_asm=false` is required because the patch hooks the C `msac` reader.
-The resulting `build/src/libdav2d.1.dylib` is ~1.0 MB and the CLI is ~53 KB.
+The tested macOS build produces `build/src/libdav2d.1.dylib` (~1.0 MB) and a
+~53 KB CLI; on Linux the shared library uses the platform `.so` name. The C
+hook uses POSIX `dlopen`/`dlsym` and currently supports single-frame,
+single-trailing-tile OBUs.
 
 ## Pipeline
 
@@ -38,5 +41,7 @@ Environment variables:
 
 - `PAQI_ENCODE=<path>`: record dav2d decisions into a PAQI stream (transcode mode).
 - `PAQI_DECODE=inline|<path>`: consume a PAQI stream instead of msac decoding.
-- `PAQI_ENTROPY_LIB=<path>`: path to `libpaqi.dylib` (`cargo build --release` in PAQI).
-- `DYLD_LIBRARY_PATH=<build/src>`: find patched `libdav2d` when using the CLI.
+- `PAQI_ENTROPY_LIB=<path>`: path to the shared PAQI library (`.dylib` on macOS,
+  `.so` on Linux; built by `cargo build --release` in PAQI).
+- `DYLD_LIBRARY_PATH=<build/src>` on macOS or `LD_LIBRARY_PATH=<build/src>` on
+  Linux: find patched `libdav2d` when using the CLI.

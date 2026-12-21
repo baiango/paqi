@@ -13,15 +13,27 @@ streams.
   length framing.
 - Build dav2d with `-Denable_asm=false -Dbitdepths=8 -Dbuildtype=release`:
   tested library is ~1.0 MB, CLI ~53 KB.
+- The hook uses POSIX `dlopen`/`dlsym`; the C default library name is
+  `libpaqi.dylib` (set `PAQI_ENTROPY_LIB` on Linux/other platforms). It is
+  currently single-frame, single-trailing-tile, and not thread-safe.
 
 ## Results on q210 OBUs
 
 | OBU | original OBU | PAQI stream | `.paqi` file | saved |
 | --- | ---: | ---: | ---: | ---: |
-| `deblk_q210.obu` | 10,855 B | 10,771 B | 10,804 B | +51 B |
-| `no_lf_q210.obu` | 10,839 B | 10,754 B | 10,786 B | +53 B |
-| `q210.obu` | 10,911 B | 10,789 B | 10,872 B | +39 B |
-| `cu2_q210.obu` | 11,062 B | 10,929 B | 11,021 B | +41 B |
+| `deblk_q210.obu` | 10,855 B | 10,766 B | 10,799 B | +56 B |
+| `no_lf_q210.obu` | 10,839 B | 10,742 B | 10,774 B | +65 B |
+| `q210.obu` | 10,911 B | 10,777 B | 10,860 B | +51 B |
+| `cu2_q210.obu` | 11,062 B | 10,916 B | 11,008 B | +54 B |
+
+Current integrated AV2 entropy model results across the fixed 144-OBU corpus:
+
+| corpus | n | original OBU | PAQI stream | `.paqi` | saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| q210 stills | 4 | 43,667 B | 43,201 B | 43,441 B | +226 B |
+| adversarial clips | 5 | 13,094 B | 10,337 B | 10,550 B | +2,544 B |
+| `image_benchmark` adversarial images | 135 | 36,328 B | 31,720 B | 35,476 B | +852 B |
+| **total** | **144** | **93,089 B** | **85,258 B** | **89,467 B** | **+3,622 B** |
 
 Each `.paqi` file decoded with `PAQI_DECODE=inline` patches dav2d to y4m output
 whose MD5 exactly matches decoding the original OBU with the same dav2d build.
@@ -46,6 +58,7 @@ For `deblk_q210.obu`, the raw YUV also matches `avmdec` byte-for-byte.
   -o stream.y4m
 ```
 
-`--paqi-lib` defaults to `libpaqi.dylib` beside the `paqi` executable when
-available. The equivalent standalone Python helper remains
+`--paqi-lib` defaults to the platform `libpaqi` shared library (`libpaqi.dylib`
+on macOS, `libpaqi.so` on Linux) beside the `paqi` executable when available.
+The equivalent standalone Python helper remains
 `scripts/dav2d_paqi_recompress.py`.

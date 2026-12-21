@@ -7,8 +7,8 @@ result with a binary arithmetic coder.
 
 * Strong ratios: typically **35–42 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
-* **Predictor experts:** 17 spatial/channel predictors feed the same single
-  mixer. Pixels stay raw (no residual coding) and no side map is stored.
+* **Predictor experts:** 30 predictor slots feed the same single mixer.
+  Pixels stay raw (no residual coding) and no side map is stored.
 * Lossless and verifiable: pixel containers carry a CRC32 of the image data;
   JPEG transcodes reconstruct the original file byte-for-byte.
 * Reads PNG, BMP, TIFF, PNM and TGA, 8 or 16 bit, grey / LA / RGB / RGBA.
@@ -16,9 +16,12 @@ result with a binary arithmetic coder.
 * **Baseline JPEG inputs are transcoded in the DCT-coefficient domain**:
   the quantised coefficients and 4:2:0/4:2:2/4:4:4 chroma are entropy-coded
   and the exact original `.jpg` is rebuilt on decompression.
-* Self-describing containers: decompression needs no options.
-* Integer-only model, so encoding/decoding is deterministic on every platform.
-* No `unsafe` code.
+* **AV2/AVM OBU profile:** `paqi compress input.obu --config av2` converts an
+  unmodified `avmenc` OBU into a PAQI entropy-coded `.paqi` stream using
+  patched `dav2d`, and `paqi decompress` decodes `.paqi` with the same build.
+* Self-describing pixel/JPEG containers: decompression needs no options.
+* Integer-only model arithmetic, so pixel/JPEG encoding and decoding are
+  deterministic on every platform.
 
 ## Build and use
 
@@ -38,13 +41,33 @@ cargo build --release
 
 # inspect a file
 ./target/release/paqi info photo.paq
+
+# AV2/AVM OBU profile: transcode an unmodified avmenc OBU and verify via patched dav2d
+./target/release/paqi compress stream.obu --config av2 \
+  --dav2d /path/to/dav2d/build/tools/dav2d \
+  --dav2d-libdir /path/to/dav2d/build/src \
+  --paqi-lib $PWD/target/release/libpaqi.dylib \
+  -o stream.paqi --verify
+
+# decode .paqi back to y4m via patched dav2d
+./target/release/paqi decompress stream.paqi \
+  --dav2d /path/to/dav2d/build/tools/dav2d \
+  --dav2d-libdir /path/to/dav2d/build/src \
+  --paqi-lib $PWD/target/release/libpaqi.dylib \
+  -o stream.y4m
 ```
+
+The AV2 profile requires a patched `dav2d` built from
+`integrations/dav2d/dav2d_paqi.patch`; see `integrations/dav2d/README.md` for
+the source-patch build and compatibility notes. The encoder remains unmodified
+`avmenc` from `avm-fast`, and the current pipeline supports single-frame
+single-trailing-tile OBUs.
 
 Example output:
 
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
-model   level 2, 14 contexts + 17 predictors, lr 2^-12, count limit 15, colour YCoCg-R (Y / Co / Cg)
+model   fixed path, 20 contexts + 30 predictors, lr 2^-12, count limit 15, colour G / R-G / B-G
 output  photo.paq  553415 bytes  (7.51 bpp, 31.3% of raw)
 png     855236 bytes  (11.60 bpp, 64.7% of PNG, input file)
 time    load 0.01s, encode 3.9s (0.15 Mpx/s)
@@ -57,16 +80,16 @@ Options:
 | --- | --- |
 | `-o`, `--output <path>` | output file |
 | `--pixels` | force pixel-model coding for JPEG input |
-| `--color <mode>` | `auto` (default), `none`, `diff`, `zigzag`, `ycocg`, `best` |
-| `--rct` / `--no-rct` | shortcuts for `--color diff` / `--color none` |
 | `--verify` | decode in memory and compare bit-for-bit |
 | `--compare-png` | also report a PNG baseline and the ratio |
+| `--config <name>` | input profile: `default` (image) or `av2` (AVM OBU → PAQI) |
+| `--dav2d <path>` | patched `dav2d` CLI (AV2 profile) |
+| `--dav2d-libdir <path>` | directory containing `libdav2d` (AV2 profile) |
+| `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
-`--color best` encodes with both `diff` and `ycocg` and keeps the smaller file
-(it doubles encode time; the chosen transform is stored in the header). On the
-full Kodak set it saves only about 0.2 % over the static `auto` choice, so the
-default is one-pass and static: YCoCg-R for 8-bit colour, `diff` for 16-bit
-colour.
+The image CLI uses one fixed path: 8-bit colour uses the `G / R-G / B-G`
+transform, and there is no image-mode or level switch. Explicit colour modes
+and legacy models remain available only through the library API for tests.
 
 The compressor is also a library:
 
@@ -115,32 +138,33 @@ and xz on the photos and graphics used here.
 Speed is the usual context-mixing trade-off: roughly **0.06–0.15 megapixels per
 second** on an Apple M4, single-threaded (a 768×512 RGB image takes a few
 seconds). Effort is fixed at one balanced preset — there is no level switch to
-tune, so every run has the same cost and the same output. The preset uses 14
-contexts and 17 predictor experts; peak memory is about 117 MB for a 768×512
-photo, and the context tables scale with the image size. Relative to the
-previous build's full model it uses **10% fewer instructions and 31% less
-memory**, while compressing synthetic/out-of-model content **57% smaller** and
-Kodak photos **2.5% smaller**.
+tune, so every run has the same cost and the same output. The fixed path uses
+20 active context slots and 30 predictor slots; peak memory is roughly
+100–120 MB for a 768×512 photo, and the context tables scale with the image
+size.
 
 ## How it works
 
 ### Coding
 
-Every sample is coded **MSB-first, bit by bit**. For 8-bit RGB(A) the reversible
-**YCoCg-R** transform is applied first by default (16-bit colour uses
-`G, R−G, B−G`); it gives true luma/chroma planes, which model substantially
-better than raw RGB (about 25 % on photographs). Probabilities are 12 bit and
-fed to a carryless binary arithmetic coder (the lpaq/paq8 style coder).
+Every sample is coded **MSB-first, bit by bit**. For 8-bit RGB(A) the fixed
+encoder path applies the reversible **G / R−G / B−G** transform first; 16-bit
+and one/two-channel inputs are coded without a colour transform. Probabilities
+are 12 bit and fed to a carryless binary arithmetic coder (the lpaq/paq8 style
+coder). Explicit YCoCg-R/zig-zag colour modes remain available through the
+library API for compatibility tests, but are not part of the fixed CLI path.
 
 16-bit images are coded as two independent 8-bit planes (all high bytes, then
 all low bytes). This is a fixed layout chosen to match the model's 8-bit 2D
 contexts; it avoids an adaptive cross-plane model and is much smaller than
 interleaving `hi, lo` in the raster stream.
 
-### Context models (20)
+### Context models (20 active slots)
 
 For each sample byte the model hashes contexts built from already decoded
-neighbours and looks each one up in an adaptive counter table:
+neighbours and looks each one up in an adaptive counter table. The fixed v18
+path uses 20 active context slots and adds causal reference, phase and
+raw-source evidence around the core contexts listed here:
 
 * order-0…3 of the left-neighbour bytes,
 * 2D pairs and triples: `(L,U)`, `(U,UL)`, `(L,UL)`,
@@ -170,11 +194,11 @@ zero. Collectively they still matter: a 14-context preset costs +0.58 % and is
 The match model is worth 0.19 %; the indirect model is near-neutral (−0.02 %)
 and is a candidate for removal if memory/speed matters.
 
-### Predictor experts (17)
+### Predictor experts (30 slots)
 
 The byte stream stays raw: there is no residual coding and no stored
-per-block mode map. Instead every byte gets seventeen candidate values computed
-from already decoded neighbours:
+per-block mode map. Instead every byte gets thirty candidate slots computed
+from already decoded neighbours. The core predictors include:
 
 * MED/JPEG-LS, average, planar and gradient-adjusted (GAP) predictors;
 * the raw left, upper, left-left, upper-upper, upper-left, upper-right,
@@ -182,6 +206,9 @@ from already decoded neighbours:
 * horizontal and vertical linear continuation (`2L-LL`, `2U-UU`);
 * the mean of the two diagonal continuations;
 * for chroma, the co-located and left sample of the previous channel.
+
+The fixed v18 path extends these with causal row/column reference candidates,
+shifted-reference predictors, raw low-bit evidence and tile/phase specialists.
 
 For each candidate a small adaptive table learns how often its proposed bit is
 correct, conditioned on the bit position and the candidate byte itself (the
@@ -206,14 +233,12 @@ specialised knowledge for that structure:
 * 4:2:0 chroma contexts using the co-sited 2×2 luma block and the
   half-resolution chroma grid,
 * the reversible **YCoCg-R** transform, which gives true luma and chroma
-  planes (`Y, Co, Cg`) instead of luma-contaminated `R−G` / `B−G` differences.
+  planes (`Y, Co, Cg`) when selected explicitly through the library API
+  (the fixed CLI path uses the G / R−G / B−G lift).
 
 Measured effect over the previous model: the two contexts add about
-**0.2–1.1%** (largest on JPEG-artifacted graphics). YCoCg is more
-content-dependent: it gains about **0.7%** on a normal photo and up to
-**2.8%** on 4:2:0 JPEG-sourced photos, but loses on some sharp-edged
-graphics — hence `--color best`, which runs both transforms and keeps the
-smaller result.
+**0.2–1.1%** (largest on JPEG-artifacted graphics). YCoCg remains available
+for library configurations where it is beneficial on chroma-heavy sources.
 
 Those are pixel-domain heuristics. For actual JPEG files paqi also has a
 coefficient-domain transcoder (see “JPEG coefficient transcoder” below),
@@ -230,8 +255,8 @@ stay adaptive.
 
 ### Mixing
 
-The stretched (logit-domain) predictions of the 20 context models, the
-match/indirect models and the 17 predictor experts are combined by a single
+The stretched (logit-domain) predictions of the 20 active context models, the
+match/indirect models and the 30 predictor slots are combined by a single
 **logistic mixer** with gated weight sets selected by channel, bit position,
 local activity and match/indirect state. The mixer output goes
 straight to the arithmetic coder; there is no second mixer and no SSE/APM
@@ -282,14 +307,51 @@ transcoder is fast (about 40 ms for a 768×512 JPEG on an M4) and restores the
 file byte-for-byte. JPEG headers (EXIF/ICC etc.) are stored verbatim rather
 than compressed; that is a small overhead for typical files.
 
+## AV2 / AVM OBU profile
+
+`paqi` can also act as the entropy layer for AV2/AVM still bitstreams. The
+encoder remains unmodified `avmenc` from `avm-fast`, which emits a normal
+range-coded OBU. A patched `dav2d` (source patch under `integrations/dav2d/`)
+records the decoder's `msac` syntax decisions and PAQI re-encodes them with its
+AV2 context-mixing model; the tile payload is replaced in place and the OBU
+length is updated. Decoding uses the same patched `dav2d` to consume the PAQI
+stream instead of range-coded symbols.
+
+The AV2 backend models CDF symbol trees, adaptively coded bools, bypass bits,
+literals and unary decisions with per-event-family contexts, CDF-shape and
+node history, a symbol posterior projection, literal-run/prefix contexts,
+exact suffix-match prediction, a shared logistic mixer, an online prior hedge
+and a compact one-byte arithmetic termination. The current implementation is
+tested on 8-bit single-frame, single-trailing-tile OBUs and requires
+`-Denable_asm=false` when building patched dav2d.
+
+Example results on the fixed 144-OBU corpus (4 q210 stills, 5 adversarial
+clips, 135 `image_benchmark` adversarial images):
+
+| corpus | OBU | PAQI stream | `.paqi` | `.paqi` saving vs OBU |
+| --- | ---: | ---: | ---: | ---: |
+| q210 stills (4) | 43,667 B | 43,201 B | 43,441 B | +226 B |
+| adversarial clips (5) | 13,094 B | 10,337 B | 10,550 B | +2,544 B |
+| image_benchmark (135) | 36,328 B | 31,720 B | 35,476 B | +852 B |
+| **total** | **93,089 B** | **85,258 B** | **89,467 B** | **+3,622 B** |
+
+All 144 files decode-exact through patched dav2d. See `docs/dav2d-paqi.md`
+and `integrations/dav2d/README.md` for build and usage details.
+
 ## File format
+
+The pixel container starts with a fixed 30-byte header, followed for versions
+10+ by a 16-byte feature header (all zero on the fixed default path), optional
+alignment/planar fields, a one-byte suggested extension code and the
+arithmetic-coded payload.
 
 ```
 offset  size  field
 0       5     magic "PAQ2D"
-5       1     format version (8)
-6       1     flags: bit 7 = 16-bit planar layout, low bits = colour transform
-              (1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R)
+5       1     format version (18; decoder accepts 8..18)
+6       1     flags: bit 7 = 16-bit planar layout, bit 6 = channel-planar,
+              low bits = colour transform
+              (1 none, 2 G/R-G/B-G, 3 zig-zag, 4 YCoCg-R, 5 aligned YCoCg-R)
 7       1     channels (1..4)
 8       1     bits per sample (8 or 16)
 9       4     width, little endian u32
@@ -297,10 +359,10 @@ offset  size  field
 17      4     CRC32 of the pixel samples
 21      9     model parameters (count limit, mixer rate, table delta,
               flags, 32-bit model mask; one byte reserved)
-30      1     extension length (non-planar)
-30      4     high-plane payload length (planar only)
-34      1     extension length (planar only)
-31/35   n     suggested output extension (e.g. "png")
+30      16    v10+ feature header (zero on fixed path; absent before v10)
+46      ...   optional alignment bytes (aligned YCoCg), 4-byte high-plane
+              length (planar), 1-byte extension code (v9+) or legacy
+              length-prefixed extension (v8)
 ...           arithmetic-coded payload, or high-plane then low-plane payload
 ```
 
@@ -367,6 +429,9 @@ cargo run --release --example jpeg_test -- tests/data/photo_420.jpg
   exact).
 * The JPEG coefficient coder is currently about 3–5 % behind JXL’s dedicated
   lossless-JPEG mode, though it is much faster and reconstructs byte-exact.
+* The AV2/OBU profile requires patched `dav2d`, is currently tested for 8-bit
+  single-frame single-trailing-tile OBUs, and uses a POSIX `dlopen` hook rather
+  than a Windows loader.
 * Very small images are dominated by the ~35-byte header and table
   initialisation.
 * Like every compressor it cannot beat PNG on absolutely every input, but it
