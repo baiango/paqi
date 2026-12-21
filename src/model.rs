@@ -1924,6 +1924,23 @@ pub struct Model<
     r11v_short_trial: bool,
     r11v_short_hit: [[u32; 2]; 4],
     r11v_short_med_mask: [[u32; 2]; 4],
+    /// v18 R16 rolling confirmed-shift queue/occurrences, last-32 distinct
+    /// check, and current-row four-step candidate predictions.
+    r16v_shift_q: Vec<u16>,
+    r16v_shift_pos: usize,
+    r16v_shift_len: usize,
+    r16v_occ: Vec<u16>,
+    r16v_last32: [u16; 32],
+    r16v_last32_pos: usize,
+    r16v_last32_len: usize,
+    r16v_distinct32: u8,
+    r16v_perm_ok: bool,
+    r16v_cand_s: [i32; 4],
+    r16v_cand_w: [u16; 4],
+    r16v_ncand: u8,
+    r16v_cur_n: u8,
+    r16v_cur_b: [u8; 4],
+    r16v_cur_w: [u16; 4],
     /// R31 repeated segment-gradient dictionary and per-channel continuation
     /// hit masks (8 bits, newest last) for slot 29.
     seg_entry: Box<[SegEntry; 4096]>,
@@ -2495,6 +2512,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r11v_short_trial: false,
             r11v_short_hit: [[0; 2]; 4],
             r11v_short_med_mask: [[0; 2]; 4],
+            r16v_shift_q: Vec::new(),
+            r16v_shift_pos: 0,
+            r16v_shift_len: 0,
+            r16v_occ: Vec::new(),
+            r16v_last32: [u16::MAX; 32],
+            r16v_last32_pos: 0,
+            r16v_last32_len: 0,
+            r16v_distinct32: 0,
+            r16v_perm_ok: false,
+            r16v_cand_s: [0; 4],
+            r16v_cand_w: [0; 4],
+            r16v_ncand: 0,
+            r16v_cur_n: 0,
+            r16v_cur_b: [0; 4],
+            r16v_cur_w: [0; 4],
             seg_entry: Box::new([SegEntry::default(); 4096]),
             seg_src: [0; 4],
             seg_active: [false; 4],
@@ -4010,6 +4042,110 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.indirect_on
     }
 
+    /// v18 R16: push one confirmed R11 shift into the rolling width-row queue
+    /// and maintain the last-32 distinct count.
+    fn r16v_push_shift(&mut self, s: u16) {
+        let cap = self.r16v_shift_q.len();
+        if cap == 0 {
+            return;
+        }
+        if self.r16v_shift_len == cap {
+            let old = self.r16v_shift_q[self.r16v_shift_pos] as usize;
+            if old < self.r16v_occ.len() && self.r16v_occ[old] > 0 {
+                self.r16v_occ[old] -= 1;
+            }
+            let pos = self.r16v_shift_pos;
+            self.r16v_shift_q[pos] = s;
+            self.r16v_shift_pos = (pos + 1) % cap;
+        } else {
+            let pos = (self.r16v_shift_pos + self.r16v_shift_len) % cap;
+            self.r16v_shift_q[pos] = s;
+            self.r16v_shift_len += 1;
+        }
+        if (s as usize) < self.r16v_occ.len() {
+            self.r16v_occ[s as usize] += 1;
+        }
+        // Maintain last-32 ring and distinct count.
+        let p = self.r16v_last32_pos;
+        self.r16v_last32[p] = s;
+        self.r16v_last32_pos = (p + 1) & 31;
+        if self.r16v_last32_len < 32 {
+            self.r16v_last32_len += 1;
+        }
+        let mut distinct = 0u32;
+        for i in 0..self.r16v_last32_len {
+            let v = self.r16v_last32[i];
+            if v == u16::MAX {
+                continue;
+            }
+            let mut seen = false;
+            for j in 0..i {
+                if self.r16v_last32[j] == v {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                distinct += 1;
+            }
+        }
+        self.r16v_distinct32 = distinct.min(32) as u8;
+        self.r16v_perm_ok = self.r16v_last32_len == 32 && self.r16v_distinct32 >= 31;
+    }
+
+    /// v18 R16: at x=5 compare the current row's four-step low-three-bit
+    /// signature with every template offset, keep up to four candidates, and
+    /// weight unseen offsets 8 against seen 1 once the permutation test holds.
+    fn r16v_collect(&mut self, img: &ImageData, w: usize, ch: usize, y: usize) {
+        self.r16v_ncand = 0;
+        if !self.r16v_perm_ok
+            || self.r11v_t.is_empty()
+            || w != self.r11v_w
+            || ch == 0
+            || y == 0
+            || y >= img.height as usize
+        {
+            return;
+        }
+        let lanes = self.r11v_lanes.min(ch);
+        if lanes == 0 {
+            return;
+        }
+        let phase_lane = if lanes >= 2 { 1 } else { 0 };
+        let stride = w * ch;
+        let row = y * stride;
+        let ptr = img.samples.as_ptr();
+        let mut sig = 0u32;
+        for k in 0..4usize {
+            let x = 1 + k;
+            let cur =
+                unsafe { (*ptr.add(row + x * ch + phase_lane) & 0xff) as u8 };
+            let left = unsafe {
+                (*ptr.add(row + (x - 1) * ch + phase_lane) & 0xff) as u8
+            };
+            sig |= ((cur.wrapping_sub(left) & 7) as u32) << (3 * k);
+        }
+        let base = phase_lane * w;
+        let mut n = 0usize;
+        for s in 0..w {
+            let mut key = 0u32;
+            for k in 0..4usize {
+                let t = (1 + k + s) % w;
+                key |= ((self.r11v_t[base + t] & 7) as u32) << (3 * k);
+            }
+            if key == sig {
+                let seen = self.r16v_occ.get(s).copied().unwrap_or(0);
+                self.r16v_cand_s[n] = s as i32;
+                self.r16v_cand_w[n] = if seen == 0 { 8 } else { 1 };
+                n += 1;
+                if n == 4 {
+                    break;
+                }
+            }
+        }
+        self.r16v_ncand = n as u8;
+    }
+
     /// v18 R11: commit the completed row (or initialise from row zero) and
     /// prepare frozen T/C tables for the new row. Only decoded rows enter.
     fn r11v_prepare_row(&mut self, img: &ImageData, w: usize, ch: usize, y: usize) {
@@ -4914,15 +5050,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.r11v_buckets.resize(4096, R11V18Bucket::default());
                 self.r11v_short_table.clear();
                 self.r11v_short_table.resize(32768, u16::MAX);
+                self.r16v_shift_q.clear();
+                self.r16v_shift_q.resize(width, 0);
+                self.r16v_occ.clear();
+                self.r16v_occ.resize(width, 0);
             } else {
                 self.r11v_t.clear();
                 self.r11v_c.clear();
                 self.r11v_buckets.clear();
                 self.r11v_short_table.clear();
+                self.r16v_shift_q.clear();
+                self.r16v_occ.clear();
             }
             self.r11v_inited = false;
             self.r11v_short_valid = false;
             self.r11v_short_ok = false;
+            self.r16v_shift_pos = 0;
+            self.r16v_shift_len = 0;
+            self.r16v_last32 = [u16::MAX; 32];
+            self.r16v_last32_pos = 0;
+            self.r16v_last32_len = 0;
+            self.r16v_distinct32 = 0;
+            self.r16v_perm_ok = false;
+            self.r16v_ncand = 0;
+            self.r16v_cur_n = 0;
             self.r11v_short_hit = [[0; 2]; 4];
             self.r11v_short_med_mask = [[0; 2]; 4];
             self.r11v_row_valid = false;
@@ -5461,6 +5612,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11v_trial = false;
             self.r11v_short_ok = false;
             self.r11v_short_trial = false;
+            self.r16v_cur_n = 0;
+            if x == 0 && c == 0 {
+                self.r16v_ncand = 0;
+            }
+            if x == 9 && c == 0 {
+                self.r16v_ncand = 0;
+            }
             if x == 0 && y == 0 && c == 0 {
                 self.r11v_inited = false;
                 self.r11v_row_valid = false;
@@ -5474,10 +5632,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if x == 0 && c == 0 && y >= 1 && !self.r11v_t.is_empty() {
                 let w = img.width as usize;
                 let chn = img.channels as usize;
+                let prev_s = if self.r11v_commit_valid {
+                    Some(self.r11v_commit_s.rem_euclid(w as i32) as u16)
+                } else {
+                    None
+                };
                 self.r11v_prepare_row(img, w, chn, y);
+                if let Some(s) = prev_s {
+                    self.r16v_push_shift(s);
+                }
                 self.r11v_row_valid = false;
                 self.r11v_commit_valid = false;
                 self.r11v_short_valid = false;
+            }
+            if x == 5
+                && c == 0
+                && y >= 1
+                && self.r11v_inited
+                && !self.r11v_t.is_empty()
+            {
+                let w = img.width as usize;
+                let chn = img.channels as usize;
+                self.r16v_collect(img, w, chn, y);
             }
             if x == 6
                 && c == 0
@@ -6141,6 +6317,47 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     & 0xff;
                 self.r11v_short_pred = pred as u8;
                 self.r11v_short_ok = true;
+            }
+        }
+        if self.tuning.format_version >= 18
+            && !self.r11v_t.is_empty()
+            && (5..=8).contains(&x)
+            && y >= 1
+            && c < self.r11v_lanes
+            && self.r16v_ncand > 0
+        {
+            let w = self.r11v_w;
+            let base = c * w;
+            let l8 = (l & 0xff) as u32;
+            let mut n = 0usize;
+            let mut bs = [0u8; 4];
+            let mut ws = [0u16; 4];
+            for k in 0..self.r16v_ncand as usize {
+                let s = self.r16v_cand_s[k];
+                let t = ((x as i32 + s).rem_euclid(w as i32)) as usize;
+                let pred = (l8
+                    .wrapping_add(self.r11v_t[base + t] as u32)
+                    .wrapping_add(self.r11v_c[base + x] as u32)
+                    & 0xff) as u8;
+                let wt = self.r16v_cand_w[k];
+                let mut merged = false;
+                for j in 0..n {
+                    if bs[j] == pred {
+                        ws[j] = ws[j].saturating_add(wt);
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged && n < 4 {
+                    bs[n] = pred;
+                    ws[n] = wt;
+                    n += 1;
+                }
+            }
+            self.r16v_cur_n = n as u8;
+            for j in 0..n {
+                self.r16v_cur_b[j] = bs[j];
+                self.r16v_cur_w[j] = ws[j];
             }
         }
         if self.tuning.format_version >= 14 {
@@ -8316,6 +8533,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
+            }
+        }
+        if self.tuning.format_version >= 18 && self.r16v_cur_n > 0 {
+            let bitpos = self.bitpos;
+            let prefix_low = self.prefix ^ (1u32 << bitpos);
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            for j in 0..self.r16v_cur_n as usize {
+                let b = self.r16v_cur_b[j] as u32;
+                if (b >> (8 - bitpos)) == prefix_low {
+                    let wt = self.r16v_cur_w[j] as u32;
+                    if (b >> (7 - bitpos)) & 1 != 0 {
+                        m1 += wt;
+                    } else {
+                        m0 += wt;
+                    }
+                }
+            }
+            if m0 + m1 != 0 {
+                let p = ((4096u64 * (m1 as u64 + 1)) / (m0 as u64 + m1 as u64 + 2))
+                    .clamp(1, 4095) as usize;
+                bias += (self.stretch_tbl[p] as i32 / 2).clamp(-1024, 1024);
             }
         }
         if self.tuning.format_version >= 17 {
