@@ -923,6 +923,9 @@ struct Model {
     n16: usize,
     fit17: [[i64; 5]; 26],
     job17: (usize, i64, i64, i32),
+    bias18: Vec<(i64, i64)>,
+    pending18: [(u32, i32); 8],
+    n18: usize,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1099,6 +1102,9 @@ impl Model {
             n16: 0,
             fit17: [[0; 5]; 26],
             job17: (0, 0, 0, 0),
+            bias18: vec![(0, 0); 24 * 16384],
+            pending18: [(0, 0); 8],
+            n18: 0,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -1584,6 +1590,9 @@ impl Model {
                 self.r13_cur_idxs[j]=i as u32; self.r13_cur_mask|=1u32<<j;
             }}
         }
+        if kind == 0 {
+            ct14!(7, mix_hash(pb, (self.prev_pb << 5) | (self.hist & 15)));
+        }
         let first14 = kind == 4 && (node == nsym || node == 0x10004);
         if first14 && nsym >= 5 {
             inputs[49] = self.conc14 * x0.signum();
@@ -1603,6 +1612,9 @@ impl Model {
             if a * b > 0 {
                 inputs[58] = a.signum() * a.abs().min(b.abs()).min(256);
             }
+        }
+        if active {
+            inputs[50] = (2 * geo_r as i32 - self.scan_end as i32).clamp(-768, 768);
         }
         let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
         self.live = [u32::MAX; 5];
@@ -2409,6 +2421,84 @@ impl Model {
             let p = i64::from(out);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P18: bias-only residual context calibrator, fixed row order.
+        self.n18 = 0;
+        macro_rules! bias18 {
+            ($row:expr, $key:expr) => {{
+                let row: usize = $row;
+                let i = row * 16384 + ($key as usize & 16383);
+                let (s, h) = self.bias18[i];
+                let pre = out;
+                if h >= 4096 {
+                    let d = (4096 * s / (h + 131_072)).clamp(-1024, 1024);
+                    let p = i64::from(out);
+                    out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32)
+                        .clamp(1, 4095);
+                }
+                self.pending18[self.n18] = (i as u32, pre);
+                self.n18 += 1;
+            }};
+        }
+        let ls = u32::from(self.last_sym[nsym.min(16) as usize]);
+        let al = if geo_r < 1024 {
+            u32::from(self.at[geo_r as usize] & 3)
+        } else {
+            0
+        };
+        if inner {
+            bias18!(0, mix_hash((x << 5) | y, ((node & 7) << 3) | tc)); // R10
+        }
+        if root {
+            bias18!(1, mix_hash((x << 5) | y, 8 * geo_mass.min(7) + tc)); // R03
+        }
+        if inner {
+            bias18!(7, mix_hash(node, (ls << 5) | pb)); // R07
+        }
+        if kind == 0 {
+            bias18!(4, mix_hash((self.scan_end >> 2) & 255, pb)); // R13
+        }
+        if kind == 4 && !active && nsym == 4 {
+            bias18!(5, pb); // R20
+        }
+        if kind == 2 && nsym > 1 {
+            bias18!(9, mix_hash(pb, self.prev_pb)); // R22
+        }
+        if active {
+            bias18!(10, mix_hash(al, mix_hash(node, tc))); // R04
+        }
+        if root {
+            bias18!(
+                12,
+                mix_hash((x << 5) | y, tc * 32 + ls * 8 + (self.z.min(7) as u32))
+            ); // R02
+        }
+        if inner {
+            bias18!(14, mix_hash((x << 5) | y, node)); // R06
+        }
+        if kind == 0 {
+            bias18!(15, mix_hash(pb, (self.prev_pb << 4) | (self.typed_calls & 15))); // R11
+        }
+        if kind == 4 && !active && nsym == 6 {
+            bias18!(16, mix_hash((self.scan_end >> 3) & 255, pb)); // R16
+        }
+        if kind == 4 && !active && nsym == 6 {
+            bias18!(17, mix_hash(node, (pb << 4) | (self.hist & 15))); // R17
+        }
+        if kind == 4 && !active && nsym == 7 {
+            bias18!(18, mix_hash(node, self.hist & 15)); // R19
+        }
+        if kind == 2 && nsym > 1 {
+            bias18!(19, mix_hash(self.typed_calls & 15, pb)); // R21
+        }
+        if kind == 2 && nsym == 1 && !sign {
+            bias18!(20, mix_hash(self.hist & 15, pb)); // R23
+        }
+        if inner {
+            bias18!(21, mix_hash(node, (pb << 2) | al)); // R08
+        }
+        if kind == 0 {
+            bias18!(22, mix_hash(pb, (self.bool_run.min(15) << 4) | (self.hist & 15))); // R12
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2518,6 +2608,18 @@ impl Model {
                 }
             }
         }
+        // U18: collect from bit zero, even below output warmup.
+        for &(i, pre) in &self.pending18[..self.n18] {
+            let p = i64::from(pre);
+            let (s, h) = &mut self.bias18[i as usize];
+            *s += 4096 * i64::from(bit) - p;
+            *h += (p * (4096 - p) + 2048) >> 12;
+            if *h >= 1 << 26 {
+                *s /= 2;
+                *h /= 2;
+            }
+        }
+        self.n18 = 0;
         let i15 = pred.kind as usize;
         let e = e15 as i32;
         if pred.kind == 4 && (pred.node == pred.nsym || pred.node == 0x10004) {
@@ -19459,8 +19561,16 @@ mod tests {
                 );
             }
             assert_eq!(m.r13_cur_site, site);
-            assert_eq!(m.r13_cur_mask, 0);
-            assert_eq!(m.r13_cur_idxs, [u32::MAX; 10]);
+            if kind == 0 {
+                let key = mix_hash(p_bucket(3000), 0) as usize & 16383;
+                assert_eq!(m.r13_cur_mask, 1 << 7);
+                let mut want = [u32::MAX; 10];
+                want[7] = key as u32;
+                assert_eq!(m.r13_cur_idxs, want);
+            } else {
+                assert_eq!(m.r13_cur_mask, 0);
+                assert_eq!(m.r13_cur_idxs, [u32::MAX; 10]);
+            }
         }
 
         // extra clamp at 768 and saturation at output bounds.
@@ -19510,7 +19620,9 @@ mod tests {
             assert_eq!(u.r13_var[0], want, "old={old} bit={bit} pbase={pbase}");
             assert_eq!(u.r13_var[2], 4_000_000);
             assert_eq!(u.r13_cur_mask, 0);
-            assert_eq!(u.r13_cur_idxs, [u32::MAX; 10]);
+            let mut want_idx = [u32::MAX; 10];
+            want_idx[7] = (mix_hash(p_bucket(pbase), 0) as usize & 16383) as u32;
+            assert_eq!(u.r13_cur_idxs, want_idx);
         }
 
         // Zero-state identity, then warm update changes the next prediction.
@@ -19534,12 +19646,20 @@ mod tests {
         assert_ne!(z.pending.0, usize::MAX);
         assert_eq!(p0.final_p, z.pending.1);
         assert_eq!(z.r13_var, [4_000_000; 5]);
-        assert_eq!(z.r13_cur_mask, 0);
-        assert_eq!(z.r13_cur_idxs, [u32::MAX; 10]);
+        let idx7 = (mix_hash(p_bucket(2048), 0) as usize & 16383) as u32;
+        assert_eq!(z.r13_cur_mask, 1 << 7);
+        let mut want_idx = [u32::MAX; 10];
+        want_idx[7] = idx7;
+        assert_eq!(z.r13_cur_idxs, want_idx);
         z.update(1, &p0);
         assert_eq!(z.r13_cur_mask, 0);
+        assert_eq!(z.r13_cur_idxs, want_idx);
         for t in 0..R13_N_TABLES {
-            assert_eq!(z.r13cts[t].p_premasked(0), 2048, "slot {t}");
+            if t == 7 {
+                assert_ne!(z.r13cts[t].p_premasked(idx7 as usize), 2048, "slot {t}");
+            } else {
+                assert_eq!(z.r13cts[t].p_premasked(0), 2048, "slot {t}");
+            }
         }
 
         let make = |seed: bool| {
@@ -21450,5 +21570,509 @@ mod tests {
         assert_ne!(pw.final_p, warm.job17.3);
         warm.update(1, &pw);
         assert_ne!(warm.fit17[22], [0; 5]);
+    }
+
+    fn bias18_cell(row: usize, key: u32) -> usize {
+        row * 16384 + (key as usize & 16383)
+    }
+
+    #[test]
+    fn round18_bias18_scaffold_r21_guard_mapping_warm_and_update() {
+        let m = Model::new();
+        assert_eq!(m.bias18.len(), 24 * 16384);
+        assert!(m.bias18.iter().all(|&(s, h)| s == 0 && h == 0));
+        assert_eq!(m.pending18, [(0, 0); 8]);
+        assert_eq!(m.n18, 0);
+
+        // R21 fires only for kind==2 && nsym>1; cold h<4096 is exact identity.
+        let pbase = 2048i32;
+        let pb = p_bucket(pbase);
+        let key = mix_hash(0, pb); // typed_calls starts at 0
+        let cell = bias18_cell(19, key);
+        let mut cold = Model::new();
+        cold.bias18[cell] = (999_999, 4095);
+        let pc = cold.predict(pbase, 7, 2, 2, 0, 0, 0);
+        assert_eq!(pc.final_p, 2048);
+        assert_eq!(cold.n18, 2);
+        assert!(cold.pending18[..cold.n18]
+            .iter()
+            .any(|&(i, pre)| i as usize == cell && pre == 2048));
+        assert_eq!(cold.bias18[cell], (999_999, 4095));
+        cold.update(1, &pc);
+        assert_eq!(cold.n18, 0);
+        assert_eq!(cold.bias18[cell], (999_999 + 2048, 4095 + 1024));
+
+        for &(kind, nsym) in &[(1u32, 1u32), (2, 1), (3, 4), (2, 0)] {
+            let mut off = Model::new();
+            if kind == 2 && nsym == 1 {
+                off.scan_len = 1;
+                off.prev_kind = 0;
+                off.scan_list[0] = 0; // sign=true suppresses R23
+            }
+            let p = off.predict(3000, 7, kind, nsym, 0, 0, 0);
+            assert_eq!(off.n18, 0, "kind={kind} nsym={nsym}");
+            assert_eq!(off.pending18, [(0, 0); 8]);
+            off.update(1, &p);
+            assert!(off.bias18.iter().all(|&(s, h)| s == 0 && h == 0));
+        }
+        // R21 key uses typed_calls & 15 (masked low nibble).
+        let mut masked = Model::new();
+        masked.typed_calls = 0x1234_0077;
+        let _ = masked.predict(pbase, 7, 2, 2, 0, 0, 0);
+        let want_r21 = bias18_cell(19, mix_hash(7, pb)) as u32;
+        let want_r22 = bias18_cell(9, mix_hash(pb, 0)) as u32;
+        assert_eq!(masked.pending18[0].0, want_r22);
+        assert_eq!(masked.pending18[1].0, want_r21);
+
+        // Warm correction, clamp +-1024, and U18 using pre-adjustment out.
+        for &(s_seed, want_final, want_d) in &[
+            (1i64 << 40, 2304i32, 1024i64),
+            (-(1i64 << 40), 1792, -1024),
+            (16_896, 2176, 512),
+        ] {
+            let mut base = Model::new();
+            let pre = base.predict(pbase, 7, 2, 2, 0, 0, 0);
+            assert_eq!(pre.final_p, 2048);
+            let mut warm = Model::new();
+            warm.bias18[cell] = (s_seed, 4096);
+            let pw = warm.predict(pbase, 7, 2, 2, 0, 0, 0);
+            let d = (4096 * s_seed / (4096 + 131_072)).clamp(-1024, 1024);
+            assert_eq!(d, want_d);
+            let p = i64::from(pre.final_p);
+            let want = (pre.final_p + rounddiv(p * (4096 - p) * d, 1 << 24) as i32)
+                .clamp(1, 4095);
+            assert_eq!(pw.final_p, want);
+            if want_d.abs() == 1024 {
+                assert_eq!(pw.final_p, want_final);
+            }
+            assert_eq!(warm.pending18[..warm.n18].len(), 2);
+            assert!(warm.pending18[..warm.n18]
+                .iter()
+                .any(|&(i, pv)| i as usize == cell && pv == pre.final_p));
+            warm.update(1, &pw);
+            let pp = i64::from(pre.final_p);
+            let exp_s = s_seed + (4096 - pp);
+            let exp_h = 4096 + ((pp * (4096 - pp) + 2048) >> 12);
+            assert_eq!(warm.bias18[cell], (exp_s, exp_h));
+        }
+
+        // Signed s and h halve at h >= 2^26 (truncation toward zero on odd s).
+        for &(bit, s_seed) in &[(1u32, -3i64), (0, -3)] {
+            let pre = Model::new().predict(pbase, 7, 2, 2, 0, 0, 0);
+            let pp = i64::from(pre.final_p);
+            let v = (pp * (4096 - pp) + 2048) >> 12;
+            let mut halve = Model::new();
+            halve.bias18[cell] = (s_seed, (1 << 26) - v);
+            let ph = halve.predict(pbase, 7, 2, 2, 0, 0, 0);
+            halve.update(bit, &ph);
+            let s_sum = s_seed + 4096 * i64::from(bit) - pp;
+            assert_eq!(halve.bias18[cell], (s_sum / 2, 1 << 25));
+        }
+
+        // Deterministic encoder/decoder state incl. warm bias row.
+        let configure = |m: &mut Model| {
+            m.bit_pos = 100_000;
+            m.bias18[bias18_cell(19, mix_hash(0, p_bucket(2048)))] = (200_000, 20_000);
+            m.bias18[bias18_cell(19, mix_hash(1, p_bucket(3000)))] = (-150_000, 3_000);
+        };
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 3000, 7, 2, 2, 0, 0, 0),
+            (1, 2048, 7, 2, 3, 1, 0, 0),
+            (0, 1500, 7, 0, 2, 0, 0, 0),
+        ];
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(em.bias18, dm.bias18);
+        assert_eq!(em.pending18, dm.pending18);
+        assert_eq!(em.n18, 0);
+        assert_ne!(em.bias18, Model::new().bias18);
+    }
+
+    #[test]
+    fn round18_bias18_r22_guard_mapping_sequential_and_identity() {
+        let pbase = 2048i32;
+        let pb = p_bucket(pbase);
+
+        // Guard is exactly kind==2 && nsym>1, shared with R21.
+        for &(kind, nsym) in &[(1u32, 3u32), (2, 0), (2, 1), (3, 2)] {
+            let mut fresh = Model::new();
+            fresh.prev_pb = 17;
+            if kind == 2 && nsym == 1 {
+                fresh.scan_len = 1;
+                fresh.prev_kind = 0;
+                fresh.scan_list[0] = 0; // sign=true suppresses R23
+            }
+            let base = fresh.predict(pbase, 7, kind, nsym, 0, 0, 0);
+            let mut m = Model::new();
+            m.prev_pb = 17;
+            if kind == 2 && nsym == 1 {
+                m.scan_len = 1;
+                m.prev_kind = 0;
+                m.scan_list[0] = 0;
+            }
+            m.bias18[bias18_cell(9, mix_hash(pb, 17))] = (500_000, 8192);
+            let p = m.predict(pbase, 7, kind, nsym, 0, 0, 0);
+            assert_eq!(m.n18, 0, "kind={kind} nsym={nsym}");
+            assert_eq!(p.final_p, base.final_p);
+            m.update(1, &p);
+            assert_eq!(m.bias18[bias18_cell(9, mix_hash(pb, 17))], (500_000, 8192));
+        }
+
+        // Row 9 uses exact key mix_hash(pb, prev_pb), ordered before row 19/21.
+        let mut fresh = Model::new();
+        fresh.prev_pb = 23;
+        fresh.typed_calls = 0x99;
+        let pre0 = fresh.predict(pbase, 7, 2, 3, 0, 0, 0).final_p;
+        let mut m = Model::new();
+        m.prev_pb = 23;
+        m.typed_calls = 0x99;
+        let p = m.predict(pbase, 7, 2, 3, 0, 0, 0);
+        let r22 = bias18_cell(9, mix_hash(pb, 23));
+        let r21 = bias18_cell(19, mix_hash(9, pb));
+        assert_eq!(m.n18, 2);
+        assert_eq!(m.pending18[0], (r22 as u32, pre0));
+        assert_eq!(m.pending18[1], (r21 as u32, pre0));
+        assert_eq!(p.final_p, pre0);
+
+        // Cold row leaves out unchanged; warm R22 changes pre for the later R21 row.
+        let mut c = Model::new();
+        c.prev_pb = 23;
+        c.typed_calls = 0x99;
+        c.bias18[r22] = (1 << 40, 4095);
+        assert_eq!(c.predict(pbase, 7, 2, 3, 0, 0, 0).final_p, pre0);
+
+        let mut w = Model::new();
+        w.prev_pb = 23;
+        w.typed_calls = 0x99;
+        w.bias18[r22] = (1 << 40, 4096); // d=+1024
+        w.bias18[r21] = (-(1 << 40), 4096); // d=-1024 from newer out
+        let pw = w.predict(pbase, 7, 2, 3, 0, 0, 0);
+        let p1 = i64::from(pre0);
+        let out1 = (pre0 + rounddiv(p1 * (4096 - p1) * 1024, 1 << 24) as i32)
+            .clamp(1, 4095);
+        assert_eq!(w.pending18[0], (r22 as u32, pre0));
+        assert_eq!(w.pending18[1], (r21 as u32, out1));
+        let p2 = i64::from(out1);
+        let want = (out1 + rounddiv(p2 * (4096 - p2) * (-1024), 1 << 24) as i32)
+            .clamp(1, 4095);
+        assert_eq!(pw.final_p, want);
+        w.update(0, &pw);
+        // U18 uses each row's saved pre and updates both cells.
+        let q1 = i64::from(pre0);
+        let q2 = i64::from(out1);
+        assert_eq!(
+            w.bias18[r22],
+            ((1 << 40) - q1, 4096 + ((q1 * (4096 - q1) + 2048) >> 12))
+        );
+        assert_eq!(
+            w.bias18[r21],
+            (
+                -(1 << 40) - q2,
+                4096 + ((q2 * (4096 - q2) + 2048) >> 12)
+            )
+        );
+    }
+
+    #[test]
+    fn round18_bias18_r23_guard_key_warm_and_update() {
+        let pbase = 2048i32;
+        let pb = p_bucket(pbase);
+        let hist = 0x1234_0055u32;
+        let key = mix_hash(hist & 15, pb);
+        let cell = bias18_cell(20, key);
+
+        let mut fresh = Model::new();
+        fresh.hist = hist;
+        let pre0 = fresh.predict(pbase, 7, 2, 1, 0, 0, 0).final_p;
+        assert_eq!(fresh.n18, 1);
+        assert_eq!(fresh.pending18[0], (cell as u32, pre0));
+
+        // Cold h=4095 is exact identity and preserves state.
+        let mut cold = Model::new();
+        cold.hist = hist;
+        cold.bias18[cell] = (1 << 40, 4095);
+        let pc = cold.predict(pbase, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pc.final_p, pre0);
+        assert_eq!(cold.pending18[0], (cell as u32, pre0));
+        assert_eq!(cold.bias18[cell], (1 << 40, 4095));
+
+        // Warm delta clamp and update using pre-adjustment out.
+        for &(s_seed, want_d) in &[(1i64 << 40, 1024i64), (-(1i64 << 40), -1024)] {
+            let mut w = Model::new();
+            w.hist = hist;
+            w.bias18[cell] = (s_seed, 4096);
+            let pw = w.predict(pbase, 7, 2, 1, 0, 0, 0);
+            let p = i64::from(pre0);
+            let want = (pre0 + rounddiv(p * (4096 - p) * want_d, 1 << 24) as i32)
+                .clamp(1, 4095);
+            assert_eq!(pw.final_p, want);
+            assert_eq!(w.pending18[0], (cell as u32, pre0));
+            w.update(1, &pw);
+            assert_eq!(
+                w.bias18[cell],
+                (s_seed + 4096 - p, 4096 + ((p * (4096 - p) + 2048) >> 12))
+            );
+        }
+
+        // Key masks hist to low nibble; other hist bits do not change the cell.
+        for &(h, lo) in &[(0x1234_00f3u32, 3u32), (0x0000_0003, 3), (0xffff_ff05, 5)] {
+            let mut m = Model::new();
+            m.hist = h;
+            let _ = m.predict(pbase, 7, 2, 1, 0, 0, 0);
+            assert_eq!(
+                m.pending18[0].0 as usize,
+                bias18_cell(20, mix_hash(lo, pb))
+            );
+        }
+
+        // sign=true (kind2 nsym1) suppresses R23 and leaves state untouched.
+        let mut sign = Model::new();
+        sign.hist = hist;
+        sign.scan_len = 1;
+        sign.scan_cursor = 0;
+        sign.prev_kind = 0;
+        sign.scan_list[0] = 0;
+        sign.bias18[cell] = (500_000, 8192);
+        let mut base = Model::new();
+        base.hist = hist;
+        base.scan_len = 1;
+        base.scan_cursor = 0;
+        base.prev_kind = 0;
+        base.scan_list[0] = 0;
+        let ps = sign.predict(pbase, 7, 2, 1, 0, 0, 0);
+        let pb0 = base.predict(pbase, 7, 2, 1, 0, 0, 0);
+        assert_eq!(sign.n18, 0);
+        assert_eq!(sign.pending18, [(0, 0); 8]);
+        assert_eq!(ps.final_p, pb0.final_p);
+        sign.update(1, &ps);
+        assert_eq!(sign.bias18[cell], (500_000, 8192));
+
+        // Other kinds/widths never write row 20.
+        for &(kind, nsym) in &[(0u32, 1u32), (2, 2), (2, 3), (3, 1), (4, 4)] {
+            let mut m = Model::new();
+            m.hist = hist;
+            let _ = m.predict(pbase, 7, kind, nsym, 0, 0, 0);
+            for &(i, _) in &m.pending18[..m.n18] {
+                let row = i as usize / 16384;
+                assert_ne!(row, 20, "kind={kind} nsym={nsym}");
+            }
+        }
+    }
+
+    #[test]
+    fn round18_r24_idle_r13_slot7_input46_mask_update_and_guard() {
+        // Exact key/mask/input46 mapping for kind==0.
+        for &(pbase, prev_pb, hist, bit) in &[
+            (2048i32, 0u32, 0u32, 1u32),
+            (3000, 7, 0x15a, 0),
+            (1000, 31, 0x3ff, 1),
+            (3900, 3, 0x10, 0),
+        ] {
+            let mut m = Model::new();
+            m.prev_pb = prev_pb;
+            m.hist = hist;
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            let key = mix_hash(
+                p_bucket(pbase),
+                (prev_pb << 5) | (hist & 15),
+            );
+            let idx = key as usize & m.r13cts[7].mask();
+            assert_eq!(m.r13_cur_mask, 1 << 7);
+            let mut want_idx = [u32::MAX; 10];
+            want_idx[7] = idx as u32;
+            assert_eq!(m.r13_cur_idxs, want_idx);
+            let want_in = stretch(m.r13cts[7].p_premasked(idx)).clamp(-768, 768);
+            assert_eq!(p.inputs[39 + 7], want_in);
+            for j in 0..R13_N_TABLES {
+                if j != 7 {
+                    assert_eq!(p.inputs[39 + j], 0, "slot={j}");
+                    assert_eq!(m.r13cts[j].p_premasked(0), 2048, "slot={j}");
+                }
+            }
+            let before = p.inputs[46];
+            m.update(bit, &p);
+            assert_eq!(m.r13_cur_mask, 0);
+            assert_eq!(m.r13_cur_idxs, want_idx);
+            let mut ref_ct = CounterTable::with_limit(R13_CT_BITS, R13_CT_LIMIT);
+            ref_ct.update_premasked(idx, bit);
+            assert_eq!(m.r13cts[7].p_premasked(idx), ref_ct.p_premasked(idx));
+            // Next prediction reads updated table through mask loop.
+            m.prev_pb = prev_pb;
+            m.hist = hist;
+            let p2 = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            assert_eq!(
+                p2.inputs[46],
+                stretch(m.r13cts[7].p_premasked(idx)).clamp(-768, 768)
+            );
+            if bit == 1 {
+                assert!(p2.inputs[46] > before);
+            } else {
+                assert!(p2.inputs[46] < before);
+            }
+        }
+
+        // Guard off: kind!=0 leaves slot7/input46 untouched at predict and update.
+        for &(kind, nsym) in &[(1u32, 1u32), (2, 1), (2, 2), (3, 2), (4, 4)] {
+            let pbase = 3000i32;
+            let (prev_pb, hist) = (5u32, 9u32);
+            let mut m = Model::new();
+            m.prev_pb = prev_pb;
+            m.hist = hist;
+            let idx = mix_hash(
+                p_bucket(pbase),
+                (prev_pb << 5) | (hist & 15),
+            ) as usize
+                & m.r13cts[7].mask();
+            for _ in 0..8 {
+                m.r13cts[7].update_premasked(idx, 1);
+            }
+            let before = m.r13cts[7].p_premasked(idx);
+            let p = m.predict(pbase, 7, kind, nsym, 0, 0, 0);
+            assert_eq!(p.inputs[46], 0, "kind={kind} nsym={nsym}");
+            assert_eq!(m.r13_cur_mask, 0);
+            assert_eq!(m.r13_cur_idxs, [u32::MAX; 10]);
+            m.update(0, &p);
+            assert_eq!(m.r13cts[7].p_premasked(idx), before);
+        }
+
+        // Guard-off prediction is independent of a seeded col46 weight.
+        let sel = Model::new().predict(3000, 7, 1, 1, 0, 0, 0).sel;
+        let mut base = Model::new();
+        let pb = base.predict(3000, 7, 1, 1, 0, 0, 0);
+        let mut seeded = Model::new();
+        seeded.weights[sel * N_INPUTS + 46] = 1 << 20;
+        let ps = seeded.predict(3000, 7, 1, 1, 0, 0, 0);
+        assert_eq!(pb.inputs[46], 0);
+        assert_eq!(ps.inputs[46], 0);
+        assert_eq!(ps.final_p, pb.final_p);
+        seeded.update(1, &ps);
+        assert_eq!(seeded.weights[sel * N_INPUTS + 46], 1 << 20);
+    }
+
+    #[test]
+    fn round18_r25_idle_input50_value_clamp_guard_and_update() {
+        let cases = [
+            (600u32, 100u32, 400i32),
+            (100, 100, -100),
+            (1000, 0, 768),
+            (800, 100, 600),
+            (300, 100, 100),
+            (4000, 0, -768),
+            (1500, 1500, -768),
+            (1023, 0, 768),
+        ];
+        for &(scan_end, scan_i, want) in &cases {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_end = scan_end;
+            m.scan_i = scan_i;
+            let p = m.predict(2048, 7, 4, 4, 2, 0, 0);
+            let geo_r = scan_r(scan_end, scan_i);
+            let raw = 2 * geo_r as i32 - scan_end as i32;
+            assert_eq!(raw.clamp(-768, 768), want);
+            assert_eq!(p.inputs[50], want, "end={scan_end} i={scan_i}");
+        }
+
+        // Guard is exactly active = kind==4 && nsym==4 && scan_active.
+        let off = [
+            (4u32, 4u32, false),
+            (4, 5, true),
+            (4, 0, true),
+            (0, 4, true),
+            (2, 4, true),
+            (3, 4, true),
+        ];
+        for &(kind, nsym, scan_active) in &off {
+            let mut m = Model::new();
+            m.scan_active = scan_active;
+            m.scan_end = 600;
+            m.scan_i = 100;
+            let p = m.predict(2048, 7, kind, nsym, 2, 0, 0);
+            assert_eq!(p.inputs[50], 0, "kind={kind} nsym={nsym} active={scan_active}");
+        }
+
+        // !active prediction is independent of a seeded col50 weight.
+        let probe = Model::new().predict(2048, 7, 4, 4, 2, 0, 0);
+        let mut base = Model::new();
+        let pb = base.predict(2048, 7, 4, 4, 2, 0, 0);
+        let mut seeded = Model::new();
+        seeded.weights[probe.sel * N_INPUTS + 50] = 1 << 20;
+        let ps = seeded.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(pb.inputs[50], 0);
+        assert_eq!(ps.inputs[50], 0);
+        assert_eq!(ps.final_p, pb.final_p);
+        seeded.update(1, &ps);
+        assert_eq!(seeded.weights[probe.sel * N_INPUTS + 50], 1 << 20);
+
+        // Standard mixer update changes col50 using its standard bool/CDF rules.
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_end = 600;
+        m.scan_i = 100;
+        let p = m.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(p.inputs[50], 400);
+        let base = p.sel * N_INPUTS;
+        assert_eq!(m.weights[base + 50], 0);
+        assert_eq!(m.shared[4][50], 0);
+        let err = 4096 - i64::from(p.pr);
+        let mut raw_d = rounddiv(err * i64::from(p.inputs[50]), 1 << 12);
+        if p.kind == 4 && (p.nsym != 4 || p.share >= 32768) {
+            raw_d *= 2;
+        }
+        let d = six_way_learning_step(
+            slow_established_step(raw_d, p.kind, p.nsym, 50),
+            p.kind,
+            p.nsym,
+        );
+        let g = rounddiv(d, 4);
+        assert_ne!(d, 0);
+        m.update(1, &p);
+        assert_eq!(i64::from(m.shared[4][50]), g);
+        assert_eq!(i64::from(m.weights[base + 50]), d - g);
+    }
+
+    #[test]
+    fn round18_rows_inputs_disjointness_and_dimensions() {
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(R13_BASE_INPUT, 39);
+        assert_eq!(R13_N_TABLES, 10);
+        assert_eq!(N_COUNTERS, 32);
+        let m = Model::new();
+        assert_eq!(m.bias18.len(), 24 * 16384);
+        assert_eq!(m.pending18.len(), 8);
+
+        // Owned bias rows are distinct and stay inside the 24-row bank.
+        let rows = [19usize, 9, 20]; // R21, R22, R23
+        for (i, &r) in rows.iter().enumerate() {
+            assert!(r < 24);
+            for &s in &rows[i + 1..] {
+                assert_ne!(r, s);
+                let (lo_a, hi_a) = (r * 16384, (r + 1) * 16384);
+                let (lo_b, hi_b) = (s * 16384, (s + 1) * 16384);
+                assert!(hi_a <= lo_b || hi_b <= lo_a);
+            }
+        }
+
+        // R24 uses only slot7/input46; R25 only input50.
+        let r24_input = R13_BASE_INPUT + 7;
+        let r25_input = 50usize;
+        assert_eq!(r24_input, 46);
+        assert_ne!(r24_input, r25_input);
+        assert!((R13_BASE_INPUT..R13_BASE_INPUT + R13_N_INPUTS).contains(&r24_input));
+        assert!((R13_BASE_INPUT..R13_BASE_INPUT + R13_N_INPUTS).contains(&r25_input));
+        // Neither collides with the active feature columns.
+        let active_cols = [0usize, 3, 49, 51, 55, 58];
+        for &c in &active_cols {
+            assert_ne!(c, r24_input);
+            assert_ne!(c, r25_input);
+        }
+        // Fresh base weights are unchanged for both idle columns.
+        for s in 0..N_SETS {
+            assert_eq!(m.weights[s * N_INPUTS + 46], 0);
+            assert_eq!(m.weights[s * N_INPUTS + 50], 0);
+        }
+        assert!(m.shared.iter().all(|row| row[46] == 0 && row[50] == 0));
     }
 }
