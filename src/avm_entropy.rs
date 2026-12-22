@@ -847,6 +847,8 @@ struct Model {
     sym_entries: Vec<SymbolEntry>,
     sym_active_counts: [u16; 16],
     sym_active_index: usize,
+    cal: Vec<(i64, i64)>,
+    pending: (usize, i32),
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -959,6 +961,8 @@ impl Model {
             sym_entries: vec![SymbolEntry::EMPTY; SYM_ENTRIES],
             sym_active_counts: [0; 16],
             sym_active_index: 0,
+            cal: vec![(0, 0); 25 * 256],
+            pending: (usize::MAX, 0),
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -1722,6 +1726,93 @@ impl Model {
                 out = pr;
             }
         }
+        let a = (out >> 9) as u32;
+        let b = (base_p >> 9) as u32;
+        let c = (pr > base_p) as u32;
+        let f = (k != 16) as u32;
+        let g = (self.scan_i < 8) as u32;
+        let l = node >> 8;
+        let u = scan_plane_at(&self.plane, x + 1, y);
+        let v = scan_plane_at(&self.plane, x, y + 1);
+        let r = geo_r;
+        let q = kind == 4 && !active;
+        let mut pick: Option<(usize, u32)> = None;
+        if root && r <= 4 { pick = Some((0, 2 * r + c)); }
+        if root && r > 4 && x == 0 { pick = Some((1, 2 * tc + c)); }
+        if root && r > 4 && x != 0 && y == 0 { pick = Some((2, 2 * x.min(15) + c)); }
+        if root && r > 4 && x * y != 0 && m == 0 { pick = Some((3, 4 * tc + 2 * g + c)); }
+        if root && r > 4 && x * y != 0 && m != 0 { pick = Some((4, 4 * tc + 2 * u32::from(u > v) + c)); }
+        if inner && node == 2 { pick = Some((5, 2 * tc + c)); }
+        if inner && node == 4 { pick = Some((6, 4 * geo_m.min(7) + 2 * c + f)); }
+        if inner && node == 0x104 { pick = Some((7, 4 * tc + 2 * u32::from(m != 0) + c)); }
+        if inner && node == 0x204 { pick = Some((8, 4 * m.min(7) + 2 * c + f)); }
+        if active && self.scan_ext {
+            pick = Some((9, 4 * (l & 3) + 2 * u32::from(node > 65535) + c));
+        }
+        if q && nsym == 3 { pick = Some((11, 4 * b + 2 * c + u32::from(node == 3))); }
+        if q && nsym == 4 && node == 0x10004 {
+            pick = Some((12, 4 * b + 2 * c + u32::from(self.z > 0)));
+        }
+        if q && nsym == 4 && node != 0x10004 {
+            pick = Some((13, 4 * (l & 3) + 2 * c + u32::from(node == 2)));
+        }
+        if q && nsym == 5 { pick = Some((14, 4 * (node & 7) + 2 * c + f)); }
+        if q && nsym == 6 {
+            pick = Some((15, 4 * self.six.min(7) + 2 * c + u32::from(node == 6)));
+        }
+        if q && nsym == 7 { pick = Some((16, 4 * l + 2 * c + u32::from(node == 7))); }
+        if q && nsym == 8 && l < 4 { pick = Some((17, 4 * l + 2 * c + f)); }
+        if q && nsym >= 8 && !(nsym == 8 && l < 4) {
+            let t = if nsym == 8 {
+                4 * l + 2 * c + f
+            } else {
+                4 * (nsym - 9).min(3) + 2 * c + u32::from(node == nsym)
+            };
+            pick = Some((18, t));
+        }
+        if kind == 0 && self.bool_run == 0 {
+            pick = Some((19, 4 * b + 2 * c + u32::from(self.prev_kind == 2)));
+        }
+        if kind == 0 && self.bool_run != 0 {
+            pick = Some((20, 4 * self.bool_run.min(7) + 2 * c + (self.hist & 1)));
+        }
+        if sign {
+            pick = Some((
+                21,
+                4 * (self.prev_entry & 7) + 2 * u32::from(self.scan_cursor == 0) + c,
+            ));
+        }
+        if kind == 2 && nsym == 1 && !sign {
+            pick = Some((
+                22,
+                4 * self.r4_q.min(7) + 2 * u32::from(self.prev_kind == 3) + c,
+            ));
+        }
+        if kind == 2 && nsym > 1 {
+            pick = Some((
+                23,
+                4 * node.min(7) + 2 * u32::from(node + 1 == nsym) + c,
+            ));
+        }
+        if matches!(kind, 1 | 3) {
+            pick = Some((
+                24,
+                4 * node.min(7) + 2 * u32::from(kind == 1) + c,
+            ));
+        }
+        self.pending = (usize::MAX, 0);
+        if let Some((j, t)) = pick {
+            debug_assert!(t < 32);
+            let i = 256 * j + (8 * t + a) as usize;
+            self.pending = (i, out);
+            let (s, hess) = self.cal[i];
+            let warm = if j == 21 || j == 22 { 65536 } else { 4096 };
+            if hess >= warm {
+                let d = (4096 * s / (hess + 4096 * 32)).clamp(-3072, 3072);
+                let p = i64::from(out);
+                out = (out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+            }
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -1750,6 +1841,14 @@ impl Model {
 
     #[inline]
     fn update(&mut self, bit: u32, pred: &Prediction) {
+        let (i, p) = self.pending;
+        if i != usize::MAX {
+            let p = i64::from(p);
+            let (s, h) = &mut self.cal[i];
+            *s += 4096 * i64::from(bit) - p;
+            *h += (p * (4096 - p) + 2048) >> 12;
+            if *h >= 1 << 26 { *h /= 2; *s /= 2; }
+        }
         for (slot, &counter) in EXTRA_COUNTERS.iter().enumerate() {
             if let Some(idx) = pred.extra[slot] {
                 self.counts[counter].update_premasked(idx, bit);
@@ -13687,5 +13786,2974 @@ mod tests {
         let pb = b.predict(2048, 7, 4, 4, 2, 3, 0);
         assert_eq!(pa.nsym, pb.nsym);
         assert_ne!(a.live[1], b.live[1]);
+    }
+
+
+
+    type R11Entry = (u32, i32, u32, u32, u32, u32, u32, u32);
+
+    fn r11_model_root(r: u32, scan_i: u32, tc: u32, u: u8, v: u8) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = scan_i + r;
+        m.scan_i = scan_i;
+        m.tc = tc;
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let (x, y) = (u32::from(x8), u32::from(y8));
+        if x + 1 < 32 && y < 32 {
+            m.plane[(32 * (x + 1) + y) as usize] = u;
+        }
+        if x < 32 && y + 1 < 32 {
+            m.plane[(32 * x + y + 1) as usize] = v;
+        }
+        m
+    }
+
+    fn r11_r_for(x: u8, y: u8) -> u32 {
+        for r in 1..=1023u32 {
+            if XY[r as usize - 1] == (x, y) {
+                return r;
+            }
+        }
+        panic!("coordinate not in scan table");
+    }
+
+    fn r11_check_t(p: &Prediction, m: &Model, j: usize, want_t: u32) {
+        assert!(want_t < 32, "t must fit five bits");
+        let (idx, out_pre) = m.pending;
+        let base = 256 * j;
+        assert!(idx >= base && idx < base + 256, "pending bank {j} idx {idx}");
+        let off = idx - base;
+        assert_eq!((off / 8) as u32, want_t, "t mismatch");
+        assert_eq!((off % 8) as u32, (out_pre >> 9) as u32, "a mismatch");
+        assert!(p.final_p >= 1 && p.final_p <= 4095);
+    }
+
+    fn r11_expected_d(s: i64, hess: i64) -> i64 {
+        (4096 * s / (hess + 4096 * 32)).clamp(-3072, 3072)
+    }
+
+    fn r11_apply_estimator(out_pre: i32, s: i64, hess: i64) -> i32 {
+        let d = r11_expected_d(s, hess);
+        let p = i64::from(out_pre);
+        (out_pre + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095)
+    }
+
+    fn r11_expected_update(s0: i64, h0: i64, bit: u32, out_pre: i32) -> (i64, i64) {
+        let p = i64::from(out_pre);
+        let mut s = s0 + 4096 * i64::from(bit) - p;
+        let mut h = h0 + ((p * (4096 - p) + 2048) >> 12);
+        if h >= 1 << 26 {
+            h /= 2;
+            s /= 2;
+        }
+        (s, h)
+    }
+
+    fn r11_codec_roundtrip<F: Fn(&mut Model) + Copy>(
+        configure: F,
+        entries: &[R11Entry],
+    ) -> (
+        Vec<u8>,
+        Vec<u32>,
+        Vec<Prediction>,
+        Vec<(i64, i64)>,
+        (usize, i32),
+    ) {
+        let mut enc_model = Model::new();
+        configure(&mut enc_model);
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: enc_model };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            enc_state.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let enc_cal = enc_state.model.cal.clone();
+        let enc_pending = enc_state.model.pending;
+        let bytes = enc_state.enc.finish();
+
+        let mut dec_model = Model::new();
+        configure(&mut dec_model);
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(_, pbase, site, kind, nsym, node, tag, shape) in entries {
+            decoded.push(dec_state.code_bit(pbase, site, kind, nsym, node, tag, shape));
+        }
+        assert_eq!(enc_state.model.trace, dec_state.model.trace, "prediction traces differ");
+        assert_eq!(enc_state.model.cal, dec_state.model.cal, "cal state differs");
+        assert_eq!(enc_state.model.pending, dec_state.model.pending, "pending differs");
+        assert_eq!(enc_state.model.weights, dec_state.model.weights);
+        assert_eq!(enc_state.model.shared, dec_state.model.shared);
+        assert_eq!(enc_state.model.bias, dec_state.model.bias);
+        assert_eq!(enc_state.model.shares, dec_state.model.shares);
+        assert_eq!(enc_state.model.wide_share, dec_state.model.wide_share);
+        assert_eq!(enc_state.model.gain, dec_state.model.gain);
+        assert_eq!(enc_state.model.r, dec_state.model.r);
+        assert_eq!(enc_state.model.hist, dec_state.model.hist);
+        assert_eq!(enc_state.model.scan_i, dec_state.model.scan_i);
+        for (i, &(bit, ..)) in entries.iter().enumerate() {
+            assert_eq!(decoded[i], bit, "event {i}");
+        }
+        (bytes, decoded, enc_trace, enc_cal, enc_pending)
+    }
+
+    fn r11_check_off_case<F: Fn() -> Model>(
+        j: usize,
+        make: F,
+        pbase: i32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+    ) {
+        let mut base = make();
+        let p_base = base.predict(pbase, 7, kind, nsym, node, 0, 0);
+        let base_pending = base.pending;
+        let base_final = p_base.final_p;
+        assert!(
+            base_pending.0 == usize::MAX || base_pending.0 / 256 != j,
+            "off gate wrongly picked bank {j}"
+        );
+
+        let mut seeded = make();
+        let lo = j * 256;
+        let hi = lo + 256;
+        for k in lo..hi {
+            seeded.cal[k] = (
+                if k % 2 == 0 { 1i64 << 40 } else { -(1i64 << 40) },
+                100_000,
+            );
+        }
+        let p_seeded = seeded.predict(pbase, 7, kind, nsym, node, 0, 0);
+        assert_eq!(seeded.pending, base_pending, "off gate pending changed by bank {j}");
+        assert_eq!(p_seeded.final_p, base_final, "off gate was affected by bank {j}");
+        let before = seeded.cal[lo..hi].to_vec();
+        seeded.update(1, &p_seeded);
+        assert_eq!(&seeded.cal[lo..hi], &before[..], "off gate updated bank {j}");
+    }
+
+    fn r11_check_calibration_mechanics<F: Fn() -> Model + Copy>(
+        j: usize,
+        make_fire: F,
+        pbase_fire: i32,
+        seed_s: i64,
+        seed_hess: i64,
+    ) {
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_SETS, 573);
+        let mut fresh = Model::new();
+        assert_eq!(fresh.cal.len(), 25 * 256);
+        assert!(fresh.cal.iter().all(|&v| v == (0, 0)));
+        assert_eq!(fresh.pending, (usize::MAX, 0));
+
+        let mut m0 = make_fire();
+        let p0 = m0.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        let pre0 = hedge_prob(p0.share, p0.pr, p0.base_p);
+        assert_eq!(p0.final_p, pre0, "zero state must not calibrate");
+        let (idx, out_pre) = m0.pending;
+        assert_ne!(idx, usize::MAX);
+        assert_eq!(idx / 256, j);
+        let off = idx - 256 * j;
+        assert!(off < 256);
+        assert_eq!(off % 8, (out_pre >> 9) as usize);
+        assert!((off / 8) < 32);
+        assert_eq!(out_pre, pre0);
+        assert!(m0.cal.iter().all(|&v| v == (0, 0)));
+
+        // Zero-state update touches only the selected cell and leaves pending intact.
+        let mut zero = make_fire();
+        let pz = zero.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        zero.update(1, &pz);
+        let pv = i64::from(out_pre);
+        let inc = (pv * (4096 - pv) + 2048) >> 12;
+        assert_eq!(zero.cal[idx], (4096 - pv, inc));
+        for (k, &cell) in zero.cal.iter().enumerate() {
+            if k != idx {
+                assert_eq!(cell, (0, 0), "zero update touched cell {k}");
+            }
+        }
+        assert_eq!(zero.pending, (idx, out_pre));
+
+        // Below warm-up: no correction even with extreme score.
+        for &hess in &[0i64, 1, seed_hess, 4095] {
+            let mut m = make_fire();
+            m.cal[idx] = (seed_s, hess);
+            let p = m.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(m.pending, (idx, out_pre));
+            assert_eq!(p.final_p, out_pre, "hess {hess} must be cold");
+            assert_eq!(m.cal[idx], (seed_s, hess));
+        }
+        let mut below_extreme = make_fire();
+        below_extreme.cal[idx] = (1i64 << 40, 4095);
+        let pb = below_extreme.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pb.final_p, out_pre);
+        assert_eq!(below_extreme.cal[idx], (1i64 << 40, 4095));
+
+        // At and above warm-up: exact estimator; s == 0 is neutral.
+        for &hess in &[4096i64, 4097, 8192, 128_000] {
+            let mut m = make_fire();
+            m.cal[idx] = (seed_s, hess);
+            let p = m.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(m.pending, (idx, out_pre));
+            assert_eq!(
+                p.final_p,
+                r11_apply_estimator(out_pre, seed_s, hess),
+                "warm hess {hess}"
+            );
+            assert_eq!(m.cal[idx], (seed_s, hess));
+        }
+        let mut neutral = make_fire();
+        neutral.cal[idx] = (0, 4096);
+        let pn = neutral.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pn.final_p, out_pre);
+
+        // Both bit signs update score/information exactly, using pre-cal out.
+        for &bit in &[0u32, 1u32] {
+            let s0 = 1234i64;
+            let h0 = 1000i64;
+            let mut m = make_fire();
+            m.cal[idx] = (s0, h0);
+            let p = m.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(p.final_p, out_pre);
+            assert_eq!(m.pending, (idx, out_pre));
+            m.update(bit, &p);
+            let want = r11_expected_update(s0, h0, bit, out_pre);
+            assert_eq!(m.cal[idx], want, "bit {bit}");
+            assert_eq!(m.pending, (idx, out_pre));
+            for (k, &cell) in m.cal.iter().enumerate() {
+                if k != idx {
+                    assert_eq!(cell, (0, 0), "bit {bit} touched cell {k}");
+                }
+            }
+        }
+        // Warm prediction calibration does not change which out is learned.
+        let mut warm_upd = make_fire();
+        warm_upd.cal[idx] = (seed_s, 4096);
+        let pw = warm_upd.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pw.final_p, r11_apply_estimator(out_pre, seed_s, 4096));
+        warm_upd.update(1, &pw);
+        assert_eq!(
+            warm_upd.cal[idx],
+            r11_expected_update(seed_s, 4096, 1, out_pre)
+        );
+
+        // Halving at exactly 1<<26, with truncation toward zero for both signs.
+        for &s1 in &[-5i64, 5i64] {
+            let s0 = s1 - (4096 - pv);
+            let h0 = (1i64 << 26) - inc;
+            let mut m = make_fire();
+            m.cal[idx] = (s0, h0);
+            let p = m.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(m.pending, (idx, out_pre));
+            m.update(1, &p);
+            let h1 = h0 + inc;
+            assert_eq!(h1, 1i64 << 26);
+            assert_eq!(m.cal[idx], (s1 / 2, h1 / 2), "halve s1 {s1}");
+            assert_eq!(m.pending, (idx, out_pre));
+        }
+        let h0 = (1i64 << 26) - inc - 1;
+        let s0 = -7i64;
+        let mut just_below = make_fire();
+        just_below.cal[idx] = (s0, h0);
+        let pjb = just_below.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        just_below.update(1, &pjb);
+        let s1 = s0 + 4096 - pv;
+        let h1 = h0 + inc;
+        assert!(h1 < 1i64 << 26);
+        assert_eq!(just_below.cal[idx], (s1, h1));
+
+        // Score derivative clamping to +-3072 and unclamped exactness.
+        for &(s, hess) in &[
+            (1i64 << 40, 4096),
+            (-(1i64 << 40), 4096),
+            (8192i64, 4096),
+            (-8192i64, 4096),
+        ] {
+            let mut m = make_fire();
+            m.cal[idx] = (s, hess);
+            let p = m.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(p.final_p, r11_apply_estimator(out_pre, s, hess));
+            let raw_d = 4096 * s / (hess + 4096 * 32);
+            if s.abs() > 1 << 30 {
+                assert!(raw_d.abs() > 3072);
+                assert_eq!(r11_expected_d(s, hess).abs(), 3072);
+            } else {
+                assert!(raw_d.abs() < 3072);
+                assert_eq!(r11_expected_d(s, hess), raw_d);
+            }
+            assert!(p.final_p >= 1 && p.final_p <= 4095);
+        }
+
+        // Final probability clamp at both ends, using a biased mixer output.
+        let sel = {
+            let mut probe = make_fire();
+            probe.predict(1, 7, 4, 4, 0x10004, 0, 0).sel
+        };
+        let mut low = make_fire();
+        low.bias[sel] = -1_000_000;
+        let p_low = low.predict(1, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!((p_low.pr, p_low.base_p), (1, 1));
+        assert_eq!(p_low.final_p, 1);
+        let (idx_low, out_low) = low.pending;
+        assert_eq!(out_low, 1);
+        assert_eq!(idx_low / 256, j);
+        let raw_low = 1 + ((1i64 * (4096 - 1) * -3072 + (1 << 23)) >> 24) as i32;
+        assert_eq!(raw_low, 0);
+        let mut low2 = make_fire();
+        low2.bias[sel] = -1_000_000;
+        low2.cal[idx_low] = (-(1i64 << 40), 4096);
+        let p_low2 = low2.predict(1, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p_low2.final_p, 1);
+        assert_eq!(low2.pending, (idx_low, 1));
+
+        let mut high = make_fire();
+        high.bias[sel] = 1_000_000;
+        let p_high = high.predict(4095, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!((p_high.pr, p_high.base_p), (4095, 4095));
+        assert_eq!(p_high.final_p, 4095);
+        let (idx_high, out_high) = high.pending;
+        assert_eq!(out_high, 4095);
+        assert_eq!(idx_high / 256, j);
+        let raw_high =
+            4095 + ((4095i64 * (4096 - 4095) * 3072 + (1 << 23)) >> 24) as i32;
+        assert_eq!(raw_high, 4096);
+        let mut high2 = make_fire();
+        high2.bias[sel] = 1_000_000;
+        high2.cal[idx_high] = (1i64 << 40, 4096);
+        let p_high2 = high2.predict(4095, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p_high2.final_p, 4095);
+        assert_eq!(high2.pending, (idx_high, 4095));
+
+        // Adjacent banks and other cells in this bank are neither read nor written.
+        let mut decoy = make_fire();
+        for k in 0..25 * 256 {
+            if k != idx {
+                decoy.cal[k] = (
+                    if k % 2 == 0 { 1i64 << 30 } else { -(1i64 << 30) },
+                    100_000,
+                );
+            }
+        }
+        let pd = decoy.predict(pbase_fire, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pd.final_p, p0.final_p);
+        assert_eq!(decoy.pending, (idx, out_pre));
+        let before = decoy.cal.clone();
+        decoy.update(1, &pd);
+        for k in 0..25 * 256 {
+            if k == idx {
+                assert_ne!(decoy.cal[k], before[k]);
+            } else {
+                assert_eq!(decoy.cal[k], before[k], "decoy cell {k} touched");
+            }
+        }
+        if j > 0 {
+            for k in (j - 1) * 256..j * 256 {
+                assert_eq!(decoy.cal[k], before[k]);
+            }
+        }
+        if j + 1 < 25 {
+            for k in (j + 1) * 256..(j + 2) * 256 {
+                assert_eq!(decoy.cal[k], before[k]);
+            }
+        }
+        assert_eq!(decoy.pending, (idx, out_pre));
+
+        // Paired encoder/decoder trace and full calibration state equality.
+        let entries: [R11Entry; 3] = [
+            (1, pbase_fire, 7, 4, 4, 0x10004, 0, 0),
+            (0, pbase_fire, 7, 4, 4, 0x10004, 0, 0),
+            (1, pbase_fire, 7, 4, 4, 0x10004, 0, 0),
+        ];
+        let idx_codec = idx;
+        let (bytes, decoded, trace, enc_cal, enc_pending) =
+            r11_codec_roundtrip(
+                move |m| {
+                    *m = make_fire();
+                    m.cal[idx_codec] = (8192, 4096);
+                },
+                &entries,
+            );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(
+            trace[0].final_p,
+            r11_apply_estimator(out_pre, 8192, 4096)
+        );
+        assert!(enc_cal.iter().any(|&(s, h)| s != 0 || h != 0));
+        assert_ne!(enc_pending.0, usize::MAX);
+        assert_eq!(enc_pending.0 / 256, j);
+    }
+
+    #[test]
+    fn round11_r01_root_near_origin() {
+        for r in 0u32..=4 {
+            for &(pbase, want_c) in &[(512i32, 1u32), (2048i32, 0u32)] {
+                let mut m = r11_model_root(r, 0, 0, 0, 0);
+                let p = m.predict(pbase, 7, 4, 4, 0x10004, 0, 0);
+                assert_eq!(u32::from(p.pr > p.base_p), want_c, "r {r} pbase {pbase}");
+                r11_check_t(&p, &m, 0, 2 * r + want_c);
+            }
+        }
+        // Gate-off: r > 4, non-root, and unflagged node.
+        r11_check_off_case(0, || r11_model_root(5, 0, 0, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(
+            0,
+            || {
+                let mut m = r11_model_root(2, 0, 0, 0, 0);
+                m.scan_ext = true;
+                m
+            },
+            512,
+            4,
+            4,
+            0x10004,
+        );
+        r11_check_off_case(
+            0,
+            || r11_model_root(2, 0, 0, 0, 0),
+            512,
+            4,
+            4,
+            0x004,
+        );
+        r11_check_calibration_mechanics(0, || r11_model_root(4, 0, 0, 0, 0), 512, 8192, 1000);
+    }
+
+
+    #[test]
+    fn round11_r02_root_axis_parity() {
+        let mut saw_c = [false; 2];
+        for tc in 0u32..=7 {
+            for &pbase in &[512i32, 4095i32] {
+                let mut m = r11_model_root(7, 0, tc, 0, 0);
+                let p = m.predict(pbase, 7, 4, 4, 0x10004, 0, 0);
+                let c = u32::from(p.pr > p.base_p);
+                saw_c[c as usize] = true;
+                let t = 2 * tc + c;
+                assert!(t <= 15 && t < 32);
+                r11_check_t(&p, &m, 1, t);
+            }
+        }
+        assert_eq!(saw_c, [true, true]);
+        // x == 0 also fires at a second r > 4 position.
+        let mut m = r11_model_root(11, 0, 3, 0, 0);
+        let p = m.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        let c = u32::from(p.pr > p.base_p);
+        r11_check_t(&p, &m, 1, 2 * 3 + c);
+
+        // Gate-off: r <= 4, x != 0, scan extension, and unflagged node.
+        r11_check_off_case(1, || r11_model_root(4, 0, 7, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(1, || r11_model_root(5, 0, 7, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(
+            1,
+            || {
+                let mut m = r11_model_root(7, 0, 7, 0, 0);
+                m.scan_ext = true;
+                m
+            },
+            512,
+            4,
+            4,
+            0x10004,
+        );
+        r11_check_off_case(1, || r11_model_root(7, 0, 7, 0, 0), 512, 4, 4, 0x004);
+        r11_check_calibration_mechanics(1, || r11_model_root(7, 0, 5, 0, 0), 512, 8192, 1000);
+    }
+
+
+    #[test]
+    fn round11_r03_root_opposite_axis_distance() {
+        let mut saw_c = [false; 2];
+        for &x in &[2u8, 15, 16, 31] {
+            let r = r11_r_for(x, 0);
+            for &pbase in &[512i32, 4095i32] {
+                let mut m = r11_model_root(r, 0, 5, 0, 0);
+                let p = m.predict(pbase, 7, 4, 4, 0x10004, 0, 0);
+                let c = u32::from(p.pr > p.base_p);
+                saw_c[c as usize] = true;
+                let t = 2 * u32::from(x.min(15)) + c;
+                assert!(t <= 31 && t < 32);
+                r11_check_t(&p, &m, 2, t);
+            }
+        }
+        assert_eq!(saw_c, [true, true]);
+        // Far positions pool at min(x, 15) == 15 and reach t == 31.
+        let r16 = r11_r_for(16, 0);
+        let mut max_axis = r11_model_root(r16, 0, 5, 0, 0);
+        let p16 = max_axis.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(u32::from(p16.pr > p16.base_p), 1);
+        r11_check_t(&p16, &max_axis, 2, 31);
+
+        // Gate-off: x == 0, y != 0, r <= 4, scan extension, unflagged node.
+        r11_check_off_case(2, || r11_model_root(7, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(2, || r11_model_root(5, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(2, || r11_model_root(3, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(
+            2,
+            || {
+                let mut m = r11_model_root(6, 0, 5, 0, 0);
+                m.scan_ext = true;
+                m
+            },
+            512,
+            4,
+            4,
+            0x10004,
+        );
+        r11_check_off_case(2, || r11_model_root(6, 0, 5, 0, 0), 512, 4, 4, 0x004);
+        r11_check_calibration_mechanics(2, || r11_model_root(6, 0, 5, 0, 0), 512, 8192, 1000);
+    }
+
+
+    #[test]
+    fn round11_r04_root_early_empty_neighborhood() {
+        let mut saw_c = [false; 2];
+        let mut max_t = 0u32;
+        for tc in 0u32..=7 {
+            for &scan_i in &[0u32, 8u32] {
+                let g = u32::from(scan_i < 8);
+                for &pbase in &[512i32, 4095i32] {
+                    let mut m = r11_model_root(5, scan_i, tc, 0, 0);
+                    let p = m.predict(pbase, 7, 4, 4, 0x10004, 0, 0);
+                    let c = u32::from(p.pr > p.base_p);
+                    saw_c[c as usize] = true;
+                    let t = 4 * tc + 2 * g + c;
+                    assert!(t <= 31 && t < 32);
+                    max_t = max_t.max(t);
+                    r11_check_t(&p, &m, 3, t);
+                }
+            }
+        }
+        assert_eq!(saw_c, [true, true]);
+        assert_eq!(max_t, 31);
+        // Both g values separate cells even with tc and c fixed.
+        let mut g1 = r11_model_root(5, 0, 7, 0, 0);
+        let p1 = g1.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        let c1 = u32::from(p1.pr > p1.base_p);
+        assert_eq!(c1, 1);
+        r11_check_t(&p1, &g1, 3, 4 * 7 + 2 + 1);
+        let mut g0 = r11_model_root(5, 8, 7, 0, 0);
+        let p0 = g0.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        let c0 = u32::from(p0.pr > p0.base_p);
+        r11_check_t(&p0, &g0, 3, 4 * 7 + c0);
+        assert_ne!(g1.pending.0, g0.pending.0);
+
+        // Gate-off: nonzero mass, x == 0, y == 0, r <= 4, non-root.
+        r11_check_off_case(3, || r11_model_root(5, 0, 5, 1, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(3, || r11_model_root(7, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(3, || r11_model_root(6, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(3, || r11_model_root(4, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(
+            3,
+            || {
+                let mut m = r11_model_root(5, 0, 5, 0, 0);
+                m.scan_ext = true;
+                m
+            },
+            512,
+            4,
+            4,
+            0x10004,
+        );
+        r11_check_off_case(3, || r11_model_root(5, 0, 5, 0, 0), 512, 4, 4, 0x004);
+        r11_check_calibration_mechanics(3, || r11_model_root(5, 0, 5, 0, 0), 512, 8192, 1000);
+    }
+
+
+    #[test]
+    fn round11_r05_root_directional_occupancy() {
+        let mut saw_c = [false; 2];
+        let mut saw_dir = [false; 2];
+        let mut max_t = 0u32;
+        for tc in 0u32..=7 {
+            for &(u, v) in &[(1u8, 0u8), (0, 1), (1, 1), (2, 0), (0, 2)] {
+                let dir = u32::from(u > v);
+                saw_dir[dir as usize] = true;
+                for &pbase in &[512i32, 4095i32] {
+                    let mut m = r11_model_root(5, 0, tc, u, v);
+                    let p = m.predict(pbase, 7, 4, 4, 0x10004, 0, 0);
+                    let c = u32::from(p.pr > p.base_p);
+                    saw_c[c as usize] = true;
+                    let t = 4 * tc + 2 * dir + c;
+                    assert!(t <= 31 && t < 32);
+                    max_t = max_t.max(t);
+                    r11_check_t(&p, &m, 4, t);
+                }
+            }
+        }
+        assert_eq!(saw_c, [true, true]);
+        assert_eq!(saw_dir, [true, true]);
+        assert_eq!(max_t, 31);
+        // Horizontal vs vertical dominance and ties occupy different cells.
+        let mut horiz = r11_model_root(5, 0, 7, 2, 0);
+        let ph = horiz.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(u32::from(ph.pr > ph.base_p), 1);
+        r11_check_t(&ph, &horiz, 4, 31);
+        let mut vert = r11_model_root(5, 0, 7, 0, 2);
+        let pv = vert.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        r11_check_t(&pv, &vert, 4, 4 * 7 + u32::from(pv.pr > pv.base_p));
+        let mut tie = r11_model_root(5, 0, 7, 2, 2);
+        let pt = tie.predict(512, 7, 4, 4, 0x10004, 0, 0);
+        r11_check_t(&pt, &tie, 4, 4 * 7 + u32::from(pt.pr > pt.base_p));
+        assert_eq!(horiz.pending.0 / 256, 4);
+        assert_ne!(horiz.pending.0, vert.pending.0);
+        assert_eq!(vert.pending.0 / 256, 4);
+        assert_eq!(vert.pending.0, tie.pending.0, "ties pool with vertical dominance");
+        assert_eq!(tie.pending.0 / 256, 4);
+
+        // Gate-off: empty mass, x == 0, y == 0, r <= 4, non-root.
+        r11_check_off_case(4, || r11_model_root(5, 0, 5, 0, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(4, || r11_model_root(7, 0, 5, 1, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(4, || r11_model_root(6, 0, 5, 1, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(4, || r11_model_root(4, 0, 5, 1, 0), 512, 4, 4, 0x10004);
+        r11_check_off_case(
+            4,
+            || {
+                let mut m = r11_model_root(5, 0, 5, 1, 0);
+                m.scan_ext = true;
+                m
+            },
+            512,
+            4,
+            4,
+            0x10004,
+        );
+        r11_check_off_case(4, || r11_model_root(5, 0, 5, 1, 0), 512, 4, 4, 0x004);
+        r11_check_calibration_mechanics(4, || r11_model_root(5, 0, 5, 1, 0), 512, 8192, 1000);
+    }
+
+    type R11EntryW2 = (u32, i32, u32, u32, u32, u32, u32, u32);
+
+    fn r11_cal_codec<F: Fn(&mut Model)>(
+        name: &str,
+        configure: F,
+        entries: &[R11EntryW2],
+    ) -> (Vec<u8>, Vec<Prediction>) {
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            es.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let etrace = es.model.trace.clone();
+        let ecal = es.model.cal.clone();
+        let epending = es.model.pending;
+        let espa = es.model.sparse.clone();
+        let elive = es.model.live;
+        let eweights = es.model.weights.clone();
+        let eshared = es.model.shared;
+        let ebias = es.model.bias;
+        let evisits = es.model.visits;
+        let ehist = es.model.hist;
+        let ebit_pos = es.model.bit_pos;
+        let bytes = es.enc.finish();
+
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        for (ei, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            let got = ds.code_bit(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(got, bit, "{name} codec entry {ei}");
+        }
+        assert_eq!(etrace, ds.model.trace, "{name} prediction traces differ");
+        assert_eq!(ecal, ds.model.cal, "{name} cal state differs");
+        assert_eq!(epending, ds.model.pending, "{name} pending state differs");
+        assert_eq!(espa, ds.model.sparse, "{name} sparse state differs");
+        assert_eq!(elive, ds.model.live, "{name} live state differs");
+        assert_eq!(eweights, ds.model.weights, "{name} weights differ");
+        assert_eq!(eshared, ds.model.shared, "{name} shared differ");
+        assert_eq!(ebias, ds.model.bias, "{name} bias differs");
+        assert_eq!(evisits, ds.model.visits, "{name} visits differ");
+        assert_eq!(ehist, ds.model.hist, "{name} hist differs");
+        assert_eq!(ebit_pos, ds.model.bit_pos, "{name} bit_pos differs");
+        (bytes, etrace)
+    }
+
+    fn r11_assert_gate_off<F: Fn() -> Model>(
+        name: &str,
+        make: F,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+    ) {
+        let bank: usize = name[1..].parse::<usize>().unwrap() - 1;
+        let mut m = make();
+        let p = m.predict(2048, 7, kind, nsym, node, 0, 0);
+        assert!(
+            m.pending.0 == usize::MAX || m.pending.0 / 256 != bank,
+            "{name} gate off pending selected its bank"
+        );
+        m.update(1, &p);
+        assert!(
+            m.cal[bank * 256..(bank + 1) * 256]
+                .iter()
+                .all(|&v| v == (0, 0)),
+            "{name} gate off must leave its bank untouched"
+        );
+    }
+
+    fn r11_check_cal_item<F, P, T>(
+        name: &str,
+        j: usize,
+        make: F,
+        pred: P,
+        expected_t: T,
+    ) where
+        F: Fn() -> Model,
+        P: Fn(&mut Model, i32) -> Prediction,
+        T: Fn(&Model, &Prediction) -> u32,
+    {
+        let mut zero = make();
+        assert_eq!(zero.cal.len(), 25 * 256, "{name} cal size");
+        assert!(zero.cal.iter().all(|&v| v == (0, 0)), "{name} cal starts zero");
+        assert_eq!(zero.pending, (usize::MAX, 0), "{name} pending starts clear");
+        assert!(zero.bit_pos < 32, "{name} test model must skip round 8");
+
+        let p0 = pred(&mut zero, 2048);
+        assert!(
+            zero.cal.iter().all(|&v| v == (0, 0)),
+            "{name} predict must not write cal"
+        );
+        let (idx, pre) = zero.pending;
+        assert_ne!(idx, usize::MAX, "{name} gate on pending");
+        assert_eq!(idx / 256, j, "{name} selected bank");
+        assert!(idx < 25 * 256);
+        let t = ((idx % 256) / 8) as u32;
+        assert!(t <= 31, "{name} t {t} exceeds 31");
+        let a = (pre >> 9) as usize;
+        assert_eq!(idx, 256 * j + 8 * t as usize + a, "{name} cell index");
+        assert_eq!(pre, p0.final_p, "{name} zero-state identity");
+        let base_out = calibrate_output(
+            hedge_prob(p0.share, p0.pr, p0.base_p),
+            round7_k_ref(&zero, &p0),
+        );
+        assert_eq!(pre, base_out, "{name} zero-state baseline output");
+        assert_eq!(t, expected_t(&zero, &p0), "{name} T formula");
+
+        // Nonzero cells anywhere except the selected cell, including adjacent
+        // banks and adjacent t/a cells, must be ignored.
+        let mut decoy = make();
+        for (k, cell) in decoy.cal.iter_mut().enumerate() {
+            if k != idx {
+                *cell = (2_000_000, 8192);
+            }
+        }
+        let pd = pred(&mut decoy, 2048);
+        assert_eq!(pd.final_p, p0.final_p, "{name} adjacent-state isolation");
+        assert_eq!(decoy.pending, (idx, pre), "{name} adjacent pending isolation");
+
+        // Fresh-cell update for both bit values touches only the selected cell.
+        for bit in [0u32, 1] {
+            let mut m = make();
+            let p = pred(&mut m, 2048);
+            assert_eq!(m.pending, (idx, pre));
+            m.update(bit, &p);
+            let pi = i64::from(pre);
+            let want_s = 4096 * i64::from(bit) - pi;
+            let want_h = (pi * (4096 - pi) + 2048) >> 12;
+            assert_eq!(m.cal[idx], (want_s, want_h), "{name} bit {bit} update");
+            if bit == 1 {
+                assert!(m.cal[idx].0 > 0, "{name} positive bit sign");
+            } else {
+                assert!(m.cal[idx].0 < 0, "{name} negative bit sign");
+            }
+            for (k, &cell) in m.cal.iter().enumerate() {
+                if k != idx {
+                    assert_eq!(cell, (0, 0), "{name} bit {bit} untouched cell {k}");
+                }
+            }
+        }
+
+        // Warm-up boundary: hess 4095 is still zero correction, hess 4096 fires.
+        let s0 = 50_000i64;
+        let mut below = make();
+        below.cal[idx] = (s0, 4095);
+        let pb = pred(&mut below, 2048);
+        assert_eq!(pb.final_p, pre, "{name} below warm must not fire");
+        assert_eq!(below.pending, (idx, pre));
+
+        let mut at = make();
+        at.cal[idx] = (s0, 4096);
+        let pa = pred(&mut at, 2048);
+        let pi = i64::from(pre);
+        let d = (4096 * s0 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        assert!(d > 0 && d < 3072, "{name} warm slope precondition");
+        let want = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(pa.final_p, want, "{name} at warm correction");
+        assert_ne!(pa.final_p, pre, "{name} at warm changes output");
+        assert_eq!(at.pending, (idx, pre), "{name} pending records pre-estimator out");
+
+        // Slope clamp at +-3072.
+        for sign in [1i64, -1] {
+            let s = sign * 50_000_000;
+            let mut m = make();
+            m.cal[idx] = (s, 4096);
+            let p = pred(&mut m, 2048);
+            let raw = 4096 * s / (4096 + 4096 * 32);
+            assert!(raw.abs() > 3072, "{name} slope clamp precondition");
+            let d = raw.clamp(-3072, 3072);
+            let want =
+                (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+            let unclamped =
+                (pre + ((pi * (4096 - pi) * raw + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+            assert_eq!(p.final_p, want, "{name} slope clamp sign {sign}");
+            assert_ne!(p.final_p, unclamped, "{name} slope clamp is active sign {sign}");
+        }
+
+        // Output clamp at 1 and 4095 via opposite slope signs.
+        let sel = p0.sel;
+        for &(bias, pbase, s, expect) in &[
+            (-10_000_000i32, 1i32, -50_000_000i64, 1i32),
+            (10_000_000, 4095, 50_000_000, 4095),
+        ] {
+            let mut ext = make();
+            ext.bias[sel] = bias;
+            let pe = pred(&mut ext, pbase);
+            let (eidx, epre) = ext.pending;
+            assert_eq!(eidx / 256, j, "{name} clamp extreme bank");
+            assert_eq!(epre, expect, "{name} clamp extreme pre-out {expect}");
+            let mut m = make();
+            m.bias[sel] = bias;
+            m.cal[eidx] = (s, 4096);
+            let p = pred(&mut m, pbase);
+            let epi = i64::from(epre);
+            let d = (4096 * s / (4096 + 4096 * 32)).clamp(-3072, 3072);
+            let raw_sum = epre + ((epi * (4096 - epi) * d + (1 << 23)) >> 24) as i32;
+            assert!(raw_sum < 1 || raw_sum > 4095, "{name} output clamp precondition");
+            assert_eq!(p.final_p, expect, "{name} output clamp {expect}");
+            assert_eq!(raw_sum.clamp(1, 4095), expect);
+        }
+
+        // Halving when hess reaches 1 << 26, for both bit values and signed s.
+        let inc_h = (pi * (4096 - pi) + 2048) >> 12;
+        assert!(inc_h > 0, "{name} halving increment precondition");
+        for bit in [0u32, 1] {
+            let inc_s = 4096 * i64::from(bit) - pi;
+            let s_below = 5001i64;
+            let h_below = (1i64 << 26) - inc_h - 1;
+            let mut mb = make();
+            mb.cal[idx] = (s_below, h_below);
+            let pb2 = pred(&mut mb, 2048);
+            assert_eq!(mb.pending, (idx, pre));
+            mb.update(bit, &pb2);
+            assert_eq!(
+                mb.cal[idx],
+                (s_below + inc_s, (1i64 << 26) - 1),
+                "{name} just below halving bit {bit}"
+            );
+
+            let s_raw = if bit == 0 { 5001i64 } else { -5001i64 };
+            let h_at = (1i64 << 26) - inc_h;
+            let mut ma = make();
+            ma.cal[idx] = (s_raw, h_at);
+            let pa2 = pred(&mut ma, 2048);
+            assert_eq!(ma.pending, (idx, pre));
+            ma.update(bit, &pa2);
+            assert_eq!(
+                ma.cal[idx],
+                ((s_raw + inc_s) / 2, 1i64 << 25),
+                "{name} halving at threshold bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_r06_inner_node2_pair_phase_calibration() {
+        let make = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 1;
+            m.scan_i = 0;
+            m.tc = 5;
+            m.bit_pos = 0;
+            m
+        };
+        let pred = |m: &mut Model, pbase: i32| m.predict(pbase, 7, 4, 4, 2, 0, 0);
+        let expected_t = |m: &Model, p: &Prediction| {
+            let c = u32::from(p.pr > p.base_p);
+            2 * m.tc + c
+        };
+        r11_check_cal_item("R06", 5, make, pred, expected_t);
+
+        // t boundary: tc=7 with c=1 -> 15; tc=15 with c=1 -> 31.
+        for tc in [0u32, 1, 7, 15] {
+            let mut m = make();
+            m.tc = tc;
+            let p = pred(&mut m, 1);
+            assert!(p.pr > p.base_p, "R06 c=1 precondition");
+            let (idx, _) = m.pending;
+            let t = ((idx % 256) / 8) as u32;
+            assert_eq!(t, (2 * tc + 1).min(31), "R06 tc={tc} t bound");
+            assert!(t <= 31);
+        }
+        let mut m = make();
+        m.tc = 7;
+        let p = pred(&mut m, 4095);
+        assert!(!(p.pr > p.base_p), "R06 c=0 precondition");
+        let t = ((m.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 14);
+
+        // Gate off: wrong kind/nsym/node and inactive scan.
+        for &(kind, nsym, node) in &[(2u32, 4u32, 2u32), (4, 3, 2), (4, 4, 8), (4, 4, 0x10004)] {
+            r11_assert_gate_off("R06", make, kind, nsym, node);
+        }
+        let off_scan = || {
+            let mut m = make();
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R06", off_scan, 4, 4, 2);
+        let off_ext = || {
+            let mut m = make();
+            m.scan_ext = true;
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R06", off_ext, 4, 4, 2);
+
+        // Paired encoder/decoder trace and state with warmed calibration.
+        let (idx, pre) = {
+            let mut m = make();
+            let _ = pred(&mut m, 2048);
+            (m.pending.0, m.pending.1)
+        };
+        let entries: [R11EntryW2; 3] = [
+            (1, 2048, 7, 4, 4, 2, 0, 0),
+            (0, 2048, 7, 4, 4, 2, 0, 0),
+            (1, 2048, 7, 4, 4, 2, 0, 0),
+        ];
+        let (bytes, trace) = r11_cal_codec(
+            "R06",
+            |m| {
+                *m = make();
+                m.cal[idx] = (50_000, 4096);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(trace.len(), entries.len());
+        let pi = i64::from(pre);
+        let d = (4096 * 50_000i64 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        let want0 = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(trace[0].final_p, want0);
+        assert_ne!(trace[0].final_p, pre);
+    }
+
+    #[test]
+    fn round11_r07_inner_node4_balanced_root_calibration() {
+        let make = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 5;
+            m.scan_i = 0;
+            m.tc = 3;
+            m.bit_pos = 0;
+            m
+        };
+        let pred = |m: &mut Model, pbase: i32| m.predict(pbase, 7, 4, 4, 4, 0, 0);
+        let expected_t = |m: &Model, p: &Prediction| {
+            let c = u32::from(p.pr > p.base_p);
+            let r = scan_r(m.scan_end, m.scan_i);
+            let (x8, y8) = XY[r.saturating_sub(1) as usize];
+            let gm = u32::from(x8).min(u32::from(y8));
+            let f = u32::from(round7_k_ref(m, p) != 16);
+            4 * gm.min(7) + 2 * c + f
+        };
+        r11_check_cal_item("R07", 6, make, pred, expected_t);
+
+        // t boundary over geo_m values and c; odd f cells are reserved (f==0 here).
+        for r in [1u32, 5, 13, 113] {
+            for pbase in [1i32, 4095] {
+                let mut m = make();
+                m.scan_end = r;
+                m.scan_i = 0;
+                let p = pred(&mut m, pbase);
+                let c = u32::from(p.pr > p.base_p);
+                let (x8, y8) = XY[r.saturating_sub(1) as usize];
+                let gm = u32::from(x8).min(u32::from(y8));
+                let f = u32::from(round7_k_ref(&m, &p) != 16);
+                assert_eq!(f, 0, "R07 k=16 on inner node 4");
+                let (idx, _) = m.pending;
+                let t = ((idx % 256) / 8) as u32;
+                assert_eq!(t, 4 * gm.min(7) + 2 * c, "R07 r={r} pbase={pbase}");
+                assert!(t <= 31);
+                assert_eq!(t & 1, 0, "R07 odd cells reserved");
+            }
+        }
+        let mut max_m = make();
+        max_m.scan_end = 113;
+        max_m.scan_i = 0;
+        let p = pred(&mut max_m, 1);
+        assert!(p.pr > p.base_p);
+        let t = ((max_m.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 30);
+        assert_eq!(t & 1, 0);
+
+        // Gate off: wrong kind/nsym/node, inactive scan, and extension.
+        for &(kind, nsym, node) in &[(2u32, 4u32, 4u32), (4, 3, 4), (4, 4, 8), (4, 4, 0x10004)] {
+            r11_assert_gate_off("R07", make, kind, nsym, node);
+        }
+        let off_scan = || {
+            let mut m = make();
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R07", off_scan, 4, 4, 4);
+        let off_ext = || {
+            let mut m = make();
+            m.scan_ext = true;
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R07", off_ext, 4, 4, 4);
+
+        // Paired encoder/decoder trace and state with warmed calibration.
+        let (idx, pre) = {
+            let mut m = make();
+            let _ = pred(&mut m, 2048);
+            (m.pending.0, m.pending.1)
+        };
+        let entries: [R11EntryW2; 3] = [
+            (1, 2048, 7, 4, 4, 4, 0, 0),
+            (0, 2048, 7, 4, 4, 4, 0, 0),
+            (1, 2048, 7, 4, 4, 4, 0, 0),
+        ];
+        let (bytes, trace) = r11_cal_codec(
+            "R07",
+            |m| {
+                *m = make();
+                m.cal[idx] = (50_000, 4096);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(trace.len(), entries.len());
+        let pi = i64::from(pre);
+        let d = (4096 * 50_000i64 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        let want0 = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(trace[0].final_p, want0);
+        assert_ne!(trace[0].final_p, pre);
+    }
+
+    #[test]
+    fn round11_r08_inner_node104_pair_neighborhood_calibration() {
+        let make = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 1;
+            m.scan_i = 0;
+            m.tc = 2;
+            m.bit_pos = 0;
+            m.plane[32] = 1;
+            m
+        };
+        let pred = |m: &mut Model, pbase: i32| m.predict(pbase, 7, 4, 4, 0x104, 0, 0);
+        let expected_t = |m: &Model, p: &Prediction| {
+            let c = u32::from(p.pr > p.base_p);
+            let r = scan_r(m.scan_end, m.scan_i);
+            let (x8, y8) = XY[r.saturating_sub(1) as usize];
+            let mass = scan_mass(&m.plane, u32::from(x8), u32::from(y8));
+            4 * m.tc + 2 * u32::from(mass != 0) + c
+        };
+        r11_check_cal_item("R08", 7, make, pred, expected_t);
+
+        // t boundary: tc=7 with nonzero neighborhood and c=1 -> 31.
+        let mut max_m = make();
+        max_m.tc = 7;
+        let p = pred(&mut max_m, 1);
+        assert!(p.pr > p.base_p);
+        let r = scan_r(max_m.scan_end, max_m.scan_i);
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        assert_ne!(scan_mass(&max_m.plane, u32::from(x8), u32::from(y8)), 0);
+        let (idx, _) = max_m.pending;
+        let t = ((idx % 256) / 8) as u32;
+        assert_eq!(t, 31);
+        assert!(t <= 31);
+
+        let mut max_c0 = make();
+        max_c0.tc = 7;
+        let p = pred(&mut max_c0, 4095);
+        assert!(!(p.pr > p.base_p));
+        let t = ((max_c0.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 30);
+
+        let empty = || {
+            let mut m = make();
+            m.plane = [0u8; 1024];
+            m.tc = 7;
+            m
+        };
+        let mut em = empty();
+        let p = pred(&mut em, 1);
+        assert!(p.pr > p.base_p);
+        let t = ((em.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 29, "R08 nonzero-neighborhood bit clears");
+
+        // Gate off: wrong kind/nsym/node, inactive scan, and extension.
+        for &(kind, nsym, node) in &[(2u32, 4u32, 0x104u32), (4, 3, 0x104), (4, 4, 8), (4, 4, 0x10004)] {
+            r11_assert_gate_off("R08", make, kind, nsym, node);
+        }
+        let off_scan = || {
+            let mut m = make();
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R08", off_scan, 4, 4, 0x104);
+        let off_ext = || {
+            let mut m = make();
+            m.scan_ext = true;
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R08", off_ext, 4, 4, 0x104);
+
+        // Paired encoder/decoder trace and state with warmed calibration.
+        let (idx, pre) = {
+            let mut m = make();
+            let _ = pred(&mut m, 2048);
+            (m.pending.0, m.pending.1)
+        };
+        let entries: [R11EntryW2; 3] = [
+            (1, 2048, 7, 4, 4, 0x104, 0, 0),
+            (0, 2048, 7, 4, 4, 0x104, 0, 0),
+            (1, 2048, 7, 4, 4, 0x104, 0, 0),
+        ];
+        let (bytes, trace) = r11_cal_codec(
+            "R08",
+            |m| {
+                *m = make();
+                m.cal[idx] = (50_000, 4096);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(trace.len(), entries.len());
+        let pi = i64::from(pre);
+        let d = (4096 * 50_000i64 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        let want0 = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(trace[0].final_p, want0);
+        assert_ne!(trace[0].final_p, pre);
+    }
+
+    #[test]
+    fn round11_r09_inner_node204_local_energy_calibration() {
+        let make = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 1;
+            m.scan_i = 0;
+            m.tc = 1;
+            m.bit_pos = 0;
+            m.plane[32] = 1;
+            m
+        };
+        let pred = |m: &mut Model, pbase: i32| m.predict(pbase, 7, 4, 4, 0x204, 0, 0);
+        let expected_t = |m: &Model, p: &Prediction| {
+            let c = u32::from(p.pr > p.base_p);
+            let r = scan_r(m.scan_end, m.scan_i);
+            let (x8, y8) = XY[r.saturating_sub(1) as usize];
+            let mass = scan_mass(&m.plane, u32::from(x8), u32::from(y8));
+            let f = u32::from(round7_k_ref(m, p) != 16);
+            4 * mass.min(7) + 2 * c + f
+        };
+        r11_check_cal_item("R09", 8, make, pred, expected_t);
+
+        // t boundary: mass>=7, c=1, and k=48 (f=1) -> 31.
+        let mut max_m = Model::new();
+        max_m.scan_active = true;
+        max_m.scan_ext = false;
+        max_m.scan_end = 128;
+        max_m.scan_i = 127;
+        max_m.tc = 4;
+        max_m.bit_pos = 0;
+        max_m.plane[32] = 4;
+        max_m.plane[1] = 3;
+        let p = pred(&mut max_m, 1);
+        let r = scan_r(max_m.scan_end, max_m.scan_i);
+        assert_eq!(r, 1);
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        assert_eq!(scan_mass(&max_m.plane, u32::from(x8), u32::from(y8)), 7);
+        assert_eq!(round7_k_ref(&max_m, &p), 48);
+        assert!(p.pr > p.base_p);
+        let (idx, _) = max_m.pending;
+        let t = ((idx % 256) / 8) as u32;
+        assert_eq!(t, 31);
+        assert!(t <= 31);
+        assert_eq!(t & 1, 1, "R09 odd cell reserved by f");
+
+        // High mass merges at 7 and even cells return when k==16.
+        let mut high_m = max_m;
+        high_m.plane[32] = 200;
+        high_m.plane[1] = 200;
+        let ph = pred(&mut high_m, 2048);
+        assert_eq!(round7_k_ref(&high_m, &ph), 16);
+        assert!(!(ph.pr > ph.base_p));
+        let t = ((high_m.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 28, "R09 mass clamps at 7 and f=0");
+
+        // Gate off: wrong kind/nsym/node, inactive scan, and extension.
+        for &(kind, nsym, node) in &[(2u32, 4u32, 0x204u32), (4, 3, 0x204), (4, 4, 8), (4, 4, 0x10004)] {
+            r11_assert_gate_off("R09", make, kind, nsym, node);
+        }
+        let off_scan = || {
+            let mut m = make();
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R09", off_scan, 4, 4, 0x204);
+        let off_ext = || {
+            let mut m = make();
+            m.scan_ext = true;
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R09", off_ext, 4, 4, 0x204);
+
+        // Paired encoder/decoder trace and state with warmed calibration.
+        let (idx, pre) = {
+            let mut m = make();
+            let _ = pred(&mut m, 2048);
+            (m.pending.0, m.pending.1)
+        };
+        let entries: [R11EntryW2; 3] = [
+            (1, 2048, 7, 4, 4, 0x204, 0, 0),
+            (0, 2048, 7, 4, 4, 0x204, 0, 0),
+            (1, 2048, 7, 4, 4, 0x204, 0, 0),
+        ];
+        let (bytes, trace) = r11_cal_codec(
+            "R09",
+            |m| {
+                *m = make();
+                m.cal[idx] = (50_000, 4096);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(trace.len(), entries.len());
+        let pi = i64::from(pre);
+        let d = (4096 * 50_000i64 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        let want0 = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(trace[0].final_p, want0);
+        assert_ne!(trace[0].final_p, pre);
+    }
+
+    #[test]
+    fn round11_r10_active_extension_tail_calibration() {
+        let make = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = true;
+            m.scan_end = 1;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.bit_pos = 0;
+            m
+        };
+        let node = 0x308u32;
+        let pred = |m: &mut Model, pbase: i32| m.predict(pbase, 7, 4, 4, node, 0, 0);
+        let expected_t = |_m: &Model, p: &Prediction| {
+            let c = u32::from(p.pr > p.base_p);
+            let l = p.node >> 8;
+            4 * (l & 3) + 2 * u32::from(p.node > 65535) + c
+        };
+        r11_check_cal_item("R10", 9, make, pred, expected_t);
+
+        // t boundary over l&3 and the node>65535 bit; maximum is 15.
+        for &nd in &[0x008u32, 0x108, 0x208, 0x308, 0x10308, 0x10008, 0x10004] {
+            for pbase in [1i32, 4095] {
+                let mut m = make();
+                let p = m.predict(pbase, 7, 4, 4, nd, 0, 0);
+                let c = u32::from(p.pr > p.base_p);
+                let l = nd >> 8;
+                let want = 4 * (l & 3) + 2 * u32::from(nd > 65535) + c;
+                let (idx, _) = m.pending;
+                assert_eq!(idx / 256, 9, "R10 node={nd:#x}");
+                let t = ((idx % 256) / 8) as u32;
+                assert_eq!(t, want, "R10 node={nd:#x} pbase={pbase}");
+                assert!(t <= 31);
+            }
+        }
+        let mut max_m = make();
+        let p = max_m.predict(1, 7, 4, 4, 0x10308, 0, 0);
+        assert!(p.pr > p.base_p);
+        let t = ((max_m.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 15);
+        let mut flagged_ext = make();
+        let p = flagged_ext.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let c = u32::from(p.pr > p.base_p);
+        let t = ((flagged_ext.pending.0 % 256) / 8) as u32;
+        assert_eq!(t, 2 + c, "R10 flagged extension still uses active scan_ext gate");
+
+        // Gate off: extension off with no inner gate node, and inactive scan/kind/nsym.
+        let off_ext = || {
+            let mut m = make();
+            m.scan_ext = false;
+            m
+        };
+        r11_assert_gate_off("R10", off_ext, 4, 4, 0x308);
+        let off_root = || {
+            let mut m = make();
+            m.scan_ext = false;
+            m
+        };
+        r11_assert_gate_off("R10", off_root, 4, 4, 0x10004);
+        let off_scan = || {
+            let mut m = make();
+            m.scan_active = false;
+            m
+        };
+        r11_assert_gate_off("R10", off_scan, 4, 4, 0x308);
+        r11_assert_gate_off("R10", make, 2, 4, 0x308);
+        r11_assert_gate_off("R10", make, 4, 3, 0x308);
+
+        // Paired encoder/decoder trace and state with warmed calibration.
+        let (idx, pre) = {
+            let mut m = make();
+            let _ = pred(&mut m, 2048);
+            (m.pending.0, m.pending.1)
+        };
+        assert_eq!(idx / 256, 9);
+        let entries: [R11EntryW2; 3] = [
+            (1, 2048, 7, 4, 4, node, 0, 0),
+            (0, 2048, 7, 4, 4, node, 0, 0),
+            (1, 2048, 7, 4, 4, node, 0, 0),
+        ];
+        let (bytes, trace) = r11_cal_codec(
+            "R10",
+            |m| {
+                *m = make();
+                m.cal[idx] = (50_000, 4096);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(trace.len(), entries.len());
+        let pi = i64::from(pre);
+        let d = (4096 * 50_000i64 / (4096 + 4096 * 32)).clamp(-3072, 3072);
+        let want0 = (pre + ((pi * (4096 - pi) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
+        assert_eq!(trace[0].final_p, want0);
+        assert_ne!(trace[0].final_p, pre);
+    }
+
+    // ---- Round 11 worker C calibration (R11-R15) helpers ----
+
+    fn cal_uncorrected_out(m: &Model, p: &Prediction) -> i32 {
+        debug_assert!(m.bit_pos < 32);
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        let k = round7_k_ref(m, p);
+        if k == 16 { h } else { calibrate_output(h, k) }
+    }
+
+    fn cal_apply_ref(out: i32, s: i64, hess: i64) -> i32 {
+        if hess < 4096 {
+            return out;
+        }
+        let d = (4096 * s / (hess + 4096 * 32)).clamp(-3072, 3072);
+        let p = i64::from(out);
+        (out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095)
+    }
+
+    fn cal_test_common<F, T>(
+        name: &str,
+        bank: usize,
+        on_cfg: F,
+        entry: R8Entry,
+        t_of: T,
+    )
+    where
+        F: Fn(&mut Model),
+        T: Fn(&Model, &Prediction) -> u32,
+    {
+        let (_, pbase, site, kind, nsym, node, tag, shape) = entry;
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36, "{name} counter tables");
+        assert_eq!(N_INPUTS, 39, "{name} inputs");
+        assert_eq!(N_SETS, 573, "{name} selector rows");
+
+        let fresh = Model::new();
+        assert_eq!(fresh.cal.len(), 25 * 256, "{name} cal size");
+        assert!(
+            fresh.cal.iter().all(|&(s, h)| s == 0 && h == 0),
+            "{name} cal starts zero"
+        );
+        assert_eq!(fresh.pending, (usize::MAX, 0), "{name} pending starts clear");
+
+        // Zero state: gate on resolves its cell and applies no correction.
+        let mut m = Model::new();
+        on_cfg(&mut m);
+        let p0 = m.predict(pbase, site, kind, nsym, node, tag, shape);
+        let out0 = cal_uncorrected_out(&m, &p0);
+        assert_eq!(p0.final_p, out0, "{name} zero-state identity");
+        let t0 = t_of(&m, &p0);
+        assert!(t0 < 32, "{name} t <= 31, got {t0}");
+        let a0 = (out0 >> 9) as u32;
+        assert!(a0 < 8, "{name} a in 0..8");
+        assert!(8 * t0 + a0 < 256, "{name} cell within bank");
+        let i0 = 256 * bank + (8 * t0 + a0) as usize;
+        assert_eq!(m.pending, (i0, out0), "{name} pending cell/p");
+        assert!(i0 >= bank * 256 && i0 < (bank + 1) * 256);
+
+        // Update from zero accumulates both bit signs with exact hessian weight.
+        let inc0 = ((i64::from(out0) * (4096 - i64::from(out0)) + 2048) >> 12) as i64;
+        for bit in [0u32, 1] {
+            let mut m = Model::new();
+            on_cfg(&mut m);
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(p, p0, "{name} repeated fresh prediction");
+            m.update(bit, &p);
+            let want_s = 4096 * i64::from(bit) - i64::from(out0);
+            assert_eq!(m.cal[i0], (want_s, inc0), "{name} zero update bit={bit}");
+            for (k, &(s, h)) in m.cal.iter().enumerate() {
+                if k != i0 {
+                    assert_eq!((s, h), (0, 0), "{name} zero update isolation cell {k}");
+                }
+            }
+        }
+
+        // Gate-off syntax leaves pending clear and cal untouched.
+        let sentinel = (123_456_789i64, 1 << 20);
+        let mut off = Model::new();
+        on_cfg(&mut off);
+        off.cal.fill(sentinel);
+        let p_off = off.predict(pbase, site, 0, nsym, node, tag, shape);
+        assert!(
+            off.pending.0 == usize::MAX || off.pending.0 / 256 != bank,
+            "{name} kind-off selected target bank"
+        );
+        let before = off.cal[bank * 256..(bank + 1) * 256].to_vec();
+        off.update(1, &p_off);
+        assert_eq!(
+            &off.cal[bank * 256..(bank + 1) * 256],
+            &before[..],
+            "{name} kind-off target bank untouched"
+        );
+
+        let mut off6 = Model::new();
+        on_cfg(&mut off6);
+        off6.cal.fill(sentinel);
+        let p_off6 = off6.predict(pbase, site, 4, 6, node, tag, shape);
+        assert!(
+            off6.pending.0 == usize::MAX || off6.pending.0 / 256 != bank,
+            "{name} nsym-off selected target bank"
+        );
+        let before = off6.cal[bank * 256..(bank + 1) * 256].to_vec();
+        off6.update(1, &p_off6);
+        assert_eq!(
+            &off6.cal[bank * 256..(bank + 1) * 256],
+            &before[..],
+            "{name} nsym-off target bank untouched"
+        );
+
+        if nsym == 4 {
+            let mut offa = Model::new();
+            on_cfg(&mut offa);
+            offa.scan_active = true;
+            offa.cal.fill(sentinel);
+            let p_offa = offa.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert!(
+                offa.pending.0 == usize::MAX || offa.pending.0 / 256 != bank,
+                "{name} active-off selected target bank"
+            );
+            let before = offa.cal[bank * 256..(bank + 1) * 256].to_vec();
+            offa.update(1, &p_offa);
+            assert_eq!(
+                &offa.cal[bank * 256..(bank + 1) * 256],
+                &before[..],
+                "{name} active-off target bank untouched"
+            );
+        }
+
+        // t range over representative bases and pr/base relations.
+        for &pb in &[1i32, 255, 512, 1023, 1024, 2048, 3071, 3583, 3584, 4094, 4095] {
+            for &bias in &[0i32, 1_000_000, -1_000_000] {
+                let mut m = Model::new();
+                on_cfg(&mut m);
+                if bias != 0 {
+                    m.shares[4] = 65536;
+                    m.bias.fill(bias);
+                }
+                let p = m.predict(pb, site, kind, nsym, node, tag, shape);
+                let out = cal_uncorrected_out(&m, &p);
+                let t = t_of(&m, &p);
+                assert!(t < 32, "{name} range t <= 31 pb={pb} bias={bias} t={t}");
+                let a = (out >> 9) as u32;
+                assert!(a < 8, "{name} range a pb={pb} bias={bias}");
+                let idx = 256 * bank + (8 * t + a) as usize;
+                assert_eq!(m.pending, (idx, out), "{name} range pending pb={pb} bias={bias}");
+                assert!(idx >= bank * 256 && idx < (bank + 1) * 256);
+            }
+        }
+
+        // Below warm-up: no correction, accumulator still updates; adjacent cells isolated.
+        let mut below = Model::new();
+        on_cfg(&mut below);
+        below.cal.fill(sentinel);
+        below.cal[i0] = (1_000_000, 4095);
+        let pb = below.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(pb.final_p, out0, "{name} below warm identity");
+        let mut pb_nf = pb;
+        let mut p0_nf = p0;
+        pb_nf.final_p = 0;
+        p0_nf.final_p = 0;
+        assert_eq!(pb_nf, p0_nf, "{name} non-final fields unchanged");
+        assert_eq!(below.pending, (i0, out0));
+        let before = below.cal.clone();
+        below.update(1, &pb);
+        for (k, &v) in below.cal.iter().enumerate() {
+            if k != i0 {
+                assert_eq!(v, before[k], "{name} below warm isolation cell {k}");
+            }
+        }
+        let (s0, h0) = before[i0];
+        let pi = i64::from(out0);
+        let want_s = s0 + 4096 - pi;
+        let want_h = h0 + ((pi * (4096 - pi) + 2048) >> 12);
+        assert!(want_h < 1 << 26);
+        assert_eq!(below.cal[i0], (want_s, want_h), "{name} below warm update");
+
+        // At warm-up: exact positive and negative correction with adjacent isolation.
+        for s in [33792i64, -33792] {
+            let mut warm = Model::new();
+            on_cfg(&mut warm);
+            warm.cal.fill(sentinel);
+            warm.cal[i0] = (s, 4096);
+            let pw = warm.predict(pbase, site, kind, nsym, node, tag, shape);
+            let want = cal_apply_ref(out0, s, 4096);
+            assert_eq!(pw.final_p, want, "{name} warm correction s={s}");
+            assert_ne!(pw.final_p, out0, "{name} warm correction moves output");
+            assert_eq!(warm.pending, (i0, out0));
+            assert_eq!(warm.cal[i0], (s, 4096), "{name} predict leaves cal");
+            let mut wn = pw;
+            let mut p0n = p0;
+            wn.final_p = 0;
+            p0n.final_p = 0;
+            assert_eq!(wn, p0n, "{name} warm non-final fields unchanged");
+            let before = warm.cal.clone();
+            warm.update(0, &pw);
+            for (k, &v) in warm.cal.iter().enumerate() {
+                if k != i0 {
+                    assert_eq!(v, before[k], "{name} warm update isolation cell {k}");
+                }
+            }
+        }
+
+        // d clamping to +/-3072.
+        for s in [1i64 << 20, -(1i64 << 20)] {
+            let raw_d = 4096 * s / (4096 + 4096 * 32);
+            assert!(raw_d.abs() > 3072, "{name} d clamp precondition");
+            let mut m = Model::new();
+            on_cfg(&mut m);
+            m.cal[i0] = (s, 4096);
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(p.final_p, cal_apply_ref(out0, s, 4096), "{name} d clamp s={s}");
+            let d = s.signum() * 3072;
+            let raw_out = out0
+                + ((i64::from(out0) * (4096 - i64::from(out0)) * d + (1 << 23)) >> 24) as i32;
+            assert_eq!(p.final_p, raw_out.clamp(1, 4095), "{name} d clamp raw s={s}");
+        }
+
+        // Output clamping at 1 and 4095 with d clamped to +/-3072.
+        let mut hi0 = Model::new();
+        on_cfg(&mut hi0);
+        hi0.shares[4] = 65536;
+        hi0.bias.fill(1_000_000);
+        let phi0 = hi0.predict(4094, site, kind, nsym, node, tag, shape);
+        let out_hi = cal_uncorrected_out(&hi0, &phi0);
+        assert_eq!(out_hi, 4095, "{name} high output setup");
+        let thi = t_of(&hi0, &phi0);
+        assert!(thi < 32);
+        let ihi = 256 * bank + (8 * thi + (out_hi >> 9) as u32) as usize;
+        assert_eq!(hi0.pending, (ihi, out_hi));
+        let raw_hi = out_hi
+            + ((i64::from(out_hi) * (4096 - i64::from(out_hi)) * 3072 + (1 << 23)) >> 24)
+                as i32;
+        assert!(raw_hi > 4095, "{name} high clamp precondition");
+        let mut hi = Model::new();
+        on_cfg(&mut hi);
+        hi.shares[4] = 65536;
+        hi.bias.fill(1_000_000);
+        hi.cal[ihi] = (1_000_000, 4096);
+        let phi = hi.predict(4094, site, kind, nsym, node, tag, shape);
+        assert_eq!(phi.final_p, 4095, "{name} high output clamp");
+
+        let mut lo0 = Model::new();
+        on_cfg(&mut lo0);
+        lo0.shares[4] = 65536;
+        lo0.bias.fill(-1_000_000);
+        let plo0 = lo0.predict(1, site, kind, nsym, node, tag, shape);
+        let out_lo = cal_uncorrected_out(&lo0, &plo0);
+        assert_eq!(out_lo, 1, "{name} low output setup");
+        let tlo = t_of(&lo0, &plo0);
+        assert!(tlo < 32);
+        let ilo = 256 * bank + (8 * tlo + (out_lo >> 9) as u32) as usize;
+        assert_eq!(lo0.pending, (ilo, out_lo));
+        let raw_lo = out_lo
+            + ((i64::from(out_lo) * (4096 - i64::from(out_lo)) * -3072 + (1 << 23)) >> 24)
+                as i32;
+        assert!(raw_lo < 1, "{name} low clamp precondition");
+        let mut lo = Model::new();
+        on_cfg(&mut lo);
+        lo.shares[4] = 65536;
+        lo.bias.fill(-1_000_000);
+        lo.cal[ilo] = (-1_000_000, 4096);
+        let plo = lo.predict(1, site, kind, nsym, node, tag, shape);
+        assert_eq!(plo.final_p, 1, "{name} low output clamp");
+
+        // Halving at 1<<26 and just below threshold for both bit signs.
+        let thresh = 1i64 << 26;
+        assert!(inc0 >= 1);
+        for bit in [0u32, 1] {
+            let s0 = if bit == 0 { 1_000_003i64 } else { -1_000_003 };
+            let h0 = thresh - 1;
+            let mut m = Model::new();
+            on_cfg(&mut m);
+            m.cal[i0] = (s0, h0);
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(m.pending, (i0, out0));
+            m.update(bit, &p);
+            let mut ws = s0 + 4096 * i64::from(bit) - pi;
+            let mut wh = h0 + inc0;
+            assert!(wh >= thresh);
+            ws /= 2;
+            wh /= 2;
+            assert_eq!(m.cal[i0], (ws, wh), "{name} halving bit={bit}");
+        }
+        {
+            let h0 = thresh - 1 - inc0;
+            let s0 = 777_777i64;
+            let mut m = Model::new();
+            on_cfg(&mut m);
+            m.cal[i0] = (s0, h0);
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(m.pending, (i0, out0));
+            m.update(0, &p);
+            let ws = s0 - pi;
+            let wh = h0 + inc0;
+            assert_eq!(wh, thresh - 1);
+            assert_eq!(m.cal[i0], (ws, wh), "{name} just below halving threshold");
+        }
+
+        // Paired encoder/decoder trace and state equality with a warmed cell.
+        let seeded = |m: &mut Model| {
+            on_cfg(m);
+            m.cal[i0] = (33792, 4096);
+        };
+        let entries: [R8Entry; 6] = [
+            (1, pbase, site, kind, nsym, node, tag, shape),
+            (0, pbase, site, kind, nsym, node, tag, shape),
+            (1, 3584, site, kind, nsym, node, tag, shape),
+            (0, pbase, site, 0, nsym, node, tag, shape),
+            (1, pbase, site, 4, 6, 0, tag, shape),
+            (1, 2048, site, kind, nsym, node, tag, shape),
+        ];
+        let mut em = Model::new();
+        seeded(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pb, si, ki, ns, nd, tg, sh) in &entries {
+            es.code_bit(bit, pb, si, ki, ns, nd, tg, sh);
+        }
+        let enc_trace = es.model.trace.clone();
+        let bytes = es.enc.finish();
+        let mut dm = Model::new();
+        seeded(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        for (ei, &(bit, pb, si, ki, ns, nd, tg, sh)) in entries.iter().enumerate() {
+            assert_eq!(ds.code_bit(pb, si, ki, ns, nd, tg, sh), bit, "{name} codec step {ei}");
+        }
+        assert_eq!(enc_trace, ds.model.trace, "{name} paired traces");
+        assert_eq!(es.model.cal, ds.model.cal, "{name} paired cal state");
+        assert_eq!(es.model.pending, ds.model.pending, "{name} paired pending");
+        let last = *enc_trace.last().unwrap();
+        assert_round8_state_eq(&es.model, &ds.model, &last);
+        let want_first = cal_apply_ref(out0, 33792, 4096);
+        assert!(want_first != out0);
+        assert_eq!(enc_trace[0].final_p, want_first, "{name} paired first correction");
+    }
+
+
+    #[test]
+    fn round11_r12_inactive_three_way_calibration() {
+        let cfg = |_m: &mut Model| {};
+        let entry = (1u32, 2048i32, 7u32, 4u32, 3u32, 3u32, 0u32, 0x2345u32);
+        cal_test_common(
+            "R12",
+            11,
+            cfg,
+            entry,
+            |_m, p| {
+                4 * ((p.base_p >> 9) as u32)
+                    + 2 * u32::from(p.pr > p.base_p)
+                    + u32::from(p.node == 3)
+            },
+        );
+
+        // nsym 2 sibling is off for R12 and leaves cal untouched.
+        let mut off2 = Model::new();
+        off2.cal.fill((7, 4096));
+        let p2 = off2.predict(2048, 7, 4, 2, 3, 0, 0x2345);
+        assert_eq!(off2.pending, (usize::MAX, 0));
+        let before = off2.cal.clone();
+        off2.update(1, &p2);
+        assert_eq!(off2.cal, before);
+
+        // Node 3 vs other node toggles the extra cell bit.
+        let mut a = Model::new();
+        let pa = a.predict(2048, 7, 4, 3, 3, 0, 0x2345);
+        let ta = 4 * ((pa.base_p >> 9) as u32) + 2 * u32::from(pa.pr > pa.base_p) + 1;
+        let outa = cal_uncorrected_out(&a, &pa);
+        assert_eq!(a.pending, (256 * 11 + (8 * ta + (outa >> 9) as u32) as usize, outa));
+        let mut b = Model::new();
+        let pb = b.predict(2048, 7, 4, 3, 2, 0, 0x2345);
+        let tb = 4 * ((pb.base_p >> 9) as u32) + 2 * u32::from(pb.pr > pb.base_p);
+        let outb = cal_uncorrected_out(&b, &pb);
+        assert_eq!(b.pending, (256 * 11 + (8 * tb + (outb >> 9) as u32) as usize, outb));
+        assert_ne!(ta, tb);
+
+        // Max t = 31: b=7, c=1, node==3.
+        let mut mx = Model::new();
+        mx.shares[4] = 65536;
+        mx.bias.fill(1_000_000);
+        let pm = mx.predict(4094, 7, 4, 3, 3, 0, 0x2345);
+        assert_eq!(pm.base_p, 4094);
+        assert_eq!(pm.pr, 4095);
+        let outm = cal_uncorrected_out(&mx, &pm);
+        assert_eq!(outm, 4095);
+        assert_eq!(4 * ((pm.base_p >> 9) as u32) + 2 + 1, 31);
+        assert_eq!(mx.pending, (256 * 11 + (8 * 31 + 7) as usize, outm));
+    }
+
+
+    #[test]
+    fn round11_r13_inactive_four_way_root_zero_streak_calibration() {
+        let cfg = |m: &mut Model| {
+            m.z = 1;
+        };
+        let entry = (1u32, 2048i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0x3456u32);
+        cal_test_common(
+            "R13",
+            12,
+            cfg,
+            entry,
+            |m, p| {
+                4 * ((p.base_p >> 9) as u32)
+                    + 2 * u32::from(p.pr > p.base_p)
+                    + u32::from(m.z > 0)
+            },
+        );
+
+        // z > 0 vs z == 0 toggles the extra bit.
+        let mut a = Model::new();
+        a.z = 4;
+        let pa = a.predict(2048, 7, 4, 4, 0x10004, 0, 0x3456);
+        let ta = 4 * ((pa.base_p >> 9) as u32) + 2 * u32::from(pa.pr > pa.base_p) + 1;
+        let outa = cal_uncorrected_out(&a, &pa);
+        assert_eq!(a.pending, (256 * 12 + (8 * ta + (outa >> 9) as u32) as usize, outa));
+        let mut b = Model::new();
+        b.z = 0;
+        let pb = b.predict(2048, 7, 4, 4, 0x10004, 0, 0x3456);
+        let tb = 4 * ((pb.base_p >> 9) as u32) + 2 * u32::from(pb.pr > pb.base_p);
+        let outb = cal_uncorrected_out(&b, &pb);
+        assert_eq!(b.pending, (256 * 12 + (8 * tb + (outb >> 9) as u32) as usize, outb));
+        assert_ne!(ta, tb);
+
+        // Different four-way node is not R13; its events leave bank 12 untouched.
+        let mut offn = Model::new();
+        offn.cal.fill((5, 4096));
+        let pn = offn.predict(2048, 7, 4, 4, 0x002, 0, 0x3456);
+        if offn.pending.0 != usize::MAX {
+            assert_ne!(offn.pending.0 / 256, 12);
+        }
+        let before = offn.cal.clone();
+        offn.update(1, &pn);
+        for k in 0..offn.cal.len() {
+            if k / 256 == 12 {
+                assert_eq!(offn.cal[k], before[k]);
+            }
+        }
+
+        // Max t = 31: b=7, c=1, z > 0.
+        let mut mx = Model::new();
+        mx.z = 9;
+        mx.shares[4] = 65536;
+        mx.bias.fill(1_000_000);
+        let pm = mx.predict(4094, 7, 4, 4, 0x10004, 0, 0x3456);
+        assert_eq!(pm.base_p, 4094);
+        assert_eq!(pm.pr, 4095);
+        let outm = cal_uncorrected_out(&mx, &pm);
+        assert_eq!(outm, 4095);
+        assert_eq!(4 * ((pm.base_p >> 9) as u32) + 2 + 1, 31);
+        assert_eq!(mx.pending, (256 * 12 + (8 * 31 + 7) as usize, outm));
+    }
+
+
+    #[test]
+    fn round11_r14_inactive_four_way_nonroot_calibration() {
+        let cfg = |_m: &mut Model| {};
+        let entry = (1u32, 2048i32, 7u32, 4u32, 4u32, 2u32, 0u32, 0x4567u32);
+        cal_test_common(
+            "R14",
+            13,
+            cfg,
+            entry,
+            |_m, p| {
+                4 * (((p.node >> 8) & 3) as u32)
+                    + 2 * u32::from(p.pr > p.base_p)
+                    + u32::from(p.node == 2)
+            },
+        );
+
+        // Node 2 and upper-node lower bits change the cell.
+        let mut a = Model::new();
+        let pa = a.predict(2048, 7, 4, 4, 2, 0, 0x4567);
+        let ta = 4 * (((pa.node >> 8) & 3) as u32)
+            + 2 * u32::from(pa.pr > pa.base_p)
+            + u32::from(pa.node == 2);
+        let outa = cal_uncorrected_out(&a, &pa);
+        assert_eq!(a.pending, (256 * 13 + (8 * ta + (outa >> 9) as u32) as usize, outa));
+        let mut b = Model::new();
+        let pb = b.predict(2048, 7, 4, 4, 0x302, 0, 0x4567);
+        let tb = 4 * (((pb.node >> 8) & 3) as u32)
+            + 2 * u32::from(pb.pr > pb.base_p)
+            + u32::from(pb.node == 2);
+        let outb = cal_uncorrected_out(&b, &pb);
+        assert_eq!(b.pending, (256 * 13 + (8 * tb + (outb >> 9) as u32) as usize, outb));
+        assert_ne!(ta, tb);
+
+        // Root node 0x10004 is not R14; its events leave bank 13 untouched.
+        let mut offn = Model::new();
+        offn.cal.fill((5, 4096));
+        let pn = offn.predict(2048, 7, 4, 4, 0x10004, 0, 0x4567);
+        if offn.pending.0 != usize::MAX {
+            assert_ne!(offn.pending.0 / 256, 13);
+        }
+        let before = offn.cal.clone();
+        offn.update(1, &pn);
+        for k in 0..offn.cal.len() {
+            if k / 256 == 13 {
+                assert_eq!(offn.cal[k], before[k]);
+            }
+        }
+
+        // Max t = 14 for this bank: l&3=3, c=1, node!=2.
+        let mut mx = Model::new();
+        mx.shares[4] = 65536;
+        mx.bias.fill(1_000_000);
+        let pm = mx.predict(4094, 7, 4, 4, 0x302, 0, 0x4567);
+        assert_eq!(pm.base_p, 4094);
+        assert_eq!(pm.pr, 4095);
+        let outm = cal_uncorrected_out(&mx, &pm);
+        assert_eq!(outm, 4095);
+        assert_eq!(4 * (((pm.node >> 8) & 3) as u32) + 2 * 1 + 0, 14);
+        assert_eq!(mx.pending, (256 * 13 + (8 * 14 + 7) as usize, outm));
+
+        // node == 2 toggles extra bit with l = 0.
+        let mut m2 = Model::new();
+        m2.shares[4] = 65536;
+        m2.bias.fill(1_000_000);
+        let p2 = m2.predict(4094, 7, 4, 4, 2, 0, 0x4567);
+        let out2 = cal_uncorrected_out(&m2, &p2);
+        assert_eq!(out2, 4095);
+        assert_eq!(4 * 0 + 2 + 1, 3);
+        assert_eq!(m2.pending, (256 * 13 + (8 * 3 + 7) as usize, out2));
+    }
+
+
+    #[test]
+    fn round11_r15_inactive_five_way_calibration() {
+        let cfg = |_m: &mut Model| {};
+        let entry = (1u32, 2048i32, 7u32, 4u32, 5u32, 0u32, 0u32, 0x5678u32);
+        cal_test_common(
+            "R15",
+            14,
+            cfg,
+            entry,
+            |m, p| {
+                4 * ((p.node & 7) as u32)
+                    + 2 * u32::from(p.pr > p.base_p)
+                    + u32::from(round7_k_ref(m, p) != 16)
+            },
+        );
+
+        // k == 16 vs k == 12 (positive five-way pr >= 256) toggles f.
+        let mut low = Model::new();
+        low.shares[4] = 65536;
+        low.bias.fill(-1_000_000);
+        let plo = low.predict(4094, 7, 4, 5, 7, 0, 0x5678);
+        assert_eq!(plo.pr, 1);
+        assert_eq!(round7_k_ref(&low, &plo), 16);
+        let outlo = cal_uncorrected_out(&low, &plo);
+        assert_eq!(outlo, 1);
+        let tlo = 4 * ((plo.node & 7) as u32)
+            + 2 * u32::from(plo.pr > plo.base_p)
+            + u32::from(round7_k_ref(&low, &plo) != 16);
+        assert_eq!(tlo, 28);
+        assert_eq!(low.pending, (256 * 14 + (8 * tlo + (outlo >> 9) as u32) as usize, outlo));
+
+        // Max t = 31: node&7 = 7, c = 1, f = 1.
+        let mut mx = Model::new();
+        mx.shares[4] = 65536;
+        mx.bias.fill(1_000_000);
+        let pm = mx.predict(4094, 7, 4, 5, 7, 0, 0x5678);
+        assert_eq!(pm.base_p, 4094);
+        assert_eq!(pm.pr, 4095);
+        assert_eq!(round7_k_ref(&mx, &pm), 12);
+        let outm = cal_uncorrected_out(&mx, &pm);
+        assert_eq!(outm, 4095);
+        assert_eq!(4 * ((pm.node & 7) as u32) + 2 + 1, 31);
+        assert_eq!(mx.pending, (256 * 14 + (8 * 31 + 7) as usize, outm));
+
+        // Different node&7 values map to different cells in the same bank.
+        let mut a = Model::new();
+        let pa = a.predict(2048, 7, 4, 5, 2, 0, 0x5678);
+        let ta = 4 * ((pa.node & 7) as u32)
+            + 2 * u32::from(pa.pr > pa.base_p)
+            + u32::from(round7_k_ref(&a, &pa) != 16);
+        let outa = cal_uncorrected_out(&a, &pa);
+        assert_eq!(a.pending, (256 * 14 + (8 * ta + (outa >> 9) as u32) as usize, outa));
+        let mut b = Model::new();
+        let pb = b.predict(2048, 7, 4, 5, 5, 0, 0x5678);
+        let tb = 4 * ((pb.node & 7) as u32)
+            + 2 * u32::from(pb.pr > pb.base_p)
+            + u32::from(round7_k_ref(&b, &pb) != 16);
+        let outb = cal_uncorrected_out(&b, &pb);
+        assert_eq!(b.pending, (256 * 14 + (8 * tb + (outb >> 9) as u32) as usize, outb));
+        assert_ne!(ta, tb);
+    }
+
+    type R11WdEntry = (i32, u32, u32, u32, u32, u32, u32);
+
+    fn r11_wd_cell_j(m: &Model, j: usize) -> Option<(usize, i32, u32)> {
+        let (i, out) = m.pending;
+        if i == usize::MAX {
+            return None;
+        }
+        assert_eq!(i / 256, j, "pending cell {i} is not in bank {j}");
+        let a = ((out >> 9) as u32) as usize;
+        let rem = i - 256 * j;
+        assert!(rem >= a);
+        let t = (rem - a) / 8;
+        assert_eq!(256 * j + 8 * t + a, i);
+        Some((i, out, t as u32))
+    }
+
+    fn r11_wd_expected_update(out: i32, bit: u32) -> (i64, i64) {
+        let p = i64::from(out);
+        let s = 4096 * i64::from(bit) - p;
+        let h = (p * (4096 - p) + 2048) >> 12;
+        (s, h)
+    }
+
+    fn r11_wd_adjust(out: i32, d: i64) -> i32 {
+        let p = i64::from(out);
+        (out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095)
+    }
+
+    fn r11_wd_expected_final(out: i32, s: i64, hess: i64) -> i32 {
+        if hess < 4096 {
+            return out;
+        }
+        let d = (4096 * s / (hess + 4096 * 32)).clamp(-3072, 3072);
+        r11_wd_adjust(out, d)
+    }
+
+    fn r11_wd_pred<F: Fn(&mut Model)>(configure: &F, e: R11WdEntry) -> (Model, Prediction) {
+        let mut m = Model::new();
+        configure(&mut m);
+        let p = m.predict(e.0, e.1, e.2, e.3, e.4, e.5, e.6);
+        (m, p)
+    }
+
+    fn r11_wd_codec_pair<F: Fn(&mut Model)>(
+        configure: F,
+        entries: &[(u32, R11WdEntry)],
+    ) {
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, e) in entries {
+            es.code_bit(bit, e.0, e.1, e.2, e.3, e.4, e.5, e.6);
+        }
+        let enc_trace = es.model.trace.clone();
+        let bytes = es.enc.finish();
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(_, e) in entries {
+            decoded.push(ds.code_bit(e.0, e.1, e.2, e.3, e.4, e.5, e.6));
+        }
+        let want: Vec<u32> = entries.iter().map(|&(b, _)| b).collect();
+        assert_eq!(decoded, want);
+        assert_eq!(enc_trace, ds.model.trace, "round11 prediction traces differ");
+        assert_eq!(es.model.cal, ds.model.cal, "round11 calibration state differs");
+        assert_eq!(es.model.pending, ds.model.pending);
+        if let Some(last) = enc_trace.last() {
+            r8_assert_state_eq(&es.model, &ds.model, last);
+        }
+        assert!(es.model.cal.iter().any(|&(s, h)| h > 0 && s != 0));
+    }
+
+    fn r11_wd_check_mechanics<F: Fn(&mut Model)>(
+        j: usize,
+        configure: F,
+        on: R11WdEntry,
+        offs: &[R11WdEntry],
+    ) -> (usize, i32, u32) {
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_SETS, 573);
+        let (mut m, p0) = r11_wd_pred(&configure, on);
+        assert_eq!(m.cal.len(), 25 * 256);
+        assert!(m.cal.iter().all(|&(s, h)| s == 0 && h == 0));
+        assert_ne!(m.pending.0, usize::MAX);
+        let (i, out, t) = r11_wd_cell_j(&m, j).expect("gate on must pick its bank");
+        assert!(t < 32, "t={t} exceeds 31");
+        assert_eq!(p0.final_p, out, "zero state must not adjust output");
+
+        // Gate off: untouched bank and no update in this bank.
+        for &off in offs {
+            let (mut om, op) = r11_wd_pred(&configure, off);
+            let raw = om.pending;
+            assert!(
+                raw.0 == usize::MAX || raw.0 / 256 != j,
+                "gate off unexpectedly picked bank {j}: {:?}",
+                raw
+            );
+            om.update(1, &op);
+            for (k, &cell) in om.cal[j * 256..(j + 1) * 256].iter().enumerate() {
+                assert_eq!(cell, (0, 0), "gate off touched bank {j} cell {k}");
+            }
+        }
+
+        // Both bit signs and zero state.
+        for bit in [0u32, 1] {
+            let (mut bm, bp) = r11_wd_pred(&configure, on);
+            bm.update(bit, &bp);
+            let want = r11_wd_expected_update(out, bit);
+            assert_eq!(bm.cal[i], want);
+            assert!(bm.cal.iter().enumerate().all(|(k, &c)| k == i || c == (0, 0)));
+        }
+        let (s_zero, _) = r11_wd_expected_update(out, 0);
+        let (s_one, _) = r11_wd_expected_update(out, 1);
+        assert!(s_zero < 0 && s_one > 0);
+        assert_eq!(s_one - s_zero, 4096);
+
+        // Adjacent bank and same-bank cell isolation.
+        let sentinel = (1_234_567i64, 7_654_321i64);
+        let mut am = Model::new();
+        configure(&mut am);
+        for k in 0..am.cal.len() {
+            let bank = k / 256;
+            if bank == j - 1 || bank == j + 1 || (bank == j && k != i) {
+                am.cal[k] = sentinel;
+            }
+        }
+        let ap = am.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+        assert_eq!(ap.final_p, out, "neighbor banks must not affect output");
+        assert_eq!(am.pending.0, i);
+        am.update(1, &ap);
+        assert_eq!(am.cal[i], r11_wd_expected_update(out, 1));
+        for k in 0..am.cal.len() {
+            if k == i {
+                continue;
+            }
+            let bank = k / 256;
+            if bank == j - 1 || bank == j + 1 || bank == j {
+                assert_eq!(am.cal[k], sentinel, "neighbor cell {k} changed");
+            } else {
+                assert_eq!(am.cal[k], (0, 0), "unrelated bank cell {k} changed");
+            }
+        }
+
+        // Warm-up boundary (standard 4096 information threshold).
+        for &s in &[9900i64, -9900i64] {
+            let (mut bm, bp) = r11_wd_pred(&configure, on);
+            bm.cal[i] = (s, 4095);
+            let below = bm.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+            assert_eq!(below.final_p, out, "below warm-up must not adjust");
+            assert_eq!(bp.final_p, out);
+            let (mut wm, _) = r11_wd_pred(&configure, on);
+            wm.cal[i] = (s, 4096);
+            let at = wm.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+            let want = r11_wd_expected_final(out, s, 4096);
+            assert_eq!(at.final_p, want);
+            if s > 0 {
+                assert!(at.final_p > out, "positive evidence must raise output");
+            } else {
+                assert!(at.final_p < out, "negative evidence must lower output");
+            }
+        }
+
+        // Clamping d to +-3072.
+        let (mut pm, _) = r11_wd_pred(&configure, on);
+        pm.cal[i] = (10_000_000, 4096);
+        let pos = pm.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+        let raw_pos = 4096i64 * 10_000_000 / (4096 + 4096 * 32);
+        assert!(raw_pos > 3072);
+        assert_eq!(pos.final_p, r11_wd_adjust(out, 3072));
+        assert_eq!(pos.final_p, r11_wd_expected_final(out, 10_000_000, 4096));
+        let (mut nm, _) = r11_wd_pred(&configure, on);
+        nm.cal[i] = (-10_000_000, 4096);
+        let neg = nm.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+        assert!(raw_pos > 3072 && -raw_pos < -3072);
+        assert_eq!(neg.final_p, r11_wd_adjust(out, -3072));
+        assert_eq!(neg.final_p, r11_wd_expected_final(out, -10_000_000, 4096));
+
+        // Output clamping at both probability edges.
+        for &pb in &[1i32, 4095i32] {
+            let e = (pb, on.1, on.2, on.3, on.4, on.5, on.6);
+            let mut em = Model::new();
+            configure(&mut em);
+            em.shares = [0; 5];
+            let ep = em.predict(e.0, e.1, e.2, e.3, e.4, e.5, e.6);
+            let (i2, out2, t2) = r11_wd_cell_j(&em, j).expect("edge entry must hit gate");
+            assert!(t2 < 32);
+            assert_eq!(ep.final_p, out2);
+            let d = if out2 < 2048 { -3072 } else { 3072 };
+            em.cal[i2] = (if d > 0 { 10_000_000 } else { -10_000_000 }, 4096);
+            let e2 = em.predict(e.0, e.1, e.2, e.3, e.4, e.5, e.6);
+            let p = i64::from(out2);
+            let raw = out2 + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32;
+            assert_eq!(e2.final_p, raw.clamp(1, 4095));
+            assert!(
+                raw <= 0 || raw >= 4096,
+                "edge clamp not exercised: pb={pb} out2={out2} raw={raw}"
+            );
+        }
+
+        // Halving at 1 << 26, and just below it.
+        let p_i64 = i64::from(out);
+        let delta = (p_i64 * (4096 - p_i64) + 2048) >> 12;
+        let (mut hm, _) = r11_wd_pred(&configure, on);
+        hm.cal[i] = (1001, (1 << 26) - delta - 1);
+        let hp = hm.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+        hm.update(1, &hp);
+        let (ds1, _) = r11_wd_expected_update(out, 1);
+        assert_eq!(hm.cal[i], (1001 + ds1, (1 << 26) - 1));
+        let (mut hm2, _) = r11_wd_pred(&configure, on);
+        hm2.cal[i] = (1001, (1 << 26) - delta);
+        let hp2 = hm2.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+        hm2.update(0, &hp2);
+        let (ds0, _) = r11_wd_expected_update(out, 0);
+        assert_eq!(hm2.cal[i], ((1001 + ds0) / 2, 1 << 25));
+
+        (i, out, t)
+    }
+
+    #[test]
+    fn round11_r16_six_way_calibration() {
+        let on = (2048i32, 7u32, 4u32, 6u32, 6u32, 55u32, 0u32);
+        let offs = [
+            (2048, 7, 4, 5, 5, 55, 0),
+            (2048, 7, 4, 7, 7, 55, 0),
+            (2048, 7, 0, 2, 0, 0, 0),
+            (2048, 7, 2, 3, 2, 0, 0),
+        ];
+        let (i, out, t) =
+            r11_wd_check_mechanics(15, |m| m.six = 3, on, &offs);
+        assert_eq!(i, 256 * 15 + 8 * t as usize + (out >> 9) as usize);
+        for &(six, node, pbase) in &[
+            (0u32, 6u32, 2048i32),
+            (3, 0x206, 2048),
+            (7, 6, 3072),
+            (99, 0x506, 1),
+            (99, 6, 4095),
+        ] {
+            let mut m = Model::new();
+            m.six = six;
+            let p = m.predict(pbase, 7, 4, 6, node, 55, 0);
+            let (_, _, tt) = r11_wd_cell_j(&m, 15).expect("on");
+            let c = u32::from(p.pr > p.base_p);
+            let want = 4 * six.min(7) + 2 * c + u32::from(node == 6);
+            assert_eq!(tt, want);
+            assert!(tt <= 31);
+        }
+        let entries: Vec<(u32, R11WdEntry)> = (0..24)
+            .map(|k| {
+                let bit = u32::from(k % 3 != 0);
+                let node = match k % 3 {
+                    0 => 6,
+                    1 => 0x206,
+                    _ => 0x506,
+                };
+                let pb = match k % 5 {
+                    0 => 1,
+                    4 => 4095,
+                    _ => 2048,
+                };
+                (bit, (pb, 7, 4, 6, node, 55, 0))
+            })
+            .collect();
+        r11_wd_codec_pair(|m| m.six = 5, &entries);
+    }
+
+    #[test]
+    fn round11_r17_seven_way_calibration() {
+        let on = (2048i32, 7u32, 4u32, 7u32, 0x307u32, 55u32, 0u32);
+        let offs = [
+            (2048, 7, 4, 5, 5, 55, 0),
+            (2048, 7, 0, 2, 0, 0, 0),
+            (2048, 7, 2, 3, 2, 0, 0),
+            (2048, 7, 4, 6, 6, 55, 0),
+        ];
+        let (i, out, t) = r11_wd_check_mechanics(16, |_m| {}, on, &offs);
+        assert_eq!(i, 256 * 16 + 8 * t as usize + (out >> 9) as usize);
+        for &(node, pbase) in &[
+            (7u32, 2048i32),
+            (0x307, 2048),
+            (0x607, 3072),
+            (0x107, 1),
+            (0x607, 4095),
+        ] {
+            let mut m = Model::new();
+            let p = m.predict(pbase, 7, 4, 7, node, 55, 0);
+            let (_, _, tt) = r11_wd_cell_j(&m, 16).expect("on");
+            let c = u32::from(p.pr > p.base_p);
+            let l = node >> 8;
+            let want = 4 * l + 2 * c + u32::from(node == 7);
+            assert_eq!(tt, want);
+            assert!(tt <= 31);
+            assert_eq!(l, node >> 8);
+        }
+        let entries: Vec<(u32, R11WdEntry)> = (0..24)
+            .map(|k| {
+                let bit = u32::from(k % 3 != 0);
+                let node = match k % 4 {
+                    0 => 7,
+                    1 => 0x207,
+                    2 => 0x407,
+                    _ => 0x607,
+                };
+                let pb = match k % 5 {
+                    0 => 1,
+                    4 => 4095,
+                    _ => 2048,
+                };
+                (bit, (pb, 7, 4, 7, node, 55, 0))
+            })
+            .collect();
+        r11_wd_codec_pair(|_m| {}, &entries);
+    }
+
+    #[test]
+    fn round11_r18_eight_way_low_calibration() {
+        let on = (2048i32, 7u32, 4u32, 8u32, 0x208u32, 55u32, 0u32);
+        let offs = [
+            (2048, 7, 4, 5, 5, 55, 0),
+            (2048, 7, 0, 2, 0, 0, 0),
+            (2048, 7, 2, 3, 2, 0, 0),
+            (2048, 7, 4, 8, 0x408, 55, 0),
+        ];
+        let (i, out, t) = r11_wd_check_mechanics(17, |_m| {}, on, &offs);
+        assert_eq!(i, 256 * 17 + 8 * t as usize + (out >> 9) as usize);
+        for &(scan_len, node, pbase) in &[
+            (0u32, 0x008u32, 2048i32),
+            (0, 0x208, 1),
+            (0, 0x308, 4095),
+            (8, 0x008, 2048),
+            (8, 0x308, 3072),
+        ] {
+            let mut m = Model::new();
+            m.scan_len = scan_len as usize;
+            let p = m.predict(pbase, 7, 4, 8, node, 55, 0);
+            let (_, _, tt) = r11_wd_cell_j(&m, 17).expect("on");
+            let c = u32::from(p.pr > p.base_p);
+            let f = u32::from(scan_len >= 8);
+            let l = node >> 8;
+            assert!(l < 4);
+            let want = 4 * l + 2 * c + f;
+            assert_eq!(tt, want);
+            assert!(tt <= 31);
+        }
+        let entries: Vec<(u32, R11WdEntry)> = (0..24)
+            .map(|k| {
+                let bit = u32::from(k % 3 != 0);
+                let node = match k % 4 {
+                    0 => 0x008,
+                    1 => 0x108,
+                    2 => 0x208,
+                    _ => 0x308,
+                };
+                let pb = match k % 5 {
+                    0 => 1,
+                    4 => 4095,
+                    _ => 2048,
+                };
+                (bit, (pb, 7, 4, 8, node, 55, 0))
+            })
+            .collect();
+        r11_wd_codec_pair(|_m| {}, &entries);
+    }
+
+    #[test]
+    fn round11_r19_eight_plus_high_calibration() {
+        let on = (2048i32, 7u32, 4u32, 8u32, 0x708u32, 55u32, 0u32);
+        let offs = [
+            (2048, 7, 4, 5, 5, 55, 0),
+            (2048, 7, 0, 2, 0, 0, 0),
+            (2048, 7, 2, 3, 2, 0, 0),
+            (2048, 7, 4, 8, 0x208, 55, 0),
+            (2048, 7, 4, 7, 7, 55, 0),
+            (2048, 7, 4, 6, 6, 55, 0),
+        ];
+        let (i, out, t) = r11_wd_check_mechanics(18, |_m| {}, on, &offs);
+        assert_eq!(i, 256 * 18 + 8 * t as usize + (out >> 9) as usize);
+        let cases: &[(u32, u32, u32, i32)] = &[
+            (8, 0u32, 0x408, 2048),
+            (8, 0, 0x508, 1),
+            (8, 0, 0x608, 4095),
+            (8, 8, 0x708, 3072),
+            (9, 0, 9, 2048),
+            (10, 0, 10, 2048),
+            (12, 0, 12, 1),
+            (12, 0, 0x20C, 4095),
+            (13, 0, 13, 3072),
+            (16, 0, 16, 2048),
+            (16, 0, 0x810, 2048),
+        ];
+        for &(nsym, scan_len, node, pbase) in cases {
+            let mut m = Model::new();
+            m.scan_len = scan_len as usize;
+            let p = m.predict(pbase, 7, 4, nsym, node, 55, 0);
+            let (_, _, tt) = r11_wd_cell_j(&m, 18).expect("on");
+            let c = u32::from(p.pr > p.base_p);
+            let f = u32::from(scan_len >= 8);
+            let l = node >> 8;
+            let want = if nsym == 8 {
+                4 * l + 2 * c + f
+            } else {
+                4 * (nsym - 9).min(3) + 2 * c + u32::from(node == nsym)
+            };
+            assert_eq!(tt, want, "nsym={nsym} node={node:#x}");
+            assert!(tt <= 31);
+        }
+        let entries: Vec<(u32, R11WdEntry)> = (0..24)
+            .map(|k| {
+                let bit = u32::from(k % 3 != 0);
+                let (nsym, node) = match k % 5 {
+                    0 => (8u32, 0x408u32),
+                    1 => (8, 0x708),
+                    2 => (9, 9),
+                    3 => (12, 0x20C),
+                    _ => (16, 0x810),
+                };
+                let pb = match k % 5 {
+                    0 => 1,
+                    4 => 4095,
+                    _ => 2048,
+                };
+                (bit, (pb, 7, 4, nsym, node, 55, 0))
+            })
+            .collect();
+        r11_wd_codec_pair(|_m| {}, &entries);
+    }
+
+    #[test]
+    fn round11_r20_bool_entry_calibration() {
+        let on = (2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32);
+        let offs = [
+            (2048, 7, 0, 2, 0, 0, 0),
+            (2048, 7, 4, 5, 5, 55, 0),
+            (2048, 7, 2, 3, 2, 0, 0),
+        ];
+        // First off entry is gated off by bool_run != 0 via configured closure below.
+        let (i, out, t) =
+            r11_wd_check_mechanics(19, |m| { m.prev_kind = 2; m.bool_run = 0; }, on, &offs[1..]);
+        assert_eq!(i, 256 * 19 + 8 * t as usize + (out >> 9) as usize);
+        // Explicit bool continuation gate off.
+        {
+            let mut m = Model::new();
+            m.prev_kind = 2;
+            m.bool_run = 1;
+            let p = m.predict(on.0, on.1, on.2, on.3, on.4, on.5, on.6);
+            assert!(m.pending.0 == usize::MAX || m.pending.0 / 256 != 19);
+            m.update(1, &p);
+            assert!(m.cal[19 * 256..20 * 256].iter().all(|&c| c == (0, 0)));
+        }
+        for &(pbase, prev_kind) in &[
+            (1i32, 5u32),
+            (511, 2),
+            (512, 5),
+            (1024, 2),
+            (2048, 5),
+            (3584, 2),
+            (4095, 5),
+            (4095, 2),
+        ] {
+            let mut m = Model::new();
+            m.prev_kind = prev_kind;
+            m.bool_run = 0;
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            let (_, _, tt) = r11_wd_cell_j(&m, 19).expect("on");
+            let b = (p.base_p >> 9) as u32;
+            let c = u32::from(p.pr > p.base_p);
+            let want = 4 * b + 2 * c + u32::from(prev_kind == 2);
+            assert_eq!(tt, want);
+            assert!(tt <= 31);
+        }
+        // Warm R20 by alternating bool entry (kind 0) with literals (kind 2),
+        // which resets bool_run and sets prev_kind == 2 for the next bool.
+        let mut entries: Vec<(u32, R11WdEntry)> = Vec::new();
+        for k in 0..32u32 {
+            if k % 2 == 0 {
+                let bit = u32::from((k / 2) % 3 != 0);
+                let pb = match (k / 2) % 5 {
+                    0 => 1,
+                    4 => 4095,
+                    _ => 2048,
+                };
+                entries.push((bit, (pb, 7, 0, 2, 0, 0, 0)));
+            } else {
+                let bit = u32::from(k % 4 == 1);
+                entries.push((bit, (2048, 7, 2, 2, 1, 0, 0)));
+            }
+        }
+        r11_wd_codec_pair(|m| m.prev_kind = 5, &entries);
+    }
+
+    fn cal_warm(j: usize) -> i64 {
+        if j == 21 || j == 22 { 65536 } else { 4096 }
+    }
+
+    fn cal_expected_out(base_out: i32, s: i64, hess: i64, warm: i64) -> i32 {
+        if hess < warm {
+            return base_out;
+        }
+        let d = (4096 * s / (hess + 4096 * 32)).clamp(-3072, 3072);
+        let p = i64::from(base_out);
+        (base_out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095)
+    }
+
+    fn cal_codec_check<F: Fn() -> Model>(
+        name: &str,
+        j: usize,
+        make: F,
+        entries: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) {
+        let mut es = EncState { enc: BitEncoder::new(), model: make() };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            es.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let etrace = es.model.trace.clone();
+        let ecal = es.model.cal.clone();
+        let epending = es.model.pending;
+        let bytes = es.enc.finish();
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: make() };
+        for (ei, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            let got = ds.code_bit(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(got, bit, "{name} codec entry {ei}");
+        }
+        assert_eq!(etrace, ds.model.trace, "{name} codec traces differ");
+        assert_eq!(ecal, ds.model.cal, "{name} codec cal states differ");
+        assert_eq!(epending, ds.model.pending, "{name} codec pending differs");
+        let mut nonzero = 0usize;
+        for (cell, &(sv, hv)) in ecal.iter().enumerate() {
+            if (sv != 0 || hv != 0) && cell / 256 == j {
+                nonzero += 1;
+            }
+        }
+        assert!(nonzero > 0, "{name} codec did not trigger gate");
+    }
+
+    fn cal_check_gate_off<F: Fn() -> Model, P: Fn(&mut Model) -> Prediction>(
+        name: &str,
+        j: usize,
+        make_off: F,
+        predict_off: P,
+    ) {
+        let warm = cal_warm(j);
+        let mut a = make_off();
+        for cell in &mut a.cal[256 * j..256 * (j + 1)] {
+            *cell = (1 << 30, warm * 4);
+        }
+        let before = a.cal[256 * j..256 * (j + 1)].to_vec();
+        let p1 = predict_off(&mut a);
+        assert!(
+            a.pending.0 == usize::MAX || a.pending.0 / 256 != j,
+            "{name} gate off selected bank"
+        );
+        let mut b = make_off();
+        let p2 = predict_off(&mut b);
+        assert_eq!(p1, p2, "{name} gate off read bank {j}");
+        assert_eq!(&a.cal[256 * j..256 * (j + 1)], &before[..]);
+        let mut c = make_off();
+        let pc = predict_off(&mut c);
+        let before_c = c.cal[256 * j..256 * (j + 1)].to_vec();
+        c.update(1, &pc);
+        assert_eq!(&c.cal[256 * j..256 * (j + 1)], &before_c[..]);
+    }
+
+    fn cal_verify_common<F, P, T>(
+        name: &str,
+        j: usize,
+        pbase: i32,
+        make: F,
+        do_predict: P,
+        t_of: T,
+    ) where
+        F: Fn() -> Model,
+        P: Fn(&mut Model, i32) -> Prediction,
+        T: Fn(&Model, &Prediction) -> u32,
+    {
+        let warm = cal_warm(j);
+        let mut fresh = Model::new();
+        assert_eq!(fresh.cal.len(), 25 * 256, "{name} cal size");
+        assert!(fresh.cal.iter().all(|&c| c == (0, 0)), "{name} cal starts zero");
+        assert_eq!(fresh.pending, (usize::MAX, 0), "{name} pending starts clear");
+
+        let mut m0 = make();
+        let p0 = do_predict(&mut m0, pbase);
+        let t = t_of(&m0, &p0);
+        assert!(t <= 31, "{name} t={t} exceeds 31");
+        let out = p0.final_p;
+        let a = (out >> 9) as u32;
+        let idx = 256 * j + (8 * t + a) as usize;
+        assert_eq!(m0.pending, (idx, out), "{name} pending index/value");
+        assert!(m0.cal.iter().all(|&c| c == (0, 0)), "{name} predict mutated cal");
+
+        // Adjacent cells in the same bank and the two neighbouring banks are inert.
+        let same_cell = if idx % 256 == 0 {
+            idx + 1
+        } else {
+            idx - 1
+        };
+        let mut neighbors = vec![same_cell];
+        if j > 0 {
+            neighbors.push(idx - 256);
+        }
+        if j < 24 {
+            neighbors.push(idx + 256);
+        }
+        for other in neighbors {
+            let mut m = make();
+            m.cal[other] = (1 << 22, warm * 3);
+            let saved = m.cal[other];
+            let p = do_predict(&mut m, pbase);
+            assert_eq!(p.final_p, out, "{name} neighbor cell {other} leaked");
+            assert_eq!(m.pending, (idx, out), "{name} neighbor changed pending");
+            assert_eq!(m.cal[other], saved, "{name} predict touched neighbor");
+        }
+
+        // Below and at warm-up, for both correction signs.
+        let denom = warm + 4096 * 32;
+        let s_test = denom / 8;
+        for &s in &[s_test, -s_test] {
+            let mut mb = make();
+            mb.cal[idx] = (s, warm - 1);
+            let pb = do_predict(&mut mb, pbase);
+            assert_eq!(pb.final_p, out, "{name} below warm changed out");
+            assert_eq!(mb.pending, (idx, out), "{name} below warm pending");
+            let mut ma = make();
+            ma.cal[idx] = (s, warm);
+            let pa = do_predict(&mut ma, pbase);
+            let want = cal_expected_out(out, s, warm, warm);
+            assert_eq!(pa.final_p, want, "{name} at warm s={s}");
+            assert_ne!(pa.final_p, out, "{name} at warm s={s} did not move");
+            assert_eq!(ma.pending, (idx, out), "{name} at warm pending");
+            if s > 0 {
+                assert!(pa.final_p > out, "{name} positive correction direction");
+            } else {
+                assert!(pa.final_p < out, "{name} negative correction direction");
+            }
+        }
+
+        // Update from zero: both bit signs, exact score and information update.
+        let delta = (i64::from(out) * (4096 - i64::from(out)) + 2048) >> 12;
+        for bit in [0u32, 1] {
+            let mut m = make();
+            let p = do_predict(&mut m, pbase);
+            assert_eq!(m.pending, (idx, out));
+            m.update(bit, &p);
+            assert_eq!(
+                m.cal[idx],
+                (4096 * i64::from(bit) - i64::from(out), delta),
+                "{name} update bit {bit}"
+            );
+            for (cell, &c) in m.cal.iter().enumerate() {
+                if cell != idx {
+                    assert_eq!(c, (0, 0), "{name} update touched cell {cell}");
+                }
+            }
+        }
+
+        // Halving at 1<<26, and no halving just below it.
+        for bit in [0u32, 1] {
+            let s0: i64 = if bit == 0 { -200001 } else { 200001 };
+            let s_new = s0 + 4096 * i64::from(bit) - i64::from(out);
+            let mut m = make();
+            m.cal[idx] = (s0, (1 << 26) - delta);
+            let p = do_predict(&mut m, pbase);
+            assert_eq!(m.pending, (idx, out));
+            m.update(bit, &p);
+            assert_eq!(m.cal[idx], (s_new / 2, 1 << 25), "{name} halving bit {bit}");
+            let mut m2 = make();
+            m2.cal[idx] = (s0, (1 << 26) - delta - 1);
+            let p2 = do_predict(&mut m2, pbase);
+            assert_eq!(m2.pending, (idx, out));
+            m2.update(bit, &p2);
+            assert_eq!(m2.cal[idx], (s_new, (1 << 26) - 1), "{name} below halving bit {bit}");
+        }
+
+        // d clamping at +/-3072.
+        let s_big = (denom * 3200 / 4096) + 1000;
+        for &s in &[s_big, -s_big] {
+            let d_raw = 4096 * s / denom;
+            assert!(d_raw.abs() > 3072, "{name} d_raw={d_raw}");
+            let mut m = make();
+            m.cal[idx] = (s, warm);
+            let p = do_predict(&mut m, pbase);
+            let want = cal_expected_out(out, s, warm, warm);
+            assert_eq!(p.final_p, want, "{name} d clamp s={s}");
+            let d = d_raw.clamp(-3072, 3072);
+            let p64 = i64::from(out);
+            let raw = (i64::from(out) + ((p64 * (4096 - p64) * d + (1 << 23)) >> 24))
+                .clamp(1, 4095) as i32;
+            assert_eq!(p.final_p, raw, "{name} clamped reference s={s}");
+        }
+
+        // Output clamp at 1 and 4095, driven by a huge mixer bias.
+        let sel = p0.sel;
+        let mut mhi = make();
+        mhi.bias[sel] = 2_000_000;
+        let phi = do_predict(&mut mhi, 4095);
+        assert_eq!(phi.final_p, 4095, "{name} upper extreme");
+        let thi = t_of(&mhi, &phi);
+        assert!(thi <= 31);
+        let idx_hi = 256 * j + (8 * thi + ((phi.final_p >> 9) as u32)) as usize;
+        mhi.cal[idx_hi] = (s_big, warm);
+        let phi2 = do_predict(&mut mhi, 4095);
+        assert_eq!(mhi.pending, (idx_hi, 4095), "{name} upper clamp pending");
+        let raw_hi = 4095i64
+            + ((i64::from(4095) * 1 * 3072 + (1 << 23)) >> 24);
+        assert!(raw_hi > 4095);
+        assert_eq!(phi2.final_p, 4095, "{name} upper output clamp");
+        assert_eq!(phi2.final_p, cal_expected_out(4095, s_big, warm, warm));
+
+        let mut mlo = make();
+        mlo.bias[sel] = -2_000_000;
+        let plo = do_predict(&mut mlo, 1);
+        assert_eq!(plo.final_p, 1, "{name} lower extreme");
+        let tlo = t_of(&mlo, &plo);
+        assert!(tlo <= 31);
+        let idx_lo = 256 * j + (8 * tlo + ((plo.final_p >> 9) as u32)) as usize;
+        mlo.cal[idx_lo] = (-s_big, warm);
+        let plo2 = do_predict(&mut mlo, 1);
+        assert_eq!(mlo.pending, (idx_lo, 1), "{name} lower clamp pending");
+        let raw_lo = 1i64
+            + ((i64::from(1) * 4095 * -3072 + (1 << 23)) >> 24);
+        assert!(raw_lo < 1);
+        assert_eq!(plo2.final_p, 1, "{name} lower output clamp");
+        assert_eq!(plo2.final_p, cal_expected_out(1, -s_big, warm, warm));
+    }
+
+    fn r21_cal_make() -> Model {
+        let mut m = Model::new();
+        m.bool_run = 5;
+        m.hist = 0x12_3401;
+        m
+    }
+
+    #[test]
+    fn round11_r21_bool_continuation_bank20() {
+        let (j, pbase) = (20usize, 2048i32);
+        cal_check_gate_off(
+            "R21",
+            j,
+            Model::new,
+            |m| m.predict(2048, 7, 0, 2, 0, 0, 0),
+        );
+        cal_verify_common(
+            "R21",
+            j,
+            pbase,
+            r21_cal_make,
+            |m, pb| m.predict(pb, 7, 0, 2, 0, 0, 0),
+            |m, p| 4 * m.bool_run.min(7) + 2 * u32::from(p.pr > p.base_p) + (m.hist & 1),
+        );
+        for &(bool_run, hist, pb) in &[
+            (1u32, 0u32, 1i32),
+            (3, 1, 2048),
+            (7, 0, 4095),
+            (8, 1, 1),
+            (99, 1, 1),
+        ] {
+            let mut m = Model::new();
+            m.bool_run = bool_run;
+            m.hist = hist;
+            let p = m.predict(pb, 7, 0, 2, 0, 0, 0);
+            let t = 4 * bool_run.min(7) + 2 * u32::from(p.pr > p.base_p) + hist;
+            assert!(t <= 31, "R21 t={t}");
+            assert_eq!(
+                m.pending.0,
+                256 * 20 + (8 * t + ((p.final_p >> 9) as u32)) as usize
+            );
+        }
+        cal_codec_check(
+            "R21",
+            j,
+            r21_cal_make,
+            &[
+                (1, 1234, 7, 0, 2, 0, 0, 0),
+                (0, 2345, 7, 0, 2, 0, 0, 0),
+                (1, 3456, 8, 0, 2, 0, 0, 0),
+                (0, 456, 8, 0, 2, 0, 0, 0),
+            ],
+        );
+    }
+
+    fn r22_cal_make() -> Model {
+        let mut m = Model::new();
+        m.prev_kind = 2;
+        m.scan_len = 4;
+        m.scan_cursor = 0;
+        m.prev_entry = 5;
+        for i in 0..4usize {
+            m.scan_list[i] = (((3 + i) as u16) << 3) | (i as u16 & 7);
+        }
+        m
+    }
+
+    #[test]
+    fn round11_r22_sign_reliability_bank21() {
+        let (j, pbase) = (21usize, 2048i32);
+        cal_check_gate_off(
+            "R22",
+            j,
+            || {
+                let mut m = Model::new();
+                m.prev_kind = 2;
+                m
+            },
+            |m| m.predict(2048, 7, 2, 1, 0, 0, 0),
+        );
+        cal_verify_common(
+            "R22",
+            j,
+            pbase,
+            r22_cal_make,
+            |m, pb| m.predict(pb, 7, 2, 1, 0, 0, 0),
+            |m, p| {
+                4 * (m.prev_entry & 7)
+                    + 2 * u32::from(m.scan_cursor == 0)
+                    + u32::from(p.pr > p.base_p)
+            },
+        );
+        for &(cursor, prev_entry, pb) in &[
+            (0usize, 0u32, 1i32),
+            (0, 7, 2048),
+            (1, 7, 4095),
+            (3, 6, 1),
+        ] {
+            let mut m = r22_cal_make();
+            m.scan_cursor = cursor;
+            m.prev_entry = prev_entry;
+            let p = m.predict(pb, 7, 2, 1, 0, 0, 0);
+            let t = 4 * (prev_entry & 7)
+                + 2 * u32::from(cursor == 0)
+                + u32::from(p.pr > p.base_p);
+            assert!(t <= 31, "R22 t={t}");
+            assert_eq!(
+                m.pending.0,
+                256 * 21 + (8 * t + ((p.final_p >> 9) as u32)) as usize
+            );
+            if prev_entry & 7 == 7 && cursor == 0 && p.pr > p.base_p {
+                assert_eq!(t, 31);
+            }
+        }
+        cal_codec_check(
+            "R22",
+            j,
+            r22_cal_make,
+            &[
+                (1, 1234, 7, 2, 1, 0, 0, 0),
+                (0, 2345, 7, 2, 1, 0, 0, 0),
+                (1, 3456, 8, 2, 1, 0, 0, 0),
+                (0, 456, 8, 2, 1, 0, 0, 0),
+                (1, 1500, 7, 0, 2, 0, 0, 0),
+            ],
+        );
+    }
+
+    fn r23_cal_make() -> Model {
+        let mut m = Model::new();
+        m.prev_kind = 3;
+        m.r4_q = 5;
+        m.scan_len = 0;
+        m.scan_cursor = 0;
+        m
+    }
+
+    #[test]
+    fn round11_r23_unary_quotient_reliability_bank22() {
+        let (j, pbase) = (22usize, 2048i32);
+        cal_check_gate_off(
+            "R23",
+            j,
+            r22_cal_make,
+            |m| m.predict(2048, 7, 2, 1, 0, 0, 0),
+        );
+        cal_verify_common(
+            "R23",
+            j,
+            pbase,
+            r23_cal_make,
+            |m, pb| m.predict(pb, 7, 2, 1, 0, 0, 0),
+            |m, p| {
+                4 * m.r4_q.min(7)
+                    + 2 * u32::from(m.prev_kind == 3)
+                    + u32::from(p.pr > p.base_p)
+            },
+        );
+        for &(r4_q, prev_kind, pb) in &[
+            (0u32, 3u32, 1i32),
+            (3, 3, 2048),
+            (7, 3, 1),
+            (7, 2, 4095),
+            (12, 3, 2048),
+        ] {
+            let mut m = r23_cal_make();
+            m.r4_q = r4_q;
+            m.prev_kind = prev_kind;
+            let p = m.predict(pb, 7, 2, 1, 0, 0, 0);
+            let t = 4 * r4_q.min(7)
+                + 2 * u32::from(prev_kind == 3)
+                + u32::from(p.pr > p.base_p);
+            assert!(t <= 31, "R23 t={t}");
+            assert_eq!(
+                m.pending.0,
+                256 * 22 + (8 * t + ((p.final_p >> 9) as u32)) as usize
+            );
+            if r4_q >= 7 && prev_kind == 3 && p.pr > p.base_p {
+                assert_eq!(t, 31);
+            }
+        }
+        cal_codec_check(
+            "R23",
+            j,
+            r23_cal_make,
+            &[
+                (1, 1234, 7, 2, 1, 0, 0, 0),
+                (0, 2345, 7, 2, 1, 0, 0, 0),
+                (1, 3456, 8, 2, 1, 0, 0, 0),
+                (0, 456, 8, 2, 1, 0, 0, 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn round11_r24_wide_literal_bitplane_reliability_bank23() {
+        let (j, pbase) = (23usize, 2048i32);
+        cal_check_gate_off(
+            "R24",
+            j,
+            r23_cal_make,
+            |m| m.predict(2048, 7, 2, 1, 0, 0, 0),
+        );
+        cal_verify_common(
+            "R24",
+            j,
+            pbase,
+            Model::new,
+            |m, pb| m.predict(pb, 7, 2, 4, 2, 0, 0),
+            |_m, p| {
+                4 * p.node.min(7)
+                    + 2 * u32::from(p.node + 1 == p.nsym)
+                    + u32::from(p.pr > p.base_p)
+            },
+        );
+        for &(node, nsym, pb) in &[
+            (0u32, 2u32, 1i32),
+            (1, 2, 2048),
+            (7, 8, 1),
+            (6, 8, 4095),
+            (3, 5, 2048),
+        ] {
+            let mut m = Model::new();
+            let p = m.predict(pb, 7, 2, nsym, node, 0, 0);
+            let t = 4 * node.min(7)
+                + 2 * u32::from(node + 1 == nsym)
+                + u32::from(p.pr > p.base_p);
+            assert!(t <= 31, "R24 t={t}");
+            assert_eq!(
+                m.pending.0,
+                256 * 23 + (8 * t + ((p.final_p >> 9) as u32)) as usize
+            );
+            if node == 7 && nsym == 8 && p.pr > p.base_p {
+                assert_eq!(t, 31);
+            }
+        }
+        cal_codec_check(
+            "R24",
+            j,
+            Model::new,
+            &[
+                (1, 1234, 7, 2, 4, 2, 0, 0),
+                (0, 2345, 7, 2, 4, 1, 0, 0),
+                (1, 3456, 8, 2, 5, 3, 0, 0),
+                (0, 456, 8, 2, 8, 7, 0, 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn round11_r25_unary_bypass_reliability_bank24() {
+        let (j, pbase) = (24usize, 2048i32);
+        cal_check_gate_off(
+            "R25",
+            j,
+            Model::new,
+            |m| m.predict(2048, 7, 0, 2, 0, 0, 0),
+        );
+        cal_verify_common(
+            "R25",
+            j,
+            pbase,
+            Model::new,
+            |m, pb| m.predict(pb, 7, 1, 1, 0, 0, 0),
+            |_m, p| {
+                4 * p.node.min(7)
+                    + 2 * u32::from(p.kind == 1)
+                    + u32::from(p.pr > p.base_p)
+            },
+        );
+        for &(kind, node, nsym, pb) in &[
+            (1u32, 0u32, 1u32, 1i32),
+            (1, 7, 1, 2048),
+            (1, 7, 1, 1),
+            (3, 0, 5, 2048),
+            (3, 7, 12, 4095),
+            (3, 4, 6, 1),
+        ] {
+            let mut m = Model::new();
+            let p = m.predict(pb, 7, kind, nsym, node, 0, 0);
+            let t = 4 * node.min(7)
+                + 2 * u32::from(kind == 1)
+                + u32::from(p.pr > p.base_p);
+            assert!(t <= 31, "R25 t={t}");
+            assert_eq!(
+                m.pending.0,
+                256 * 24 + (8 * t + ((p.final_p >> 9) as u32)) as usize
+            );
+            if kind == 1 && node >= 7 && p.pr > p.base_p {
+                assert_eq!(t, 31);
+            }
+        }
+        cal_codec_check(
+            "R25",
+            j,
+            Model::new,
+            &[
+                (1, 1234, 7, 1, 1, 0, 0, 0),
+                (0, 2345, 7, 1, 1, 0, 0, 0),
+                (1, 3456, 8, 3, 4, 2, 0, 0),
+                (0, 456, 8, 3, 4, 1, 0, 0),
+            ],
+        );
     }
 }
