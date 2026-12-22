@@ -941,6 +941,13 @@ struct Model {
     n21: usize,
     err21: [i16; 1024],
     pos21: usize,
+    fit22: [(i64, i64); 400],
+    jobs22: [(usize, i64); 25],
+    n22: usize,
+    prev22: [u8; 1024],
+    mom22: [i32; 6],
+    prior22: [i16; 1024],
+    signs22: [i32; 4],
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1135,6 +1142,13 @@ impl Model {
             n21: 0,
             err21: [0; 1024],
             pos21: 1024,
+            fit22: [(0, 0); 400],
+            jobs22: [(0, 0); 25],
+            n22: 0,
+            prev22: [0; 1024],
+            mom22: [0; 6],
+            prior22: [0; 1024],
+            signs22: [0; 4],
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2749,6 +2763,144 @@ impl Model {
             let d = rounddiv(total21, 2).clamp(-2048, 2048);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P22: spatial and shape feature slopes trained from final error.
+        self.n22 = 0;
+        let mut sum22 = 0i64;
+        let mut add22 = |id: usize, k: u32, f: i32| {
+            if f == 0 {
+                return;
+            }
+            let i = (id - 1) * 16 + k as usize;
+            let f = i64::from(f.clamp(-8, 8));
+            let (a, b) = self.fit22[i];
+            sum22 += (4096 * a * f / (b + (1 << 25))).clamp(-1024, 1024);
+            self.jobs22[self.n22] = (i, f);
+            self.n22 += 1;
+        };
+        if root || inner {
+            let O = |i: u32, j: u32| scan_plane_at(&self.prev22, i, j) as i32;
+            let o = O(x, y);
+            if root {
+                let g = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+                add22(1, g, 4 * o);
+                add22(2, g, 2 * (O(x + 1, y) + O(x, y + 1) + O(x + 1, y + 1)));
+                add22(3, g, 4 * (o - O(y, x)));
+                add22(4, g, 4 * o * S((self.hits20 & 7).count_ones() >= 2));
+            }
+            if inner {
+                let j = 2 * match node {
+                    2 => 0,
+                    4 => 1,
+                    0x104 => 2,
+                    0x204 => 3,
+                    _ => 4,
+                } + B(x * y == 0);
+                add22(5, j, 4 * o);
+            }
+        }
+        let [n, hx, hy, heavy, odd, level] = self.mom22;
+        if n > 0 && root {
+            let g = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+            add22(6, g, 8 * (hx - hy) * S(x > y) / n);
+            add22(7, g, 16 * heavy / n - 4);
+            add22(8, g, 8 * odd * S((x + y) & 1 != 0) / n);
+            add22(9, g, 4 * level / n - 6);
+        }
+        if n > 0 && inner {
+            let j = 2 * match node {
+                2 => 0,
+                4 => 1,
+                0x104 => 2,
+                0x204 => 3,
+                _ => 4,
+            } + B(x * y == 0);
+            add22(10, j, 8 * level / n - 12);
+        }
+        let w22 = I(self.masses14[0]) / 8;
+        let prior22 = &self.prior22;
+        let f22 = |i: i32, j: i32| -> i32 {
+            if i < 0 || i >= 32 || j < 0 || j >= 32 {
+                return 0;
+            }
+            let v = i32::from(prior22[(32 * i + j) as usize]);
+            if v == 0 {
+                0
+            } else {
+                (v - w22) / 128
+            }
+        };
+        if root || inner {
+            let g = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+            let j = 2 * match node {
+                2 => 0,
+                4 => 1,
+                0x104 => 2,
+                0x204 => 3,
+                _ => 4,
+            } + B(x * y == 0);
+            if root {
+                add22(11, g, f22(I(x) + 1, I(y)) + f22(I(x), I(y) + 1));
+                add22(12, g, f22(I(x) + 1, I(y)) - f22(I(x), I(y) + 1));
+            }
+            if root && y > 0 {
+                add22(13, g, f22(I(x) + 1, I(y) - 1));
+            }
+            if root {
+                add22(
+                    14,
+                    g,
+                    f22(I(x) + 2, I(y))
+                        + f22(I(x), I(y) + 2)
+                        + f22(I(x) + 1, I(y) + 1),
+                );
+            }
+            if inner {
+                add22(15, j, f22(I(x) + 1, I(y)) + f22(I(x), I(y) + 1));
+            }
+        }
+        let ma = I(self.masses14[1]);
+        let mb = I(self.masses14[2]);
+        let mc = I(self.masses14[3]);
+        if root {
+            let g = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+            add22(16, g, (ma * mc - mb * mb) / 1048576);
+            add22(17, g, 16 * mc / (ma + mb + mc).max(1) - 4);
+            add22(18, g, (I(u) - I(v)) * S(ma > 2 * mb) * 3);
+        }
+        if inner {
+            let j = 2 * match node {
+                2 => 0,
+                4 => 1,
+                0x104 => 2,
+                0x204 => 3,
+                _ => 4,
+            } + B(x * y == 0);
+            add22(19, j, (w22 - 2048) * S(m > 0) / 256);
+            add22(20, j, ((mc - mb) / 512) * S(tc & 4 != 0));
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let (a, b) = XY[usize::from(en >> 3).min(1023)];
+            let (a, b) = (i32::from(a), i32::from(b));
+            let k = 4 * B(en & 7 > 1) + 2 * B(a == 0) + B(b == 0);
+            let l = |i: i32, j: i32| scan_plane_off(&self.plane, a + i, b + j) as i32;
+            let t = |i: i32, j: i32| {
+                let (i, j) = (a + i, b + j);
+                if (0..32).contains(&i) && (0..32).contains(&j) {
+                    self.sig20[(32 * i + j) as usize]
+                } else {
+                    0
+                }
+            };
+            add22(21, k, 3 * t(1, 0) * (l(-1, 0) - 1));
+            add22(22, k, 3 * t(0, 1) * (l(0, -1) - 1));
+            add22(24, k, 2 * self.signs22[(2 * (a & 1) + (b & 1)) as usize]);
+        }
+        if self.bit_pos >= 32768 {
+            let p = i64::from(out);
+            let d = rounddiv(sum22, 2).clamp(-2048, 2048);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2904,6 +3056,21 @@ impl Model {
         }
         if self.pos21 < 1024 {
             self.err21[self.pos21] = e15 as i16;
+        }
+        // U22: train selected slopes from bit zero, even below output warmup.
+        for &(i, f) in &self.jobs22[..self.n22] {
+            let (a, b) = &mut self.fit22[i];
+            *a += f * e15;
+            *b += f * f * h15;
+            if (*a).abs().max(*b) >= 1 << 32 {
+                *a /= 2;
+                *b /= 2;
+            }
+        }
+        if let Some(loc) = pred.scan_sign_loc {
+            let (a, b) = XY[loc.min(1023)];
+            let z = &mut self.signs22[(2 * (a & 1) + (b & 1)) as usize];
+            *z = (*z + 2 * bit as i32 - 1).clamp(-32, 32);
         }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
@@ -3216,6 +3383,26 @@ impl Model {
 
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
+        if nsyms == 3 {
+            self.prev22 = self.plane;
+            self.mom22 = [0; 6];
+            self.prior22 = [0; 1024];
+            self.signs22 = [0; 4];
+        }
+        let visit = nsyms == 4 && self.scan_active && !self.scan_ext;
+        let (a, b) = XY[scan_r(self.scan_end, self.scan_i).saturating_sub(1) as usize];
+        if visit {
+            if lo != 0 && self.mom22[0] < 1024 {
+                self.mom22[0] += 1;
+                self.mom22[1] += i32::from(a > b);
+                self.mom22[2] += i32::from(a < b);
+                self.mom22[3] += i32::from(lo >= 2);
+                self.mom22[4] += if (a + b) & 1 != 0 { 1 } else { -1 };
+                self.mom22[5] += lo as i32;
+            }
+            let pidx = 32 * a as usize + b as usize;
+            self.prior22[pidx] = (self.masses14[0] / 8).max(1) as i16;
+        }
         if nsyms == 3 {
             self.err21 = [0; 1024];
             self.rows20 = [0; 32];
@@ -23623,4 +23810,81 @@ mod tests {
         assert!(enc.model.err21.iter().any(|&e| e != 0));
     }
 
+    #[test]
+    fn round22_integrated_scaffold_routes_state_and_warmup() {
+        let fresh = Model::new();
+        assert_eq!(fresh.fit22, [(0i64, 0i64); 400]);
+        assert_eq!(fresh.jobs22, [(0usize, 0i64); 25]);
+        assert_eq!(fresh.n22, 0);
+        assert_eq!(fresh.prev22, [0u8; 1024]);
+        assert_eq!(fresh.mom22, [0i32; 6]);
+        assert_eq!(fresh.prior22, [0i16; 1024]);
+        assert_eq!(fresh.signs22, [0i32; 4]);
+
+        // Root prediction emits integrated spatial/shape/error-plane jobs.
+        let (rx, ry) = XY[scan_r(5, 0).saturating_sub(1) as usize];
+        let mut m = r19_root_model(5, &[]);
+        m.prev22[32 * rx as usize + ry as usize] = 1;
+        m.hits20 = 3;
+        let p = r19_root_predict(&mut m, 1000);
+        assert!(m.n22 > 0 && m.n22 <= 25);
+        let g = 4 * u32::from(rx * ry == 0);
+        assert!(m.jobs22[..m.n22].iter().any(|&(i, f)| i == g as usize && f == 4));
+        for &(i, f) in &m.jobs22[..m.n22] {
+            let id = i / 16 + 1;
+            assert!((1..=22).contains(&id) || id == 24);
+            assert!((-8..=8).contains(&f));
+        }
+        m.update(1, &p);
+        assert!(m.fit22.iter().any(|&(a, b)| a != 0 || b != 0));
+
+        // Warm gate: armed slope trains at 32767 and applies at 32768.
+        let idx = g as usize;
+        let mut pre = r19_root_model(5, &[]);
+        pre.prev22[32 * rx as usize + ry as usize] = 1;
+        pre.hits20 = 3;
+        pre.fit22[idx] = (12800, 0);
+        pre.bit_pos = 32767;
+        let pp = r19_root_predict(&mut pre, 1000);
+        assert!(pre.n22 > 0);
+        assert_eq!(pp.final_p, pre.p20);
+        pre.update(1, &pp);
+        assert_ne!(pre.fit22[idx], (12800, 0));
+
+        let mut warm = r19_root_model(5, &[]);
+        warm.prev22[32 * rx as usize + ry as usize] = 1;
+        warm.hits20 = 3;
+        warm.fit22[idx] = (12800, 0);
+        warm.bit_pos = 32768;
+        let pw = r19_root_predict(&mut warm, 1000);
+        assert_ne!(pw.final_p, warm.p20);
+
+        // Symbol lifecycle: seed copies old plane, resets slice state; ordinary
+        // visit accumulates moments and prior mass; extension writes only prior.
+        let mut s = Model::new();
+        s.plane[32 * 2 + 3] = 7;
+        s.sym_end(3, 0, 0);
+        assert_eq!(s.prev22[32 * 2 + 3], 7);
+        assert_eq!(s.mom22, [0; 6]);
+        assert_eq!(s.prior22, [0; 1024]);
+        assert_eq!(s.signs22, [0; 4]);
+        s.scan_active = true;
+        s.scan_ext = false;
+        s.scan_end = 8;
+        s.scan_i = 0;
+        s.masses14[0] = 8192;
+        let r = scan_r(8, 0);
+        let (ea, eb) = XY[r.saturating_sub(1) as usize];
+        s.sym_end(4, 2, 0);
+        assert_eq!(s.mom22[0], 1);
+        assert_eq!(s.mom22[3], 1);
+        assert_eq!(s.mom22[5], 2);
+        assert_eq!(s.prior22[32 * ea as usize + eb as usize], 1024);
+        let saved_mom = s.mom22;
+        let saved_prior = s.prior22;
+        s.scan_ext = true;
+        s.sym_end(4, 3, 0);
+        assert_eq!(s.mom22, saved_mom);
+        assert_eq!(s.prior22, saved_prior);
+    }
 }
