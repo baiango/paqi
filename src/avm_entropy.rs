@@ -71,7 +71,12 @@ const SCAN_EDGE_INPUT: usize = 35;
 const SCAN_MASS_INPUT: usize = 36;
 const SCAN_TC_INPUT: usize = 37;
 const NODE_TC_INPUT: usize = 38;
-const N_INPUTS: usize = 39;
+const R13_BASE_INPUT: usize = 39;
+const R13_N_INPUTS: usize = 20;
+const R13_N_TABLES: usize = 10;
+const R13_CT_BITS: u32 = 14;
+const R13_CT_LIMIT: u32 = 31;
+const N_INPUTS: usize = R13_BASE_INPUT + R13_N_INPUTS;
 const NEW_COUNTERS: usize = 3;
 const CDF_SHAPE_INPUT: usize = 5;
 const ESTABLISHED_COLUMN_LAST: usize = PROB_TRANS_INPUT;
@@ -134,6 +139,15 @@ const XY: [(u8, u8); 1024] = scan_coords();
 #[inline]
 fn scan_plane_at(plane: &[u8; 1024], x: u32, y: u32) -> u32 {
     if x < 32 && y < 32 {
+        u32::from(plane[(32 * x + y) as usize])
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn scan_plane_off(plane: &[u8; 1024], x: i32, y: i32) -> u32 {
+    if x >= 0 && x < 32 && y >= 0 && y < 32 {
         u32::from(plane[(32 * x + y) as usize])
     } else {
         0
@@ -855,6 +869,31 @@ struct Model {
     signs12: u16,
     prevbool: i32,
     lastword: [u32; 25],
+    r13cts: [CounterTable; R13_N_TABLES],
+    r13_last_site: u32,
+    r13_cur_site: u32,
+    r13_cur_h: u8,
+    r13_cur_idxs: [u32; R13_N_TABLES],
+    r13_cur_mask: u32,
+    r13_err_hist: [u8; 5],
+    r13_dec: u32,
+    r13_last_visit: [u32; 256],
+    r13_prev2_pb: u32,
+    r13_prev2_nsym: u32,
+    r13_row_res: [i32; N_SETS],
+    r13_last_pos: [[u32; 2]; 5],
+    r13_last_err: i32,
+    r13_res_streak: i32,
+    r13_temp: [i64; 5],
+    r13_cbias: [i32; 45],
+    r13_var: [i64; 5],
+    r13_shock: u8,
+    r13_alpha: [(i64, i64); 45],
+    r13_e_t: i32,
+    r13_e_tk: u8,
+    r13_e_alpha_cls: u8,
+    r13_e_alpha_f: i32,
+    r13_e_alpha_out: i32,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -906,6 +945,8 @@ impl Model {
             weights[s * N_INPUTS + 3] = 8192;
         }
         let suffix = vec![SuffixEntry { valid: false, sig: 0, pos: 0 }; SUFFIX_ENTRIES];
+        let r13cts: [CounterTable; R13_N_TABLES] =
+            std::array::from_fn(|_| CounterTable::with_limit(R13_CT_BITS, R13_CT_LIMIT));
         Self {
             hist: 0,
             kind_hist: [0; 5],
@@ -975,6 +1016,31 @@ impl Model {
             signs12: 0,
             prevbool: 0,
             lastword: [0; 25],
+            r13cts,
+            r13_last_site: 0,
+            r13_cur_site: 0,
+            r13_cur_h: 0,
+            r13_cur_idxs: [0; R13_N_TABLES],
+            r13_cur_mask: 0,
+            r13_err_hist: [0; 5],
+            r13_dec: 0,
+            r13_last_visit: [u32::MAX; 256],
+            r13_prev2_pb: 0,
+            r13_prev2_nsym: 0,
+            r13_row_res: [0; N_SETS],
+            r13_last_pos: [[u32::MAX; 2]; 5],
+            r13_last_err: 0,
+            r13_res_streak: 0,
+            r13_temp: [0; 5],
+            r13_cbias: [0; 45],
+            r13_var: [4_000_000; 5],
+            r13_shock: 0,
+            r13_alpha: [(0, 0); 45],
+            r13_e_t: 0,
+            r13_e_tk: 0,
+            r13_e_alpha_cls: 0,
+            r13_e_alpha_f: 0,
+            r13_e_alpha_out: 0,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -1449,6 +1515,9 @@ impl Model {
             }
         }
         let ki = kind as usize;
+        self.r13_cur_site = site;
+        self.r13_cur_mask = 0;
+        self.r13_cur_idxs = [u32::MAX; 10];
         let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
         self.live = [u32::MAX; 5];
         let mut add = |j: usize, a: u32, b: u32| {
@@ -1825,6 +1894,16 @@ impl Model {
                 out = (out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
             }
         }
+        // R23: error-variance adaptive shrink to 1/2.
+        if kind < 5 {
+            let v = self.r13_var[kind as usize];
+            let extra = (v.saturating_sub(4_000_000) >> 10).clamp(0, 768) as i32;
+            if extra > 0 {
+                let t = stretch(out);
+                let scaled = ((i64::from(t) * i64::from(4096 - extra)) >> 12) as i32;
+                out = squash(scaled.clamp(-2047, 2047)).clamp(1, 4095);
+            }
+        }
         self.used = 0;
         let mut adj = 0i64;
         let mut put = |id: usize, i: u32, f: i32| {
@@ -1947,6 +2026,21 @@ impl Model {
             if *n >= 262144 { *s /= 2; *n /= 2; }
         }
         self.used = 0;
+        let err13 = i64::from(bit) * 4096 - i64::from(pred.final_p);
+        {
+            let v = &mut self.r13_var[pred.kind.min(4) as usize];
+            *v = ((*v * 7 + err13 * err13) / 8).clamp(0, 1 << 24);
+        }
+        let mut m = self.r13_cur_mask;
+        self.r13_cur_mask = 0;
+        while m != 0 {
+            let slot = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let idx = self.r13_cur_idxs[slot];
+            if idx != u32::MAX {
+                self.r13cts[slot].update_premasked(idx as usize, bit);
+            }
+        }
         if pred.scan_sign_loc.is_some() {
             self.signs12 = (self.signs12 << 1) | bit as u16;
         }
@@ -3171,7 +3265,7 @@ mod tests {
         assert_eq!(wide_literal_prefix_seed(2, 1, 256), 0);
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_SETS, 573);
 
         let m = Model::new();
@@ -4974,6 +5068,7 @@ mod tests {
         configure(&mut enc_model);
         let mut enc_state = EncState { enc: BitEncoder::new(), model: enc_model };
         for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            r8_clear_r13_wrappers(&mut enc_state.model);
             enc_state.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
         }
         let enc_trace = enc_state.model.trace.clone();
@@ -4984,6 +5079,7 @@ mod tests {
         let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
         let mut decoded = Vec::with_capacity(entries.len());
         for &(_, pbase, site, kind, nsym, node, tag, shape) in entries {
+            r8_clear_r13_wrappers(&mut dec_state.model);
             decoded.push(dec_state.code_bit(pbase, site, kind, nsym, node, tag, shape));
         }
         assert_eq!(enc_trace, dec_state.model.trace, "prediction traces differ");
@@ -5345,12 +5441,14 @@ mod tests {
     ) -> Vec<Prediction> {
         let mut enc = EncState { enc: BitEncoder::new(), model: enc_model };
         for &(bit, pbase, site, kind, nsym, node, tag, shape) in steps {
+            r8_clear_r13_wrappers(&mut enc.model);
             enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
         }
         let trace = enc.model.trace.clone();
         let bytes = enc.enc.finish();
         let mut dec = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
         for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in steps.iter().enumerate() {
+            r8_clear_r13_wrappers(&mut dec.model);
             assert_eq!(
                 dec.code_bit(pbase, site, kind, nsym, node, tag, shape),
                 bit,
@@ -6336,6 +6434,14 @@ mod tests {
         }
     }
 
+    fn r8_clear_r13_wrappers(m: &mut Model) {
+        m.r13_temp = [0; 5];
+        m.r13_cbias = [0; 45];
+        m.r13_var = [4_000_000; 5];
+        m.r13_shock = 0;
+        m.r13_alpha = [(0, 0); 45];
+    }
+
     fn r8_verify_history<F, G>(
         make: F,
         entries: &[R8Entry],
@@ -6347,12 +6453,14 @@ mod tests {
     {
         let mut enc = EncState { enc: BitEncoder::new(), model: make() };
         for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            r8_clear_r13_wrappers(&mut enc.model);
             enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
         }
         let trace = enc.model.trace.clone();
         let bytes = enc.enc.finish();
         let mut dec = DecState { dec: BitDecoder::new(&bytes), model: make() };
         for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            r8_clear_r13_wrappers(&mut dec.model);
             assert_eq!(
                 dec.code_bit(pbase, site, kind, nsym, node, tag, shape),
                 bit,
@@ -6364,6 +6472,8 @@ mod tests {
         let mut fire = make();
         let mut base = make();
         for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            r8_clear_r13_wrappers(&mut fire);
+            r8_clear_r13_wrappers(&mut base);
             let p_fire = fire.predict(pbase, site, kind, nsym, node, tag, shape);
             let saved = base.bit_pos;
             base.bit_pos = 31;
@@ -10495,7 +10605,7 @@ mod tests {
 
     #[test]
     fn round9_r01_root_nearest_axes_isolation() {
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
         assert_eq!(N_SETS, 573);
@@ -10870,7 +10980,7 @@ mod tests {
     }
 
     fn r9_assert_initial_model_contract() {
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_SETS, 573);
         assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36);
         let m = Model::new();
@@ -11571,7 +11681,7 @@ mod tests {
     fn round9_r11_bool_level_zero_positive_k7() {
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_SETS, 573);
 
         // Gate on (bit_pos 64): level=0 and positive k7 add 256 stretch units.
@@ -11993,7 +12103,7 @@ mod tests {
     fn r9_assert_layout_and_initial_weights(m: &Model) {
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_SETS, 573);
         assert_eq!(m.counts.len() + m.newcts.len() + 1, 36);
         for s in 0..N_SETS {
@@ -13856,7 +13966,7 @@ mod tests {
 
     #[test]
     fn round10_r11_sparse_inactive_cdf_shape() {
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
         assert_eq!(N_SETS, 573);
@@ -14046,7 +14156,7 @@ mod tests {
         seed_s: i64,
         seed_hess: i64,
     ) {
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
         assert_eq!(N_SETS, 573);
@@ -15280,7 +15390,7 @@ mod tests {
     {
         let (_, pbase, site, kind, nsym, node, tag, shape) = entry;
         assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36, "{name} counter tables");
-        assert_eq!(N_INPUTS, 39, "{name} inputs");
+        assert_eq!(N_INPUTS, 59, "{name} inputs");
         assert_eq!(N_SETS, 573, "{name} selector rows");
 
         let fresh = Model::new();
@@ -15912,7 +16022,7 @@ mod tests {
         on: R11WdEntry,
         offs: &[R11WdEntry],
     ) -> (usize, i32, u32) {
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_COUNTERS, 32);
         assert_eq!(NEW_COUNTERS, 3);
         assert_eq!(N_SETS, 573);
@@ -17015,7 +17125,7 @@ mod tests {
     #[test]
     fn round12_scaffold_dimensions_zero_guard_and_offgate() {
         assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36);
-        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_INPUTS, 59);
         assert_eq!(N_SETS, 573);
         let make = || {
             let mut m = r12_model(127, 100, 5);
@@ -18692,4 +18802,302 @@ mod tests {
         w.update(0, &pw);
         assert_eq!(w.lastword[24], ((0x00ff_ffffu32 << 1) | 0) & ((1u32 << 24) - 1));
     }
+
+    fn r13_run_codec<F: Fn(&mut Model)>(
+        configure: F,
+        entries: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> (Vec<Prediction>, Model, Model) {
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            es.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let etrace = es.model.trace.clone();
+        let bytes = es.enc.finish();
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(_, pbase, site, kind, nsym, node, tag, shape) in entries {
+            decoded.push(ds.code_bit(pbase, site, kind, nsym, node, tag, shape));
+        }
+        let bits: Vec<u32> = entries.iter().map(|&(bit, ..)| bit).collect();
+        assert_eq!(decoded, bits);
+        assert_eq!(etrace, ds.model.trace);
+        (etrace, es.model, ds.model)
+    }
+
+    #[test]
+    fn r13_scaffold_dimensions_initial_state_and_scan_off() {
+        assert_eq!(R13_BASE_INPUT, 39);
+        assert_eq!(R13_N_INPUTS, 20);
+        assert_eq!(R13_N_TABLES, 10);
+        assert_eq!(R13_CT_BITS, 14);
+        assert_eq!(R13_CT_LIMIT, 31);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+
+        let m = Model::new();
+        assert_eq!(m.weights.len(), N_SETS * N_INPUTS);
+        for s in 0..N_SETS {
+            for i in 0..N_INPUTS {
+                let want = if i == 0 {
+                    1 << 16
+                } else if i == 3 {
+                    8192
+                } else {
+                    0
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want, "s={s} i={i}");
+            }
+        }
+        assert_eq!(m.shared, [[0; N_INPUTS]; 5]);
+        for t in 0..R13_N_TABLES {
+            assert_eq!(m.r13cts[t].mask(), (1usize << R13_CT_BITS) - 1);
+            assert_eq!(m.r13cts[t].p_premasked(0), 2048);
+            assert_eq!(m.r13cts[t].p_premasked(16383), 2048);
+        }
+        assert_eq!(m.r13_last_site, 0);
+        assert_eq!(m.r13_cur_site, 0);
+        assert_eq!(m.r13_cur_h, 0);
+        assert_eq!(m.r13_cur_idxs, [0; 10]);
+        assert_eq!(m.r13_cur_mask, 0);
+        assert_eq!(m.r13_err_hist, [0; 5]);
+        assert_eq!(m.r13_dec, 0);
+        assert_eq!(m.r13_last_visit, [u32::MAX; 256]);
+        assert_eq!(m.r13_prev2_pb, 0);
+        assert_eq!(m.r13_prev2_nsym, 0);
+        assert_eq!(m.r13_row_res, [0; N_SETS]);
+        assert_eq!(m.r13_last_pos, [[u32::MAX; 2]; 5]);
+        assert_eq!(m.r13_last_err, 0);
+        assert_eq!(m.r13_res_streak, 0);
+        assert_eq!(m.r13_temp, [0; 5]);
+        assert_eq!(m.r13_cbias, [0; 45]);
+        assert_eq!(m.r13_var, [4_000_000; 5]);
+        assert_eq!(m.r13_shock, 0);
+        assert_eq!(m.r13_alpha, [(0, 0); 45]);
+        assert_eq!((m.r13_e_t, m.r13_e_tk), (0, 0));
+        assert_eq!((m.r13_e_alpha_cls, m.r13_e_alpha_f, m.r13_e_alpha_out), (0, 0, 0));
+
+        let mut plane = [0u8; 1024];
+        plane[32 * 7 + 11] = 93;
+        assert_eq!(scan_plane_off(&plane, 7, 11), 93);
+        assert_eq!(scan_plane_off(&plane, 0, 0), 0);
+        assert_eq!(scan_plane_off(&plane, -1, 11), 0);
+        assert_eq!(scan_plane_off(&plane, 7, -1), 0);
+        assert_eq!(scan_plane_off(&plane, 32, 11), 0);
+        assert_eq!(scan_plane_off(&plane, 7, 32), 0);
+        assert_eq!(scan_plane_off(&plane, i32::MIN, 0), 0);
+        assert_eq!(scan_plane_off(&plane, 0, i32::MAX), 0);
+    }
+
+    fn r13_wrap_r23(out: i32, v: i64) -> i32 {
+        let extra = (v.saturating_sub(4_000_000) >> 10).clamp(0, 768) as i32;
+        if extra == 0 {
+            return out;
+        }
+        let t = stretch(out);
+        let scaled = ((i64::from(t) * i64::from(4096 - extra)) >> 12) as i32;
+        squash(scaled.clamp(-2047, 2047)).clamp(1, 4095)
+    }
+
+    #[test]
+    fn r13_r23_variance_exact_math_clamps_and_updates() {
+        let site = 7u32;
+        let cases = [
+            (0u32, 2u32, 4_000_000i64),
+            (0, 2, 4_000_000 + (512 << 10)),
+            (1, 1, 4_000_000 + (768 << 10)),
+            (2, 1, 4_000_000 + (300 << 10)),
+            (3, 1, 3_000_000),
+            (4, 3, 4_000_000 + (768 << 10) + 999_999),
+        ];
+        for &(kind, nsym, v) in &cases {
+            let mut m = Model::new();
+            m.bit_pos = 0;
+            m.r13_var[kind as usize] = v;
+            let p = m.predict(3000, site, kind, nsym, 0, 0, 0);
+            assert_ne!(m.pending.0, usize::MAX, "kind={kind} nsym={nsym}");
+            let out0 = m.pending.1;
+            assert_eq!(p.final_p, r13_wrap_r23(out0, v), "kind={kind} v={v}");
+            if v <= 4_000_000 {
+                assert_eq!(p.final_p, out0);
+            }
+            let extra = (v.saturating_sub(4_000_000) >> 10).clamp(0, 768) as i32;
+            if extra > 768 {
+                panic!("unexpected extra");
+            }
+            let scaled = ((i64::from(stretch(out0)) * i64::from(4096 - extra)) >> 12) as i32;
+            if extra > 0 {
+                assert_eq!(
+                    p.final_p,
+                    squash(scaled.clamp(-2047, 2047)).clamp(1, 4095)
+                );
+            }
+            assert_eq!(m.r13_cur_site, site);
+            assert_eq!(m.r13_cur_mask, 0);
+            assert_eq!(m.r13_cur_idxs, [u32::MAX; 10]);
+        }
+
+        // extra clamp at 768 and saturation at output bounds.
+        let mut cap = Model::new();
+        cap.bit_pos = 0;
+        cap.r13_var[0] = 1 << 30;
+        let pc = cap.predict(3000, site, 0, 2, 0, 0, 0);
+        let extra = 768i32;
+        let t = stretch(cap.pending.1);
+        let scaled = ((i64::from(t) * i64::from(4096 - extra)) >> 12) as i32;
+        assert_eq!(pc.final_p, squash(scaled.clamp(-2047, 2047)).clamp(1, 4095));
+
+        let mut hi = Model::new();
+        hi.bit_pos = 0;
+        hi.bias.fill(500_000);
+        hi.r13_var[0] = 4_000_000 + (768 << 10);
+        let ph = hi.predict(4095, site, 0, 2, 0, 0, 0);
+        assert_eq!(
+            ph.final_p,
+            r13_wrap_r23(hi.pending.1, 4_000_000 + (768 << 10))
+        );
+        let mut lo = Model::new();
+        lo.bit_pos = 0;
+        lo.bias.fill(-500_000);
+        lo.r13_var[0] = 4_000_000 + (768 << 10);
+        let pl = lo.predict(1, site, 0, 2, 0, 0, 0);
+        assert_eq!(
+            pl.final_p,
+            r13_wrap_r23(lo.pending.1, 4_000_000 + (768 << 10))
+        );
+
+        // Exact EMA update and clamps, per min(kind,4) slot.
+        for &(old, bit, pbase) in &[
+            (4_000_000i64, 1u32, 2048i32),
+            (0, 0, 2048),
+            (1, 1, 4095),
+            (1_000_000, 1, 3000),
+            (1 << 24, 0, 100),
+        ] {
+            let mut u = Model::new();
+            u.bit_pos = 0;
+            u.r13_var[0] = old;
+            let pu = u.predict(pbase, site, 0, 2, 0, 0, 0);
+            let err = i64::from(bit) * 4096 - i64::from(pu.final_p);
+            let want = ((old * 7 + err * err) / 8).clamp(0, 1 << 24);
+            u.update(bit, &pu);
+            assert_eq!(u.r13_var[0], want, "old={old} bit={bit} pbase={pbase}");
+            assert_eq!(u.r13_var[2], 4_000_000);
+            assert_eq!(u.r13_cur_mask, 0);
+            assert_eq!(u.r13_cur_idxs, [u32::MAX; 10]);
+        }
+
+        // Zero-state identity, then warm update changes the next prediction.
+        let mut warm = Model::new();
+        let pw = warm.predict(3000, site, 0, 2, 0, 0, 0);
+        assert_eq!(pw.final_p, warm.pending.1);
+        assert_eq!(warm.r13_var, [4_000_000; 5]);
+        warm.update(0, &pw);
+        let nv = warm.r13_var[0];
+        let err = -(i64::from(pw.final_p));
+        assert_eq!(nv, ((4_000_000i64 * 7 + err * err) / 8).clamp(0, 1 << 24));
+        let pw2 = warm.predict(3000, site, 0, 2, 0, 0, 0);
+        assert_eq!(pw2.final_p, r13_wrap_r23(warm.pending.1, nv));
+    }
+
+    #[test]
+    fn r13_r23_zero_state_preserved_state_and_codec() {
+        let site = 9u32;
+        let mut z = Model::new();
+        let p0 = z.predict(2048, site, 0, 2, 0, 0, 0);
+        assert_ne!(z.pending.0, usize::MAX);
+        assert_eq!(p0.final_p, z.pending.1);
+        assert_eq!(z.r13_var, [4_000_000; 5]);
+        assert_eq!(z.r13_cur_mask, 0);
+        assert_eq!(z.r13_cur_idxs, [u32::MAX; 10]);
+        z.update(1, &p0);
+        assert_eq!(z.r13_cur_mask, 0);
+        for t in 0..R13_N_TABLES {
+            assert_eq!(z.r13cts[t].p_premasked(0), 2048, "slot {t}");
+        }
+
+        let make = |seed: bool| {
+            let mut m = Model::new();
+            m.bit_pos = 0;
+            if seed {
+                m.r13_var[0] = 4_000_000 + (512 << 10);
+            }
+            m
+        };
+        let mut a = make(false);
+        let mut b = make(true);
+        let pa = a.predict(3000, site, 0, 2, 0, 0, 0);
+        let pb = b.predict(3000, site, 0, 2, 0, 0, 0);
+        assert_eq!(pa.pr, pb.pr);
+        assert_eq!(pa.share, pb.share);
+        assert_eq!(pa.base_p, pb.base_p);
+        assert_eq!(pa.sel, pb.sel);
+        assert_eq!(pa.kind, pb.kind);
+        assert_eq!(pa.nsym, pb.nsym);
+        assert_eq!(pa.node, pb.node);
+        assert_eq!(pa.pb, pb.pb);
+        assert_eq!(pa.idxs, pb.idxs);
+        assert_eq!(pa.inputs, pb.inputs);
+        assert_eq!(pa.suffix_idx, pb.suffix_idx);
+        assert_eq!(pa.extra, pb.extra);
+        assert_eq!(pa.extra2, pb.extra2);
+        assert_eq!(pa.scan_idxs, pb.scan_idxs);
+        assert_eq!(pa.node_tc_idx, pb.node_tc_idx);
+        assert_eq!(pa.scan_sign_loc, pb.scan_sign_loc);
+        assert_eq!(a.pending, b.pending);
+        assert_ne!(pa.final_p, pb.final_p);
+
+        a.update(1, &pa);
+        b.update(1, &pb);
+        assert_eq!(a.pending, b.pending);
+        assert_eq!(a.cal, b.cal);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.shares, b.shares);
+        assert_eq!(a.wide_share, b.wide_share);
+        assert_eq!(a.gain, b.gain);
+        assert_eq!(a.r, b.r);
+        assert_eq!(a.used, 0);
+        assert_eq!(b.used, 0);
+        assert_ne!(b.r13_var[0], 4_000_000 + (512 << 10));
+
+        let entries = [
+            (1u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 1500, 7, 1, 1, 0, 0, 0),
+            (1, 3000, 8, 2, 1, 0, 0, 0),
+            (0, 700, 8, 3, 4, 0, 0, 0),
+            (1, 3500, 7, 4, 3, 0, 0, 0),
+            (1, 2048, 7, 0, 2, 0, 0, 0),
+        ];
+        let configure = |m: &mut Model| {
+            m.bit_pos = 0;
+            m.r13_var = [
+                4_000_000 + (700 << 10),
+                4_000_000 + (512 << 10),
+                4_000_000,
+                4_000_000 + (200 << 10),
+                4_000_000 + (768 << 10),
+            ];
+        };
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(em.r13_var, dm.r13_var);
+        assert_eq!(em.r13_cur_mask, dm.r13_cur_mask);
+        assert_eq!(em.r13_cur_mask, 0);
+        assert_ne!(
+            em.r13_var,
+            [
+                4_000_000 + (700 << 10),
+                4_000_000 + (512 << 10),
+                4_000_000,
+                4_000_000 + (200 << 10),
+                4_000_000 + (768 << 10),
+            ]
+        );
+    }
+
 }
