@@ -831,6 +831,8 @@ struct Model {
     newcts: [CounterTable; NEW_COUNTERS],
     node_tc: CounterTable,
     weights: Vec<i32>,
+    sparse: Vec<i16>,
+    live: [u32; 5],
     shared: [[i32; N_INPUTS]; 5],
     bias: [i32; N_SETS],
     visits: [u8; N_SETS],
@@ -941,6 +943,8 @@ impl Model {
             newcts,
             node_tc: CounterTable::with_limit(14, 31),
             weights,
+            sparse: vec![0; 25 * 4096],
+            live: [u32::MAX; 5],
             shared: [[0; N_INPUTS]; 5],
             bias: [0; N_SETS],
             visits: [0; N_SETS],
@@ -1430,6 +1434,30 @@ impl Model {
         }
         let ki = kind as usize;
         let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
+        self.live = [u32::MAX; 5];
+        let mut add = |j: usize, a: u32, b: u32| {
+            let i = j * 4096 + (mix_hash(a, b) as usize & 4095);
+            self.live[j % 5] = i as u32;
+            let w = i64::from(self.sparse[i]);
+            dot += w.signum() * (w.abs() - 96).max(0) << 16;
+        };
+        let band = (x + y) >> 2;
+        let dens = (16 * self.scan_len as u32 / (self.scan_i.min(1024) + 1)).min(16);
+        let near = u32::from(self.at[geo_r as usize] & 3);
+        let sk = mix_hash(nsym, node);
+        if root {
+            add(0, geo_r, (self.scan_len as u32).min(7)); // R01
+            add(2, x + 32 * y, near); // R03
+            add(4, geo_r, (shape >> 4) & 255); // R05
+        }
+        if active && !root {
+            let t = node | ((self.scan_ext as u32) << 17);
+            add(5, t, band * 16 + geo_mass.min(15)); // R06
+        }
+        if kind == 4 && !active {
+            add(10, sk, shape); // R11
+            add(11, sk, (self.scan_len.min(15) as u32) * 8 + tc); // R12
+        }
         dot += wide_literal_prefix_seed(kind, nsym, inputs[2]);
         if kind == 4 {
             dot += (self.gain[pb as usize] as i64) * (x0 as i64);
@@ -1745,6 +1773,14 @@ impl Model {
                 ((u32::from(self.sign_hist[loc]) << 1) | (bit & 1)) as u16;
         }
         let err = (bit as i64) * 4096 - pred.pr as i64;
+        for i in self.live {
+            if i != u32::MAX {
+                let w = &mut self.sparse[i as usize];
+                let d = if pred.kind == 4 { 256 } else if pred.kind == 0 { 128 } else { 1024 };
+                *w = (i64::from(*w) + rounddiv(err, d) - i64::from(*w) / 128)
+                    .clamp(-512, 512) as i16;
+            }
+        }
         let shift = if pred.kind == 0 {
             LR_SHIFT_BOOL
         } else if pred.kind == 2 {
@@ -12839,5 +12875,817 @@ mod tests {
             trace[1].final_p,
             hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p)
         );
+    }
+
+    fn r10_root_predict(m: &mut Model, pbase: i32, shape: u32) -> Prediction {
+        m.predict(pbase, 7, 4, 4, 0x10004, 0, shape)
+    }
+
+    fn r10_codec_pair<F: Fn(&mut Model)>(
+        cfg: F,
+        entries: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> (Vec<u8>, Vec<Prediction>, Vec<i16>) {
+        let mut em = Model::new();
+        cfg(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            es.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let etrace = es.model.trace.clone();
+        let espa = es.model.sparse.clone();
+        let bytes = es.enc.finish();
+        let mut dm = Model::new();
+        cfg(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        for (ei, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            let got = ds.code_bit(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(got, bit, "sparse codec entry {ei}");
+        }
+        assert_eq!(etrace, ds.model.trace, "sparse codec prediction traces differ");
+        assert_eq!(espa, ds.model.sparse, "sparse codec states differ");
+        (bytes, etrace, espa)
+    }
+
+    fn r10_check_common<F: Fn(&mut Model), I: Fn(&Model, u32) -> usize>(
+        name: &str,
+        bank: usize,
+        cfg: F,
+        idx_of: I,
+        shape: u32,
+    ) {
+        let make = || {
+            let mut m = Model::new();
+            cfg(&mut m);
+            m
+        };
+        let idx_of_model = |m: &Model| idx_of(m, shape);
+
+        // Fresh model: zero correction, masks/sizes, active and inactive live slots.
+        let mut fresh = make();
+        assert_eq!(fresh.sparse.len(), 25 * 4096, "{name} sparse size");
+        assert!(fresh.sparse.iter().all(|&w| w == 0), "{name} sparse starts zero");
+        assert_eq!(fresh.live, [u32::MAX; 5], "{name} live starts clear");
+        let idx = idx_of_model(&fresh);
+        assert!(idx >= bank * 4096 && idx < (bank + 1) * 4096, "{name} bank range");
+        let p0 = r10_root_predict(&mut fresh, 2048, shape);
+        assert_eq!(p0.kind, 4, "{name} kind");
+        assert_eq!(fresh.live[bank], idx as u32, "{name} live slot");
+        for j in 0..5 {
+            if fresh.live[j] != u32::MAX {
+                let i = fresh.live[j] as usize;
+                assert!(i >= j * 4096 && i < (j + 1) * 4096, "{name} bank {j} bounds");
+            }
+        }
+        assert_eq!(fresh.sparse[idx], 0);
+        let mut unrelated = make();
+        unrelated.sparse[24 * 4096 + 17] = 123;
+        assert_eq!(
+            r10_root_predict(&mut unrelated, 2048, shape),
+            p0,
+            "{name} unrelated bank must not contribute"
+        );
+
+        // Soft threshold: +/-96 contributes zero, +/-97 contributes one logit unit.
+        let mut thr_base = make();
+        let p0t = r10_root_predict(&mut thr_base, 1234, shape);
+        for w in [96i16, -96] {
+            let mut m = make();
+            m.sparse[idx] = w;
+            assert_eq!(r10_root_predict(&mut m, 1234, shape), p0t, "{name} threshold {w}");
+        }
+        for w in [97i16, -97] {
+            let mut m = make();
+            m.sparse[idx] = w;
+            let p = r10_root_predict(&mut m, 1234, shape);
+            let mut refm = make();
+            refm.bias[p0t.sel] = (256 * w as i32) / 97;
+            assert_eq!(p, r10_root_predict(&mut refm, 1234, shape), "{name} threshold {w}");
+            assert_ne!(p.pr, p0t.pr, "{name} threshold {w} must move pr");
+            if w > 0 {
+                assert!(p.pr > p0t.pr, "{name} positive threshold direction");
+            } else {
+                assert!(p.pr < p0t.pr, "{name} negative threshold direction");
+            }
+        }
+
+        // One positive and one negative update from zero match rounddiv err/256.
+        let err_pos = 4096 - p0.pr as i64;
+        let mut mp = make();
+        let pp = r10_root_predict(&mut mp, 2048, shape);
+        assert_eq!(pp, p0);
+        let livep = mp.live;
+        let before = mp.sparse.clone();
+        mp.update(1, &pp);
+        let want_pos = rounddiv(err_pos, 256).clamp(-512, 512) as i16;
+        assert_eq!(mp.sparse[idx], want_pos, "{name} positive update");
+        for (i, &old) in before.iter().enumerate() {
+            if mp.sparse[i] != old {
+                assert!(
+                    livep.iter().any(|&l| l != u32::MAX && l as usize == i),
+                    "{name} unexpected sparse write at {i}"
+                );
+            }
+        }
+        assert_eq!(mp.live[bank], idx as u32, "{name} live retains pending bank");
+        assert_eq!(mp.sparse[24 * 4096 + 17], 0, "{name} isolation sentinel");
+
+        let err_neg = -(p0.pr as i64);
+        let mut mn = make();
+        let pn = r10_root_predict(&mut mn, 2048, shape);
+        mn.update(0, &pn);
+        let want_neg = rounddiv(err_neg, 256).clamp(-512, 512) as i16;
+        assert_eq!(mn.sparse[idx], want_neg, "{name} negative update");
+        assert!(want_neg < 0, "{name} negative update sign");
+
+        // Repeated key: same slot is reused and accumulates with decay.
+        let mut mr = make();
+        let pr0 = r10_root_predict(&mut mr, 2048, shape);
+        mr.update(1, &pr0);
+        let w1 = mr.sparse[idx];
+        assert_eq!(w1, want_pos);
+        let pr1 = r10_root_predict(&mut mr, 2048, shape);
+        assert_eq!(mr.live[bank], idx as u32, "{name} repeated key index");
+        assert_eq!(mr.sparse[idx], w1);
+        let err2 = 4096 - pr1.pr as i64;
+        mr.update(1, &pr1);
+        let raw2 = i64::from(w1) + rounddiv(err2, 256) - i64::from(w1) / 128;
+        assert_eq!(
+            mr.sparse[idx],
+            raw2.clamp(-512, 512) as i16,
+            "{name} repeated key update"
+        );
+
+        // Decay term /128 with a non-clamped value.
+        let mut md = make();
+        md.sparse[idx] = 155;
+        let pd = r10_root_predict(&mut md, 2048, shape);
+        let errd = 4096 - pd.pr as i64;
+        md.update(1, &pd);
+        let rawd = 155i64 + rounddiv(errd, 256) - 155i64 / 128;
+        assert_eq!(md.sparse[idx], rawd.clamp(-512, 512) as i16, "{name} decay update");
+        assert_ne!(
+            md.sparse[idx],
+            (155i64 + rounddiv(errd, 256)).clamp(-512, 512) as i16,
+            "{name} decay subtracts w/128"
+        );
+
+        // Positive and negative saturation clamps at +/-512.
+        let mut ms = make();
+        ms.sparse[idx] = 512;
+        let ps = r10_root_predict(&mut ms, 1, shape);
+        let rawsp = 512i64 + rounddiv(4096 - ps.pr as i64, 256) - 512i64 / 128;
+        assert!(rawsp > 512, "{name} positive saturation precondition {rawsp}");
+        ms.update(1, &ps);
+        assert_eq!(ms.sparse[idx], 512, "{name} positive saturation");
+
+        let mut mns = make();
+        mns.sparse[idx] = -512;
+        let pns = r10_root_predict(&mut mns, 4095, shape);
+        let rawsn = -512i64 + rounddiv(-(pns.pr as i64), 256) - (-512i64) / 128;
+        assert!(rawsn < -512, "{name} negative saturation precondition {rawsn}");
+        mns.update(0, &pns);
+        assert_eq!(mns.sparse[idx], -512, "{name} negative saturation");
+
+        // Extension roots are off for root banks (other accepted sparse banks may run).
+        let mut ext = make();
+        ext.scan_ext = true;
+        let pext = r10_root_predict(&mut ext, 2048, shape);
+        assert!(
+            !ext.live.iter().any(|&v| v != u32::MAX && (v as usize) / 4096 == bank),
+            "{name} ext root bank inactive"
+        );
+        let snap = ext.sparse.clone();
+        ext.update(1, &pext);
+        assert_eq!(
+            &ext.sparse[bank * 4096..(bank + 1) * 4096],
+            &snap[bank * 4096..(bank + 1) * 4096],
+            "{name} ext leaves root bank unchanged"
+        );
+
+        let mut off = Model::new();
+        let poff = off.predict(2048, 7, 4, 4, 0x10004, 0, shape);
+        assert!(
+            !off.live.iter().any(|&v| v != u32::MAX && (v as usize) / 4096 == bank),
+            "{name} inactive root bank inactive"
+        );
+        off.update(1, &poff);
+        assert!(
+            off.sparse[bank * 4096..(bank + 1) * 4096].iter().all(|&w| w == 0),
+            "{name} inactive root bank unchanged"
+        );
+
+        // A root prediction followed by update retains the pending live bank.
+        let mut clr = make();
+        let pclr = r10_root_predict(&mut clr, 2048, shape);
+        assert_ne!(clr.live[bank], u32::MAX);
+        clr.update(1, &pclr);
+        assert_ne!(clr.live[bank], u32::MAX, "{name} live retains pending bank");
+
+        // Encoder/decoder trace and sparse state equality, including a bypass bit.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, shape),
+            (0, 2048, 7, 4, 4, 0x10004, 0, shape),
+            (1, 2048, 9, 1, 1, 0, 0, 0),
+            (1, 2048, 7, 4, 4, 0x10004, 0, shape),
+        ];
+        let (bytes, trace, sparse) = r10_codec_pair(&cfg, &entries);
+        assert!(!bytes.is_empty(), "{name} codec bytes");
+        assert_eq!(trace.len(), entries.len());
+        assert!(
+            sparse[bank * 4096..(bank + 1) * 4096].iter().any(|&w| w != 0),
+            "{name} codec updates bank"
+        );
+    }
+
+    fn r10_r01_idx(m: &Model) -> usize {
+        let r = scan_r(m.scan_end, m.scan_i);
+        (mix_hash(r, (m.scan_len as u32).min(7)) as usize) & 4095
+    }
+
+    #[test]
+    fn round10_r01_active_root_bank0() {
+        let cfg = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 5;
+            m.scan_i = 0;
+            m.scan_len = 3;
+            m.tc = 2;
+        };
+        r10_check_common(
+            "R01",
+            0,
+            cfg,
+            |m, _shape| r10_r01_idx(m),
+            0x1230,
+        );
+    }
+
+    fn r10_r03_idx(m: &Model) -> usize {
+        let r = scan_r(m.scan_end, m.scan_i);
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let (x, y) = (u32::from(x8), u32::from(y8));
+        let near = u32::from(m.at[r as usize] & 3);
+        2 * 4096 + ((mix_hash(x + 32 * y, near) as usize) & 4095)
+    }
+
+    #[test]
+    fn round10_r03_active_root_bank2() {
+        let cfg = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 5;
+            m.scan_i = 0;
+            m.scan_len = 3;
+            m.tc = 2;
+            m.at[5] = 3;
+        };
+        r10_check_common(
+            "R03",
+            2,
+            cfg,
+            |m, _shape| r10_r03_idx(m),
+            0x1230,
+        );
+    }
+
+    fn r10_r05_idx(m: &Model, shape: u32) -> usize {
+        let r = scan_r(m.scan_end, m.scan_i);
+        4 * 4096 + ((mix_hash(r, (shape >> 4) & 255) as usize) & 4095)
+    }
+
+    #[test]
+    fn round10_r05_active_root_bank4() {
+        let cfg = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 5;
+            m.scan_i = 0;
+            m.scan_len = 3;
+            m.tc = 2;
+        };
+        r10_check_common(
+            "R05",
+            4,
+            cfg,
+            |m, shape| r10_r05_idx(m, shape),
+            0x1230,
+        );
+    }
+
+    fn r10_w2_make() -> Model {
+        let mut m = r9_active_scan(0, 100, 10);
+        m.scan_len = 4;
+        m.tc = 2;
+        m.level = 3;
+        m.at[90] = 2;
+        m.plane = [1u8; 1024];
+        m
+    }
+
+    fn r10_w2_idx(m: &Model, j: usize, node: u32, shape: u32) -> usize {
+        let r = scan_r(m.scan_end, m.scan_i);
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let x = u32::from(x8);
+        let y = u32::from(y8);
+        let band = (x + y) >> 2;
+        let dens = (16 * m.scan_len as u32 / (m.scan_i.min(1024) + 1)).min(16);
+        let near = u32::from(m.at[r as usize] & 3);
+        let edge = 2 * x.min(y).min(7) + u32::from(x > y);
+        let geo_mass = scan_mass(&m.plane, x, y);
+        let t = node | ((m.scan_ext as u32) << 17);
+        let b = match j {
+            5 => band * 16 + geo_mass.min(15),
+            6 => 8 * dens + m.tc,
+            7 => 32 * near + edge,
+            8 => shape & 255,
+            9 => (m.scan_i.min(15) << 3) | m.level as u32,
+            _ => panic!("invalid sparse bank"),
+        };
+        j * 4096 + (mix_hash(t, b) as usize & 4095)
+    }
+
+    fn r10_w2_expected_pr(m: &Model, p: &Prediction, k: i64, pbase: i32) -> i32 {
+        let base_dot = r9_base_dot(m, p, pbase);
+        squash(((base_dot + 57344_i64 * k) >> 16) as i32).clamp(1, 4095)
+    }
+
+    fn r10_w2_k(w: i64) -> i64 {
+        w.signum() * (w.abs() - 96).max(0)
+    }
+
+    type R10Entry = (u32, i32, u32, u32, u32, u32, u32, u32);
+
+    fn r10_w2_codec<F: Fn(&mut Model)>(
+        configure: F,
+        entries: &[R10Entry],
+    ) -> (Vec<u32>, Vec<Prediction>, Vec<i16>, [u32; 5]) {
+        let mut enc_model = Model::new();
+        configure(&mut enc_model);
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: enc_model };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            enc_state.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let enc_sparse = enc_state.model.sparse.clone();
+        let enc_live = enc_state.model.live;
+        let bytes = enc_state.enc.finish();
+
+        let mut dec_model = Model::new();
+        configure(&mut dec_model);
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(_, pbase, site, kind, nsym, node, tag, shape) in entries {
+            decoded.push(dec_state.code_bit(pbase, site, kind, nsym, node, tag, shape));
+        }
+        assert_eq!(enc_trace, dec_state.model.trace, "prediction traces differ");
+        assert_eq!(enc_sparse, dec_state.model.sparse, "sparse banks differ");
+        assert_eq!(enc_live, dec_state.model.live, "live slots differ");
+        (decoded, enc_trace, enc_sparse, enc_live)
+    }
+
+    fn r10_w2_check_bank(j: usize, node: u32, shape: u32) {
+        let idx = r10_w2_idx(&r10_w2_make(), j, node, shape);
+        assert_eq!(idx / 4096, j);
+        assert!(idx % 4096 < 4096);
+
+        // Fresh zero sparse correction and live slot placement.
+        let mut fresh = r10_w2_make();
+        let p0 = fresh.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(p0.pr, r10_w2_expected_pr(&fresh, &p0, 0, 2048));
+        assert_eq!(fresh.sparse[idx], 0);
+        assert_eq!(fresh.live[j % 5], idx as u32);
+        for s in 0..5 {
+            if s != j % 5 {
+                assert_eq!(fresh.live[s], u32::MAX);
+            }
+        }
+
+        // Soft threshold boundaries: ±96 silent, ±97 one signed logit.
+        let mut base_m = r10_w2_make();
+        base_m.bias = [100; N_SETS];
+        let base_pr = base_m.predict(2048, 7, 4, 4, node, 55, shape).pr;
+        for &(w, k) in &[(96i16, 0i64), (-96, 0), (97, 1), (-97, -1)] {
+            let mut m = r10_w2_make();
+            m.bias = [100; N_SETS];
+            m.sparse[idx] = w;
+            let p = m.predict(2048, 7, 4, 4, node, 55, shape);
+            assert_eq!(p.pr, r10_w2_expected_pr(&m, &p, k, 2048), "w={w}");
+            if k == 0 {
+                assert_eq!(p.pr, base_pr);
+            } else {
+                assert_ne!(p.pr, base_pr);
+            }
+        }
+
+        // One-step positive and negative updates use rounddiv(err, 256).
+        let mut mp = r10_w2_make();
+        let pp = mp.predict(2048, 7, 4, 4, node, 55, shape);
+        let errp = 4096 - pp.pr as i64;
+        mp.update(1, &pp);
+        assert_eq!(mp.sparse[idx] as i64, rounddiv(errp, 256));
+        assert!(mp.sparse[idx] > 0);
+        let mut mn = r10_w2_make();
+        let pn = mn.predict(2048, 7, 4, 4, node, 55, shape);
+        let errn = -(pn.pr as i64);
+        mn.update(0, &pn);
+        assert_eq!(mn.sparse[idx] as i64, rounddiv(errn, 256));
+        assert!(mn.sparse[idx] < 0);
+
+        // Repeated prediction on same key leaves one pending slot; one update.
+        let mut mr = r10_w2_make();
+        let pa = mr.predict(2048, 7, 4, 4, node, 55, shape);
+        let pb = mr.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(pa, pb);
+        assert_eq!(mr.live[j % 5], idx as u32);
+        mr.update(1, &pa);
+        assert_eq!(mr.sparse[idx] as i64, rounddiv(4096 - pa.pr as i64, 256));
+        let pc = mr.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(
+            pc.pr,
+            r10_w2_expected_pr(&mr, &pc, r10_w2_k(i64::from(mr.sparse[idx])), 2048)
+        );
+
+        // Saturation clamp ±512 and decay/128 with zero delta.
+        let mut ms = r10_w2_make();
+        let ps = ms.predict(2048, 7, 4, 4, node, 55, shape);
+        for _ in 0..2000 {
+            ms.update(1, &ps);
+        }
+        assert_eq!(ms.sparse[idx], 512);
+        let mut msn = r10_w2_make();
+        let psn = msn.predict(2048, 7, 4, 4, node, 55, shape);
+        for _ in 0..2000 {
+            msn.update(0, &psn);
+        }
+        assert_eq!(msn.sparse[idx], -512);
+        let mut md = r10_w2_make();
+        md.sparse[idx] = 128;
+        let mut pd = md.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(pd.pr, r10_w2_expected_pr(&md, &pd, 32, 2048));
+        pd.pr = 4095;
+        md.update(1, &pd);
+        assert_eq!(md.sparse[idx], 127);
+        let mut mdn = r10_w2_make();
+        mdn.sparse[idx] = -128;
+        let mut pdn = mdn.predict(2048, 7, 4, 4, node, 55, shape);
+        pdn.pr = 1;
+        mdn.update(0, &pdn);
+        assert_eq!(mdn.sparse[idx], -127);
+
+        // Cross-bank isolation: foreign bank cell stays untouched.
+        let mut mi = r10_w2_make();
+        let foreign_bank = if j == 5 { 6 } else { 5 };
+        let foreign = foreign_bank * 4096 + 17;
+        mi.sparse[foreign] = 500;
+        let pi = mi.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(pi.pr, p0.pr);
+        assert_eq!(mi.live[j % 5], idx as u32);
+        let before = mi.sparse.clone();
+        mi.update(1, &pi);
+        assert_eq!(mi.sparse[foreign], 500);
+        for (k, (&a, &b)) in before.iter().zip(&mi.sparse).enumerate() {
+            if k == idx {
+                assert_eq!(b as i64, rounddiv(4096 - pi.pr as i64, 256));
+            } else {
+                assert_eq!(a, b, "unexpected sparse change at {k}");
+            }
+        }
+
+        // Inactive CDF prediction clears the active bank (other sparse banks may run).
+        let mut mc = r10_w2_make();
+        let pca = mc.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(mc.live[j % 5], idx as u32);
+        mc.scan_active = false;
+        let pci = mc.predict(2048, 7, 4, 4, node, 55, shape);
+        assert!(
+            !mc.live.iter().any(|&v| v != u32::MAX && (v as usize) / 4096 == j),
+            "inactive CDF must clear bank {j}"
+        );
+        let snap = mc.sparse.clone();
+        mc.update(1, &pci);
+        assert_eq!(
+            &mc.sparse[j * 4096..(j + 1) * 4096],
+            &snap[j * 4096..(j + 1) * 4096]
+        );
+        assert_eq!(pca.pr, p0.pr);
+
+        // Flagged root gate is off for bank j; extension turns the same node on.
+        let mut mroot = r10_w2_make();
+        let proot = mroot.predict(2048, 7, 4, 4, 0x0001_0004, 55, shape);
+        assert!(
+            !mroot.live.iter().any(|&v| v != u32::MAX && (v as usize) / 4096 == j),
+            "flagged root must leave bank {j} inactive"
+        );
+        let snap_root = mroot.sparse.clone();
+        mroot.update(1, &proot);
+        assert_eq!(
+            &mroot.sparse[j * 4096..(j + 1) * 4096],
+            &snap_root[j * 4096..(j + 1) * 4096]
+        );
+
+        let mut mext = r10_w2_make();
+        mext.scan_ext = true;
+        let idxe = r10_w2_idx(&mext, j, 0x0001_0004, shape);
+        assert_eq!(idxe / 4096, j);
+        let pext = mext.predict(2048, 7, 4, 4, 0x0001_0004, 55, shape);
+        assert_eq!(mext.live[j % 5], idxe as u32);
+        assert_eq!(pext.pr, r10_w2_expected_pr(&mext, &pext, 0, 2048));
+        mext.update(1, &pext);
+        assert_eq!(mext.sparse[idxe] as i64, rounddiv(4096 - pext.pr as i64, 256));
+
+        // Encoder/decoder trace, sparse and live equality with seeded weight.
+        let seed = 200i16;
+        let entries: [R10Entry; 3] = [
+            (1, 2048, 7, 4, 4, node, 55, shape),
+            (0, 2048, 7, 4, 4, node, 55, shape),
+            (1, 2048, 7, 4, 4, node, 55, shape),
+        ];
+        let cfg_idx = idx;
+        let (decoded, trace, sparse, live) = r10_w2_codec(
+            move |m| {
+                *m = r10_w2_make();
+                m.sparse[cfg_idx] = seed;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 0, 1]);
+        let mut ref_m = r10_w2_make();
+        ref_m.sparse[idx] = seed;
+        let r0 = ref_m.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(trace[0].pr, r0.pr);
+        assert_eq!(trace[0].pr, r10_w2_expected_pr(&ref_m, &r0, r10_w2_k(i64::from(seed)), 2048));
+        ref_m.update(1, &r0);
+        let r1 = ref_m.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(trace[1].pr, r1.pr);
+        ref_m.update(0, &r1);
+        let r2 = ref_m.predict(2048, 7, 4, 4, node, 55, shape);
+        assert_eq!(trace[2].pr, r2.pr);
+        ref_m.update(1, &r2);
+        assert_eq!(sparse, ref_m.sparse);
+        assert_eq!(live, ref_m.live);
+    }
+
+    #[test]
+    fn round10_r06_active_band_mass_bank5() {
+        r10_w2_check_bank(5, 0x008, 0x12a);
+        let mut a = r10_w2_make();
+        let _ = a.predict(2048, 7, 4, 4, 0x008, 55, 0x12a);
+        let idxa = a.live[0];
+        let mut b = r10_w2_make();
+        b.plane = [0u8; 1024];
+        let _ = b.predict(2048, 7, 4, 4, 0x008, 55, 0x12a);
+        assert_ne!(idxa, b.live[0], "geo_mass must select a different R06 cell");
+    }
+
+    fn r10_check_sparse_item<F, G>(j: usize, configure: F, key_pair: G)
+    where
+        F: Fn(&mut Model),
+        G: Fn(&Model, u32, u32, u32) -> (u32, u32),
+    {
+        let pbase = 2048i32;
+        let site = 7u32;
+        let kind = 4u32;
+        let nsym = 4u32;
+        let node = 2u32;
+        let tag = 3u32;
+        let shape = 0x0123u32;
+
+        let mut fresh = Model::new();
+        configure(&mut fresh);
+        assert_eq!(fresh.sparse.len(), 25 * 4096);
+        assert!(fresh.sparse.iter().all(|&w| w == 0));
+        assert_eq!(fresh.live, [u32::MAX; 5]);
+        let p0 = fresh.predict(pbase, site, kind, nsym, node, tag, shape);
+        let (a, b) = key_pair(&fresh, nsym, node, shape);
+        let idx = j * 4096 + (mix_hash(a, b) as usize & 4095);
+        assert!(idx >= j * 4096 && idx < (j + 1) * 4096);
+        assert_eq!(fresh.live[j % 5], idx as u32);
+        let base_dot = r9_base_dot(&fresh, &p0, pbase);
+        assert_eq!(p0.pr, squash((base_dot >> 16) as i32).clamp(1, 4095));
+        assert!(p0.pr > 64 && p0.pr < 4032);
+
+        // Threshold boundary: +-96 contributes zero, +-97 one logit unit.
+        for w in [-97i16, -96, 0, 96, 97] {
+            let mut m = Model::new();
+            configure(&mut m);
+            m.sparse[idx] = w;
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            let wi = i64::from(w);
+            let delta = (wi.signum() * (wi.abs() - 96).max(0)) << 16;
+            let want = squash(((base_dot + delta) >> 16) as i32).clamp(1, 4095);
+            assert_eq!(p.pr, want, "sparse weight {w}");
+            if w.abs() <= 96 {
+                assert_eq!(p.pr, p0.pr, "silent weight {w}");
+            } else {
+                assert_ne!(p.pr, p0.pr, "active weight {w}");
+            }
+        }
+
+        // Unrelated cells in another bank or another slot of this bank are ignored.
+        let off = idx - j * 4096;
+        let decoy1 = (j % 5) * 4096 + off;
+        let decoy2 = j * 4096 + ((off + 1) & 4095);
+        let mut decoy = Model::new();
+        configure(&mut decoy);
+        decoy.sparse[decoy1] = 400;
+        decoy.sparse[decoy2] = -400;
+        let pd = decoy.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(pd.pr, p0.pr);
+        assert_eq!(decoy.live, fresh.live);
+
+        // One-step positive and negative updates match rounddiv and stay in-bank.
+        for bit in [1u32, 0u32] {
+            let mut m = Model::new();
+            configure(&mut m);
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(m.live[j % 5], idx as u32);
+            let err = (bit as i64) * 4096 - p.pr as i64;
+            assert_eq!(err > 0, bit == 1);
+            let before = m.sparse.clone();
+            m.update(bit, &p);
+            let want = rounddiv(err, 256).clamp(-512, 512) as i16;
+            assert_eq!(m.sparse[idx], want, "bit {bit}");
+            for (k, &w) in m.sparse.iter().enumerate() {
+                if k == idx {
+                    continue;
+                }
+                if m.live.iter().any(|&i| i == k as u32) {
+                    assert_eq!(w, want, "parallel live cell {k}");
+                } else {
+                    assert_eq!(w, before[k], "untouched cell {k}");
+                }
+            }
+        }
+
+        // Repeated key updates accumulate with decay.
+        let mut m = Model::new();
+        configure(&mut m);
+        let mut want_w = 0i64;
+        for rep in 0..3 {
+            let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+            let (a2, b2) = key_pair(&m, nsym, node, shape);
+            assert_eq!(j * 4096 + (mix_hash(a2, b2) as usize & 4095), idx);
+            assert_eq!(m.live[j % 5], idx as u32);
+            let err = 4096 - p.pr as i64;
+            want_w = (want_w + rounddiv(err, 256) - want_w / 128).clamp(-512, 512);
+            m.update(1, &p);
+            assert_eq!(m.sparse[idx], want_w as i16, "repeat {rep}");
+        }
+
+        // Saturation and decay follow the exact update rule.
+        for w0 in [512i16, -512, 256, -256] {
+            for (bit, pr_override) in [(1u32, Some(2048i32)), (0, Some(2048)), (1, None)] {
+                let mut m = Model::new();
+                configure(&mut m);
+                m.sparse[idx] = w0;
+                let mut p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+                if let Some(pr) = pr_override {
+                    p.pr = pr;
+                }
+                let err = (bit as i64) * 4096 - p.pr as i64;
+                m.update(bit, &p);
+                let want = (i64::from(w0) + rounddiv(err, 256) - i64::from(w0) / 128)
+                    .clamp(-512, 512) as i16;
+                assert_eq!(m.sparse[idx], want, "w0 {w0} bit {bit}");
+                if w0 == 512 && bit == 1 && p.pr == 2048 {
+                    assert_eq!(want, 512);
+                }
+                if w0 == -512 && bit == 0 && p.pr == 2048 {
+                    assert_eq!(want, -512);
+                }
+            }
+        }
+
+        // Inactive CDF gate fires both for nsym != 4 and for scan_active == false.
+        let mut m = Model::new();
+        configure(&mut m);
+        m.scan_active = true;
+        let p7 = m.predict(pbase, site, kind, 7, node, tag, shape);
+        let li7 = m.live[j % 5] as usize;
+        assert_eq!(li7 / 4096, j);
+        let before7 = m.sparse.clone();
+        m.update(1, &p7);
+        assert_ne!(m.sparse[li7], before7[li7]);
+
+        let mut m = Model::new();
+        configure(&mut m);
+        m.scan_active = false;
+        let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+        let li = m.live[j % 5] as usize;
+        assert_eq!(li, idx);
+        let before = m.sparse.clone();
+        m.update(1, &p);
+        assert_ne!(m.sparse[li], before[li]);
+
+        // Active four-way CDF and non-CDF kinds exclude these sparse banks.
+        let mut m = Model::new();
+        configure(&mut m);
+        m.scan_active = false;
+        let _ = m.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(m.live[j % 5], idx as u32);
+        m.scan_active = true;
+        m.sparse[idx] = 300;
+        let snap = m.sparse.clone();
+        let p = m.predict(pbase, site, kind, 4, node, tag, shape);
+        assert!(
+            !m.live
+                .iter()
+                .any(|&v| v != u32::MAX && matches!((v as usize) / 4096, 10 | 11)),
+            "active four-way must clear CDF sparse banks"
+        );
+        m.update(1, &p);
+        assert_eq!(
+            &m.sparse[10 * 4096..12 * 4096],
+            &snap[10 * 4096..12 * 4096]
+        );
+
+        let mut m = Model::new();
+        configure(&mut m);
+        let _ = m.predict(pbase, site, 2, nsym, node, tag, shape);
+        assert!(
+            !m.live
+                .iter()
+                .any(|&v| v != u32::MAX && matches!((v as usize) / 4096, 10 | 11))
+        );
+
+        // Encoder/decoder traces agree with nonzero sparse weights and mixed gates.
+        let entries = [
+            (1u32, pbase, site, kind, 7, node, tag, shape),
+            (0, pbase, site, kind, 7, node, tag, shape),
+            (1, pbase, site, kind, 4, node, tag, shape),
+            (0, pbase, site, kind, 7, node, tag, shape),
+        ];
+        let (idx7, base7_pr) = {
+            let mut t = Model::new();
+            configure(&mut t);
+            t.scan_active = true;
+            let base = t.predict(pbase, site, kind, 7, node, tag, shape);
+            let (a7, b7) = key_pair(&t, 7, node, shape);
+            let i7 = j * 4096 + (mix_hash(a7, b7) as usize & 4095);
+            (i7, base.pr)
+        };
+        let expected_first = {
+            let mut t = Model::new();
+            configure(&mut t);
+            t.scan_active = true;
+            t.sparse[idx7] = 300;
+            t.predict(pbase, site, kind, 7, node, tag, shape).pr
+        };
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                configure(m);
+                m.scan_active = true;
+                m.sparse[idx7] = 300;
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![1, 0, 1, 0]);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(trace[0].pr, expected_first);
+        assert_ne!(trace[0].pr, base7_pr);
+    }
+
+    #[test]
+    fn round10_r11_sparse_inactive_cdf_shape() {
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_SETS, 573);
+        r10_check_sparse_item(
+            10,
+            |_m| {},
+            |_m, nsym, node, shape| (mix_hash(nsym, node), shape),
+        );
+        let mut a = Model::new();
+        let mut b = Model::new();
+        a.predict(2048, 7, 4, 7, 2, 3, 0x111);
+        b.predict(2048, 7, 4, 7, 2, 3, 0x222);
+        assert_ne!(a.live[0], b.live[0]);
+    }
+
+    #[test]
+    fn round10_r12_sparse_inactive_cdf_scan_len_tc() {
+        r10_check_sparse_item(
+            11,
+            |m| {
+                m.scan_len = 11;
+                m.tc = 5;
+            },
+            |m, nsym, node, _shape| {
+                (mix_hash(nsym, node), (m.scan_len.min(15) as u32) * 8 + m.tc)
+            },
+        );
+        let mut a = Model::new();
+        a.scan_len = 11;
+        a.tc = 5;
+        let pa = a.predict(2048, 7, 4, 4, 2, 3, 0);
+        let mut b = Model::new();
+        b.scan_len = 12;
+        b.tc = 5;
+        let pb = b.predict(2048, 7, 4, 4, 2, 3, 0);
+        assert_eq!(pa.nsym, pb.nsym);
+        assert_ne!(a.live[1], b.live[1]);
     }
 }
