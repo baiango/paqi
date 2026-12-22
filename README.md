@@ -337,16 +337,16 @@ including patched-dav2d output writes on this machine. Choose PAQI when smaller
 `.paqi` files matter more than encoder speed; use stock AVM where encoder
 throughput is the priority.
 
-Example results on the fixed 145-OBU corpus (4 q210 stills, 1 q130 still, 5 adversarial
+Example results on the fixed 145-OBU corpus (4 q210 stills, 1 q100 still, 5 adversarial
 clips, 135 `image_benchmark` adversarial images):
 
 | corpus | OBU | PAQI stream | `.paqi` | `.paqi` saving vs OBU |
 | --- | ---: | ---: | ---: | ---: |
 | q210 stills (4) | 43,667 B | 42,979 B | 43,219 B | +448 B |
-| q130 still (1) | 191,688 B | 191,296 B | 191,413 B | +275 B |
+| q100 still (1) | 1,430,473 B | 1,396,854 B | 1,396,965 B | +33,508 B |
 | adversarial clips (5) | 13,094 B | 5,532 B | 5,745 B | +7,349 B |
 | image_benchmark (135) | 36,328 B | 29,259 B | 33,015 B | +3,313 B |
-| **total** | **284,777 B** | **269,066 B** | **273,392 B** | **+11,385 B** |
+| **total** | **1,523,562 B** | **1,474,624 B** | **1,478,944 B** | **+44,618 B** |
 
 All 145 files decode-exact through patched dav2d. See `docs/dav2d-paqi.md`
 and `integrations/dav2d/README.md` for build and usage details.
