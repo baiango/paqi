@@ -894,6 +894,15 @@ struct Model {
     r13_e_alpha_cls: u8,
     r13_e_alpha_f: i32,
     r13_e_alpha_out: i32,
+    odds14: [i32; 80],
+    stash14: (usize, i32, i32),
+    mirror14: [u8; 1024],
+    uq14: [u32; 32],
+    older14: [u32; 25],
+    valid14: [u8; 25],
+    conc14: i32,
+    masses14: [u32; 16],
+    tail14: [i32; 17],
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1041,6 +1050,15 @@ impl Model {
             r13_e_alpha_cls: 0,
             r13_e_alpha_f: 0,
             r13_e_alpha_out: 0,
+            odds14: [0; 80],
+            stash14: (80, 0, 0),
+            mirror14: [0; 1024],
+            uq14: [0; 32],
+            older14: [0; 25],
+            valid14: [0; 25],
+            conc14: 0,
+            masses14: [0; 16],
+            tail14: [0; 17],
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -1518,6 +1536,34 @@ impl Model {
         self.r13_cur_site = site;
         self.r13_cur_mask = 0;
         self.r13_cur_idxs = [u32::MAX; 10];
+        macro_rules! ct14 {
+            ($slot:expr,$key:expr) => {{
+                let j:usize=$slot; let key:u32=$key;
+                let i=key as usize & self.r13cts[j].mask();
+                inputs[39+j]=stretch(self.r13cts[j].p_premasked(i)).clamp(-768,768);
+                self.r13_cur_idxs[j]=i as u32; self.r13_cur_mask|=1u32<<j;
+            }}
+        }
+        let first14 = kind == 4 && (node == nsym || node == 0x10004);
+        if first14 && nsym >= 5 {
+            inputs[49] = self.conc14 * x0.signum();
+        }
+        if first14 {
+            inputs[51] = 48 * self.tail14[nsym as usize] * x0.signum();
+        }
+        if root {
+            let (a, b, c) = (inputs[37], inputs[38], inputs[36]);
+            if a * b > 0 && a * c < 0 {
+                inputs[55] = a.signum() * a.abs().min(b.abs()).min(c.abs()) / 2;
+            }
+        }
+        if kind == 0 && inputs[32] != 0 && inputs[33] != 0 {
+            let a = inputs[32] - x0;
+            let b = inputs[33] - x0;
+            if a * b > 0 {
+                inputs[58] = a.signum() * a.abs().min(b.abs()).min(256);
+            }
+        }
         let mut dot = self.raw_dot(sel, ki, kind, x0, &inputs);
         self.live = [u32::MAX; 5];
         let mut add = |j: usize, a: u32, b: u32| {
@@ -1982,6 +2028,29 @@ impl Model {
             );
         }
         out = (out + adj.clamp(-384, 384) as i32).clamp(1, 4095);
+        let mut j14 = 80usize;
+        if sign {
+            j14 = usize::from(self.scan_list[self.scan_cursor] & 7)
+                + 8 * usize::from(self.scan_cursor == 0);
+        }
+        if kind == 2 && nsym == 1 && !sign {
+            j14 = 16 + 8 * usize::from(self.prev_kind == 3) + self.one_run as usize;
+        }
+        if kind == 0 {
+            j14 = 48 + (pb >> 1) as usize;
+        }
+        if kind == 4 {
+            j14 = 64
+                + 4 * usize::from(active)
+                + 8 * usize::from(nsym == 4)
+                + 2 * usize::from(node > 65535)
+                + usize::from(pr > base_p);
+        }
+        self.stash14 = (j14, out, base_p);
+        if j14 < 80 && self.odds14[j14] > 768 {
+            let a = squash(self.odds14[j14] - 768);
+            out = ((4096 - a) * out + a * base_p + 2048) >> 12;
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2010,6 +2079,13 @@ impl Model {
 
     #[inline]
     fn update(&mut self, bit: u32, pred: &Prediction) {
+        let (j14, o, t) = self.stash14;
+        if j14 < 80 {
+            let f = |p: i32| if bit == 1 { p } else { 4096 - p };
+            let a = &mut self.odds14[j14];
+            *a = (*a + stretch(((4096 * f(t)) / (f(t) + f(o))).clamp(1, 4095)))
+                .clamp(-1536, 1536);
+        }
         let (i, p) = self.pending;
         if i != usize::MAX {
             let p = i64::from(p);
@@ -2040,6 +2116,21 @@ impl Model {
             if idx != u32::MAX {
                 self.r13cts[slot].update_premasked(idx as usize, bit);
             }
+        }
+        // U after the mask loop
+        if sign_literal_gate(pred.kind, pred.nsym, self.prev_kind, self.scan_cursor, self.scan_len) {
+            let e = self.scan_list[self.scan_cursor];
+            let loc = usize::from(e >> 3).min(1023);
+            let (a, b) = XY[loc];
+            self.mirror14[32 * a as usize + b as usize] = 1 + bit as u8;
+        }
+        if pred.kind == 3 && (bit == 1 || pred.node + 1 == pred.nsym) {
+            self.uq14[pred.nsym.min(31) as usize] = pred.node + 2 - bit;
+        }
+        if pred.kind == 2 && (2..=24).contains(&pred.nsym) && pred.node == 0 {
+            let i = pred.nsym as usize;
+            self.older14[i] = self.lastword[i];
+            self.valid14[i] = self.valid14[i].saturating_add(1);
         }
         if pred.scan_sign_loc.is_some() {
             self.signs12 = (self.signs12 << 1) | bit as u16;
@@ -2276,11 +2367,17 @@ impl Model {
     #[inline]
     fn sym_begin(&mut self, w: &[u32; 16], nsyms: usize) {
         let mut argmax = 0usize;
+        let mut ss = i64::from(w[0]).pow(2);
+        let mut tot = i64::from(w[0]);
         for s in 1..nsyms {
+            ss += i64::from(w[s]).pow(2);
+            tot += i64::from(w[s]);
             if w[s] > w[argmax] {
                 argmax = s;
             }
         }
+        self.conc14 = ((128 * (nsyms as i64 * ss - tot * tot)) / (tot * tot).max(1)).min(384) as i32;
+        self.masses14 = *w;
         let key = ((nsyms as u32) << 8) | argmax as u32;
         let idx = (mix_hash(nsyms as u32, argmax as u32) as usize) & (SYM_ENTRIES - 1);
         let entry = &mut self.sym_entries[idx];
@@ -2312,6 +2409,8 @@ impl Model {
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
         let s = lo as u32;
+        self.tail14[nsyms] =
+            (13 - self.masses14[lo].max(1).ilog2() as i32).clamp(-2, 4);
         if nsyms == 3 {
             self.plane = [0; 1024];
             let (x, y) = XY[self.scan_end.min(1023) as usize];
@@ -18879,6 +18978,8 @@ mod tests {
         assert_eq!(m.r13_alpha, [(0, 0); 45]);
         assert_eq!((m.r13_e_t, m.r13_e_tk), (0, 0));
         assert_eq!((m.r13_e_alpha_cls, m.r13_e_alpha_f, m.r13_e_alpha_out), (0, 0, 0));
+        assert_eq!(m.odds14, [0; 80]);
+        assert_eq!(m.stash14, (80, 0, 0));
 
         let mut plane = [0u8; 1024];
         plane[32 * 7 + 11] = 93;
@@ -19100,4 +19201,949 @@ mod tests {
         );
     }
 
+    fn r14_sign_model(cursor: usize, tok: u16) -> Model {
+        let mut m = Model::new();
+        m.scan_len = cursor + 1;
+        m.scan_cursor = cursor;
+        m.scan_list[cursor] = tok;
+        m.prev_kind = 2;
+        m
+    }
+
+    fn r14_update_odds_ref(odds: i32, bit: u32, o: i32, t: i32) -> i32 {
+        let f = |p: i32| if bit == 1 { p } else { 4096 - p };
+        let q = ((4096 * f(t)) / (f(t) + f(o))).clamp(1, 4095);
+        (odds + stretch(q)).clamp(-1536, 1536)
+    }
+
+    #[test]
+    fn r14_w5_r21_sign_routing_and_sentinel() {
+        for tok in 0..8u16 {
+            let mut m = r14_sign_model(1, tok);
+            let p = m.predict(3000, 7, 2, 1, 0, 0, 0);
+            assert_eq!(m.stash14.0, tok as usize, "cursor>0 tok={tok}");
+            assert_eq!(m.stash14.1, p.final_p);
+            assert_eq!(m.stash14.2, p.base_p);
+
+            let mut m0 = r14_sign_model(0, tok);
+            let p0 = m0.predict(3000, 7, 2, 1, 0, 0, 0);
+            assert_eq!(m0.stash14.0, 8 + tok as usize, "cursor=0 tok={tok}");
+            assert_eq!(m0.stash14.1, p0.final_p);
+            assert_eq!(m0.stash14.2, p0.base_p);
+        }
+
+        // Sign gate off conditions do not select an R21 cell; non-sign one-bit
+        // literals fall through to R22 once enabled (cumulative).
+        let mut prev3 = r14_sign_model(1, 3);
+        prev3.prev_kind = 3;
+        assert_eq!(prev3.predict(2048, 7, 2, 1, 0, 0, 0).final_p, prev3.stash14.1);
+        assert_eq!(prev3.stash14.0, 24, "prev_kind=3 falls through");
+
+        let mut end = r14_sign_model(1, 3);
+        end.scan_cursor = end.scan_len;
+        end.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(end.stash14.0, 16, "cursor==len falls through");
+
+        for &(kind, nsym, node) in &[
+            (1u32, 1u32, 0u32),
+            (3, 3, 0),
+        ] {
+            let mut m = Model::new();
+            m.scan_len = 1;
+            m.scan_cursor = 0;
+            m.scan_list[0] = 5;
+            m.prev_kind = 2;
+            let p = m.predict(2048, 7, kind, nsym, node, 0, 0);
+            assert_eq!(m.stash14.0, 80, "unrouted kind={kind} nsym={nsym}");
+            let before = m.odds14;
+            m.update(1, &p);
+            assert_eq!(m.odds14, before, "sentinel update kind={kind}");
+        }
+
+        // Only the routed cell changes on update.
+        let mut r = r14_sign_model(0, 5);
+        let p = r.predict(3000, 7, 2, 1, 0, 0, 0);
+        assert_eq!(r.stash14.0, 13);
+        let (j, o, t) = r.stash14;
+        let before = r.odds14;
+        r.update(1, &p);
+        let want = r14_update_odds_ref(before[j], 1, o, t);
+        assert_eq!(r.odds14[j], want);
+        for k in 0..80 {
+            if k != j {
+                assert_eq!(r.odds14[k], before[k], "cell {k} touched");
+            }
+        }
+    }
+
+    #[test]
+    fn r14_w5_r22_literal1_routing_priority_and_holes() {
+        let mut seen = [false; 80];
+        for prev_kind in 0..=6u32 {
+            for run in 0..=4u8 {
+                let mut m = Model::new();
+                m.prev_kind = prev_kind;
+                m.one_run = run;
+                m.scan_len = 0;
+                m.scan_cursor = 0;
+                let p = m.predict(3000, 7, 2, 1, 0, 0, 0);
+                let want = if prev_kind == 3 {
+                    24 + run as usize
+                } else {
+                    16 + run as usize
+                };
+                assert_eq!(
+                    m.stash14.0, want,
+                    "prev_kind={prev_kind} run={run}"
+                );
+                assert_eq!(m.stash14.1, p.final_p);
+                assert_eq!(m.stash14.2, p.base_p);
+                seen[want] = true;
+            }
+        }
+        for c in 16..32usize {
+            let reachable = (16..=20).contains(&c) || (24..=28).contains(&c);
+            assert_eq!(seen[c], reachable, "R22 cell {c}");
+        }
+        for hole in [21usize, 22, 23, 29, 30, 31] {
+            assert!(!seen[hole], "R22 hole {hole} reachable");
+        }
+
+        // Sign takes priority for one-bit literal decisions; R22 does not override.
+        let mut s = r14_sign_model(0, 5);
+        s.one_run = 2;
+        s.prev_kind = 2;
+        let p = s.predict(3000, 7, 2, 1, 0, 0, 0);
+        assert_eq!(s.stash14.0, 13, "sign routing must win over R22");
+        assert_eq!(s.stash14.1, p.final_p);
+
+        // Prev-kind 3 disables the sign gate and selects the upper R22 half.
+        let mut up = r14_sign_model(0, 5);
+        up.prev_kind = 3;
+        up.one_run = 4;
+        let pu = up.predict(3000, 7, 2, 1, 0, 0, 0);
+        assert_eq!(up.stash14.0, 28);
+        assert_eq!(up.stash14.1, pu.final_p);
+    }
+
+    #[test]
+    fn r14_w5_r24_bool_log_odds_band_routing_and_holes() {
+        let mut repr = [0i32; 32];
+        for pb in 0..32usize {
+            let want_pb = pb as u32;
+            repr[pb] = (1..=4095)
+                .find(|&p| p_bucket(p) == want_pb)
+                .unwrap_or_else(|| panic!("no pbase for pb={pb}"));
+        }
+        let mut seen = [false; 80];
+        for pb in 0..32usize {
+            let pbase = repr[pb];
+            let mut m = Model::new();
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            assert_eq!(p.pb, pb as u32);
+            let want = 48 + (pb >> 1);
+            assert_eq!(m.stash14.0, want, "pb={pb} pbase={pbase}");
+            assert_eq!(m.stash14.1, p.final_p);
+            assert_eq!(m.stash14.2, p.base_p);
+            seen[want] = true;
+        }
+        for c in 48..64usize {
+            assert!(seen[c], "R24 cell {c} unreachable");
+        }
+        // Non-bool decisions never use R24 cells even at extreme probabilities.
+        for pbase in [1i32, 4095] {
+            let mut m = r14_sign_model(0, 4);
+            let p = m.predict(pbase, 7, 2, 1, 0, 0, 0);
+            assert_eq!(m.stash14.0, 12, "sign must not route to R24");
+            assert_eq!(m.stash14.1, p.final_p);
+            let mut lit = Model::new();
+            lit.prev_kind = 2;
+            lit.one_run = 1;
+            let pl = lit.predict(pbase, 7, 2, 1, 0, 0, 0);
+            assert_eq!(lit.stash14.0, 17, "literal1 must not route to R24");
+            assert_eq!(lit.stash14.1, pl.final_p);
+        }
+    }
+
+    #[test]
+    fn r14_w5_r25_cdf_routing_and_holes() {
+        let mut seen = [false; 80];
+        let mut try_cell = |nsym: u32, scan_active: bool, node: u32, up: bool| {
+            let mut m = Model::new();
+            m.scan_active = scan_active;
+            m.bias.fill(if up { 1_000_000 } else { -1_000_000 });
+            let p = m.predict(2048, 7, 4, nsym, node, 0, 0);
+            let active = nsym == 4 && scan_active;
+            let want = 64
+                + 4 * usize::from(active)
+                + 8 * usize::from(nsym == 4)
+                + 2 * usize::from(node > 65535)
+                + usize::from(p.pr > p.base_p);
+            assert_eq!(p.pr > p.base_p, up, "nsym={nsym} node={node}");
+            assert_eq!(m.stash14.0, want, "nsym={nsym} active={scan_active} node={node} up={up}");
+            assert_eq!(m.stash14.1, p.final_p);
+            assert_eq!(m.stash14.2, p.base_p);
+            seen[want] = true;
+        };
+        for nsym in [4u32, 5] {
+            for scan_active in [false, true] {
+                for node in [0u32, 65535, 65536] {
+                    for up in [false, true] {
+                        try_cell(nsym, scan_active, node, up);
+                    }
+                }
+            }
+        }
+        for c in 64..80usize {
+            let reachable = !(68..=71).contains(&c);
+            assert_eq!(seen[c], reachable, "R25 cell {c}");
+        }
+        for hole in 68..=71usize {
+            assert!(!seen[hole], "R25 hole {hole} reachable");
+        }
+        // nsym!=4 never sets the active bit even if scan_active is stale.
+        let mut stale = Model::new();
+        stale.scan_active = true;
+        stale.bias.fill(-1_000_000);
+        let ps = stale.predict(2048, 7, 4, 5, 0, 0, 0);
+        assert_eq!(stale.stash14.0, 64);
+        assert_eq!(stale.stash14.1, ps.final_p);
+    }
+
+    #[test]
+    fn r14_w5_all_80_indices_and_unreachable_holes() {
+        let mut seen = [false; 80];
+        // R21: 0..15, sign token low bits plus cursor==0 bit.
+        for tok in 0..8u16 {
+            for cursor in [0usize, 1] {
+                let mut m = r14_sign_model(cursor, tok);
+                m.predict(3000, 7, 2, 1, 0, 0, 0);
+                seen[m.stash14.0] = true;
+            }
+        }
+        // R22: 16..20 and 24..28 via one_run 0..4 and prev_kind==3.
+        for prev_kind in [0u32, 3, 5] {
+            for run in 0..=4u8 {
+                let mut m = Model::new();
+                m.prev_kind = prev_kind;
+                m.one_run = run;
+                m.scan_len = 0;
+                m.predict(3000, 7, 2, 1, 0, 0, 0);
+                seen[m.stash14.0] = true;
+            }
+        }
+        // R23 was rejected as a 4-byte cumulative regression and is not enabled:
+        // all 32..47 cells stay unreachable sentinel 80.
+        for node in 0..=15u32 {
+            let mut m = Model::new();
+            let p = m.predict(3000, 7, 2, 4, node, 0, 0);
+            assert_eq!(m.stash14.0, 80, "disabled R23 node={node}");
+            assert_eq!(m.stash14.1, p.final_p);
+            let before = m.odds14;
+            m.update(1, &p);
+            assert_eq!(m.odds14, before, "disabled R23 update node={node}");
+        }
+        // R24: 48..63 via pb>>1.
+        let mut reps = [0i32; 16];
+        for pbase in 1..=4095i32 {
+            let band = (p_bucket(pbase) >> 1) as usize;
+            if reps[band] == 0 {
+                reps[band] = pbase;
+            }
+        }
+        for band in 0..16usize {
+            assert_ne!(reps[band], 0, "no representative for R24 band {band}");
+            let mut m = Model::new();
+            m.predict(reps[band], 7, 0, 2, 0, 0, 0);
+            seen[m.stash14.0] = true;
+        }
+        // R25: 64..79 reachable status.
+        for nsym in [4u32, 5] {
+            for active in [false, true] {
+                for node in [0u32, 65536] {
+                    for up in [false, true] {
+                        let mut m = Model::new();
+                        m.scan_active = active;
+                        m.bias.fill(if up { 1_000_000 } else { -1_000_000 });
+                        m.predict(2048, 7, 4, nsym, node, 0, 0);
+                        seen[m.stash14.0] = true;
+                    }
+                }
+            }
+        }
+        let holes = [
+            21usize, 22, 23, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+            43, 44, 45, 46, 47, 68, 69, 70, 71,
+        ];
+        for c in 0..80usize {
+            let expect = !holes.contains(&c);
+            assert_eq!(seen[c], expect, "cell {c} seen={} expect={}", seen[c], expect);
+        }
+    }
+
+    #[test]
+    fn r14_w5_sentinel_after_routed_bit() {
+        let mut m = Model::new();
+        let p1 = m.predict(3000, 7, 2, 1, 0, 0, 0);
+        let j1 = m.stash14.0;
+        assert!(j1 < 80, "first decision must route");
+        let (_, o1, t1) = m.stash14;
+        m.update(1, &p1);
+        let after_routed = m.odds14;
+        assert_eq!(after_routed[j1], r14_update_odds_ref(0, 1, o1, t1));
+
+        // Next decision is unrouted (kind 3): sentinel 80, no fallback to j1.
+        let p2 = m.predict(3000, 7, 3, 3, 0, 0, 0);
+        assert_eq!(m.stash14.0, 80);
+        assert_eq!(m.stash14.1, p2.final_p);
+        assert_eq!(m.stash14.2, p2.base_p);
+        m.update(1, &p2);
+        assert_eq!(m.odds14, after_routed, "sentinel must not reuse prior cell");
+
+        // Also after a routed sign bit, a wide literal (R23 disabled) is sentinel.
+        let mut s = r14_sign_model(0, 6);
+        let ps = s.predict(3000, 7, 2, 1, 0, 0, 0);
+        assert_eq!(s.stash14.0, 14);
+        s.update(0, &ps);
+        let after_sign = s.odds14;
+        let pw = s.predict(3000, 7, 2, 4, 3, 0, 0);
+        assert_eq!(s.stash14.0, 80);
+        assert_eq!(s.stash14.1, pw.final_p);
+        s.update(1, &pw);
+        assert_eq!(s.odds14, after_sign);
+    }
+
+    #[test]
+    fn r14_w5_common_scoring_identical_opposite_and_saturation() {
+        // Identical expert predictions (t == o) contribute exactly zero.
+        for bit in 0..=1u32 {
+            for &p in &[1i32, 2048, 4095] {
+                let mut m = Model::new();
+                let pred = m.predict(2048, 7, 1, 1, 0, 0, 0);
+                m.odds14[7] = 321;
+                m.stash14 = (7, p, p);
+                m.update(bit, &pred);
+                assert_eq!(m.odds14[7], 321, "bit={bit} p={p}");
+                assert!(m.odds14.iter().enumerate().all(|(k, &v)| k == 7 || v == 0));
+            }
+        }
+
+        // Exact probability mass ratio and floor division for tails.
+        for &(o, t) in &[
+            (1i32, 4095i32),
+            (4095, 1),
+            (1000, 3000),
+            (3000, 1000),
+            (17, 4081),
+            (4094, 4095),
+        ] {
+            for bit in 0..=1u32 {
+                let mut m = Model::new();
+                let pred = m.predict(2048, 7, 1, 1, 0, 0, 0);
+                m.odds14[23] = 123;
+                m.stash14 = (23, o, t);
+                let want = r14_update_odds_ref(123, bit, o, t);
+                m.update(bit, &pred);
+                assert_eq!(m.odds14[23], want, "o={o} t={t} bit={bit}");
+            }
+        }
+        assert_eq!(r14_update_odds_ref(0, 1, 4095, 1), -1536);
+        assert_eq!(r14_update_odds_ref(0, 1, 1, 4095), 1536);
+        assert_eq!(r14_update_odds_ref(0, 0, 4095, 1), 1536);
+        assert_eq!(r14_update_odds_ref(0, 0, 1, 4095), -1536);
+
+        // Saturation clamps to [-1536, 1536].
+        for &(start, bit, o, t, want) in &[
+            (1500i32, 1u32, 1i32, 4095i32, 1536i32),
+            (1536, 1, 1, 4095, 1536),
+            (-1500, 1, 4095, 1, -1536),
+            (-1536, 1, 4095, 1, -1536),
+            (1500, 1, 4095, 1, -547),
+        ] {
+            let mut m = Model::new();
+            let pred = m.predict(2048, 7, 1, 1, 0, 0, 0);
+            m.odds14[5] = start;
+            m.stash14 = (5, o, t);
+            m.update(bit, &pred);
+            assert_eq!(m.odds14[5], want, "start={start} bit={bit} o={o} t={t}");
+        }
+        // Repeated updates stay saturated.
+        let mut sat = Model::new();
+        let pred = sat.predict(2048, 7, 1, 1, 0, 0, 0);
+        sat.odds14[5] = 1536;
+        sat.stash14 = (5, 1, 4095);
+        for _ in 0..8 {
+            sat.update(1, &pred);
+            assert_eq!(sat.odds14[5], 1536);
+        }
+        sat.odds14[5] = -1536;
+        sat.stash14 = (5, 4095, 1);
+        for _ in 0..8 {
+            sat.update(1, &pred);
+            assert_eq!(sat.odds14[5], -1536);
+        }
+    }
+
+    #[test]
+    fn r14_w5_warm_boundary_and_preserved_fields() {
+        let configure = |odds: i32| {
+            move |m: &mut Model| {
+                m.scan_len = 2;
+                m.scan_cursor = 1;
+                m.scan_list[1] = 5;
+                m.prev_kind = 2;
+                m.odds14[5] = odds;
+            }
+        };
+        let mut lo = Model::new();
+        configure(768)(&mut lo);
+        lo.bit_pos = 65535;
+        let mut hi = Model::new();
+        configure(1500)(&mut hi);
+        hi.bit_pos = 0;
+        let plo = lo.predict(3000, 7, 2, 1, 0, 0, 0);
+        let phi = hi.predict(3000, 7, 2, 1, 0, 0, 0);
+
+        assert_eq!(lo.stash14.0, 5);
+        assert_eq!(hi.stash14.0, 5);
+        assert_eq!(lo.stash14.1, plo.final_p);
+        assert_eq!(hi.stash14.1, lo.stash14.1);
+        assert_eq!(hi.stash14.2, phi.base_p);
+        assert_eq!(plo.final_p, lo.stash14.1, "odds==768 must not blend");
+        let a = squash(1500 - 768);
+        let want = ((4096 - a) * hi.stash14.1 + a * phi.base_p + 2048) >> 12;
+        assert_eq!(phi.final_p, want, "conf blend formula");
+        assert_ne!(phi.final_p, plo.final_p);
+        assert_eq!(phi.pr, plo.pr);
+        assert_eq!(phi.share, plo.share);
+        assert_eq!(phi.base_p, plo.base_p);
+        assert_eq!(phi.sel, plo.sel);
+        assert_eq!(phi.kind, plo.kind);
+        assert_eq!(phi.nsym, plo.nsym);
+        assert_eq!(phi.node, plo.node);
+        assert_eq!(phi.pb, plo.pb);
+        assert_eq!(phi.idxs, plo.idxs);
+        assert_eq!(phi.inputs, plo.inputs);
+        assert_eq!(phi.extra, plo.extra);
+        assert_eq!(phi.extra2, plo.extra2);
+        assert_eq!(phi.scan_idxs, plo.scan_idxs);
+        assert_eq!(phi.node_tc_idx, plo.node_tc_idx);
+        assert_eq!(phi.scan_sign_loc, plo.scan_sign_loc);
+        assert_eq!(lo.pending, hi.pending);
+
+        // Update: non-final-p state stays identical; final-p consumers see blend.
+        lo.update(1, &plo);
+        hi.update(1, &phi);
+        assert_eq!(lo.pending, hi.pending);
+        assert_eq!(lo.cal, hi.cal);
+        assert_eq!(lo.weights, hi.weights);
+        assert_eq!(lo.shared, hi.shared);
+        assert_eq!(lo.bias, hi.bias);
+        assert_eq!(lo.shares, hi.shares);
+        assert_eq!(lo.wide_share, hi.wide_share);
+        assert_eq!(lo.gain, hi.gain);
+        assert_eq!(lo.r, hi.r);
+        assert_eq!(lo.odds14[5] - 768, hi.odds14[5] - 1500);
+        assert_eq!(lo.odds14[..5], hi.odds14[..5]);
+        assert_eq!(lo.odds14[6..], hi.odds14[6..]);
+        let err_lo = 4096 - i64::from(plo.final_p);
+        let err_hi = 4096 - i64::from(phi.final_p);
+        assert_eq!(lo.r13_var[2], ((4_000_000i64 * 7 + err_lo * err_lo) / 8).clamp(0, 1 << 24));
+        assert_eq!(hi.r13_var[2], ((4_000_000i64 * 7 + err_hi * err_hi) / 8).clamp(0, 1 << 24));
+        assert_ne!(lo.r13_var[2], hi.r13_var[2]);
+    }
+
+    #[test]
+    fn r14_w5_mixed_roundtrip_across_warmup() {
+        let configure = |seed: i32| {
+            move |m: &mut Model| {
+                m.bit_pos = 65530;
+                m.scan_len = 1024;
+                m.prev_kind = 2;
+                for i in 0..1024 {
+                    m.scan_list[i] = ((i % 8) as u16) | (((i % 5) as u16) << 3);
+                }
+                m.odds14.fill(seed);
+            }
+        };
+        let mut entries = Vec::new();
+        let kinds = [
+            (0u32, 2u32, 0u32),
+            (2, 4, 3),
+            (2, 1, 0),
+            (1, 1, 0),
+            (4, 4, 0),
+            (4, 5, 5),
+            (3, 3, 2),
+        ];
+        for i in 0..40usize {
+            let pbase = [512i32, 1000, 2048, 3000, 3584][i % 5];
+            let bit = ((i * 5 + 1) & 1) as u32;
+            if i == 6 {
+                entries.push((bit, 1000, 7, 2, 1, 0, 0, 0));
+            } else {
+                let (kind, nsym, node) = kinds[i % kinds.len()];
+                entries.push((bit, pbase, 7, kind, nsym, node, 0, 0));
+            }
+        }
+        let (trace_seed, em, dm) = r13_run_codec(configure(1500), &entries);
+        let (trace_zero, emz, dmz) = r13_run_codec(configure(768), &entries);
+        assert_eq!(trace_seed.len(), entries.len());
+        assert_eq!(trace_zero.len(), entries.len());
+        assert_eq!(em.odds14, dm.odds14);
+        assert_eq!(em.stash14, dm.stash14);
+        assert_eq!(emz.odds14, dmz.odds14);
+        assert_eq!(emz.stash14, dmz.stash14);
+        assert_eq!(em.bit_pos, 65530 + entries.len() as u64);
+        assert_ne!(
+            trace_seed[0].final_p, trace_zero[0].final_p,
+            "odds above threshold must blend without bit-position gate"
+        );
+        assert_ne!(em.odds14, [1500; 80]);
+        assert!(em.odds14[..16].iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn r13_tail_surprise_formula_roots_safety_and_roundtrip() {
+        let mut m = Model::new();
+        assert_eq!(m.masses14, [0; 16]);
+        assert_eq!(m.tail14, [0; 17]);
+        assert_eq!(m.predict(3000, 7, 4, 5, 5, 0, 0).inputs[51], 0);
+
+        let cases = [
+            (32768u32, -2i32),
+            (16384, -1),
+            (8192, 0),
+            (4096, 1),
+            (2048, 2),
+            (1024, 3),
+            (512, 4),
+            (1, 4),
+            (0, 4),
+        ];
+        for &(val, want) in &cases {
+            let mut x = Model::new();
+            let mut w = [0u32; 16];
+            w[2] = val;
+            x.sym_begin(&w, 5);
+            assert_eq!(x.masses14, w);
+            x.sym_end(5, 2, 0);
+            assert_eq!(x.tail14[5], want, "val={val}");
+        }
+
+        let mut q = Model::new();
+        let mut w = [0u32; 16];
+        w[0] = 32768;
+        w[1] = 8192;
+        w[2] = 1024;
+        w[3] = 2048;
+        w[4] = 512;
+        q.sym_begin(&w, 5);
+        q.sym_end(5, 0, 0);
+        assert_eq!(q.tail14[5], -2);
+        q.sym_begin(&w, 5);
+        q.sym_end(5, 2, 0);
+        assert_eq!(q.tail14[5], 3);
+        assert_eq!(q.tail14[4], 0);
+
+        let mut r = Model::new();
+        r.tail14[4] = -1;
+        r.tail14[5] = 3;
+        assert_eq!(r.predict(3000, 7, 4, 5, 5, 0, 0).inputs[51], 144);
+        assert_eq!(r.predict(1000, 7, 4, 5, 5, 0, 0).inputs[51], -144);
+        assert_eq!(r.predict(2048, 7, 4, 5, 5, 0, 0).inputs[51], 0);
+        assert_eq!(r.predict(3000, 7, 4, 4, 4, 0, 0).inputs[51], -48);
+        assert_eq!(r.predict(3000, 7, 4, 4, 0x10004, 0, 0).inputs[51], -48);
+        assert_eq!(r.predict(3000, 7, 4, 5, 2, 0, 0).inputs[51], 0);
+        assert_eq!(r.predict(3000, 7, 2, 5, 5, 0, 0).inputs[51], 0);
+
+        // H masses copy depends only on the distribution, never the symbol.
+        let mut a = Model::new();
+        let mut b = Model::new();
+        let dist = [1u32, 1, 1, 1, 8192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        a.sym_begin(&dist, 5);
+        b.sym_begin(&dist, 5);
+        assert_eq!(a.masses14, b.masses14);
+        assert_eq!(a.tail14, b.tail14);
+        assert_eq!(
+            a.predict(2800, 7, 4, 5, 5, 0, 0).inputs[51],
+            b.predict(2800, 7, 4, 5, 5, 0, 0).inputs[51]
+        );
+        a.sym_end(5, 0, 0);
+        b.sym_end(5, 4, 0);
+        assert_eq!(a.masses14, b.masses14);
+        assert_ne!(a.tail14[5], b.tail14[5]);
+
+        // Empty/zero distribution and upper bound indices are safe.
+        let mut z = Model::new();
+        z.sym_begin(&[0u32; 16], 16);
+        z.sym_end(16, 15, 0);
+        assert_eq!(z.tail14[16], 4);
+        let mut z0 = Model::new();
+        z0.sym_end(0, 0, 0);
+        assert_eq!(z0.tail14[0], 4);
+
+        let make_icdf = |probs: &[u32]| -> Vec<u16> {
+            let mut acc = 32768u32;
+            let mut out = Vec::new();
+            for &p in probs {
+                acc -= p;
+                out.push(acc as u16);
+            }
+            out
+        };
+        let ic4 = make_icdf(&[20000, 8000, 3000, 1768]);
+        let ic5 = make_icdf(&[10000, 9000, 8000, 4000, 1768]);
+        let mut es = EncState { enc: BitEncoder::new(), model: Model::new() };
+        enc_cdf_impl(&mut es, 1, &ic4, 4, 7);
+        enc_cdf_impl(&mut es, 3, &ic4, 4, 7);
+        enc_cdf_impl(&mut es, 4, &ic5, 5, 8);
+        enc_cdf_impl(&mut es, 0, &ic5, 5, 8);
+        let etrace = es.model.trace.clone();
+        let etail = es.model.tail14;
+        let EncState { enc, model: em } = es;
+        let bytes = enc.finish();
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
+        assert_eq!(dec_cdf_impl(&mut ds, &ic4, 4, 7), 1);
+        assert_eq!(dec_cdf_impl(&mut ds, &ic4, 4, 7), 3);
+        assert_eq!(dec_cdf_impl(&mut ds, &ic5, 5, 8), 4);
+        assert_eq!(dec_cdf_impl(&mut ds, &ic5, 5, 8), 0);
+        assert_eq!(ds.model.trace, etrace);
+        assert_eq!(ds.model.tail14, etail);
+        assert_eq!(ds.model.tail14, em.tail14);
+        assert_eq!(ds.model.masses14, em.masses14);
+    }
+
+    #[test]
+    fn r11_collision_concentration_ties_roots_and_symbol_independence() {
+        let mut m = Model::new();
+        assert_eq!(m.conc14, 0);
+        let mut w = [0u32; 16];
+        w[0] = 100;
+        m.sym_begin(&w, 5);
+        assert_eq!(m.conc14, 384);
+        let w2 = [10u32; 16];
+        m.sym_begin(&w2, 5);
+        assert_eq!(m.conc14, 0);
+        let mut w3 = [0u32; 16];
+        w3[0] = 7;
+        w3[1] = 7;
+        m.sym_begin(&w3, 3);
+        assert_eq!(m.conc14, 64);
+        m.sym_begin(&[0u32; 16], 4);
+        assert_eq!(m.conc14, 0);
+
+        // Ordinary non-four root, sign orientation and gating.
+        let mut orange = Model::new();
+        orange.conc14 = 123;
+        let root = orange.predict(3000, 7, 4, 5, 5, 0, 0);
+        assert_eq!(root.inputs[49], 123);
+        let neg = orange.predict(1000, 7, 4, 5, 5, 0, 0);
+        assert_eq!(neg.inputs[49], -123);
+        let zero = orange.predict(2048, 7, 4, 5, 5, 0, 0);
+        assert_eq!(zero.inputs[49], 0);
+        let child = orange.predict(3000, 7, 4, 5, 2, 0, 0);
+        assert_eq!(child.inputs[49], 0);
+
+        // Alternate root and four-way ordinary root are below nsym 5; four-way
+        // alternate root checks first14 but does not emit R11.
+        let alt = orange.predict(3000, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(alt.inputs[49], 0);
+        let four = orange.predict(3000, 7, 4, 4, 4, 0, 0);
+        assert_eq!(four.inputs[49], 0);
+        let noncdf = orange.predict(3000, 7, 2, 5, 5, 0, 0);
+        assert_eq!(noncdf.inputs[49], 0);
+
+        // H depends only on the CDF weights, never on the realized symbol.
+        let mut a = Model::new();
+        let mut b = Model::new();
+        let dist = [5u32, 9, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        a.sym_begin(&dist, 5);
+        b.sym_begin(&dist, 5);
+        assert_eq!(a.conc14, b.conc14);
+        let pa = a.predict(2800, 7, 4, 5, 5, 0, 0);
+        let pb = b.predict(2800, 7, 4, 5, 5, 0, 0);
+        assert_eq!(pa.inputs[49], pb.inputs[49]);
+        assert_eq!(pa.inputs[49], b.conc14);
+        a.sym_end(5, 0, 0);
+        b.sym_end(5, 4, 0);
+        assert_eq!(a.conc14, b.conc14);
+        assert_eq!(
+            a.predict(2800, 7, 4, 5, 5, 0, 0).inputs[49],
+            b.predict(2800, 7, 4, 5, 5, 0, 0).inputs[49]
+        );
+
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 5u32, 5u32, 3u32, 0u32),
+            (0, 1500, 7, 4, 5, 2, 3, 0),
+            (1, 3000, 8, 4, 4, 0x10004, 4, 0),
+            (0, 700, 8, 4, 4, 0x0004, 4, 0),
+            (1, 2048, 7, 0, 2, 0, 0, 0),
+        ];
+        r13_run_codec(|_| {}, &entries);
+    }
+
+    fn r14_root_model() -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_i = 0;
+        m.scan_end = 50;
+        m
+    }
+
+    fn r14_set_level(t: &mut CounterTable, idx: usize, level: u8) {
+        let (bit, n) = match level {
+            0 => return,
+            1 => (1, 8),
+            2 => (1, 300),
+            _ => (0, 200),
+        };
+        for _ in 0..n {
+            t.update_premasked(idx, bit);
+        }
+    }
+
+    #[test]
+    fn r14_r17_conflict_tc_zero_opposite_votes_gate_and_learning() {
+        let probe = {
+            let mut m = r14_root_model();
+            let p = m.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0);
+            (p.scan_idxs[1] as usize, p.scan_idxs[2] as usize, p.node_tc_idx as usize)
+        };
+        let make = |la: u8, lb: u8, lc: u8| {
+            let mut m = r14_root_model();
+            // inputs 37=scan TC (a), 38=node TC (b), 36=scan mass (c)
+            r14_set_level(&mut m.newcts[2], probe.1, la);
+            r14_set_level(&mut m.node_tc, probe.2, lb);
+            r14_set_level(&mut m.newcts[1], probe.0, lc);
+            m
+        };
+
+        // Common TC magnitude, opposite spatial mass: passes.
+        for &(la, lb, lc, want_nonzero) in &[
+            (2u8, 1u8, 3u8, true),  // +, smaller +, - => min is b
+            (1, 2, 3, true),        // +, larger +, - => min is a
+            (3, 3, 2, true),        // -, -, + => negative common magnitude
+            (2, 2, 2, false),       // +, +, +: c agrees, off
+            (2, 3, 1, false),       // +, -, -: b opposes a, off
+            (0, 2, 3, false),       // a zero, off
+            (2, 0, 3, false),       // b zero, off
+            (2, 1, 0, false),       // c zero, off
+        ] {
+            let mut m = make(la, lb, lc);
+            let p = m.predict(3000, 7, 4, 4, 0x0001_0004, 0, 0);
+            let (a, b, c) = (p.inputs[37], p.inputs[38], p.inputs[36]);
+            let expected = if a * b > 0 && a * c < 0 {
+                a.signum() * a.abs().min(b.abs()).min(c.abs()) / 2
+            } else {
+                0
+            };
+            assert_eq!(p.inputs[55], expected, "levels={la},{lb},{lc} abc={a},{b},{c}");
+            assert_eq!(p.inputs[55] != 0, want_nonzero, "levels={la},{lb},{lc}");
+            assert_eq!(p.inputs[54], 0);
+            assert_eq!(p.inputs[56], 0);
+            assert_eq!(p.inputs[57], 0);
+            assert_eq!(p.inputs[58], 0);
+
+            let base = p.sel * N_INPUTS;
+            assert_eq!(m.weights[base + 55], 0);
+            assert_eq!(m.shared[4][55], 0);
+            let mut zeroed = p.inputs;
+            zeroed[55] = 0;
+            assert_eq!(
+                m.raw_dot(p.sel, 4, 4, stretch(3000), &p.inputs),
+                m.raw_dot(p.sel, 4, 4, stretch(3000), &zeroed)
+            );
+        }
+
+        // Signed one-bit learning for the accepted positive and negative feature.
+        for &(la, lb, lc, bit) in &[(2u8, 1u8, 3u8, 1u32), (3, 3, 2, 1), (2, 1, 3, 0)] {
+            let mut m = make(la, lb, lc);
+            let p = m.predict(3000, 7, 4, 4, 0x0001_0004, 0, 0);
+            let feat = p.inputs[55];
+            assert_ne!(feat, 0);
+            let base = p.sel * N_INPUTS;
+            let w0 = m.weights[base + 55] as i64;
+            let s0 = m.shared[4][55] as i64;
+            m.update(bit, &p);
+            let err = i64::from(bit) * 4096 - i64::from(p.pr);
+            let mut d = rounddiv(err * feat as i64, 1 << LR_SHIFT);
+            if p.share >= 32768 {
+                d *= 2;
+            }
+            d = slow_established_step(d, p.kind, p.nsym, 55);
+            d = six_way_learning_step(d, p.kind, p.nsym);
+            let g = rounddiv(d, 4);
+            assert_eq!(m.shared[4][55] as i64, s0 + g);
+            assert_eq!(m.weights[base + 55] as i64, w0 + d - g);
+            if bit == 0 && feat > 0 {
+                assert!(d < 0);
+            }
+            if bit == 1 && feat > 0 {
+                assert!(d > 0);
+            }
+            if bit == 1 && feat < 0 {
+                assert!(d < 0);
+            }
+        }
+
+        // Off-gate root/extension cases.
+        let mut ext = make(2, 1, 3);
+        ext.scan_ext = true;
+        let pe = ext.predict(3000, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pe.inputs[55], 0);
+        let mut nonroot = make(2, 1, 3);
+        let pn = nonroot.predict(3000, 7, 4, 4, 0x0000_0004, 0, 0);
+        assert_eq!(pn.inputs[55], 0);
+
+        let entries = [
+            (1u32, 3000i32, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (0, 1500, 7, 0, 2, 0, 0, 0),
+            (1, 2048, 7, 4, 4, 0x0001_0004, 0, 0),
+        ];
+        let configure = |m: &mut Model| {
+            m.bit_pos = 0;
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_i = 0;
+            m.scan_end = 50;
+        };
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(em.weights, dm.weights);
+        assert_eq!(em.shared, dm.shared);
+    }
+
+    #[test]
+    fn r14_r20_bool_consensus_zero_opposite_gate_and_learning() {
+        let probe = {
+            let mut m = Model::new();
+            let p = m.predict(2048, 7, 0, 2, 0, 0, 0);
+            (p.extra2[7].unwrap(), p.extra2[8].unwrap())
+        };
+        let make = |lc: u8, ls: u8| {
+            let mut m = Model::new();
+            r14_set_level(&mut m.counts[R11_COUNTER], probe.0, lc);
+            r14_set_level(&mut m.counts[R13_COUNTER], probe.1, ls);
+            m
+        };
+
+        for &(lc, ls, want_nonzero) in &[
+            (2u8, 2u8, true),
+            (1, 2, true),
+            (2, 1, true),
+            (3, 3, true),
+            (2, 3, false),
+            (3, 2, false),
+            (0, 2, false),
+            (2, 0, false),
+            (0, 0, false),
+        ] {
+            let mut m = make(lc, ls);
+            let pbase = 2048;
+            let x0 = stretch(pbase);
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            let a0 = p.inputs[32];
+            let b0 = p.inputs[33];
+            let a = a0 - x0;
+            let b = b0 - x0;
+            let expected = if a0 != 0 && b0 != 0 && a * b > 0 {
+                a.signum() * a.abs().min(b.abs()).min(256)
+            } else {
+                0
+            };
+            assert_eq!(p.inputs[58], expected, "lc={lc} ls={ls} in={a0},{b0}");
+            assert_eq!(p.inputs[58] != 0, want_nonzero, "lc={lc} ls={ls}");
+            if lc == 2 && ls == 2 {
+                assert!(a.abs() > 256 && b.abs() > 256);
+                assert_eq!(p.inputs[58], 256);
+            }
+            assert_eq!(p.inputs[54], 0);
+            assert_eq!(p.inputs[55], 0);
+            assert_eq!(p.inputs[56], 0);
+            assert_eq!(p.inputs[57], 0);
+            let base = p.sel * N_INPUTS;
+            assert_eq!(m.weights[base + 58], 0);
+            assert_eq!(m.shared[0][58], 0);
+            let mut zeroed = p.inputs;
+            zeroed[58] = 0;
+            assert_eq!(
+                m.raw_dot(p.sel, 0, 0, x0, &p.inputs),
+                m.raw_dot(p.sel, 0, 0, x0, &zeroed)
+            );
+        }
+
+        // Base-relative flip: both logits below a high prior are a negative consensus.
+        let mut hi = make(2, 2);
+        let pbase = 4095;
+        let x0 = stretch(pbase);
+        let p = hi.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert!(p.inputs[32] < x0 && p.inputs[33] < x0);
+        assert_eq!(p.inputs[58], -256);
+
+        // Exact equality to base suppresses the feature even with both counters nonzero.
+        let mut eq = make(1, 1);
+        let pval = eq.counts[R11_COUNTER].p_premasked(probe.0);
+        let pe = eq.predict(pval, 7, 0, 2, 0, 0, 0);
+        assert_ne!(pe.inputs[32], 0);
+        assert_eq!(pe.inputs[32], stretch(pval));
+        assert_eq!(pe.inputs[58], 0);
+
+        // Signed local/shared learning after one bit (first bool visit doubles, then x4).
+        for &(lc, ls, pbase, bit) in &[
+            (2u8, 2u8, 2048i32, 1u32),
+            (2, 2, 2048, 0),
+            (2, 2, 4095, 1),
+            (2, 2, 4095, 0),
+        ] {
+            let mut m = make(lc, ls);
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            let feat = p.inputs[58];
+            assert_ne!(feat, 0);
+            let base = p.sel * N_INPUTS;
+            let w0 = m.weights[base + 58] as i64;
+            let s0 = m.shared[0][58] as i64;
+            m.update(bit, &p);
+            let err = i64::from(bit) * 4096 - i64::from(p.pr);
+            let mut d = rounddiv(err * feat as i64, 1 << LR_SHIFT_BOOL);
+            d *= 4; // first-visit bool warmup
+            d = slow_established_step(d, 0, 2, 58);
+            d = six_way_learning_step(d, 0, 2);
+            let g = rounddiv(d, 4);
+            assert_eq!(m.shared[0][58] as i64, s0 + g, "pbase={pbase} bit={bit}");
+            assert_eq!(m.weights[base + 58] as i64, w0 + d - g, "pbase={pbase} bit={bit}");
+            let expect_neg = (bit == 0) == (feat > 0);
+            assert_eq!(d < 0, expect_neg, "pbase={pbase} bit={bit} feat={feat}");
+        }
+
+        // Non-bool decisions stay off-gate.
+        let mut one = make(2, 2);
+        let po = one.predict(3000, 7, 1, 1, 0, 0, 0);
+        assert_eq!(po.inputs[58], 0);
+
+        let entries = [
+            (1u32, 3000i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 1500, 7, 0, 2, 0, 0, 0),
+            (1, 2048, 7, 4, 4, 0x0000_0103, 0, 0),
+        ];
+        let configure = |m: &mut Model| {
+            m.bit_pos = 0;
+            let idx = (mix_hash(0, m.compact & 0xffff) as usize)
+                & m.counts[R11_COUNTER].mask();
+            for _ in 0..300 {
+                m.counts[R11_COUNTER].update_premasked(idx, 1);
+            }
+            let sidx = (mix_hash(m.bool_run, m.last_n) as usize)
+                & m.counts[R13_COUNTER].mask();
+            for _ in 0..300 {
+                m.counts[R13_COUNTER].update_premasked(sidx, 1);
+            }
+        };
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_ne!(trace[0].inputs[58], 0);
+        assert_eq!(em.weights, dm.weights);
+        assert_eq!(em.shared, dm.shared);
+    }
 }
