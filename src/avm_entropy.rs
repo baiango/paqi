@@ -923,6 +923,9 @@ struct Model {
     n16: usize,
     fit17: [[i64; 5]; 26],
     job17: (usize, i64, i64, i32),
+    w19: [[i64; 8]; 26],
+    visits19: [u32; 26],
+    task19: (usize, [i32; 8]),
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1099,6 +1102,9 @@ impl Model {
             n16: 0,
             fit17: [[0; 5]; 26],
             job17: (0, 0, 0, 0),
+            w19: [[0; 8]; 26],
+            visits19: [0; 26],
+            task19: (0, [0; 8]),
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2409,6 +2415,97 @@ impl Model {
             let p = i64::from(out);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P19: (id,features) from exactly one route below, default (0,[0;8]).
+        self.task19 = (0, [0; 8]);
+        let a19 = x * y != 0;
+        let z19 = u + v == 0;
+        let q19 = kind == 4 && !active;
+        let b19 = self.bool_run == 0;
+        let (id19, ta19, tb19, tc19) = if root && !a19 {
+            (1usize, 35usize, 37usize, 5usize)
+        } else if root && a19 && m == 0 {
+            (2usize, 36usize, 38usize, 19usize)
+        } else if root && a19 && z19 && m != 0 {
+            (3usize, 35usize, 36usize, 26usize)
+        } else if root && a19 && !z19 && u * v == 0 {
+            (4usize, 35usize, 38usize, 5usize)
+        } else if root && a19 && u * v != 0 {
+            (5usize, 36usize, 37usize, 14usize)
+        } else if inner && node == 2 {
+            (6usize, 38usize, 36usize, 3usize)
+        } else if inner && node == 4 {
+            (7usize, 38usize, 5usize, 35usize)
+        } else if inner && node == 0x104 {
+            (8usize, 38usize, 36usize, 10usize)
+        } else if inner && node == 0x204 {
+            (9usize, 37usize, 35usize, 3usize)
+        } else if active && self.scan_ext {
+            (10usize, 3usize, 5usize, 19usize)
+        } else if q19 && nsym == 2 {
+            (11usize, 8usize, 12usize, 27usize)
+        } else if q19 && nsym == 3 {
+            (12usize, 3usize, 5usize, 19usize)
+        } else if q19 && nsym == 4 {
+            (13usize, 10usize, 18usize, 26usize)
+        } else if q19 && (nsym == 5 || nsym == 6) {
+            (14usize, 5usize, 18usize, 27usize)
+        } else if q19 && nsym >= 7 {
+            (15usize, 10usize, 19usize, 28usize)
+        } else if sign {
+            let en = self.scan_list[self.scan_cursor.min(1023)];
+            let loc = usize::from(en >> 3).min(1023);
+            let (sx, sy) = XY[loc];
+            let l = loc != 0;
+            let f0 = self.scan_cursor == 0;
+            let d = sx == 0 || sy == 0;
+            let t = en & 7 == 1;
+            if !l {
+                (16usize, 17usize, 24usize, 4usize)
+            } else if f0 {
+                (17usize, 17usize, 24usize, 2usize)
+            } else if d {
+                (18usize, 17usize, 24usize, 5usize)
+            } else if t {
+                (19usize, 17usize, 24usize, 6usize)
+            } else {
+                (0usize, 0usize, 0usize, 0usize)
+            }
+        } else if kind == 0 && b19 {
+            (21usize, 32usize, 33usize, 5usize)
+        } else if kind == 0 && !b19 {
+            (22usize, 32usize, 33usize, 6usize)
+        } else if kind == 2 && nsym == 1 && !sign {
+            (23usize, 2usize, 4usize, 6usize)
+        } else if kind == 2 && nsym > 1 {
+            (24usize, 2usize, 34usize, 5usize)
+        } else if kind == 3 {
+            (25usize, 1usize, 4usize, 5usize)
+        } else {
+            (0usize, 0usize, 0usize, 0usize)
+        };
+        if id19 != 0 {
+            let f = [
+                8,
+                (out - 2048) / 128,
+                ((base_p - out) / 32).clamp(-16, 16),
+                ((pr - out) / 32).clamp(-16, 16),
+                ((h - out) / 16).clamp(-16, 16),
+                inputs[ta19] / 48,
+                inputs[tb19] / 48,
+                inputs[tc19] / 48,
+            ];
+            self.task19 = (id19, f);
+            if self.bit_pos >= 32768 {
+                let mut t = 0i64;
+                for i in 0..8 {
+                    t += self.w19[id19][i] * i64::from(f[i]);
+                }
+                let d = rounddiv(t, 1 << 19).clamp(-2048, 2048);
+                let p = i64::from(out);
+                out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32)
+                    .clamp(1, 4095);
+            }
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2516,6 +2613,17 @@ impl Model {
                 for a in w {
                     *a /= 2;
                 }
+            }
+        }
+        // U19: collect from bit zero, even below output warmup.
+        let (id19, f19) = self.task19;
+        if id19 != 0 {
+            let n = &mut self.visits19[id19];
+            *n = (*n + 1).min(262144);
+            let step = rounddiv(e15 * 32768, 8192 + i64::from(*n));
+            for i in 0..8 {
+                let w = &mut self.w19[id19][i];
+                *w = (*w + step * i64::from(f19[i])).clamp(-(1 << 27), 1 << 27);
             }
         }
         let i15 = pred.kind as usize;
@@ -21450,5 +21558,609 @@ mod tests {
         assert_ne!(pw.final_p, warm.job17.3);
         warm.update(1, &pw);
         assert_ne!(warm.fit17[22], [0; 5]);
+    }
+
+    fn r19_root_model(r: u32, cells: &[(usize, usize, u8)]) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = r;
+        m.scan_i = 0;
+        for &(x, y, v) in cells {
+            m.plane[32 * x + y] = v;
+        }
+        m
+    }
+
+    fn r19_root_predict(m: &mut Model, pbase: i32) -> Prediction {
+        m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+    }
+
+    fn r19_ref_features(p: &Prediction, a: usize, b: usize, c: usize) -> [i32; 8] {
+        let out = p.final_p;
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        [
+            8,
+            (out - 2048) / 128,
+            ((p.base_p - out) / 32).clamp(-16, 16),
+            ((p.pr - out) / 32).clamp(-16, 16),
+            ((h - out) / 16).clamp(-16, 16),
+            p.inputs[a] / 48,
+            p.inputs[b] / 48,
+            p.inputs[c] / 48,
+        ]
+    }
+
+    fn r19_assert_models_equal(a: &Model, b: &Model) {
+        assert_eq!(a.task19, b.task19);
+        assert_eq!(a.w19, b.w19);
+        assert_eq!(a.visits19, b.visits19);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.bit_pos, b.bit_pos);
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.kind_hist, b.kind_hist);
+        assert_eq!(a.prev_kind, b.prev_kind);
+        assert_eq!(a.scan_active, b.scan_active);
+        assert_eq!(a.scan_ext, b.scan_ext);
+        assert_eq!(a.scan_list, b.scan_list);
+        assert_eq!(a.scan_len, b.scan_len);
+        assert_eq!(a.scan_cursor, b.scan_cursor);
+        assert_eq!(a.signs12, b.signs12);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.at, b.at);
+        assert_eq!(a.slope, b.slope);
+        assert_eq!(a.fit17, b.fit17);
+    }
+
+    #[test]
+    fn round19_scaffold_reset_and_r01_guard() {
+        let fresh = Model::new();
+        assert_eq!(fresh.w19, [[0i64; 8]; 26]);
+        assert_eq!(fresh.visits19, [0u32; 26]);
+        assert_eq!(fresh.task19, (0usize, [0i32; 8]));
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+
+        // Unmatched/bypass routes reset stale state and never learn.
+        let mut off = Model::new();
+        off.task19 = (3, [9; 8]);
+        let po = off.predict(2048, 7, 4, 1, 0, 0, 0);
+        assert_eq!(off.task19, (0, [0; 8]));
+        off.update(1, &po);
+        assert_eq!(off.w19, [[0; 8]; 26]);
+        assert_eq!(off.visits19, [0; 26]);
+
+        let mut boolm = Model::new();
+        boolm.task19 = (2, [7; 8]);
+        let pb = boolm.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(boolm.task19, (0, [0; 8]));
+        boolm.update(1, &pb);
+        assert_eq!(boolm.visits19, [0; 26]);
+
+        // R01: root && !(x*y!=0), triple (35,37,5).
+        for &(r, want) in &[(2u32, 1usize), (3, 1), (5, 2)] {
+            let mut m = r19_root_model(r, &[]);
+            let p = r19_root_predict(&mut m, 2048);
+            assert_eq!(m.task19.0, want, "r={r}");
+            if want == 1 {
+                assert_eq!(m.task19.1, r19_ref_features(&p, 35, 37, 5));
+            } else {
+                assert_ne!(m.task19.0, 1);
+                assert_eq!(m.task19.1, r19_ref_features(&p, 36, 38, 19));
+            }
+        }
+
+        // Non-root boundaries now dispatch to their integrated routes.
+        let mut ext = r19_root_model(2, &[]);
+        ext.scan_ext = true;
+        let pe = r19_root_predict(&mut ext, 2048);
+        assert_eq!(ext.task19.0, 10);
+        ext.update(1, &pe);
+        assert_eq!(ext.visits19[10], 1);
+
+        let mut inner = r19_root_model(2, &[]);
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.task19.0, 6);
+        inner.update(1, &pi);
+        assert_eq!(inner.visits19[6], 1);
+
+        let mut inactive = r19_root_model(2, &[]);
+        inactive.scan_active = false;
+        let pa = r19_root_predict(&mut inactive, 2048);
+        assert_eq!(inactive.task19.0, 13);
+        inactive.update(1, &pa);
+        assert_eq!(inactive.visits19[13], 1);
+    }
+
+    #[test]
+    fn round19_warm_gate_features_and_signed_rounding() {
+        let mut base = r19_root_model(2, &[]);
+        base.bit_pos = 32767;
+        let p0 = r19_root_predict(&mut base, 2048);
+        let f0 = r19_ref_features(&p0, 35, 37, 5);
+        assert_eq!(base.task19, (1, f0));
+
+        // 32767 is before warmup: nonzero weights do not alter output.
+        let mut edge = r19_root_model(2, &[]);
+        edge.bit_pos = 32767;
+        edge.w19[1][0] = 98_304;
+        let pe = r19_root_predict(&mut edge, 2048);
+        assert_eq!(pe.final_p, p0.final_p);
+        assert_eq!(edge.task19, (1, f0));
+
+        // 32768 applies the exact P19 update; 1<<24 * 8 / 2^19 = 256.
+        let mut warm = r19_root_model(2, &[]);
+        warm.bit_pos = 32768;
+        warm.w19[1][0] = 1 << 24;
+        let pw = r19_root_predict(&mut warm, 2048);
+        assert_eq!(warm.task19, (1, f0));
+        let out = i64::from(p0.final_p);
+        let d = rounddiv((1 << 24) * 8, 1 << 19).clamp(-2048, 2048);
+        assert_eq!(d, 256);
+        let want = (out + rounddiv(out * (4096 - out) * d, 1 << 24)).clamp(1, 4095) as i32;
+        assert_eq!(pw.final_p, want);
+        assert_ne!(pw.final_p, p0.final_p);
+
+        // Signed ties round away from zero in both directions.
+        for &(w0, want_d) in &[(-98_304i64, -2i64), (-32_768, -1), (32_768, 1)] {
+            let mut m = r19_root_model(2, &[]);
+            m.bit_pos = 32768;
+            m.w19[1][0] = w0;
+            let p = r19_root_predict(&mut m, 2048);
+            let d = rounddiv(w0 * 8, 1 << 19).clamp(-2048, 2048);
+            assert_eq!(d, want_d, "w0={w0}");
+            let want = (out + rounddiv(out * (4096 - out) * d, 1 << 24))
+                .clamp(1, 4095) as i32;
+            assert_eq!(p.final_p, want, "w0={w0}");
+        }
+
+        // Feature arithmetic matches Rust signed truncation and clamps.
+        for &pbase in &[1i32, 700, 1500, 2048, 3000, 4095] {
+            let mut m = r19_root_model(2, &[]);
+            let p = r19_root_predict(&mut m, pbase);
+            assert_eq!(m.task19.0, 1);
+            assert_eq!(m.task19.1, r19_ref_features(&p, 35, 37, 5));
+            assert!(m.task19.1[2].abs() <= 16);
+            assert!(m.task19.1[3].abs() <= 16);
+            assert!(m.task19.1[4].abs() <= 16);
+        }
+        // Negative coarse inputs exercise truncation toward zero.
+        let mut neg = r19_root_model(2, &[]);
+        let probe = r19_root_predict(&mut neg, 1500);
+        for _ in 0..40 {
+            neg.counts[4].update_premasked(probe.idxs[4], 0);
+            neg.newcts[0].update_premasked(probe.scan_idxs[0] as usize, 0);
+            neg.newcts[2].update_premasked(probe.scan_idxs[2] as usize, 0);
+        }
+        let pn = r19_root_predict(&mut neg, 1500);
+        let f = r19_ref_features(&pn, 35, 37, 5);
+        assert_eq!(neg.task19, (1, f));
+        assert!(pn.inputs[35] < 0 || pn.inputs[37] < 0 || pn.inputs[5] < 0);
+        for &v in &[pn.inputs[35], pn.inputs[37], pn.inputs[5]] {
+            assert_eq!(v / 48, if v < 0 { -((-v) / 48) } else { v / 48 });
+        }
+    }
+
+    #[test]
+    fn round19_visit_saturation_weight_clamps_and_bounds() {
+        // First update uses the exact step and increments visits from zero.
+        let mut m = r19_root_model(2, &[]);
+        let p = r19_root_predict(&mut m, 3000);
+        let f = m.task19.1;
+        let e15 = 4096i64 - i64::from(p.final_p);
+        let step = rounddiv(e15 * 32768, 8192 + 1);
+        m.update(1, &p);
+        assert_eq!(m.visits19[1], 1);
+        for i in 0..8 {
+            assert_eq!(
+                m.w19[1][i],
+                (step * i64::from(f[i])).clamp(-(1 << 27), 1 << 27)
+            );
+        }
+        assert_eq!(m.visits19[0], 0);
+        assert_eq!(m.w19[0], [0; 8]);
+
+        // Visit saturation at 262144.
+        let mut sat = r19_root_model(2, &[]);
+        sat.visits19[1] = 262_143;
+        let ps = r19_root_predict(&mut sat, 3000);
+        let fs = sat.task19.1;
+        let es = 4096i64 - i64::from(ps.final_p);
+        let steps = rounddiv(es * 32768, 8192 + 262_144);
+        sat.update(1, &ps);
+        assert_eq!(sat.visits19[1], 262_144);
+        for i in 0..8 {
+            assert_eq!(
+                sat.w19[1][i],
+                (steps * i64::from(fs[i])).clamp(-(1 << 27), 1 << 27)
+            );
+        }
+        let again = r19_root_predict(&mut sat, 3000);
+        let f2 = sat.task19.1;
+        let e2 = 4096i64 - i64::from(again.final_p);
+        let step2 = rounddiv(e2 * 32768, 8192 + 262_144);
+        let before = sat.w19[1];
+        sat.update(1, &again);
+        assert_eq!(sat.visits19[1], 262_144);
+        for i in 0..8 {
+            assert_eq!(
+                sat.w19[1][i],
+                (before[i] + step2 * i64::from(f2[i])).clamp(-(1 << 27), 1 << 27)
+            );
+        }
+
+        // Positive and negative weight clamps.
+        let mut hi = r19_root_model(2, &[]);
+        hi.w19[1][0] = (1 << 27) - 1000;
+        let ph = r19_root_predict(&mut hi, 2048);
+        hi.update(1, &ph);
+        assert_eq!(hi.w19[1][0], 1 << 27);
+        assert!(hi.w19[1].iter().all(|&w| (-(1 << 27)..=(1 << 27)).contains(&w)));
+
+        let mut lo = r19_root_model(2, &[]);
+        lo.w19[1][0] = -(1 << 27) + 1000;
+        let pl = r19_root_predict(&mut lo, 2048);
+        lo.update(0, &pl);
+        assert_eq!(lo.w19[1][0], -(1 << 27));
+        assert!(lo.w19[1].iter().all(|&w| (-(1 << 27)..=(1 << 27)).contains(&w)));
+
+        // Output bounds: sweep stays in 1..4095 and saturated contexts clamp.
+        let mut up = r19_root_model(2, &[]);
+        up.bit_pos = 32768;
+        up.bias.fill(500_000);
+        up.w19[1][0] = 1 << 27;
+        let pu = r19_root_predict(&mut up, 4095);
+        assert_eq!(pu.final_p, 4095);
+        let mut dn = r19_root_model(2, &[]);
+        dn.bit_pos = 32768;
+        dn.bias.fill(-500_000);
+        dn.w19[1][0] = -(1 << 27);
+        let pd = r19_root_predict(&mut dn, 1);
+        assert_eq!(pd.final_p, 1);
+        for pbase in [1i32, 100, 1024, 2048, 3072, 4000, 4095] {
+            for &w0 in &[-(1 << 27), -(1 << 20), 0, 1 << 20, 1 << 27] {
+                let mut m = r19_root_model(2, &[]);
+                m.bit_pos = 32768;
+                m.w19[1][0] = w0;
+                let p = r19_root_predict(&mut m, pbase);
+                assert!((1..=4095).contains(&p.final_p));
+            }
+        }
+    }
+
+    #[test]
+    fn round19_r02_guard_and_exclusions() {
+        // R02: root && A && m==0, triple (36,38,19). r=5 gives (x,y)=(1,1).
+        let mut m = r19_root_model(5, &[]);
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.task19.0, 2);
+        assert_eq!(m.task19.1, r19_ref_features(&p, 36, 38, 19));
+
+        // R01 has priority when !A (x==0).
+        let mut ax = r19_root_model(2, &[]);
+        let pax = r19_root_predict(&mut ax, 2048);
+        assert_eq!(ax.task19.0, 1);
+        assert_eq!(ax.task19.1, r19_ref_features(&pax, 35, 37, 5));
+
+        // Nonzero five-neighbor mass excludes R02.
+        let mut mass_diag = r19_root_model(5, &[(2, 2, 1)]);
+        let pd = r19_root_predict(&mut mass_diag, 2048);
+        assert_eq!(mass_diag.task19.0, 3);
+        assert_eq!(mass_diag.task19.1, r19_ref_features(&pd, 35, 36, 26));
+        let mut mass_u = r19_root_model(5, &[(2, 1, 1)]);
+        let pu = r19_root_predict(&mut mass_u, 2048);
+        assert_eq!(mass_u.task19.0, 4);
+        assert_eq!(mass_u.task19.1, r19_ref_features(&pu, 35, 38, 5));
+        let mut mass_both = r19_root_model(5, &[(2, 1, 1), (1, 2, 1)]);
+        let pb = r19_root_predict(&mut mass_both, 2048);
+        assert_eq!(mass_both.task19.0, 5);
+        assert_eq!(mass_both.task19.1, r19_ref_features(&pb, 36, 37, 14));
+
+        // Non-root / inactive / extended scans dispatch outside R02.
+        let mut ext = r19_root_model(5, &[]);
+        ext.scan_ext = true;
+        let pe = r19_root_predict(&mut ext, 2048);
+        assert_eq!(ext.task19.0, 10);
+        let mut inner = r19_root_model(5, &[]);
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.task19.0, 6);
+        let mut inact = r19_root_model(5, &[]);
+        inact.scan_active = false;
+        r19_root_predict(&mut inact, 2048);
+        assert_eq!(inact.task19.0, 13);
+        ext.update(1, &pe);
+        inner.update(1, &pi);
+        assert_eq!(ext.visits19[10], 1);
+        assert_eq!(inner.visits19[6], 1);
+        assert_eq!(ext.visits19[1], 0);
+        assert_eq!(inner.visits19[1], 0);
+    }
+
+    #[test]
+    fn round19_r03_guard_and_exclusions() {
+        // R03: root && A && Z && m!=0, triple (35,36,26).
+        for cells in [
+            vec![(2usize, 2usize, 1u8)],
+            vec![(3, 1, 1)],
+            vec![(1, 3, 1)],
+        ] {
+            let mut m = r19_root_model(5, &cells);
+            let p = r19_root_predict(&mut m, 2048);
+            assert_eq!(m.task19.0, 3, "cells={cells:?}");
+            assert_eq!(m.task19.1, r19_ref_features(&p, 35, 36, 26));
+        }
+
+        // Empty stencil m==0 keeps R02 priority.
+        let mut zero = r19_root_model(5, &[]);
+        let pz = r19_root_predict(&mut zero, 2048);
+        assert_eq!(zero.task19.0, 2);
+        assert_eq!(zero.task19.1, r19_ref_features(&pz, 36, 38, 19));
+
+        // !A keeps R01 priority even with diagonal mass.
+        let mut edge = r19_root_model(2, &[(2, 1, 1)]);
+        let pe = r19_root_predict(&mut edge, 2048);
+        assert_eq!(edge.task19.0, 1);
+        assert_eq!(edge.task19.1, r19_ref_features(&pe, 35, 37, 5));
+
+        // Z false (u or v occupied) excludes R03.
+        let mut u1 = r19_root_model(5, &[(2, 1, 1)]);
+        let pu1 = r19_root_predict(&mut u1, 2048);
+        assert_eq!(u1.task19.0, 4);
+        assert_eq!(u1.task19.1, r19_ref_features(&pu1, 35, 38, 5));
+        let mut v1 = r19_root_model(5, &[(1, 2, 1)]);
+        let pv1 = r19_root_predict(&mut v1, 2048);
+        assert_eq!(v1.task19.0, 4);
+        assert_eq!(v1.task19.1, r19_ref_features(&pv1, 35, 38, 5));
+        let mut both = r19_root_model(5, &[(2, 1, 1), (1, 2, 1)]);
+        let pb = r19_root_predict(&mut both, 2048);
+        assert_eq!(both.task19.0, 5);
+        assert_eq!(both.task19.1, r19_ref_features(&pb, 36, 37, 14));
+
+        // Non-root/excluded contexts.
+        let mut ext = r19_root_model(5, &[(2, 2, 1)]);
+        ext.scan_ext = true;
+        let px = r19_root_predict(&mut ext, 2048);
+        assert_eq!(ext.task19.0, 10);
+        ext.update(1, &px);
+        assert_eq!(ext.visits19[10], 1);
+        assert_eq!(ext.visits19[3], 0);
+    }
+
+    #[test]
+    fn round19_r04_guard_and_exclusions() {
+        // R04: root && A && !Z && u*v==0, triple (35,38,5).
+        for cells in [
+            vec![(2usize, 1usize, 1u8)],
+            vec![(1, 2, 1)],
+            vec![(2, 1, 7), (2, 2, 3)],
+        ] {
+            let mut m = r19_root_model(5, &cells);
+            let p = r19_root_predict(&mut m, 2048);
+            assert_eq!(m.task19.0, 4, "cells={cells:?}");
+            assert_eq!(m.task19.1, r19_ref_features(&p, 35, 38, 5));
+        }
+
+        // Both u and v occupied excludes R04.
+        let mut both = r19_root_model(5, &[(2, 1, 1), (1, 2, 1)]);
+        let pb = r19_root_predict(&mut both, 2048);
+        assert_eq!(both.task19.0, 5);
+        assert_eq!(both.task19.1, r19_ref_features(&pb, 36, 37, 14));
+
+        // Z true boundaries keep R02/R03 priority.
+        let mut empty = r19_root_model(5, &[]);
+        let pe = r19_root_predict(&mut empty, 2048);
+        assert_eq!(empty.task19.0, 2);
+        assert_eq!(empty.task19.1, r19_ref_features(&pe, 36, 38, 19));
+        let mut diag = r19_root_model(5, &[(2, 2, 1)]);
+        let pd = r19_root_predict(&mut diag, 2048);
+        assert_eq!(diag.task19.0, 3);
+        assert_eq!(diag.task19.1, r19_ref_features(&pd, 35, 36, 26));
+
+        // !A keeps R01 priority even with u occupied.
+        let mut edge = r19_root_model(2, &[(2, 1, 1), (2, 2, 1)]);
+        let pa = r19_root_predict(&mut edge, 2048);
+        assert_eq!(edge.task19.0, 1);
+        assert_eq!(edge.task19.1, r19_ref_features(&pa, 35, 37, 5));
+
+        // Non-root/excluded contexts dispatch outside R04.
+        let mut inner = r19_root_model(5, &[(2, 1, 1)]);
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.task19.0, 6);
+        inner.update(1, &pi);
+        assert_eq!(inner.visits19[6], 1);
+        assert_eq!(inner.visits19[4], 0);
+    }
+
+    #[test]
+    fn round19_r05_guard_and_exclusions() {
+        // R05: root && A && u*v!=0, triple (36,37,14).
+        for cells in [
+            vec![(2usize, 1usize, 1u8), (1, 2, 1)],
+            vec![(2, 1, 9), (1, 2, 4), (2, 2, 7)],
+        ] {
+            let mut m = r19_root_model(5, &cells);
+            let p = r19_root_predict(&mut m, 2048);
+            assert_eq!(m.task19.0, 5, "cells={cells:?}");
+            assert_eq!(m.task19.1, r19_ref_features(&p, 36, 37, 14));
+        }
+
+        // One occupied neighbor stays on R04; none on R02/R03.
+        let mut u1 = r19_root_model(5, &[(2, 1, 1)]);
+        let pu = r19_root_predict(&mut u1, 2048);
+        assert_eq!(u1.task19.0, 4);
+        assert_eq!(u1.task19.1, r19_ref_features(&pu, 35, 38, 5));
+        let mut v1 = r19_root_model(5, &[(1, 2, 1)]);
+        let pv = r19_root_predict(&mut v1, 2048);
+        assert_eq!(v1.task19.0, 4);
+        assert_eq!(v1.task19.1, r19_ref_features(&pv, 35, 38, 5));
+        let mut empty = r19_root_model(5, &[]);
+        let pe = r19_root_predict(&mut empty, 2048);
+        assert_eq!(empty.task19.0, 2);
+        assert_eq!(empty.task19.1, r19_ref_features(&pe, 36, 38, 19));
+        let mut diag = r19_root_model(5, &[(2, 2, 1)]);
+        let pd = r19_root_predict(&mut diag, 2048);
+        assert_eq!(diag.task19.0, 3);
+        assert_eq!(diag.task19.1, r19_ref_features(&pd, 35, 36, 26));
+
+        // !A keeps R01 priority even with both neighbors occupied.
+        let mut edge = r19_root_model(2, &[(2, 1, 1), (1, 2, 1)]);
+        let pa = r19_root_predict(&mut edge, 2048);
+        assert_eq!(edge.task19.0, 1);
+        assert_eq!(edge.task19.1, r19_ref_features(&pa, 35, 37, 5));
+
+        // Non-root/excluded contexts dispatch outside R05.
+        let mut ext = r19_root_model(5, &[(2, 1, 1), (1, 2, 1)]);
+        ext.scan_ext = true;
+        let px = r19_root_predict(&mut ext, 2048);
+        assert_eq!(ext.task19.0, 10);
+        ext.update(1, &px);
+        assert_eq!(ext.visits19[10], 1);
+        assert_eq!(ext.visits19[5], 0);
+        let mut inner = r19_root_model(5, &[(2, 1, 1), (1, 2, 1)]);
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.task19.0, 6);
+        inner.update(1, &pi);
+        assert_eq!(inner.visits19[6], 1);
+        assert_eq!(inner.visits19[5], 0);
+    }
+
+    fn r19_long_events() -> Vec<TestEvent> {
+        let ic3 = make_icdf(3);
+        let ic4 = make_icdf(4);
+        let mut ev = Vec::new();
+        // Small non-extended scan (r=4 -> x=0,y=2) triggers R01.
+        ev.push(TestEvent {
+            kind: 2, val: 0, param: 1, site: 3, icdf: [0; 16], p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 0, param: 3, site: 4, icdf: ic3, p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 1, param: 4, site: 5, icdf: ic4, p12: 2048,
+        });
+        // Extension event (CDF3 lo=2, then CDF4 lo=3).
+        ev.push(TestEvent {
+            kind: 2, val: 0x2A, param: 8, site: 3, icdf: [0; 16], p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 2, param: 3, site: 4, icdf: ic3, p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 3, param: 4, site: 5, icdf: ic4, p12: 2048,
+        });
+        // Non-extension scan followed by sign literals.
+        ev.push(TestEvent {
+            kind: 2, val: 0, param: 1, site: 6, icdf: [0; 16], p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 0, param: 3, site: 4, icdf: ic3, p12: 2048,
+        });
+        for &bit in &[1usize, 0, 1, 1, 0] {
+            ev.push(TestEvent {
+                kind: 2, val: bit, param: 1, site: 7, icdf: [0; 16], p12: 2048,
+            });
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for block in 0..140usize {
+            for _ in 0..10 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let val = ((seed >> 16) & 0x00ff_ffff) as usize;
+                ev.push(TestEvent {
+                    kind: 2, val, param: 24, site: 8, icdf: [0; 16], p12: 2048,
+                });
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let w8 = ((seed >> 20) & 55) as usize + 24;
+            ev.push(TestEvent {
+                kind: 2, val: w8, param: 8, site: 3, icdf: [0; 16], p12: 2048,
+            });
+            // Alternate extension and non-extension scans.
+            let lo3 = if block % 3 == 0 { 2 } else { block % 3 };
+            ev.push(TestEvent {
+                kind: 4, val: lo3, param: 3, site: 4, icdf: ic3, p12: 2048,
+            });
+            ev.push(TestEvent {
+                kind: 4, val: (block + 1) % 4, param: 4, site: 5, icdf: ic4, p12: 2048,
+            });
+            for j in 1..4usize {
+                ev.push(TestEvent {
+                    kind: 4, val: 1 + (j & 1), param: 4, site: 5, icdf: ic4, p12: 2048,
+                });
+            }
+            ev.push(TestEvent {
+                kind: 2, val: block & 1, param: 1, site: 7, icdf: [0; 16], p12: 2048,
+            });
+            ev.push(TestEvent {
+                kind: 2, val: (block * 7) & 1, param: 1, site: 9, icdf: [0; 16], p12: 2048,
+            });
+        }
+        ev
+    }
+
+    #[test]
+    fn round19_codec_trace_and_state_parity_with_long_scan() {
+        let ev = r19_long_events();
+        let mut es = EncState { enc: BitEncoder::new(), model: Model::new() };
+        for e in &ev {
+            encode_event(&mut es, e);
+        }
+        let etrace = es.model.trace.clone();
+        let bytes = es.enc.finish();
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
+        for (idx, e) in ev.iter().enumerate() {
+            let got = decode_event(&mut ds, e);
+            assert_eq!(got, e.val, "event {idx} kind {}", e.kind);
+        }
+        assert_eq!(etrace, ds.model.trace, "long scan prediction traces differ");
+        r19_assert_models_equal(&es.model, &ds.model);
+        assert!(es.model.bit_pos >= 32768);
+        assert!(es.model.visits19.iter().sum::<u32>() > 0);
+        assert!(es.model.w19.iter().flatten().any(|&w| w != 0));
+
+        // Configured root warmup parity for every owned route.
+        let route_cases: [(usize, u32, Vec<(usize, usize, u8)>); 5] = [
+            (1, 2, vec![]),
+            (2, 5, vec![]),
+            (3, 5, vec![(2, 2, 1)]),
+            (4, 5, vec![(2, 1, 1)]),
+            (5, 5, vec![(2, 1, 1), (1, 2, 1)]),
+        ];
+        let entries: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..96)
+            .map(|k| {
+                let bit = ((k * 5 + k / 4) & 1) as u32;
+                let pbase = 256 + ((k * 211) % 3300) as i32;
+                (bit, pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+            })
+            .collect();
+        for (want_id, r, cells) in route_cases {
+            let configure = move |m: &mut Model| {
+                *m = r19_root_model(r, &cells);
+                m.bit_pos = 32767;
+                m.task19 = (0, [0; 8]);
+                m.w19[want_id] = [1234, -5678, 90, 0, -42, 7, 8, 9];
+            };
+            let mut em = Model::new();
+            configure(&mut em);
+            let mut enc = EncState { enc: BitEncoder::new(), model: em };
+            for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+                enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+            }
+            let trace = enc.model.trace.clone();
+            assert_eq!(enc.model.visits19[want_id] as usize, entries.len());
+            let raw = enc.enc.finish();
+            let mut dm = Model::new();
+            configure(&mut dm);
+            let mut dec = DecState { dec: BitDecoder::new(&raw), model: dm };
+            for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+                assert_eq!(dec.code_bit(pbase, site, kind, nsym, node, tag, shape), bit);
+            }
+            assert_eq!(trace, dec.model.trace, "route {want_id} traces differ");
+            r19_assert_models_equal(&enc.model, &dec.model);
+            assert!(enc.model.visits19[want_id] > 0);
+            assert!(enc.model.w19[want_id].iter().any(|&w| w != 0));
+        }
     }
 }
