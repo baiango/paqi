@@ -958,6 +958,14 @@ struct Model {
     shape23: [i32; 4],
     count23: i32,
     last23: i32,
+    fit24: Vec<(i64, i64)>,
+    jobs24: [(usize, i64); 25],
+    n24: usize,
+    occ24: Vec<i32>,
+    mag24: Vec<i32>,
+    sg24: Vec<i32>,
+    diag24: [i32; 65],
+    extra24: [u8; 1024],
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1169,6 +1177,14 @@ impl Model {
             shape23: [0; 4],
             count23: 0,
             last23: 0,
+            fit24: vec![(0, 0); 400],
+            jobs24: [(0, 0); 25],
+            n24: 0,
+            occ24: vec![0; 1024],
+            mag24: vec![0; 1024],
+            sg24: vec![0; 1024],
+            diag24: [0; 65],
+            extra24: [0; 1024],
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -3013,6 +3029,127 @@ impl Model {
             let d = rounddiv(sum23, 2).clamp(-2048, 2048);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P24: stride, sign, persistent error, diagonal and extension slopes.
+        self.n24 = 0;
+        let mut sum24 = 0i64;
+        let mut add24 = |id: usize, k: u32, f: i32| {
+            if f == 0 {
+                return;
+            }
+            let i = 16 * (id - 1) + k as usize;
+            let f = i64::from(f.clamp(-8, 8));
+            let (a, b) = self.fit24[i];
+            sum24 += (4096 * a * f / (b + (1 << 25))).clamp(-1024, 1024);
+            self.jobs24[self.n24] = (i, f);
+            self.n24 += 1;
+        };
+        let g23 = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+        let j23 = 2 * match node {
+            2 => 0,
+            4 => 1,
+            0x104 => 2,
+            0x204 => 3,
+            _ => 4,
+        } + B(x * y == 0);
+        let stride24 = match end {
+            0..=15 => 4usize,
+            16..=63 => 8,
+            64..=255 => 16,
+            _ => 32,
+        };
+        if (root || inner) && r > 0 {
+            let t = (r - 1) as usize;
+            let w = stride24;
+            let l = |i: usize| {
+                if i < 1024 {
+                    let (a, b) = XY[i];
+                    I(scan_plane_at(&self.plane, a.into(), b.into()))
+                } else {
+                    0
+                }
+            };
+            let left = if t % w > 0 { l(t + w - 1) } else { 0 };
+            let right = if t % w + 1 < w { l(t + w + 1) } else { 0 };
+            let k = 4 * B(t % w == 0) + 2 * B(t % w + 1 == w) + B(m > 0) + 8 * B(w >= 16);
+            if root {
+                add24(1, k, 3 * (left + right));
+                add24(2, k, 4 * (left - right));
+            }
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let t = usize::from(en >> 3).min(1023);
+            let w = stride24;
+            let s = |i: usize| {
+                if i < 1024 {
+                    let (a, b) = XY[i];
+                    self.sig20[32 * a as usize + b as usize]
+                } else {
+                    0
+                }
+            };
+            let k = 8 * B(en & 7 > 1) + 4 * B(w >= 16) + 2 * B(t % w == 0) + B(t < w);
+            add24(6, k, 6 * s(t + w));
+            add24(7, k, 6 * s(t + 2 * w));
+            if t % w > 0 {
+                add24(8, k, 6 * s(t + w - 1));
+            }
+            if t % w + 1 < w {
+                add24(9, k, 6 * s(t + w + 1));
+            }
+            if t % w + 1 < w {
+                add24(10, k, 6 * s(t + 1) * s(t + w) * s(t + w + 1));
+            }
+        }
+        if root || inner {
+            let i = (32 * x + y) as usize;
+            if root {
+                add24(11, g23, self.occ24[i] / 1024);
+                add24(12, g23, self.mag24[i] / 1024);
+            } else {
+                add24(13, j23, self.occ24[i] / 1024);
+                add24(14, j23, self.mag24[i] / 1024);
+            }
+        }
+        if root || inner {
+            let d = (x + y) as usize;
+            let [a, b, c] = [self.diag24[d], self.diag24[d + 1], self.diag24[d + 2]];
+            let k = 2 * g23 + B(x > y);
+            if root {
+                add24(16, k, 2 * a);
+                add24(17, k, 2 * (b - c));
+                add24(18, k, 2 * (b + c - I(m)));
+            } else {
+                add24(20, j23, 2 * (a + b - c));
+            }
+        }
+        if root || inner {
+            let l = |a, b| I(scan_plane_at(&self.extra24, a, b));
+            let a = l(x + 1, y);
+            let b = l(x, y + 1);
+            let c = l(x + 1, y + 1) + l(x + 2, y) + l(x, y + 2);
+            if root {
+                add24(21, g23, 4 * (a + b));
+                add24(22, g23, 3 * c);
+                add24(23, g23, 4 * I(scan_diag_level(&self.extra24, x, y)));
+            } else {
+                add24(24, j23, 3 * (a + b + c));
+            }
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let (a, b) = XY[usize::from(en >> 3).min(1023)];
+            let i = 32 * a as usize + b as usize;
+            let f = |i: usize| self.sig20[i] * i32::from(self.extra24[i]);
+            let h = if a < 31 { f(i + 32) } else { 0 };
+            let v = if b < 31 { f(i + 1) } else { 0 };
+            add24(25, 2 * B(en & 7 > 1) + B(a > b), 3 * (h + v));
+        }
+        if self.bit_pos >= 32768 {
+            let p = i64::from(out);
+            let d = rounddiv(sum24, 2).clamp(-2048, 2048);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -3206,6 +3343,27 @@ impl Model {
         if slot != 3 {
             let a = &mut self.res23[slot];
             *a += e15 as i32 - *a / 32;
+        }
+        // U24: train queued slopes and update persistent C memories from bit zero.
+        for &(i, f) in &self.jobs24[..self.n24] {
+            let (a, b) = &mut self.fit24[i];
+            *a += f * e15;
+            *b += f * f * h15;
+            if a.abs().max(*b) >= 1 << 32 {
+                *a /= 2;
+                *b /= 2;
+            }
+        }
+        // C
+        let bump24 = |v: &mut i32| *v += e15 as i32 - *v / 16;
+        if self.pos21 < 1024 {
+            bump24(&mut self.occ24[self.pos21]);
+        } else if pred.kind == 4 && pred.nsym == 4 && self.scan_active && !self.scan_ext {
+            let (a, b) = XY[scan_r(self.scan_end, self.scan_i).saturating_sub(1) as usize];
+            bump24(&mut self.mag24[32 * a as usize + b as usize]);
+        } else if let Some(loc) = pred.scan_sign_loc {
+            let (a, b) = XY[loc.min(1023)];
+            bump24(&mut self.sg24[32 * a as usize + b as usize]);
         }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
@@ -3526,6 +3684,28 @@ impl Model {
         }
         let visit = nsyms == 4 && self.scan_active && !self.scan_ext;
         let (a, b) = XY[scan_r(self.scan_end, self.scan_i).saturating_sub(1) as usize];
+        if nsyms == 3 {
+            self.diag24 = [0; 65];
+            let (i, j) = XY[self.scan_end.min(1023) as usize];
+            self.diag24[(i + j) as usize] = 1;
+        } else if visit && lo != 0 {
+            let v = &mut self.diag24[(a + b) as usize];
+            *v = (*v + 1).min(1024);
+        }
+        if nsyms == 3 {
+            self.extra24 = [0; 1024];
+        } else if nsyms == 4
+            && self.scan_active
+            && self.scan_ext
+            && self.scan_ext_ok
+            && self.scan_len > 0
+        {
+            let t = usize::from(self.scan_list[self.scan_len - 1] >> 3).min(1023);
+            let (i, j) = XY[t];
+            self.extra24[32 * i as usize + j as usize] = lo as u8;
+        } else if visit {
+            self.extra24[32 * a as usize + b as usize] = 0;
+        }
         if nsyms == 3 {
             self.rx23 = [0; 32];
             self.ry23 = [0; 32];
@@ -22962,6 +23142,7 @@ mod tests {
 
         // Next bit at 32768 applies the freshly learned cell/gain.
         learn.fit23.fill((0, 0));
+        learn.fit24.fill((0, 0));
         learn.bit_pos = 32768;
         let p2 = r19_root_predict(&mut learn, 2048);
         let de2 = (4096 * a1 / (b1 + 131072)).clamp(-2048, 2048);
@@ -24121,5 +24302,325 @@ mod tests {
         let (si, sj) = XY[s.scan_end.min(1023) as usize];
         assert_eq!(s.rx23[si as usize], 1 << sj);
         assert_eq!(s.ry23[sj as usize], 1 << si);
+    }
+
+    fn r24_root_key(m: &Model, r: u32) -> (u32, usize) {
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let (x, y) = (u32::from(x8), u32::from(y8));
+        let mass = scan_mass(&m.plane, x, y);
+        let g = 4 * u32::from(x * y == 0) + 2 * u32::from(mass > 0) + u32::from(r >= 64);
+        (g, (32 * x + y) as usize)
+    }
+
+    fn r24_inner_key(r: u32, node: u32, plane: &[u8; 1024]) -> (u32, usize) {
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let (x, y) = (u32::from(x8), u32::from(y8));
+        let group = match node {
+            2 => 0,
+            4 => 1,
+            0x104 => 2,
+            0x204 => 3,
+            _ => 4,
+        };
+        (
+            (2 * group + u32::from(x * y == 0)) as u32,
+            (32 * x + y) as usize,
+        )
+    }
+
+    #[test]
+    fn round24_r11_scaffold_root_routing_and_vector() {
+        let fresh = Model::new();
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1 + R13_N_TABLES, 46);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(fresh.fit24, vec![(0i64, 0i64); 400]);
+        assert_eq!(fresh.jobs24, [(0usize, 0i64); 25]);
+        assert_eq!(fresh.n24, 0);
+        assert_eq!(fresh.occ24, vec![0i32; 1024]);
+        assert_eq!(fresh.mag24, vec![0i32; 1024]);
+        assert_eq!(fresh.sg24, vec![0i32; 1024]);
+
+        // Root routing and exact e15=1024 truncation vector.
+        let mut m = r19_root_model(5, &[]);
+        let (g, idx) = r24_root_key(&m, 5);
+        m.occ24[idx] = -4096;
+        m.mag24[idx] = 2048;
+        let mut p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.n24, 2);
+        assert_eq!(m.jobs24[0], (10 * 16 + g as usize, -4));
+        assert_eq!(m.jobs24[1], (11 * 16 + g as usize, 2));
+        p.final_p = 3072; // bit=1 => e15=1024
+        m.update(1, &p);
+        assert_eq!(m.occ24[idx], -2816);
+        assert_eq!(m.mag24[idx], 2048);
+
+        // ±8 clipping and warm gate apply.
+        let mut clipped = r19_root_model(5, &[]);
+        clipped.bit_pos = 32768;
+        clipped.occ24[idx] = 20_000;
+        clipped.fit24[10 * 16 + g as usize] = (1 << 18, 0);
+        let pc = r19_root_predict(&mut clipped, 2048);
+        assert_eq!(clipped.n24, 1);
+        assert_eq!(clipped.jobs24[0], (10 * 16 + g as usize, 8));
+        let mut base = r19_root_model(5, &[]);
+        base.bit_pos = 32768;
+        base.occ24[idx] = 20_000;
+        let pb = r19_root_predict(&mut base, 2048);
+        let gain = (4096i64 * (1 << 18) * 8 / (1 + (1 << 25))).clamp(-1024, 1024);
+        let d = rounddiv(gain, 2).clamp(-2048, 2048);
+        let p0 = i64::from(pb.final_p);
+        let want = (p0 + rounddiv(p0 * (4096 - p0) * d, 1 << 24)).clamp(1, 4095) as i32;
+        assert_eq!(pc.final_p, want);
+        let mut clipped_neg = r19_root_model(5, &[]);
+        clipped_neg.occ24[idx] = -20_000;
+        r19_root_predict(&mut clipped_neg, 2048);
+        assert_eq!(clipped_neg.jobs24[0], (10 * 16 + g as usize, -8));
+
+        // Zero feature and zero route skip jobs; queue resets each prediction.
+        let mut zero = r19_root_model(5, &[]);
+        r19_root_predict(&mut zero, 2048);
+        assert_eq!(zero.n24, 0);
+        let mut q = r19_root_model(5, &[]);
+        q.occ24[idx] = 4096;
+        r19_root_predict(&mut q, 2048);
+        assert_eq!(q.n24, 1);
+        q.occ24[idx] = 0;
+        let pq = r19_root_predict(&mut q, 2048);
+        assert_eq!(q.n24, 0);
+        let saved_fit = q.fit24.clone();
+        q.update(1, &pq);
+        assert_eq!(q.fit24, saved_fit);
+        let mut boolm = Model::new();
+        let pbool = boolm.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(boolm.n24, 0);
+        boolm.update(1, &pbool);
+        assert_eq!(boolm.fit24, vec![(0i64, 0i64); 400]);
+
+        // 2^32 halving after training.
+        let mut h = r19_root_model(5, &[]);
+        let slot = 10 * 16 + g as usize;
+        h.occ24[idx] = 20_000;
+        let mut ph = r19_root_predict(&mut h, 2048);
+        let a0 = (1i64 << 32) - 1000;
+        h.fit24[slot] = (a0, 0);
+        ph.final_p = 1; // bit=1 => e15=4095, h15=1
+        h.update(1, &ph);
+        let a1 = a0 + 8 * 4095;
+        let b1 = 8i64 * 8 * 1;
+        assert!(a1 >= 1 << 32);
+        assert_eq!(h.fit24[slot], (a1 / 2, b1 / 2));
+
+        // 32767 queues/trains but does not apply; arrays persist across nsyms=3.
+        let mut pre = r19_root_model(5, &[]);
+        pre.bit_pos = 32767;
+        pre.occ24[idx] = 20_000;
+        pre.fit24[slot] = (1 << 18, 0);
+        let pre_base = {
+            let mut b = r19_root_model(5, &[]);
+            b.bit_pos = 32767;
+            b.occ24[idx] = 20_000;
+            r19_root_predict(&mut b, 2048)
+        };
+        let pp = r19_root_predict(&mut pre, 2048);
+        assert_eq!(pp.final_p, pre_base.final_p);
+        assert_eq!(pre.n24, 1);
+        pre.update(1, &pp);
+        assert_ne!(pre.fit24[slot], (1 << 18, 0));
+        pre.mag24[(idx + 1) % 1024] = 456;
+        pre.sg24[(idx + 2) % 1024] = 789;
+        let saved = (pre.occ24.clone(), pre.mag24.clone(), pre.sg24.clone());
+        pre.sym_end(3, 0, 0);
+        assert_eq!((pre.occ24.clone(), pre.mag24.clone(), pre.sg24.clone()), saved);
+        // Persistence across a scan boundary: next root sees updated occ.
+        pre.bit_pos = 0;
+        let _ = r19_root_predict(&mut pre, 2048);
+        assert_eq!(pre.jobs24[0].1, i64::from((pre.occ24[idx] / 1024).clamp(-8, 8)));
+    }
+
+    #[test]
+    fn round24_r12_root_mag_routing_clip_and_skip() {
+        let mut m = r19_root_model(5, &[]);
+        let (g, idx) = r24_root_key(&m, 5);
+        // Positive >8 clip, negative < -8 clip, and sub-unit skip.
+        for &(seed, want) in &[(20_000, Some(8)), (-20_000, Some(-8)), (1023, None), (-1023, None)] {
+            let mut t = r19_root_model(5, &[]);
+            t.mag24[idx] = seed;
+            r19_root_predict(&mut t, 2048);
+            let jobs: Vec<_> = t.jobs24[..t.n24].to_vec();
+            match want {
+                Some(f) => {
+                    assert_eq!(jobs.len(), 1, "seed {seed}");
+                    assert_eq!(jobs[0], (11 * 16 + g as usize, f));
+                }
+                None => assert!(jobs.is_empty(), "seed {seed}"),
+            }
+        }
+        // Exact gain at warm start with clipped root mag feature.
+        let mut w = r19_root_model(5, &[]);
+        w.bit_pos = 32768;
+        w.mag24[idx] = 2048;
+        w.fit24[11 * 16 + g as usize] = (1 << 17, 0);
+        let pw = r19_root_predict(&mut w, 2048);
+        let mut base = r19_root_model(5, &[]);
+        base.bit_pos = 32768;
+        base.mag24[idx] = 2048;
+        let pb = r19_root_predict(&mut base, 2048);
+        let gain = (4096i64 * (1 << 17) * 2 / (1 + (1 << 25))).clamp(-1024, 1024);
+        let d = rounddiv(gain, 2).clamp(-2048, 2048);
+        let p0 = i64::from(pb.final_p);
+        let want = (p0 + rounddiv(p0 * (4096 - p0) * d, 1 << 24)).clamp(1, 4095) as i32;
+        assert_eq!(pw.final_p, want);
+        assert_eq!(m.n24, 0);
+    }
+
+    #[test]
+    fn round24_r13_inner_occ_routing_update_and_vector() {
+        // Inner routing through all node groups, node 4 included.
+        for &node in &[2u32, 4, 0x104, 0x204, 0x304] {
+            let mut m = r19_root_model(5, &[]);
+            let (j, idx) = r24_inner_key(5, node, &m.plane);
+            m.occ24[idx] = 4096;
+            let p = m.predict(2048, 7, 4, 4, node, 0, 0);
+            let jobs: Vec<_> = m.jobs24[..m.n24].to_vec();
+            assert!(jobs.contains(&(12 * 16 + j as usize, 4)), "node {node:x}");
+            for &(i, f) in &jobs {
+                assert!((-8..=8).contains(&f));
+                assert!(i >= 12 * 16);
+            }
+            // Inner update bumps mag24 at the inner coordinate and leaves occ24.
+            m.mag24[idx] = 2048;
+            let mut p = p;
+            p.final_p = 3072; // e15=1024
+            m.update(1, &p);
+            assert_eq!(m.mag24[idx], 2048 + 1024 - 2048 / 16);
+            assert_eq!(m.occ24[idx], 4096);
+            // Inner clips feature to ±8 and skips zero.
+            let mut clip = r19_root_model(5, &[]);
+            clip.occ24[idx] = -20_000;
+            clip.predict(2048, 7, 4, 4, node, 0, 0);
+            assert_eq!(clip.jobs24[0], (12 * 16 + j as usize, -8));
+            let mut zero = r19_root_model(5, &[]);
+            zero.occ24[idx] = 1023;
+            zero.predict(2048, 7, 4, 4, node, 0, 0);
+            assert_eq!(zero.n24, 0);
+        }
+        // Truncation vector after root update gives inner occ -2.
+        let mut m = r19_root_model(5, &[]);
+        let (g, idx) = r24_root_key(&m, 5);
+        m.occ24[idx] = -4096;
+        m.mag24[idx] = 2048;
+        let mut p = r19_root_predict(&mut m, 2048);
+        p.final_p = 3072;
+        m.update(1, &p);
+        assert_eq!((m.occ24[idx], m.mag24[idx]), (-2816, 2048));
+        let (j, _) = r24_inner_key(5, 4, &m.plane);
+        m.predict(2048, 7, 4, 4, 4, 0, 0);
+        let jobs: Vec<_> = m.jobs24[..m.n24].to_vec();
+        assert!(jobs.contains(&(12 * 16 + j as usize, -2)));
+        assert!(jobs.contains(&(13 * 16 + j as usize, 2)));
+    }
+
+    #[test]
+    fn round24_r14_inner_mag_routing_clip_and_gain() {
+        for &node in &[2u32, 4, 0x104, 0x204] {
+            let mut m = r19_root_model(5, &[]);
+            let (j, idx) = r24_inner_key(5, node, &m.plane);
+            for &(seed, want) in &[(20_000, Some(8)), (-20_000, Some(-8)), (1023, None)] {
+                let mut t = r19_root_model(5, &[]);
+                t.mag24[idx] = seed;
+                t.predict(2048, 7, 4, 4, node, 0, 0);
+                let jobs: Vec<_> = t.jobs24[..t.n24].to_vec();
+                match want {
+                    Some(f) => {
+                        assert_eq!(jobs.len(), 1, "node {node:x} seed {seed}");
+                        assert_eq!(jobs[0], (13 * 16 + j as usize, f));
+                    }
+                    None => assert!(jobs.is_empty(), "node {node:x} seed {seed}"),
+                }
+            }
+            // Warm gain for inner mag uses ID 14 and the common formula.
+            let mut w = r19_root_model(5, &[]);
+            w.bit_pos = 32768;
+            w.mag24[idx] = 2048;
+            w.fit24[13 * 16 + j as usize] = (1 << 17, 0);
+            let pw = w.predict(2048, 7, 4, 4, node, 0, 0);
+            let mut base = r19_root_model(5, &[]);
+            base.bit_pos = 32768;
+            base.mag24[idx] = 2048;
+            let pb = base.predict(2048, 7, 4, 4, node, 0, 0);
+            let gain = (4096i64 * (1 << 17) * 2 / (1 + (1 << 25))).clamp(-1024, 1024);
+            let d = rounddiv(gain, 2).clamp(-2048, 2048);
+            let p0 = i64::from(pb.final_p);
+            let want = (p0 + rounddiv(p0 * (4096 - p0) * d, 1 << 24)).clamp(1, 4095) as i32;
+            assert_eq!(pw.final_p, want, "node {node:x}");
+        }
+    }
+
+    #[test]
+    fn round24_roundtrip_encode_decode_routes_and_warm() {
+        fn eq24(a: &Model, b: &Model) {
+            r19_assert_models_equal(a, b);
+            assert_eq!(a.fit24, b.fit24);
+            assert_eq!(a.jobs24, b.jobs24);
+            assert_eq!(a.n24, b.n24);
+            assert_eq!(a.occ24, b.occ24);
+            assert_eq!(a.mag24, b.mag24);
+            assert_eq!(a.sg24, b.sg24);
+        }
+        let configure = |m: &mut Model, kind: u32, k: usize| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 5;
+            m.scan_i = 0;
+            m.scan_cursor = 0;
+            m.scan_len = 1;
+            let loc = if k % 4 == 0 { 0usize } else { 4usize };
+            let tok = ((k * 3) & 7) as u16;
+            m.scan_list[0] = ((loc as u16) << 3) | tok;
+            if kind == 2 {
+                m.prev_kind = 0;
+            }
+        };
+        let events: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..24usize)
+            .map(|k| {
+                let bit = ((k * 7 + k / 3) & 1) as u32;
+                let pbase = 512 + ((k * 293) % 3000) as i32;
+                let (kind, nsym, node) = match k % 3 {
+                    0 => (4u32, 4u32, 0x0001_0004u32),
+                    1 => (4, 4, if k % 2 == 0 { 4 } else { 2 }),
+                    _ => (2, 1, 0),
+                };
+                let site = 7u32;
+                let tag = (k & 3) as u32;
+                let shape = 0u32;
+                (bit, pbase, site, kind, nsym, node, tag, shape)
+            })
+            .collect();
+        let mut em = Model::new();
+        em.bit_pos = 32760;
+        let mut enc = EncState { enc: BitEncoder::new(), model: em };
+        for (k, &(bit, pbase, site, kind, nsym, node, tag, shape)) in events.iter().enumerate() {
+            configure(&mut enc.model, kind, k);
+            enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let trace = enc.model.trace.clone();
+        assert!(enc.model.bit_pos >= 32768);
+        assert!(enc.model.fit24.iter().any(|&(a, b)| a != 0 || b != 0));
+        assert!(enc.model.occ24.iter().any(|&v| v != 0));
+        assert!(enc.model.mag24.iter().any(|&v| v != 0));
+        assert!(enc.model.sg24.iter().any(|&v| v != 0));
+        let raw = enc.enc.finish();
+        let mut dm = Model::new();
+        dm.bit_pos = 32760;
+        let mut dec = DecState { dec: BitDecoder::new(&raw), model: dm };
+        for (k, &(want, pbase, site, kind, nsym, node, tag, shape)) in events.iter().enumerate() {
+            configure(&mut dec.model, kind, k);
+            let got = dec.code_bit(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(got, want, "event {k}");
+        }
+        assert_eq!(trace, dec.model.trace, "round24 traces differ");
+        eq24(&enc.model, &dec.model);
     }
 }
