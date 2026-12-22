@@ -849,6 +849,12 @@ struct Model {
     sym_active_index: usize,
     cal: Vec<(i64, i64)>,
     pending: (usize, i32),
+    slope: [[(i64, i64); 8]; 25],
+    todo: [(u8, u8, i8); 10],
+    used: usize,
+    signs12: u16,
+    prevbool: i32,
+    lastword: [u32; 25],
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -963,6 +969,12 @@ impl Model {
             sym_active_index: 0,
             cal: vec![(0, 0); 25 * 256],
             pending: (usize::MAX, 0),
+            slope: [[(0, 0); 8]; 25],
+            todo: [(0, 0, 0); 10],
+            used: 0,
+            signs12: 0,
+            prevbool: 0,
+            lastword: [0; 25],
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -1813,6 +1825,84 @@ impl Model {
                 out = (out + ((p * (4096 - p) * d + (1 << 23)) >> 24) as i32).clamp(1, 4095);
             }
         }
+        self.used = 0;
+        let mut adj = 0i64;
+        let mut put = |id: usize, i: u32, f: i32| {
+            if self.bit_pos < 64 {
+                return;
+            }
+            let f = f.clamp(-3, 3);
+            if f == 0 {
+                return;
+            }
+            let j = id - 1;
+            let (s, n) = self.slope[j][i as usize];
+            adj += i64::from(f) * (s / (n + 4096)).clamp(-192, 192);
+            self.todo[self.used] = (j as u8, i as u8, f as i8);
+            self.used += 1;
+        };
+        #[allow(non_snake_case)]
+        let I = |x: u32| x as i32;
+        #[allow(non_snake_case)]
+        let B = |x: bool| u32::from(x);
+        #[allow(non_snake_case)]
+        let S = |x: bool| if x { 1i32 } else { -1 };
+        let h8 = 2 * B(geo_m == 0) + B(end >= 128);
+        if root {
+            #[allow(non_snake_case)]
+            let P = |dx: u32, dy: u32| scan_plane_at(&self.plane, x + dx, y + dy);
+            let g = 4 * geo_side + 2 * B(geo_m == 0) + B(end >= 128);
+            let (a2, b2, c2) = (P(2, 0), P(0, 2), P(1, 1));
+            put(3, g, 2 * I(c2) - I(a2 + b2));
+            put(5, g, I(P(3, 0) + P(0, 3)) - I(a2 + b2));
+        }
+        if root && r > 1 && r < 1023 {
+            let t = |k: usize| I(u32::from(self.at[k] & 3));
+            let k = r as usize;
+            put(7, h8, 2 * t(k) - t(k - 1) - t(k + 1));
+        }
+        if active && self.scan_ext {
+            let t = self.scan_list[self.scan_len.saturating_sub(2).min(1023)] & 7;
+            if self.scan_len >= 2 {
+                put(9, 2 * B(node > 65535) + B(m != 0), i32::from(t) - 2);
+            }
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let loc = usize::from(en >> 3);
+            let (sx, sy) = XY[loc.min(1023)];
+            let g = 2 * B(sx == 0 || sy == 0) + B(en & 7 > 1);
+            if self.scan_cursor > 0 {
+                put(
+                    17,
+                    g,
+                    S(self.signs12 & 1 != 0)
+                        * S((self.prev_entry >> 3).abs_diff(loc as u32) == 1),
+                );
+            }
+            if self.scan_cursor >= 2 {
+                put(18, g, S(self.signs12 & 2 != 0) * S((sx ^ sy) & 1 != 0));
+            }
+            if self.scan_cursor >= 4 {
+                put(19, g, I((self.signs12 & 15).count_ones()) - 2);
+            }
+        }
+        if kind == 0 && self.bool_run > 0 {
+            put(21, pb >> 2, (pbase12 - self.prevbool) / 256);
+        }
+        if kind == 0 {
+            put(22, pb >> 2, I(u32::from(self.kind_hist[0].count_ones())) - 4);
+        }
+        if kind == 2 && nsym > 1 && nsym <= 24 && node + 1 < nsym {
+            let word = self.lastword[nsym as usize];
+            put(
+                23,
+                node.min(7),
+                S((word >> node) & 1 != 0)
+                    * S(((word >> (node + 1)) & 1) == (self.hist & 1)),
+            );
+        }
+        out = (out + adj.clamp(-384, 384) as i32).clamp(1, 4095);
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -1848,6 +1938,24 @@ impl Model {
             *s += 4096 * i64::from(bit) - p;
             *h += (p * (4096 - p) + 2048) >> 12;
             if *h >= 1 << 26 { *h /= 2; *s /= 2; }
+        }
+        for &(j, i, f) in &self.todo[..self.used] {
+            let (s, n) = &mut self.slope[j as usize][i as usize];
+            let f = i64::from(f);
+            *s += f * (4096 * i64::from(bit) - i64::from(pred.final_p));
+            *n += f * f;
+            if *n >= 262144 { *s /= 2; *n /= 2; }
+        }
+        self.used = 0;
+        if pred.scan_sign_loc.is_some() {
+            self.signs12 = (self.signs12 << 1) | bit as u16;
+        }
+        if pred.kind == 0 {
+            self.prevbool = pred.base_p;
+        }
+        if pred.kind == 2 && pred.node == 0 && pred.nsym > 1 && pred.nsym <= 24 {
+            self.lastword[pred.nsym as usize] =
+                ((self.hist << 1) | bit) & ((1u32 << pred.nsym) - 1);
         }
         for (slot, &counter) in EXTRA_COUNTERS.iter().enumerate() {
             if let Some(idx) = pred.extra[slot] {
@@ -16755,5 +16863,1833 @@ mod tests {
                 (0, 456, 8, 3, 4, 1, 0, 0),
             ],
         );
+    }
+
+    fn r12_model(end: u32, scan_i: u32, tc: u32) -> Model {
+        let mut m = root_state(end, scan_i, tc);
+        m.bit_pos = 64;
+        m
+    }
+
+    fn r12_xy(m: &Model) -> (u32, u32) {
+        let r = scan_r(m.scan_end, m.scan_i);
+        let (x, y) = XY[r.saturating_sub(1) as usize];
+        (u32::from(x), u32::from(y))
+    }
+
+    fn r12_set(m: &mut Model, dx: u32, dy: u32, v: u8) {
+        let (x, y) = r12_xy(m);
+        m.plane[(32 * (x + dx) + (y + dy)) as usize] = v;
+    }
+
+    fn r12_g(m: &Model) -> u32 {
+        let (x, y) = r12_xy(m);
+        let geo_m = x.min(y);
+        let geo_side = u32::from(x > y);
+        4 * geo_side + 2 * u32::from(geo_m == 0) + u32::from(m.scan_end >= 128)
+    }
+
+    fn r12_expected_f(m: &Model, j: usize) -> i32 {
+        let (x, y) = r12_xy(m);
+        let p = |dx: u32, dy: u32| scan_plane_at(&m.plane, x + dx, y + dy);
+        let (u, v) = (p(1, 0), p(0, 1));
+        let (a2, b2, c2) = (p(2, 0), p(0, 2), p(1, 1));
+        let raw = match j {
+            0 => u as i32 - v as i32,
+            1 => (u + v) as i32 - (a2 + b2) as i32,
+            2 => 2 * (c2 as i32) - (a2 + b2) as i32,
+            3 => (u * v) as i32 - ((u + v) / 2) as i32,
+            4 => (p(3, 0) + p(0, 3)) as i32 - (a2 + b2) as i32,
+            _ => unreachable!(),
+        };
+        raw.clamp(-3, 3)
+    }
+
+    fn r12_todo_entry(m: &Model, j: u8) -> Option<(u32, i32)> {
+        m.todo[..m.used]
+            .iter()
+            .find(|&&(tj, _, _)| tj == j)
+            .map(|&(_, i, f)| (u32::from(i), i32::from(f)))
+    }
+
+    fn r12_predict_root(m: &mut Model) -> Prediction {
+        m.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0)
+    }
+
+    fn r12_check_feature<Fp, Fm>(id: usize, plus: Fp, minus: Fm)
+    where
+        Fp: Fn(&mut Model),
+        Fm: Fn(&mut Model),
+    {
+        let j = id - 1;
+        for &(end, scan_i, exp_g) in &[(127u32, 100u32, 4u32), (128u32, 101u32, 5u32)] {
+            let make_plus = || {
+                let mut m = r12_model(end, scan_i, 5);
+                plus(&mut m);
+                m
+            };
+            let make_minus = || {
+                let mut m = r12_model(end, scan_i, 5);
+                minus(&mut m);
+                m
+            };
+            let mut m0 = make_plus();
+            assert_eq!(r12_g(&m0), exp_g);
+            let p0 = r12_predict_root(&mut m0);
+            let f = r12_expected_f(&m0, j);
+            assert_ne!(f, 0);
+            assert_eq!(r12_todo_entry(&m0, j as u8), Some((exp_g, f)));
+            assert!(m0.used <= 10);
+
+            let mut mp = make_plus();
+            mp.slope[j][exp_g as usize] = (4096 * 64, 0);
+            let pp = r12_predict_root(&mut mp);
+            assert_eq!(
+                pp.final_p,
+                (p0.final_p + (f * 64).clamp(-384, 384)).clamp(1, 4095),
+                "id={id} end={end} positive slope"
+            );
+            let mut mn = make_plus();
+            mn.slope[j][exp_g as usize] = (-4096 * 64, 0);
+            let pn = r12_predict_root(&mut mn);
+            assert_eq!(
+                pn.final_p,
+                (p0.final_p - (f * 64).clamp(-384, 384)).clamp(1, 4095),
+                "id={id} end={end} negative slope"
+            );
+
+            let mut mminus = make_minus();
+            let fm = r12_expected_f(&mminus, j);
+            assert_eq!(fm, -f, "id={id} mirrored feature");
+            let p0m = r12_predict_root(&mut mminus);
+            assert_eq!(r12_todo_entry(&mminus, j as u8), Some((exp_g, fm)));
+            let mut mpos = make_minus();
+            mpos.slope[j][exp_g as usize] = (4096 * 64, 0);
+            let ppos = r12_predict_root(&mut mpos);
+            assert_eq!(
+                ppos.final_p,
+                (p0m.final_p - (f * 64).clamp(-384, 384)).clamp(1, 4095),
+                "id={id} end={end} inverted feature"
+            );
+
+            for bit in [0u32, 1] {
+                let mut ml = make_plus();
+                let pl = r12_predict_root(&mut ml);
+                assert_eq!(r12_todo_entry(&ml, j as u8), Some((exp_g, f)));
+                ml.update(bit, &pl);
+                let fi = i64::from(f);
+                let want = (
+                    fi * (4096 * i64::from(bit) - i64::from(pl.final_p)),
+                    fi * fi,
+                );
+                assert_eq!(
+                    ml.slope[j][exp_g as usize], want,
+                    "id={id} learn bit={bit}"
+                );
+                assert_eq!(ml.used, 0);
+            }
+
+            let mut train = make_plus();
+            let p_train = r12_predict_root(&mut train);
+            train.update(1, &p_train);
+            let trained = train.slope[j][exp_g as usize];
+            assert_eq!(trained.1, i64::from(f * f));
+            let ratio = (trained.0 / (trained.1 + 4096)).clamp(-192, 192);
+            let check_trained = |mut ws: Model, mut wz: Model, ff: i32| {
+                ws.slope[j][exp_g as usize] = trained;
+                wz.slope[j][exp_g as usize] = (0, 0);
+                let pw = r12_predict_root(&mut ws);
+                let pz = r12_predict_root(&mut wz);
+                let contrib = (i64::from(ff) * ratio).clamp(-384, 384) as i32;
+                assert_eq!(
+                    pw.final_p,
+                    (pz.final_p + contrib).clamp(1, 4095),
+                    "id={id} trained sign ff={ff}"
+                );
+            };
+            check_trained(make_plus(), make_plus(), f);
+            check_trained(make_minus(), make_minus(), -f);
+        }
+    }
+
+    #[test]
+    fn round12_scaffold_dimensions_zero_guard_and_offgate() {
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36);
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_SETS, 573);
+        let make = || {
+            let mut m = r12_model(127, 100, 5);
+            r12_set(&mut m, 1, 1, 1);
+            m
+        };
+        let mut m0 = make();
+        let p0 = r12_predict_root(&mut m0);
+        assert_eq!(p0.final_p, hedge_prob(p0.share, p0.pr, p0.base_p));
+        assert_eq!(m0.pending.0 / 256, 4);
+        assert!(m0.used >= 1);
+        assert!(m0
+            .slope
+            .iter()
+            .all(|row| row.iter().all(|&(s, n)| s == 0 && n == 0)));
+
+        let mut g63 = make();
+        g63.bit_pos = 63;
+        let p63 = r12_predict_root(&mut g63);
+        assert_eq!(g63.used, 0);
+        assert_eq!(g63.todo, [(0u8, 0u8, 0i8); 10]);
+        assert_eq!(p63.final_p, hedge_prob(p63.share, p63.pr, p63.base_p));
+        g63.update(1, &p63);
+        assert!(g63
+            .slope
+            .iter()
+            .all(|row| row.iter().all(|&(s, n)| s == 0 && n == 0)));
+        assert_eq!(g63.used, 0);
+
+        let mut g64 = make();
+        let p64 = r12_predict_root(&mut g64);
+        assert!(g64.used >= 1);
+        let g = r12_g(&g64);
+        assert_eq!(
+            r12_todo_entry(&g64, 2),
+            Some((g, r12_expected_f(&g64, 2)))
+        );
+        g64.update(1, &p64);
+        assert_eq!(g64.used, 0);
+        assert!(g64.slope[2][g as usize].1 > 0);
+
+        let mut off = make();
+        let _ = r12_predict_root(&mut off);
+        assert!(off.used >= 1);
+        off.scan_ext = true;
+        let p_off = r12_predict_root(&mut off);
+        assert_eq!(off.used, 0);
+        let before = off.slope;
+        off.update(1, &p_off);
+        assert_eq!(off.slope, before);
+        assert_eq!(off.used, 0);
+
+        let mut node_off = make();
+        let _ = r12_predict_root(&mut node_off);
+        assert!(node_off.used >= 1);
+        let pn = node_off.predict(2048, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert_eq!(node_off.used, 0);
+        let before_n = node_off.slope;
+        node_off.update(0, &pn);
+        assert_eq!(node_off.slope, before_n);
+    }
+
+    #[test]
+    fn round12_slope_clip_bounds_and_halving() {
+        let make = || {
+            let mut m = r12_model(127, 100, 5);
+            r12_set(&mut m, 1, 1, 1);
+            m
+        };
+        let make_f1 = || {
+            let mut m = r12_model(127, 100, 5);
+            r12_set(&mut m, 1, 1, 1);
+            r12_set(&mut m, 2, 0, 1);
+            m
+        };
+        let g = r12_g(&make()) as usize;
+        let mut base = make_f1();
+        let pbase = r12_predict_root(&mut base);
+
+        let mut ratio = make_f1();
+        ratio.slope[2][g] = (1_000_000, 0);
+        let pr = r12_predict_root(&mut ratio);
+        assert_eq!(r12_todo_entry(&ratio, 2), Some((g as u32, 1)));
+        assert_eq!(pr.final_p, (pbase.final_p + 192).clamp(1, 4095));
+        let mut ratio_neg = make_f1();
+        ratio_neg.slope[2][g] = (-1_000_000, 0);
+        let prn = r12_predict_root(&mut ratio_neg);
+        assert_eq!(prn.final_p, (pbase.final_p - 192).clamp(1, 4095));
+
+        let make_hi = || {
+            let mut m = r12_model(127, 100, 5);
+            r12_set(&mut m, 1, 1, 7);
+            m
+        };
+        let ghi = r12_g(&make_hi()) as usize;
+        let mut hi0 = make_hi();
+        let phi0 = r12_predict_root(&mut hi0);
+        let mut hi = make_hi();
+        hi.slope[2][ghi] = (1_000_000, 0);
+        let phi = r12_predict_root(&mut hi);
+        assert_eq!(r12_todo_entry(&hi, 2), Some((ghi as u32, 3)));
+        assert_eq!(phi.final_p, (phi0.final_p + 384).clamp(1, 4095));
+
+        let make_lo = || {
+            let mut m = r12_model(127, 100, 5);
+            r12_set(&mut m, 2, 0, 2);
+            r12_set(&mut m, 0, 2, 2);
+            m
+        };
+        let glo = r12_g(&make_lo()) as usize;
+        let mut lo0 = make_lo();
+        let plo0 = r12_predict_root(&mut lo0);
+        let mut lo = make_lo();
+        lo.slope[2][glo] = (1_000_000, 0);
+        let plo = r12_predict_root(&mut lo);
+        assert_eq!(r12_todo_entry(&lo, 2), Some((glo as u32, -3)));
+        assert_eq!(plo.final_p, (plo0.final_p - 384).clamp(1, 4095));
+
+        let mut low0 = make();
+        low0.bias.fill(-1_000_000);
+        let plow0 = low0.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(plow0.final_p, 1);
+        let mut low = make();
+        low.bias.fill(-1_000_000);
+        low.slope[2][g] = (-1_000_000, 0);
+        let plow = low.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(plow.final_p, 1);
+
+        let mut high0 = make();
+        high0.bias.fill(1_000_000);
+        let phigh0 = high0.predict(4095, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(phigh0.final_p, 4095);
+        let mut high = make();
+        high.bias.fill(1_000_000);
+        high.slope[2][g] = (1_000_000, 0);
+        let phigh = high.predict(4095, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(phigh.final_p, 4095);
+
+        let mut near_low0 = make();
+        let pnl0 = near_low0.predict(32, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pnl0.final_p > 1 && pnl0.final_p <= 384, "p={}", pnl0.final_p);
+        let mut near_low = make();
+        near_low.slope[2][g] = (-1_000_000, 0);
+        let pnl = near_low.predict(32, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pnl.final_p, 1);
+        let mut near_high0 = make_hi();
+        let pnh0 = near_high0.predict(3900, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(
+            pnh0.final_p >= 3712 && pnh0.final_p < 4095,
+            "p={}",
+            pnh0.final_p
+        );
+        let mut near_high = make_hi();
+        near_high.slope[2][ghi] = (1_000_000, 0);
+        let pnh = near_high.predict(3900, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pnh.final_p, 4095);
+
+        // Halving at n >= 262144: 262143 + 1 triggers, 262142 + 1 does not.
+        let mut halo = make_f1();
+        halo.slope[2][g] = (1_000_000, 262143);
+        let ph = r12_predict_root(&mut halo);
+        halo.update(1, &ph);
+        let s_raw = 1_000_000 + (4096 - i64::from(ph.final_p));
+        assert_eq!(halo.slope[2][g], (s_raw / 2, 131072));
+        let mut nohalo = make_f1();
+        nohalo.slope[2][g] = (1_000_000, 262142);
+        let pnh = r12_predict_root(&mut nohalo);
+        nohalo.update(1, &pnh);
+        let s_raw = 1_000_000 + (4096 - i64::from(pnh.final_p));
+        assert_eq!(nohalo.slope[2][g], (s_raw, 262143));
+    }
+
+    #[test]
+    fn round12_old_state_unchanged_and_codec_roundtrip() {
+        let g = {
+            let mut m = root_state(4, 0, 5);
+            r12_set(&mut m, 1, 1, 1);
+            r12_g(&m) as usize
+        };
+        let make = |on: bool| {
+            let mut m = root_state(4, 0, 5);
+            m.bit_pos = 64;
+            r12_set(&mut m, 1, 1, 1);
+            if on {
+                m.slope[2][g] = (4096 * 64, 0);
+            }
+            m
+        };
+        let mut ma = make(false);
+        let mut mb = make(true);
+        let pa = r12_predict_root(&mut ma);
+        let pb = r12_predict_root(&mut mb);
+        assert_ne!(pa.final_p, pb.final_p);
+        assert_eq!(pa.pr, pb.pr);
+        assert_eq!(pa.share, pb.share);
+        assert_eq!(pa.base_p, pb.base_p);
+        assert_eq!(pa.sel, pb.sel);
+        assert_eq!(pa.kind, pb.kind);
+        assert_eq!(pa.nsym, pb.nsym);
+        assert_eq!(pa.node, pb.node);
+        assert_eq!(pa.pb, pb.pb);
+        assert_eq!(pa.idxs, pb.idxs);
+        assert_eq!(pa.inputs, pb.inputs);
+        assert_eq!(pa.suffix_idx, pb.suffix_idx);
+        assert_eq!(pa.extra, pb.extra);
+        assert_eq!(pa.extra2, pb.extra2);
+        assert_eq!(pa.scan_idxs, pb.scan_idxs);
+        assert_eq!(pa.node_tc_idx, pb.node_tc_idx);
+        assert_eq!(pa.scan_sign_loc, pb.scan_sign_loc);
+        assert_eq!(pa.match_pos, pb.match_pos);
+        assert_eq!(ma.pending, mb.pending);
+        assert_eq!(ma.weights, mb.weights);
+        assert_eq!(ma.shared, mb.shared);
+        assert_eq!(ma.bias, mb.bias);
+        assert_eq!(ma.shares, mb.shares);
+        assert_eq!(ma.wide_share, mb.wide_share);
+        assert_eq!(ma.gain, mb.gain);
+        assert_eq!(ma.r, mb.r);
+        assert_eq!(ma.cal, mb.cal);
+
+        ma.update(1, &pa);
+        mb.update(1, &pb);
+        assert_eq!(ma.pending, mb.pending);
+        assert_eq!(ma.cal, mb.cal);
+        assert_eq!(ma.weights, mb.weights);
+        assert_eq!(ma.shared, mb.shared);
+        assert_eq!(ma.bias, mb.bias);
+        assert_eq!(ma.shares, mb.shares);
+        assert_eq!(ma.wide_share, mb.wide_share);
+        assert_eq!(ma.gain, mb.gain);
+        assert_eq!(ma.r, mb.r);
+        assert_eq!(ma.used, 0);
+        assert_eq!(mb.used, 0);
+
+        let entries: [(u32, i32, u32, u32, u32, u32, u32, u32); 6] = [
+            (1, 2048, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, 1500, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, 2048, 7, 4, 4, 0x0001_0005, 0, 0),
+            (0, 900, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, 3500, 7, 1, 1, 0, 0, 0),
+            (1, 1700, 7, 4, 4, 0x0001_0004, 0, 0),
+        ];
+        let configure = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 4;
+            m.scan_i = 0;
+            m.tc = 5;
+            m.bit_pos = 64;
+            r12_set(m, 1, 1, 1);
+            r12_set(m, 2, 0, 1);
+        };
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut es = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            es.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let etrace = es.model.trace.clone();
+        let eslope = es.model.slope;
+        let etodo = es.model.todo;
+        let epending = es.model.pending;
+        let ecal = es.model.cal.clone();
+        let eweights = es.model.weights.clone();
+        let bytes = es.enc.finish();
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: dm };
+        for (i, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            let got = ds.code_bit(pbase, site, kind, nsym, node, tag, shape);
+            assert_eq!(got, bit, "round12 codec entry {i}");
+        }
+        assert_eq!(etrace, ds.model.trace);
+        assert_eq!(eslope, ds.model.slope);
+        assert_eq!(etodo, ds.model.todo);
+        assert_eq!(es.model.used, ds.model.used);
+        assert_eq!(es.model.used, 0);
+        assert_eq!(epending, ds.model.pending);
+        assert_eq!(ecal, ds.model.cal);
+        assert_eq!(eweights, ds.model.weights);
+        assert!(eslope
+            .iter()
+            .any(|row| row.iter().any(|&(s, n)| s != 0 && n != 0)));
+    }
+
+    #[test]
+    fn round12_r03_diagonal_concentration_slope() {
+        r12_check_feature(
+            3,
+            |m| r12_set(m, 1, 1, 1),
+            |m| {
+                r12_set(m, 2, 0, 1);
+                r12_set(m, 0, 2, 1);
+            },
+        );
+        let mut z = r12_model(127, 100, 5);
+        r12_set(&mut z, 1, 1, 1);
+        r12_set(&mut z, 2, 0, 2);
+        let _ = r12_predict_root(&mut z);
+        assert_eq!(r12_todo_entry(&z, 2), None);
+        r12_check_feature(
+            3,
+            |m| r12_set(m, 1, 1, 7),
+            |m| {
+                r12_set(m, 2, 0, 4);
+                r12_set(m, 0, 2, 4);
+            },
+        );
+    }
+
+    #[test]
+    fn round12_r05_outer_decay_slope() {
+        r12_check_feature(
+            5,
+            |m| r12_set(m, 3, 0, 1),
+            |m| r12_set(m, 2, 0, 1),
+        );
+        let mut z = r12_model(127, 100, 5);
+        r12_set(&mut z, 2, 0, 1);
+        r12_set(&mut z, 0, 3, 1);
+        let _ = r12_predict_root(&mut z);
+        assert_eq!(r12_todo_entry(&z, 4), None);
+        r12_check_feature(
+            5,
+            |m| r12_set(m, 3, 0, 7),
+            |m| {
+                r12_set(m, 2, 0, 4);
+                r12_set(m, 0, 2, 4);
+            },
+        );
+    }
+
+    fn round12_root_r(r: u32, end: u32, bit_pos: u64, at: &[(usize, u8)]) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = end;
+        m.scan_i = end.saturating_sub(r);
+        m.bit_pos = bit_pos;
+        for &(idx, v) in at {
+            m.at[idx] = v;
+        }
+        m
+    }
+
+    fn round12_root_predict(m: &mut Model, pbase: i32) -> Prediction {
+        m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+    }
+
+    const R07_AT: [(usize, u8); 3] = [(1, 0), (2, 3), (3, 0)];
+    const R07_AT_NEG: [(usize, u8); 3] = [(1, 3), (2, 0), (3, 0)];
+
+    #[test]
+    fn round12_r07_signed_slope_scaffold() {
+        // r=2, end=17: XY[1]=(0,1) => h8=2; at peak 3, flanks 0 => f=6 clamps to 3.
+        let mut m = round12_root_r(2, 17, 64, &R07_AT);
+        let p = round12_root_predict(&mut m, 2048);
+        assert_eq!(m.used, 1);
+        assert_eq!(m.todo[0], (6, 2, 3));
+
+        // Zero slope leaves the pre-slope output untouched.
+        let mut nofeat = round12_root_r(2, 17, 64, &[(1, 1), (2, 1), (3, 1)]);
+        let p_none = round12_root_predict(&mut nofeat, 2048);
+        assert_eq!(nofeat.used, 0);
+        let mut z = round12_root_r(2, 17, 64, &R07_AT);
+        let pz = round12_root_predict(&mut z, 2048);
+        assert_eq!(pz.final_p, p.final_p);
+        assert_eq!(p.final_p, p_none.final_p);
+
+        // h8 spans 0..3 from geo_m and end.
+        for &(r, end, expect_h8) in &[(5u32, 20u32, 0u32), (5, 140, 1), (2, 17, 2), (2, 140, 3)] {
+            let at: &[(usize, u8)] = if r == 5 {
+                &[(4, 0), (5, 3), (6, 0)]
+            } else {
+                &R07_AT
+            };
+            let mut s = round12_root_r(r, end, 64, at);
+            round12_root_predict(&mut s, 2048);
+            assert_eq!(s.todo[0], (6, expect_h8 as u8, 3));
+        }
+
+        // Guard 63/64.
+        let mut base63 = round12_root_r(2, 17, 63, &R07_AT);
+        let b63 = round12_root_predict(&mut base63, 2048);
+        let mut m63 = round12_root_r(2, 17, 63, &R07_AT);
+        m63.slope[6][2] = (100_000, 0);
+        let p63 = round12_root_predict(&mut m63, 2048);
+        assert_eq!(m63.used, 0);
+        assert_eq!(p63.final_p, b63.final_p);
+
+        let mut base64 = round12_root_r(2, 17, 64, &R07_AT);
+        let b64 = round12_root_predict(&mut base64, 2048);
+        let mut m64 = round12_root_r(2, 17, 64, &R07_AT);
+        m64.slope[6][2] = (100_000, 0);
+        let p64 = round12_root_predict(&mut m64, 2048);
+        assert_eq!(m64.used, 1);
+        assert_eq!(m64.todo[0], (6, 2, 3));
+        let adj = 3 * (100_000i64 / 4096).clamp(-192, 192);
+        assert_eq!(p64.final_p, (b64.final_p + adj as i32).clamp(1, 4095));
+
+        // Feature sign inversion from peak/flank shape and slope sign.
+        for &(at, f) in &[(&R07_AT, 3i8), (&R07_AT_NEG, -3i8)] {
+            for &s in &[100_000i64, -100_000] {
+                let mut b = round12_root_r(2, 17, 64, at);
+                let pb = round12_root_predict(&mut b, 2048);
+                let mut m = round12_root_r(2, 17, 64, at);
+                m.slope[6][2] = (s, 0);
+                let p = round12_root_predict(&mut m, 2048);
+                assert_eq!(m.todo[0], (6, 2, f));
+                let d = i64::from(f) * (s / 4096).clamp(-192, 192);
+                assert_eq!(p.final_p, (pb.final_p + d as i32).clamp(1, 4095));
+                if s > 0 {
+                    assert_eq!(p.final_p > pb.final_p, f > 0);
+                } else {
+                    assert_eq!(p.final_p > pb.final_p, f < 0);
+                }
+            }
+        }
+
+        // Update sign follows bit/final_p, and used resets.
+        for bit in [0u32, 1] {
+            let mut m = round12_root_r(2, 17, 64, &R07_AT);
+            m.slope[6][2] = (17, 23);
+            let p = round12_root_predict(&mut m, 2048);
+            let f = 3i64;
+            let expect = 17 + f * (4096 * i64::from(bit) - i64::from(p.final_p));
+            m.update(bit, &p);
+            assert_eq!(m.slope[6][2], (expect, 23 + f * f));
+            assert_eq!(m.used, 0);
+        }
+
+        // r bounds and off-gate clearing of the todo prefix.
+        for &(r, expect_used) in &[(0u32, 0usize), (1, 0), (2, 1), (1022, 1), (1023, 0)] {
+            let mut at = Vec::new();
+            if r >= 2 && r < 1023 {
+                let k = r as usize;
+                at.push((k - 1, 0u8));
+                at.push((k, 2));
+                at.push((k + 1, 0));
+            }
+            let mut m = round12_root_r(r, 15 + r, 64, &at);
+            let p = round12_root_predict(&mut m, 2048);
+            assert_eq!(m.used, expect_used, "r={r}");
+            if expect_used == 1 {
+                assert_eq!(m.todo[0].0, 6, "r={r}");
+                assert_eq!(m.todo[0].2, 3, "r={r}");
+            }
+            m.update(1, &p);
+            assert_eq!(m.used, 0);
+        }
+        let mut m = round12_root_r(2, 17, 64, &R07_AT);
+        round12_root_predict(&mut m, 2048);
+        assert_eq!(m.used, 1);
+        m.scan_end = 16;
+        m.scan_i = 15; // r=1 off-gate
+        let p_off = round12_root_predict(&mut m, 2048);
+        assert_eq!(m.used, 0);
+        let before = m.slope;
+        m.update(1, &p_off);
+        assert_eq!(m.slope, before);
+        assert_eq!(m.used, 0);
+
+        // Clipping: feature clamp -3..3, slope ratio +-192, adj +-384, output 1..4095.
+        for &(s, expect_adj) in &[(1i64 << 40, 384i32), (-(1i64 << 40), -384)] {
+            let mut b = round12_root_r(2, 17, 64, &R07_AT);
+            let pb = round12_root_predict(&mut b, 2048);
+            let mut m = round12_root_r(2, 17, 64, &R07_AT);
+            m.slope[6][2] = (s, 0);
+            let p = round12_root_predict(&mut m, 2048);
+            assert_eq!(p.final_p, (pb.final_p + expect_adj).clamp(1, 4095));
+            assert_eq!(m.todo[0].2, 3);
+        }
+        let sel = {
+            let mut m = round12_root_r(2, 17, 64, &R07_AT);
+            round12_root_predict(&mut m, 2048).sel
+        };
+        for &(bias, s, want) in &[
+            (-10_000_000i32, -(1i64 << 40), 1i32),
+            (10_000_000, 1i64 << 40, 4095),
+        ] {
+            let mut m = round12_root_r(2, 17, 64, &R07_AT);
+            m.bias[sel] = bias;
+            m.slope[6][2] = (s, 0);
+            let p = round12_root_predict(&mut m, 2048);
+            assert_eq!(p.final_p, want);
+        }
+
+        // Halving at n + f*f >= 262144.
+        for bit in [0u32, 1] {
+            for &(n0, halve) in &[(262_134i64, false), (262_135, true)] {
+                let mut m = round12_root_r(2, 17, 64, &R07_AT);
+                m.slope[6][2] = (5001, n0);
+                let p = round12_root_predict(&mut m, 2048);
+                let delta = 3 * (4096 * i64::from(bit) - i64::from(p.final_p));
+                m.update(bit, &p);
+                let ns = 5001 + delta;
+                let nn = n0 + 9;
+                if halve {
+                    assert_eq!(m.slope[6][2], (ns / 2, nn / 2));
+                } else {
+                    assert_eq!(m.slope[6][2], (ns, nn));
+                }
+                assert_eq!(m.used, 0);
+            }
+        }
+
+        // Pending and pre-round-12 prediction fields are unchanged by the slope adjustment.
+        let mut base = round12_root_r(2, 17, 64, &R07_AT);
+        let pb = round12_root_predict(&mut base, 2048);
+        let mut m = round12_root_r(2, 17, 64, &R07_AT);
+        m.slope[6][2] = (1i64 << 40, 0);
+        let p = round12_root_predict(&mut m, 2048);
+        assert_eq!(m.pending, base.pending);
+        let mut normalized = p;
+        normalized.final_p = pb.final_p;
+        assert_eq!(normalized, pb);
+    }
+
+    #[test]
+    fn round12_r07_roundtrip() {
+        let make = || {
+            let mut m = round12_root_r(2, 17, 64, &R07_AT);
+            m.slope[6][2] = (50_000, 8192);
+            m
+        };
+        let bits = [1u32, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0];
+        let trace = root_codec_roundtrip(make, 2048, &bits);
+        assert_eq!(trace.len(), bits.len());
+        assert!(trace.windows(2).any(|w| w[0].final_p != w[1].final_p));
+    }
+
+    fn round12_ext(
+        node: u32,
+        scan_len: usize,
+        entry: u16,
+        bit_pos: u64,
+        mass_nonzero: bool,
+    ) -> Model {
+        let _ = node;
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = true;
+        m.scan_end = 18;
+        m.scan_i = 15;
+        m.bit_pos = bit_pos;
+        m.scan_len = scan_len;
+        if scan_len > 0 {
+            let idx = scan_len.saturating_sub(2).min(1023);
+            m.scan_list[idx] = entry;
+        }
+        if mass_nonzero {
+            m.plane[64] = 1;
+        }
+        m
+    }
+
+    fn round12_ext_predict(m: &mut Model, node: u32) -> Prediction {
+        m.predict(2048, 7, 4, 4, node, 0, 0)
+    }
+
+    #[test]
+    fn round12_r09_signed_slope_scaffold() {
+        // scan_len=2 -> index 0; entry 0x15 & 7 = 5 => f = 3; node=2,m=0 => i=0.
+        let mut m = round12_ext(2, 2, 0x15, 64, false);
+        let p = round12_ext_predict(&mut m, 2);
+        assert_eq!(m.used, 1);
+        assert_eq!(m.todo[0], (8, 0, 3));
+
+        // Zero slope leaves pre-slope output equal to pending pre-calibration out.
+        assert_ne!(m.pending.0, usize::MAX);
+        assert_eq!(p.final_p, m.pending.1);
+        let mut nz = round12_ext(2, 2, 0x15, 64, false);
+        nz.slope[8][0] = (100_000, 0);
+        let pnz = round12_ext_predict(&mut nz, 2);
+        assert_ne!(pnz.final_p, p.final_p);
+
+        // Index maps node>65535 and geo_mass!=0 into 0..3.
+        for &(node, mass, expect_i) in &[
+            (2u32, false, 0u32),
+            (2, true, 1),
+            (0x10004, false, 2),
+            (0x10004, true, 3),
+        ] {
+            let mut s = round12_ext(node, 2, 0x15, 64, mass);
+            round12_ext_predict(&mut s, node);
+            assert_eq!(s.todo[0], (8, expect_i as u8, 3), "node={node:#x} mass={mass}");
+        }
+
+        // t - 2 and feature clamp: t=0 -> -2, t=2 -> 0 abstains, t=5/7 -> 3.
+        for &(entry, expect) in &[(0x10u16, Some(-2i8)), (0x11, Some(-1)), (0x12, None), (0x15, Some(3)), (0x17, Some(3))] {
+            let mut s = round12_ext(2, 2, entry, 64, false);
+            round12_ext_predict(&mut s, 2);
+            match expect {
+                Some(f) => {
+                    assert_eq!(s.used, 1);
+                    assert_eq!(s.todo[0], (8, 0, f), "entry={entry:#x}");
+                }
+                None => assert_eq!(s.used, 0, "entry={entry:#x}"),
+            }
+        }
+
+        // Guard 63/64.
+        let mut b63 = round12_ext(2, 2, 0x15, 63, false);
+        let p63b = round12_ext_predict(&mut b63, 2);
+        let mut m63 = round12_ext(2, 2, 0x15, 63, false);
+        m63.slope[8][0] = (100_000, 0);
+        let p63 = round12_ext_predict(&mut m63, 2);
+        assert_eq!(m63.used, 0);
+        assert_eq!(p63.final_p, p63b.final_p);
+
+        let mut m64 = round12_ext(2, 2, 0x15, 64, false);
+        m64.slope[8][0] = (100_000, 0);
+        let p64 = round12_ext_predict(&mut m64, 2);
+        assert_eq!(m64.used, 1);
+        assert_eq!(m64.todo[0], (8, 0, 3));
+        let adj = 3 * (100_000i64 / 4096).clamp(-192, 192);
+        assert_eq!(p64.final_p, (p.final_p + adj as i32).clamp(1, 4095));
+
+        // Feature sign inversion across t values and slope signs.
+        for &(entry, f) in &[(0x10u16, -2i8), (0x17, 3)] {
+            for &s in &[100_000i64, -100_000] {
+                let mut b = round12_ext(2, 2, entry, 64, false);
+                let pb = round12_ext_predict(&mut b, 2);
+                let mut m = round12_ext(2, 2, entry, 64, false);
+                m.slope[8][0] = (s, 0);
+                let p = round12_ext_predict(&mut m, 2);
+                assert_eq!(m.todo[0], (8, 0, f));
+                let d = i64::from(f) * (s / 4096).clamp(-192, 192);
+                assert_eq!(p.final_p, (pb.final_p + d as i32).clamp(1, 4095));
+                if s > 0 {
+                    assert_eq!(p.final_p > pb.final_p, f > 0);
+                } else {
+                    assert_eq!(p.final_p > pb.final_p, f < 0);
+                }
+            }
+        }
+
+        // Update sign follows bit/final_p and used resets.
+        for bit in [0u32, 1] {
+            let mut m = round12_ext(2, 2, 0x15, 64, false);
+            m.slope[8][0] = (17, 23);
+            let p = round12_ext_predict(&mut m, 2);
+            let f = 3i64;
+            let expect = 17 + f * (4096 * i64::from(bit) - i64::from(p.final_p));
+            m.update(bit, &p);
+            assert_eq!(m.slope[8][0], (expect, 23 + f * f));
+            assert_eq!(m.used, 0);
+        }
+
+        // scan_len bounds: 0/1 off-gate; 2,3,1023,1024,5000 map to in-bounds entries.
+        for &(len, expect_used) in &[
+            (0usize, 0usize),
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (1023, 1),
+            (1024, 1),
+            (5000, 1),
+        ] {
+            let mut m = round12_ext(2, len, 0x15, 64, false);
+            let p = round12_ext_predict(&mut m, 2);
+            assert_eq!(m.used, expect_used, "scan_len={len}");
+            if expect_used == 1 {
+                assert_eq!(m.todo[0], (8, 0, 3), "scan_len={len}");
+            }
+            m.update(1, &p);
+            assert_eq!(m.used, 0);
+        }
+
+        // Off-gate predict clears todo prefix; update does not touch slope.
+        let mut m = round12_ext(2, 2, 0x15, 64, false);
+        round12_ext_predict(&mut m, 2);
+        assert_eq!(m.used, 1);
+        m.scan_len = 1;
+        let p_off = round12_ext_predict(&mut m, 2);
+        assert_eq!(m.used, 0);
+        let before = m.slope;
+        m.update(1, &p_off);
+        assert_eq!(m.slope, before);
+        assert_eq!(m.used, 0);
+
+        // Clipping: feature clamp -3..3, slope ratio +-192, adj +-384, output 1..4095.
+        for &(s, expect_adj) in &[(1i64 << 40, 384i32), (-(1i64 << 40), -384)] {
+            let mut b = round12_ext(2, 2, 0x15, 64, false);
+            let pb = round12_ext_predict(&mut b, 2);
+            let mut m = round12_ext(2, 2, 0x15, 64, false);
+            m.slope[8][0] = (s, 0);
+            let p = round12_ext_predict(&mut m, 2);
+            assert_eq!(p.final_p, (pb.final_p + expect_adj).clamp(1, 4095));
+            assert_eq!(m.todo[0].2, 3);
+        }
+        let sel = {
+            let mut m = round12_ext(2, 2, 0x15, 64, false);
+            round12_ext_predict(&mut m, 2).sel
+        };
+        for &(bias, s, want) in &[
+            (-10_000_000i32, -(1i64 << 40), 1i32),
+            (10_000_000, 1i64 << 40, 4095),
+        ] {
+            let mut m = round12_ext(2, 2, 0x15, 64, false);
+            m.bias[sel] = bias;
+            m.slope[8][0] = (s, 0);
+            let p = round12_ext_predict(&mut m, 2);
+            assert_eq!(p.final_p, want);
+        }
+
+        // Halving at n + f*f >= 262144.
+        for bit in [0u32, 1] {
+            for &(n0, halve) in &[(262_134i64, false), (262_135, true)] {
+                let mut m = round12_ext(2, 2, 0x15, 64, false);
+                m.slope[8][0] = (5001, n0);
+                let p = round12_ext_predict(&mut m, 2);
+                let delta = 3 * (4096 * i64::from(bit) - i64::from(p.final_p));
+                m.update(bit, &p);
+                let ns = 5001 + delta;
+                let nn = n0 + 9;
+                if halve {
+                    assert_eq!(m.slope[8][0], (ns / 2, nn / 2));
+                } else {
+                    assert_eq!(m.slope[8][0], (ns, nn));
+                }
+                assert_eq!(m.used, 0);
+            }
+        }
+
+        // Pending and pre-round-12 fields unchanged.
+        let mut base = round12_ext(2, 2, 0x15, 64, false);
+        let pb = round12_ext_predict(&mut base, 2);
+        let mut m = round12_ext(2, 2, 0x15, 64, false);
+        m.slope[8][0] = (1i64 << 40, 0);
+        let p = round12_ext_predict(&mut m, 2);
+        assert_eq!(m.pending, base.pending);
+        let mut normalized = p;
+        normalized.final_p = pb.final_p;
+        assert_eq!(normalized, pb);
+    }
+
+    #[test]
+    fn round12_r09_roundtrip() {
+        let make = || {
+            let mut m = round12_ext(2, 2, 0x15, 64, false);
+            m.slope[8][0] = (50_000, 8192);
+            m
+        };
+        let bits = [1u32, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0];
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: make() };
+        for &b in &bits {
+            enc_state.code_bit(b, 2048, 7, 4, 4, 2, 0, 0);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let bytes = enc_state.enc.finish();
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: make() };
+        for (i, &b) in bits.iter().enumerate() {
+            let got = dec_state.code_bit(2048, 7, 4, 4, 2, 0, 0);
+            assert_eq!(got, b, "ext codec bit {i}");
+        }
+        assert_eq!(enc_trace, dec_state.model.trace);
+        assert_eq!(enc_state.model.slope, dec_state.model.slope);
+        assert!(enc_trace.windows(2).any(|w| w[0].final_p != w[1].final_p));
+    }
+
+    #[test]
+    fn round12_sym_end_transitions() {
+        let mut m = Model::new();
+        m.scan_end = 40;
+        m.scan_i = 7;
+        m.scan_len = 9;
+        m.scan_cursor = 4;
+        m.scan_ext_ok = false;
+        m.six = 5;
+        m.prev_entry = 3;
+        m.last_sign_tok = 4;
+        m.slope[6][2] = (123, 456);
+        m.used = 1;
+        m.sym_end(3, 2, 0);
+        assert!(m.scan_active);
+        assert!(m.scan_ext);
+        assert_eq!(m.scan_i, 0);
+        assert_eq!(m.scan_len, 1);
+        assert_eq!(m.scan_cursor, 0);
+        assert!(m.scan_ext_ok);
+        assert_eq!(m.prev_entry, 0);
+        assert_eq!(m.last_sign_tok, 0);
+        assert_eq!(m.six, 0);
+        assert_eq!(m.scan_list[0], ((40u32 << 3) | 3) as u16);
+        assert_eq!(m.slope[6][2], (123, 456));
+        assert_eq!(m.used, 1);
+
+        let mut s = Model::new();
+        s.scan_end = 40;
+        s.sym_end(3, 0, 0);
+        assert!(s.scan_active && !s.scan_ext);
+        s.sym_end(4, 3, 0);
+        assert_eq!(s.scan_len, 2);
+        assert_eq!(s.scan_list[1], ((39u32 << 3) | 3) as u16);
+        assert_eq!(s.at[40], 3);
+        assert_eq!(s.scan_i, 1);
+        assert!(s.scan_ext && s.scan_ext_ok);
+        s.sym_end(4, 2, 0);
+        assert_eq!(s.scan_list[1], (((39u32 << 3) | 3) as u16).saturating_add(2));
+        assert_eq!(s.scan_i, 1);
+        assert!(!s.scan_ext && !s.scan_ext_ok);
+
+        let mut other = Model::new();
+        other.scan_active = true;
+        other.scan_ext = true;
+        other.scan_i = 3;
+        other.scan_ext_ok = true;
+        other.scan_end = 10;
+        other.sym_end(5, 1, 0);
+        assert!(!other.scan_active);
+        assert_eq!(other.scan_i, 0);
+        assert!(!other.scan_ext);
+        assert!(!other.scan_ext_ok);
+    }
+
+    fn r17_sign_model(loc: usize, tok: u16, sh: u16, cursor: usize, scan_len: usize) -> Model {
+        let mut m = Model::new();
+        for i in 0..scan_len.min(1024) {
+            m.scan_list[i] = ((loc as u16) << 3) | (tok & 7);
+        }
+        m.scan_len = scan_len;
+        m.scan_cursor = cursor;
+        m.prev_kind = 2;
+        m.sign_hist[loc.min(1023)] = sh;
+        m.prev_entry = (((loc + 1) as u32) << 3) | 1;
+        m.signs12 = 1;
+        m.bit_pos = 64;
+        m
+    }
+
+    #[test]
+    fn r17_zero_slope_guard_and_pending_pr_unchanged() {
+        let m = Model::new();
+        assert!(m.slope.iter().all(|row| row.iter().all(|&x| x == (0, 0))));
+        assert_eq!(m.todo, [(0, 0, 0); 10]);
+        assert_eq!(m.used, 0);
+        assert_eq!(m.signs12, 0);
+
+        let mut z = r17_sign_model(1, 3, 1, 1, 4);
+        z.bit_pos = 63;
+        let edge = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 0);
+        assert_eq!(z.todo, [(0, 0, 0); 10]);
+        let pending_edge = z.pending;
+        z.bit_pos = 64;
+        let warm = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 1);
+        assert_eq!(z.todo[0], (16, 3, 1));
+        assert_eq!(warm.final_p, edge.final_p);
+        assert_eq!(warm.pr, edge.pr);
+        assert_eq!(warm.share, edge.share);
+        assert_eq!(warm.base_p, edge.base_p);
+        assert_eq!(warm.sel, edge.sel);
+        assert_eq!(z.pending, pending_edge);
+
+        let mut g = r17_sign_model(1, 3, 1, 1, 4);
+        g.slope[16][3] = (96 * 4096, 0);
+        g.bit_pos = 63;
+        let p63 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 0);
+        let pending63 = g.pending;
+        g.bit_pos = 64;
+        let p64 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 1);
+        assert_eq!(g.todo[0], (16, 3, 1));
+        assert_eq!(p64.pr, p63.pr);
+        assert_eq!(p64.share, p63.share);
+        assert_eq!(p64.base_p, p63.base_p);
+        assert_eq!(p64.sel, p63.sel);
+        assert_eq!(g.pending, pending63);
+        assert_eq!(p64.final_p, p63.final_p + 96);
+    }
+
+    #[test]
+    fn r17_sign_inversion_off_gate_and_cursor_guards() {
+        let mut mods = [
+            r17_sign_model(1, 3, 1, 1, 4),
+            r17_sign_model(1, 3, 1, 1, 4),
+        ];
+        mods[0].slope[16][3] = (96 * 4096, 0);
+        mods[0].signs12 = 1; // latest sign positive, adjacent position => +1
+        mods[1].slope[16][3] = (96 * 4096, 0);
+        mods[1].signs12 = 0; // latest sign negative, adjacent position => -1
+        for m in &mut mods {
+            m.bit_pos = 63;
+        }
+        let base_pos = mods[0].predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        let base_neg = mods[1].predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        assert_eq!(base_pos, base_neg);
+        for m in &mut mods {
+            m.bit_pos = 64;
+        }
+        let out_pos = mods[0].predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        let out_neg = mods[1].predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        assert_eq!(out_pos - base_pos, 96);
+        assert_eq!(out_neg - base_neg, -96);
+
+        // Cursor 0 is excluded; cursor > 0 fires.
+        let mut c0 = r17_sign_model(1, 3, 1, 0, 4);
+        let p0 = c0.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(c0.used, 0);
+        let mut c1 = r17_sign_model(1, 3, 1, 1, 4);
+        c1.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(c1.used, 1);
+        assert_eq!(c1.todo[0].0, 16);
+
+        // Off-gate: no put, and stale todo is not applied.
+        let mut off = r17_sign_model(1, 3, 1, 1, 4);
+        off.slope[16][3] = (1234, 17);
+        off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 1);
+        let saved = off.slope;
+        off.prev_kind = 3;
+        let gated = off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 0);
+        off.todo[0] = (16, 3, 3);
+        off.update(1, &gated);
+        assert_eq!(off.slope, saved);
+        assert_eq!(off.used, 0);
+        assert_eq!(off.signs12, 1);
+        let _ = p0;
+    }
+
+    #[test]
+    fn r17_signs12_update_clipping_halving_and_formula() {
+        let mut m = r17_sign_model(1, 3, 1, 1, 8);
+        m.slope[16][3] = (96 * 4096, 0);
+        m.bit_pos = 63;
+        let base = m.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        m.bit_pos = 64;
+        let p = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p.final_p, base + 96);
+        assert_eq!(m.signs12, 1);
+        m.update(1, &p);
+        assert_eq!(m.signs12, 0b11);
+        assert_eq!(m.slope[16][3], (96 * 4096 + 4096 - i64::from(p.final_p), 1));
+        let p2 = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        m.update(0, &p2);
+        assert_eq!(m.signs12, 0b110);
+        let p3 = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        m.update(1, &p3);
+        assert_eq!(m.signs12, 0b1101);
+
+        // Off-gate does not shift signs12.
+        let mut ng = r17_sign_model(1, 3, 1, 1, 4);
+        ng.prev_kind = 3;
+        let off = ng.predict(2048, 7, 2, 1, 0, 0, 0);
+        ng.update(1, &off);
+        assert_eq!(ng.signs12, 1);
+
+        let mut ratio = r17_sign_model(1, 3, 1, 1, 4);
+        ratio.slope[16][3] = (1_000_000, 0);
+        ratio.bit_pos = 63;
+        let rbase = ratio.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        ratio.bit_pos = 64;
+        assert_eq!(ratio.predict(2048, 7, 2, 1, 0, 0, 0).final_p, rbase + 192);
+
+        let mut hi = r17_sign_model(1, 3, 1, 1, 4);
+        hi.slope[16][3] = (192 * 4096, 0);
+        assert_eq!(hi.predict(4095, 7, 2, 1, 0, 0, 0).final_p, 4095);
+        let mut lo = r17_sign_model(1, 3, 1, 1, 4);
+        lo.signs12 = 0;
+        lo.slope[16][3] = (192 * 4096, 0);
+        assert_eq!(lo.predict(1, 7, 2, 1, 0, 0, 0).final_p, 1);
+
+        let mut half = r17_sign_model(1, 3, 1, 1, 4);
+        let ph = half.predict(2048, 7, 2, 1, 0, 0, 0);
+        half.slope[16][0] = (1001, 262143);
+        half.todo[0] = (16, 0, 1);
+        half.used = 1;
+        let s_inc = 1001 + (4096 - i64::from(ph.final_p));
+        half.update(1, &ph);
+        assert_eq!(half.slope[16][0], (s_inc / 2, 131072));
+        assert_eq!(half.used, 0);
+    }
+
+    #[test]
+    fn r17_symmetric_roundtrip() {
+        let entries: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..130)
+            .map(|k| {
+                let bit = ((k * 7 + k / 3) & 1) as u32;
+                let pbase = 256 + ((k * 193) % 3300) as i32;
+                (bit, pbase, 7, 2, 1, 0, 0, 0)
+            })
+            .collect();
+        let configure = |m: &mut Model| {
+            for i in 0..160 {
+                m.scan_list[i] = (((i % 4) as u16) << 3) | ((i % 7) as u16 + 1);
+            }
+            m.scan_len = 160;
+            m.scan_cursor = 0;
+            m.prev_kind = 2;
+        };
+        let (bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, entries.iter().map(|e| e.0).collect::<Vec<_>>());
+        assert_eq!(trace.len(), entries.len());
+
+        let mut st = EncState { enc: BitEncoder::new(), model: Model::new() };
+        configure(&mut st.model);
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            st.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        assert!(st.model.slope[16].iter().any(|&(s, n)| s != 0 && n != 0));
+        assert_ne!(st.model.signs12, 0);
+    }
+
+    fn r18_sign_model(loc: usize, tok: u16, cursor: usize, scan_len: usize) -> Model {
+        let mut m = Model::new();
+        for i in 0..scan_len.min(1024) {
+            m.scan_list[i] = ((loc as u16) << 3) | (tok & 7);
+        }
+        m.scan_len = scan_len;
+        m.scan_cursor = cursor;
+        m.prev_kind = 2;
+        m.prev_entry = (((loc + 1) as u32) << 3) | 1;
+        m.signs12 = 2;
+        m.bit_pos = 64;
+        m
+    }
+
+    #[test]
+    fn r18_zero_guard_and_pending_pr_unchanged() {
+        let mut z = r18_sign_model(1, 3, 2, 4);
+        z.bit_pos = 63;
+        let edge = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 0);
+        let pending_edge = z.pending;
+        z.bit_pos = 64;
+        let warm = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 2);
+        assert_eq!(warm.final_p, edge.final_p);
+        assert_eq!(warm.pr, edge.pr);
+        assert_eq!(warm.share, edge.share);
+        assert_eq!(warm.base_p, edge.base_p);
+        assert_eq!(warm.sel, edge.sel);
+        assert_eq!(z.pending, pending_edge);
+
+        let mut g = r18_sign_model(1, 3, 2, 4);
+        g.slope[17][3] = (96 * 4096, 0);
+        g.bit_pos = 63;
+        let p63 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 0);
+        let pending63 = g.pending;
+        g.bit_pos = 64;
+        let p64 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 2);
+        assert_eq!(g.todo[1], (17, 3, 1));
+        assert_eq!(p64.pr, p63.pr);
+        assert_eq!(p64.share, p63.share);
+        assert_eq!(p64.base_p, p63.base_p);
+        assert_eq!(p64.sel, p63.sel);
+        assert_eq!(g.pending, pending63);
+        assert_eq!(p64.final_p, p63.final_p + 96);
+    }
+
+    #[test]
+    fn r18_sign_inversion_cursor_and_off_gate() {
+        let mut c0 = r18_sign_model(1, 3, 0, 4);
+        c0.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(c0.used, 0);
+        let mut c1 = r18_sign_model(1, 3, 1, 4);
+        c1.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(c1.used, 1);
+        assert_eq!(c1.todo[0].0, 16);
+        let mut c2 = r18_sign_model(1, 3, 2, 4);
+        c2.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(c2.used, 2);
+        assert_eq!(c2.todo[1], (17, 3, 1));
+
+        let mut pos = r18_sign_model(1, 3, 2, 4);
+        let mut neg = r18_sign_model(1, 3, 2, 4);
+        pos.signs12 = 2;
+        neg.signs12 = 0;
+        pos.slope[17][3] = (96 * 4096, 0);
+        neg.slope[17][3] = (96 * 4096, 0);
+        pos.bit_pos = 63;
+        neg.bit_pos = 63;
+        assert_eq!(pos.predict(2048, 7, 2, 1, 0, 0, 0).final_p,
+                   neg.predict(2048, 7, 2, 1, 0, 0, 0).final_p);
+        pos.bit_pos = 64;
+        neg.bit_pos = 64;
+        let pp = pos.predict(2048, 7, 2, 1, 0, 0, 0);
+        let pn = neg.predict(2048, 7, 2, 1, 0, 0, 0);
+        let mut base_pos = r18_sign_model(1, 3, 2, 4);
+        base_pos.signs12 = 2;
+        base_pos.bit_pos = 63;
+        let bpos = base_pos.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        let mut base_neg = r18_sign_model(1, 3, 2, 4);
+        base_neg.signs12 = 0;
+        base_neg.bit_pos = 63;
+        let bneg = base_neg.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        assert_eq!(bpos, bneg);
+        assert_eq!(pp.final_p - bpos, 96);
+        assert_eq!(pn.final_p - bneg, -96);
+
+        let mut off = r18_sign_model(1, 3, 2, 4);
+        off.slope[17][3] = (1234, 17);
+        off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 2);
+        let saved = off.slope;
+        off.prev_kind = 3;
+        let gated = off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 0);
+        off.todo[0] = (17, 3, 3);
+        off.update(1, &gated);
+        assert_eq!(off.slope, saved);
+        assert_eq!(off.used, 0);
+        assert_eq!(off.signs12, 2);
+    }
+
+    fn base_out(m: &mut Model, pbase: i32) -> i32 {
+        m.bit_pos = 63;
+        m.predict(pbase, 7, 2, 1, 0, 0, 0).final_p
+    }
+
+    #[test]
+    fn r18_signs12_clipping_halving_and_roundtrip() {
+        let mut m = r18_sign_model(1, 3, 2, 8);
+        let p = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(m.signs12, 2);
+        m.update(1, &p);
+        assert_eq!(m.signs12, 5);
+        let p2 = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        m.update(0, &p2);
+        assert_eq!(m.signs12, 10);
+
+        let mut ratio = r18_sign_model(1, 3, 2, 4);
+        ratio.slope[17][3] = (1_000_000, 0);
+        let base = base_out(&mut r18_sign_model(1, 3, 2, 4), 2048);
+        ratio.bit_pos = 64;
+        assert_eq!(ratio.predict(2048, 7, 2, 1, 0, 0, 0).final_p, base + 192);
+
+        let mut hi = r18_sign_model(1, 3, 2, 4);
+        hi.slope[17][3] = (192 * 4096, 0);
+        assert_eq!(hi.predict(4095, 7, 2, 1, 0, 0, 0).final_p, 4095);
+        let mut lo = r18_sign_model(1, 3, 2, 4);
+        lo.signs12 = 0;
+        lo.slope[17][3] = (192 * 4096, 0);
+        assert_eq!(lo.predict(1, 7, 2, 1, 0, 0, 0).final_p, 1);
+
+        let mut half = r18_sign_model(1, 3, 2, 4);
+        let ph = half.predict(2048, 7, 2, 1, 0, 0, 0);
+        half.slope[17][0] = (1001, 262143);
+        half.todo[0] = (17, 0, 1);
+        half.used = 1;
+        let s_inc = 1001 + (4096 - i64::from(ph.final_p));
+        half.update(1, &ph);
+        assert_eq!(half.slope[17][0], (s_inc / 2, 131072));
+
+        let entries: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..130)
+            .map(|k| {
+                let bit = ((k * 7 + k / 3) & 1) as u32;
+                let pbase = 256 + ((k * 193) % 3300) as i32;
+                (bit, pbase, 7, 2, 1, 0, 0, 0)
+            })
+            .collect();
+        let configure = |m: &mut Model| {
+            for i in 0..160 {
+                m.scan_list[i] = (((i % 4) as u16) << 3) | ((i % 7) as u16 + 1);
+            }
+            m.scan_len = 160;
+            m.scan_cursor = 0;
+            m.prev_kind = 2;
+        };
+        let (bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, entries.iter().map(|e| e.0).collect::<Vec<_>>());
+        assert_eq!(trace.len(), entries.len());
+        let mut st = EncState { enc: BitEncoder::new(), model: Model::new() };
+        configure(&mut st.model);
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            st.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        assert!(st.model.slope[16].iter().any(|&(s, n)| s != 0 && n != 0));
+        assert!(st.model.slope[17].iter().any(|&(s, n)| s != 0 && n != 0));
+    }
+
+    fn r19_sign_model(loc: usize, tok: u16, cursor: usize, scan_len: usize, signs: u16) -> Model {
+        let mut m = Model::new();
+        for i in 0..scan_len.min(1024) {
+            m.scan_list[i] = ((loc as u16) << 3) | (tok & 7);
+        }
+        m.scan_len = scan_len;
+        m.scan_cursor = cursor;
+        m.prev_kind = 2;
+        m.prev_entry = (((loc + 1) as u32) << 3) | 1;
+        m.signs12 = signs;
+        m.bit_pos = 64;
+        m
+    }
+
+    #[test]
+    fn r19_zero_guard_zero_feature_and_pending_pr_unchanged() {
+        let mut z = r19_sign_model(1, 3, 4, 8, 15);
+        z.bit_pos = 63;
+        let edge = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 0);
+        let pending_edge = z.pending;
+        z.bit_pos = 64;
+        let warm = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(z.used, 3);
+        assert_eq!(z.todo[2], (18, 3, 2));
+        assert_eq!(warm.final_p, edge.final_p);
+        assert_eq!(warm.pr, edge.pr);
+        assert_eq!(warm.share, edge.share);
+        assert_eq!(warm.base_p, edge.base_p);
+        assert_eq!(warm.sel, edge.sel);
+        assert_eq!(z.pending, pending_edge);
+
+        let mut zero = r19_sign_model(1, 3, 4, 8, 3);
+        zero.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(zero.used, 2);
+        assert!(zero.todo[..zero.used].iter().all(|&(j, _, _)| j != 18));
+
+        let mut g = r19_sign_model(1, 3, 4, 8, 15);
+        g.slope[18][3] = (96 * 4096, 0);
+        g.bit_pos = 63;
+        let p63 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 0);
+        let pending63 = g.pending;
+        g.bit_pos = 64;
+        let p64 = g.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(g.used, 3);
+        assert_eq!(g.todo[2], (18, 3, 2));
+        assert_eq!(p64.pr, p63.pr);
+        assert_eq!(p64.share, p63.share);
+        assert_eq!(p64.base_p, p63.base_p);
+        assert_eq!(p64.sel, p63.sel);
+        assert_eq!(g.pending, pending63);
+        assert_eq!(p64.final_p, p63.final_p + 192);
+    }
+
+    #[test]
+    fn r19_sign_inversion_cursor_and_off_gate() {
+        for &(cursor, expect_used, expect_19) in &[(0usize, 0usize, false), (1, 1, false),
+                                                   (2, 2, false), (3, 2, false), (4, 3, true)] {
+            let mut m = r19_sign_model(1, 3, cursor, 8, 15);
+            m.predict(2048, 7, 2, 1, 0, 0, 0);
+            assert_eq!(m.used, expect_used, "cursor {cursor}");
+            assert_eq!(
+                m.todo[..m.used].iter().any(|&(j, _, _)| j == 18),
+                expect_19,
+                "cursor {cursor}"
+            );
+        }
+
+        let mut base_pos = r19_sign_model(1, 3, 4, 8, 15);
+        let mut base_neg = r19_sign_model(1, 3, 4, 8, 0);
+        base_pos.bit_pos = 63;
+        base_neg.bit_pos = 63;
+        assert_eq!(
+            base_pos.predict(2048, 7, 2, 1, 0, 0, 0).final_p,
+            base_neg.predict(2048, 7, 2, 1, 0, 0, 0).final_p
+        );
+        let mut pos = r19_sign_model(1, 3, 4, 8, 15);
+        let mut neg = r19_sign_model(1, 3, 4, 8, 0);
+        pos.slope[18][3] = (96 * 4096, 0);
+        neg.slope[18][3] = (96 * 4096, 0);
+        let ppos = pos.predict(2048, 7, 2, 1, 0, 0, 0);
+        let pneg = neg.predict(2048, 7, 2, 1, 0, 0, 0);
+
+        let mut bpos = r19_sign_model(1, 3, 4, 8, 15);
+        let mut bneg = r19_sign_model(1, 3, 4, 8, 0);
+        bpos.bit_pos = 63;
+        bneg.bit_pos = 63;
+        let bp = bpos.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        let bn = bneg.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        assert_eq!(ppos.final_p - bp, 192);
+        assert_eq!(pneg.final_p - bn, -192);
+
+        let mut off = r19_sign_model(1, 3, 4, 8, 15);
+        off.slope[18][3] = (1234, 17);
+        off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 3);
+        let saved = off.slope;
+        off.prev_kind = 3;
+        let gated = off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(off.used, 0);
+        off.todo[0] = (18, 3, 3);
+        off.update(1, &gated);
+        assert_eq!(off.slope, saved);
+        assert_eq!(off.used, 0);
+        assert_eq!(off.signs12, 15);
+
+        let mut past = r19_sign_model(1, 3, 4, 4, 15);
+        past.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(past.used, 0);
+    }
+
+    #[test]
+    fn r19_clipping_halving_signs12_and_roundtrip() {
+        let mut clip = r19_sign_model(1, 3, 4, 8, 15);
+        clip.slope[16][3] = (192 * 4096, 0);
+        clip.slope[17][3] = (192 * 4096, 0);
+        clip.slope[18][3] = (192 * 4096, 0);
+        clip.bit_pos = 63;
+        let base = clip.predict(2048, 7, 2, 1, 0, 0, 0).final_p;
+        clip.bit_pos = 64;
+        assert_eq!(clip.predict(2048, 7, 2, 1, 0, 0, 0).final_p, base + 384);
+
+        let mut hi = r19_sign_model(1, 3, 4, 8, 15);
+        hi.slope[18][3] = (192 * 4096, 0);
+        assert_eq!(hi.predict(4095, 7, 2, 1, 0, 0, 0).final_p, 4095);
+        let mut lo = r19_sign_model(1, 3, 4, 8, 0);
+        lo.slope[18][3] = (192 * 4096, 0);
+        assert_eq!(lo.predict(1, 7, 2, 1, 0, 0, 0).final_p, 1);
+
+        let mut half = r19_sign_model(1, 3, 4, 8, 15);
+        let ph = half.predict(2048, 7, 2, 1, 0, 0, 0);
+        half.slope[18][0] = (1001, 262143);
+        half.todo[0] = (18, 0, 1);
+        half.used = 1;
+        let s_inc = 1001 + (4096 - i64::from(ph.final_p));
+        half.update(1, &ph);
+        assert_eq!(half.slope[18][0], (s_inc / 2, 131072));
+
+        let mut m = r19_sign_model(1, 3, 4, 12, 15);
+        let p = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p.scan_sign_loc, Some(1));
+        m.update(1, &p);
+        assert_eq!(m.signs12, 31);
+        let p2 = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        m.update(0, &p2);
+        assert_eq!(m.signs12, 62);
+        m.prev_kind = 3;
+        let off = m.predict(2048, 7, 2, 1, 0, 0, 0);
+        m.update(1, &off);
+        assert_eq!(m.signs12, 62);
+
+        let entries: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..140)
+            .map(|k| {
+                let bit = u32::from(k % 3 == 0);
+                let pbase = 256 + ((k * 193) % 3300) as i32;
+                (bit, pbase, 7, 2, 1, 0, 0, 0)
+            })
+            .collect();
+        let configure = |m: &mut Model| {
+            for i in 0..180 {
+                m.scan_list[i] = (((i % 4) as u16) << 3) | ((i % 7) as u16 + 1);
+            }
+            m.scan_len = 180;
+            m.scan_cursor = 0;
+            m.prev_kind = 2;
+        };
+        let (bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, entries.iter().map(|e| e.0).collect::<Vec<_>>());
+        assert_eq!(trace.len(), entries.len());
+        let mut st = EncState { enc: BitEncoder::new(), model: Model::new() };
+        configure(&mut st.model);
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            st.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        assert!(st.model.slope[18].iter().any(|&(s, n)| s != 0 && n != 0));
+    }
+
+    fn slope_r21_model(bit_pos: u64, bool_run: u32, prevbool: i32) -> Model {
+        let mut m = Model::new();
+        m.bit_pos = bit_pos;
+        m.bool_run = bool_run;
+        m.prevbool = prevbool;
+        m.kind_hist[0] = 0x0f;
+        m
+    }
+
+    #[test]
+    fn round12_slope_zero_state_and_inert_off_gate() {
+        let m = Model::new();
+        assert_eq!(m.slope, [[(0i64, 0i64); 8]; 25]);
+        assert_eq!(m.todo, [(0u8, 0u8, 0i8); 10]);
+        assert_eq!(m.used, 0);
+        assert_eq!(m.prevbool, 0);
+
+        let mut off = slope_r21_model(100, 0, 1000);
+        let p = off.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(off.used, 0);
+        assert_eq!(off.slope, [[(0i64, 0i64); 8]; 25]);
+        let _ = p;
+    }
+
+    #[test]
+    fn round12_slope_r21_sign_inversion_and_update() {
+        let pbase = 2048i32;
+        let mut base = slope_r21_model(100, 1, pbase - 512);
+        let p0 = base.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let base_pending = base.pending;
+        let idx = (p0.pb >> 2) as usize;
+        let saved = (40960i64, 4096i64);
+        let q = saved.0 / (saved.1 + 4096);
+
+        let mut pos = slope_r21_model(100, 1, pbase - 512);
+        pos.slope[20][idx] = saved;
+        let pp = pos.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pos.used, 1);
+        assert_eq!(pos.todo[0], (20, idx as u8, 2));
+        assert_eq!(pp.final_p, (p0.final_p + (2 * q) as i32).clamp(1, 4095));
+        assert_eq!(pp.pr, p0.pr);
+        assert_eq!(pp.share, p0.share);
+        assert_eq!(pp.base_p, p0.base_p);
+        assert_eq!(pos.pending, base_pending);
+        assert_eq!(pos.pending.1, p0.final_p);
+        pos.update(1, &pp);
+        base.update(1, &p0);
+        assert_eq!(pos.cal, base.cal);
+        assert_eq!(pos.used, 0);
+        let f = 2i64;
+        let delta = f * (4096 - i64::from(pp.final_p));
+        assert_eq!(pos.slope[20][idx], (saved.0 + delta, saved.1 + 4));
+
+        let mut neg = slope_r21_model(100, 1, pbase + 512);
+        neg.slope[20][idx] = saved;
+        let pn = neg.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(neg.todo[0], (20, idx as u8, -2));
+        assert_eq!(pn.final_p, (p0.final_p - (2 * q) as i32).clamp(1, 4095));
+        assert_eq!(pn.pr, p0.pr);
+        assert_eq!(neg.pending, base_pending);
+        neg.update(1, &pn);
+        let mut base2 = slope_r21_model(100, 1, pbase + 512);
+        let p02 = base2.predict(pbase, 7, 0, 2, 0, 0, 0);
+        base2.update(1, &p02);
+        assert_eq!(neg.cal, base2.cal);
+        let delta_neg = -f * (4096 - i64::from(pn.final_p));
+        assert_eq!(neg.slope[20][idx], (saved.0 + delta_neg, saved.1 + 4));
+        assert_eq!(pn.final_p - p0.final_p, -(pp.final_p - p0.final_p));
+    }
+
+    #[test]
+    fn round12_slope_guard_63_64_and_clipping_halving() {
+        let pbase = 2048i32;
+        let mut zero = slope_r21_model(64, 1, pbase - 512);
+        let pz = zero.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let idx = (pz.pb >> 2) as usize;
+
+        let mut at63 = slope_r21_model(63, 1, pbase - 512);
+        at63.slope[20][idx] = (192i64 * 4096, 0);
+        let p63 = at63.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(at63.used, 0);
+        assert_eq!(p63.final_p, pz.final_p);
+
+        let mut at64 = slope_r21_model(64, 1, pbase - 512);
+        at64.slope[20][idx] = (192i64 * 4096, 0);
+        let p64 = at64.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(at64.used, 1);
+        assert_eq!(p64.final_p, (pz.final_p + 384).clamp(1, 4095));
+
+        // Feature f is clamped to [-3, 3] and the quotient to [-192, 192].
+        let mut bigf = slope_r21_model(100, 1, pbase - 2560);
+        bigf.slope[20][idx] = (192i64 * 4096, 0);
+        let pb = bigf.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(bigf.todo[0], (20, idx as u8, 3));
+        assert_eq!(pb.final_p, (pz.final_p + 384).clamp(1, 4095));
+
+        let mut negclip = slope_r21_model(100, 1, pbase + 2560);
+        negclip.slope[20][idx] = (192i64 * 4096, 0);
+        let pn = negclip.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(negclip.todo[0], (20, idx as u8, -3));
+        assert_eq!(pn.final_p, (pz.final_p - 384).clamp(1, 4095));
+
+        let mut negquot = slope_r21_model(100, 1, pbase - 2560);
+        negquot.slope[20][idx] = (-(192i64 * 4096), 0);
+        let pq = negquot.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(negquot.todo[0], (20, idx as u8, 3));
+        assert_eq!(pq.final_p, (pz.final_p - 384).clamp(1, 4095));
+
+        // Slope energy halves at n >= 262144 after the update.
+        let mut half = slope_r21_model(100, 1, pbase - 512);
+        half.slope[20][idx] = (12345, 262143);
+        let ph = half.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let f = i64::from(half.todo[0].2);
+        let old_s = 12345i64;
+        let want_s = (old_s + f * (4096 - i64::from(ph.final_p))) / 2;
+        half.update(1, &ph);
+        assert_eq!(half.slope[20][idx], (want_s, (262143 + f * f) / 2));
+        assert!(half.slope[20][idx].1 < 262144);
+        assert_eq!(half.used, 0);
+    }
+
+    #[test]
+    fn round12_slope_off_gate_clears_stale_todo() {
+        let pbase = 2048i32;
+        let mut m = slope_r21_model(100, 1, pbase - 512);
+        let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let idx = (p.pb >> 2) as usize;
+        m.slope[20][idx] = (99999, 1234);
+        let reg = m.slope;
+        assert_eq!(m.used, 1);
+        // A second prediction without an update to the first clears used.
+        let off = m.predict(pbase, 7, 1, 1, 0, 0, 0);
+        assert_eq!(m.used, 0);
+        m.update(1, &off);
+        assert_eq!(m.slope, reg);
+        assert_eq!(m.used, 0);
+
+        // Normal on-gate update then off-gate predict/update leaves slope alone.
+        let mut n = slope_r21_model(100, 1, pbase - 512);
+        let pn = n.predict(pbase, 7, 0, 2, 0, 0, 0);
+        n.update(1, &pn);
+        let after = n.slope;
+        let off = n.predict(pbase, 7, 1, 1, 0, 0, 0);
+        assert_eq!(n.used, 0);
+        n.update(0, &off);
+        assert_eq!(n.slope, after);
+    }
+
+    #[test]
+    fn round12_slope_r21_symmetric_roundtrip() {
+        let mut ev = Vec::new();
+        for i in 0..96usize {
+            let p12 = [512i32, 1024, 2048, 3072, 3584][i % 5];
+            ev.push(TestEvent {
+                kind: 0,
+                val: (i * 7 + 1) & 1,
+                param: 2,
+                site: 5,
+                icdf: [0; 16],
+                p12,
+            });
+        }
+        for &(val, bits) in &[(3usize, 4u32), (0x55, 8), (0xabcd, 16), (0x123456, 24)] {
+            ev.push(TestEvent {
+                kind: 2,
+                val,
+                param: bits,
+                site: 6,
+                icdf: [0; 16],
+                p12: 2048,
+            });
+        }
+        for &(val, cap) in &[(2usize, 6u32), (5, 8), (0, 4)] {
+            ev.push(TestEvent {
+                kind: 3,
+                val,
+                param: cap,
+                site: 7,
+                icdf: [0; 16],
+                p12: 2048,
+            });
+        }
+        let ic = make_icdf(5);
+        ev.push(TestEvent { kind: 4, val: 3, param: 5, site: 8, icdf: ic, p12: 2048 });
+        ev.push(TestEvent { kind: 4, val: 1, param: 5, site: 8, icdf: ic, p12: 2048 });
+        let (bytes, decoded, _) = run_events(&ev);
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded.len(), ev.len());
+    }
+
+    #[test]
+    fn round12_slope_r22_bool_hist_imbalance() {
+        let pbase = 2048i32;
+        let mut off = Model::new();
+        off.bit_pos = 100;
+        off.kind_hist[0] = 0x0f;
+        let p_off = off.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(off.used, 0);
+
+        let mut zero = Model::new();
+        zero.bit_pos = 100;
+        zero.kind_hist[0] = 0x1f;
+        let p0 = zero.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let idx = (p0.pb >> 2) as usize;
+
+        let mut pos = Model::new();
+        pos.bit_pos = 100;
+        pos.kind_hist[0] = 0x1f;
+        pos.slope[21][idx] = (4096 * 10, 0);
+        let pp = pos.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pos.used, 1);
+        assert_eq!(pos.todo[0], (21, idx as u8, 1));
+        assert_eq!(pp.final_p, (p0.final_p + 10).clamp(1, 4095));
+        pos.update(0, &pp);
+        let want = 4096 * 10 - i64::from(pp.final_p);
+        assert_eq!(pos.slope[21][idx], (want, 1));
+
+        let mut neg_base = Model::new();
+        neg_base.bit_pos = 100;
+        neg_base.kind_hist[0] = 0x01;
+        let pn0 = neg_base.predict(pbase, 7, 0, 2, 0, 0, 0);
+        let mut neg = Model::new();
+        neg.bit_pos = 100;
+        neg.kind_hist[0] = 0x01;
+        neg.slope[21][idx] = (4096 * 10, 0);
+        let pn = neg.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(neg.todo[0], (21, idx as u8, -3));
+        assert_eq!(pn.final_p, (pn0.final_p - 30).clamp(1, 4095));
+        let _ = p_off;
+    }
+
+    #[test]
+    fn round12_slope_r23_lastword_transition_and_width_bounds() {
+        let pbase = 2048i32;
+        // Width 3, node 0: bit0=1, bit1=0 vs hist bit0=0 => signs +1,-1 => f=-1.
+        let mut base = Model::new();
+        base.bit_pos = 100;
+        base.hist = 0;
+        base.lastword[3] = 0b011;
+        let p0 = base.predict(pbase, 7, 2, 3, 0, 0, 0);
+        let idx = 0usize;
+        let mut pos = Model::new();
+        pos.bit_pos = 100;
+        pos.hist = 0;
+        pos.lastword[3] = 0b011;
+        pos.slope[22][idx] = (4096 * 10, 0);
+        let pp = pos.predict(pbase, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pos.used, 1);
+        assert_eq!(pos.todo[0], (22, idx as u8, -1));
+        assert_eq!(pp.final_p, (p0.final_p - 10).clamp(1, 4095));
+
+        // Positive sign and node clamped to 7 for wide literals.
+        let mut wide = Model::new();
+        wide.bit_pos = 100;
+        wide.hist = 1;
+        wide.lastword[10] = (1u32 << 8) | (1u32 << 9); // node 8/9 bits both 1
+        wide.slope[22][7] = (4096 * 5, 0);
+        let pw = wide.predict(pbase, 7, 2, 10, 8, 0, 0);
+        assert_eq!(wide.used, 1);
+        assert_eq!(wide.todo[0], (22, 7, 1));
+        let mut wide_base = Model::new();
+        wide_base.bit_pos = 100;
+        wide_base.hist = 1;
+        wide_base.lastword[10] = wide.lastword[10];
+        let pw0 = wide_base.predict(pbase, 7, 2, 10, 8, 0, 0);
+        assert_eq!(pw.final_p, (pw0.final_p + 5).clamp(1, 4095));
+
+        // Width 1 never indexes lastword; invalid node widths stay off-gate.
+        let mut one = Model::new();
+        one.bit_pos = 100;
+        let p1 = one.predict(pbase, 7, 2, 1, 0, 0, 0);
+        assert_eq!(one.used, 0);
+        one.update(1, &p1);
+        assert_eq!(one.lastword, [0u32; 25]);
+        for &(nsym, node) in &[(2u32, 1u32), (2, 2), (4, 3), (4, 4), (8, 7)] {
+            let mut m = Model::new();
+            m.bit_pos = 100;
+            let p = m.predict(pbase, 7, 2, nsym, node, 0, 0);
+            assert_eq!(m.used, 0, "nsym={nsym} node={node}");
+            m.update(1, &p);
+        }
+        // All legal widths 2..=24 update lastword with the exact mask and no overflow.
+        let h = 0x15a5_5a5au32;
+        for nsym in 2..=24u32 {
+            let mut m = Model::new();
+            m.bit_pos = 100;
+            m.hist = h;
+            let p = m.predict(pbase, 7, 2, nsym, 0, 0, 0);
+            m.update(1, &p);
+            let want = ((h << 1) | 1) & ((1u32 << nsym) - 1);
+            assert_eq!(m.lastword[nsym as usize], want, "nsym={nsym}");
+            for (w, &word) in m.lastword.iter().enumerate() {
+                if w != nsym as usize {
+                    assert_eq!(word, 0, "nsym={nsym} touched width {w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round12_slope_r23_lastword_update_before_hist_shift() {
+        let pbase = 2048i32;
+        let mut m = Model::new();
+        m.bit_pos = 10;
+        m.hist = 0b101;
+        let p = m.predict(pbase, 7, 2, 3, 0, 0, 0);
+        assert_eq!(m.used, 0);
+        m.update(1, &p);
+        assert_eq!(m.lastword[3], 0b011);
+        assert_eq!(m.hist, 0b1011);
+
+        let mut w = Model::new();
+        w.bit_pos = 10;
+        w.hist = 0x00ff_ffff;
+        let pw = w.predict(pbase, 7, 2, 24, 0, 0, 0);
+        w.update(0, &pw);
+        assert_eq!(w.lastword[24], ((0x00ff_ffffu32 << 1) | 0) & ((1u32 << 24) - 1));
     }
 }
