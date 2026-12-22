@@ -1555,6 +1555,74 @@ impl Model {
             let d = a + 16 * i64::from(4096 - h);
             ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
         };
+        let blend = |v: i32, w: i32| ((16 - w) * h + w * v + 8) >> 4;
+        let mut out = final_p;
+        if k == 16 && self.bit_pos >= 32 {
+            if root && tc == 0 && pr < 768 {
+                out = pr;
+            }
+            if root && tc == 1 && pr - base_p >= 512 {
+                out = blend(squash(inputs[15]), 4);
+            }
+            if root && tc == 2 && inputs[15] >= 384 {
+                out = pr;
+            }
+            if root && tc == 3 && base_p >= 2048 {
+                out = blend(base_p, 12);
+            }
+            if root && tc == 4 && pr >= base_p {
+                out = blend(squash(inputs[15]), 2);
+            }
+            if root && tc == 5 && base_p < 768 {
+                out = pr;
+            }
+            if root && tc == 6 && base_p >= 1536 {
+                out = blend(base_p, 12);
+            }
+            if inner && node == 0x002 && inputs[12] >= 1 {
+                out = blend(base_p, 6);
+            }
+            if inner && node == 0x004 && inputs[35] >= -128 {
+                out = blend(squash(inputs[14]), 1);
+            }
+            if inner && node == 0x104 && z >= 4 {
+                out = blend(squash(inputs[35]), 1);
+            }
+            if inner && node == 0x204 && geo_r >= 24 {
+                out = pr;
+            }
+            if kind == 4 && nsym == 4 && !self.scan_active && base_p >= 768 {
+                out = blend(squash(inputs[20]), 2);
+            }
+            if kind == 4 && nsym == 3 && end >= 64 {
+                out = blend(squash(inputs[28]), 2);
+            }
+            if kind == 4 && nsym == 5 && node < 4 {
+                out = blend(squash(inputs[23]), 1);
+            }
+            if kind == 4 && nsym == 6 && node >= 8 {
+                out = blend(squash(inputs[18]), 1);
+            }
+            if kind == 4 && nsym == 8 && self.scan_len >= 1 {
+                out = blend(squash(inputs[2]), 1);
+            }
+            if kind == 0 && self.bool_run == 0 && self.one_run >= 1 {
+                out = blend(base_p, 6);
+            }
+            if sign && self.bool_run >= 1 {
+                out = blend(squash(inputs[4]), 8);
+            }
+            if kind == 2 && nsym == 2 && self.prev_pb < 24 {
+                out = blend(squash(inputs[2]), 4);
+            }
+            if kind == 2 && nsym >= 3 && self.bool_run >= 1 {
+                out = blend(squash(inputs[2]), 8);
+            }
+            if kind == 3 && inputs[4] >= -128 {
+                out = pr;
+            }
+        }
+        let final_p = out;
         let pred = Prediction {
             pr,
             final_p,
@@ -5819,5 +5887,4034 @@ mod tests {
                 14
             )
         );
+    }
+
+    type R8Entry = (u32, i32, u32, u32, u32, u32, u32, u32);
+
+    fn r8_blend(v: i32, w: i32, h: i32) -> i32 {
+        ((16 - w) * h + w * v + 8) >> 4
+    }
+
+    fn r8_assert_pred_fields_eq(a: &Prediction, b: &Prediction) {
+        assert_eq!(a.pr, b.pr);
+        assert_eq!(a.share, b.share);
+        assert_eq!(a.base_p, b.base_p);
+        assert_eq!(a.sel, b.sel);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.nsym, b.nsym);
+        assert_eq!(a.node, b.node);
+        assert_eq!(a.pb, b.pb);
+        assert_eq!(a.idxs, b.idxs);
+        assert_eq!(a.inputs, b.inputs);
+        assert_eq!(a.suffix_idx, b.suffix_idx);
+        assert_eq!(a.extra, b.extra);
+        assert_eq!(a.extra2, b.extra2);
+        assert_eq!(a.scan_idxs, b.scan_idxs);
+        assert_eq!(a.node_tc_idx, b.node_tc_idx);
+        assert_eq!(a.scan_sign_loc, b.scan_sign_loc);
+        assert_eq!(a.match_pos, b.match_pos);
+    }
+
+    fn r8_assert_state_eq(a: &Model, b: &Model, p: &Prediction) {
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.kind_hist, b.kind_hist);
+        assert_eq!(a.prev_kind, b.prev_kind);
+        assert_eq!(a.prev_pb, b.prev_pb);
+        assert_eq!(a.z, b.z);
+        assert_eq!(a.gap, b.gap);
+        assert_eq!(a.level, b.level);
+        assert_eq!(a.ev, b.ev);
+        assert_eq!(a.pbh, b.pbh);
+        assert_eq!(a.prev_shape, b.prev_shape);
+        assert_eq!(a.lit_hist, b.lit_hist);
+        assert_eq!(a.lit_run, b.lit_run);
+        assert_eq!(a.one_run, b.one_run);
+        assert_eq!(a.lit_l, b.lit_l);
+        assert_eq!(a.one_burst, b.one_burst);
+        assert_eq!(a.scan_end, b.scan_end);
+        assert_eq!(a.scan_i, b.scan_i);
+        assert_eq!(a.scan_ext, b.scan_ext);
+        assert_eq!(a.scan_active, b.scan_active);
+        assert_eq!(a.scan_ext_ok, b.scan_ext_ok);
+        assert_eq!(a.at, b.at);
+        assert_eq!(a.scan_list, b.scan_list);
+        assert_eq!(a.scan_len, b.scan_len);
+        assert_eq!(a.scan_cursor, b.scan_cursor);
+        assert_eq!(a.sign_hist, b.sign_hist);
+        assert_eq!(a.six, b.six);
+        assert_eq!(a.byte, b.byte);
+        assert_eq!(a.gaps, b.gaps);
+        assert_eq!(a.calls, b.calls);
+        assert_eq!(a.alphabets, b.alphabets);
+        assert_eq!(a.r4_q, b.r4_q);
+        assert_eq!(a.prev_entry, b.prev_entry);
+        assert_eq!(a.origin, b.origin);
+        assert_eq!(a.compact, b.compact);
+        assert_eq!(a.bool_run, b.bool_run);
+        assert_eq!(a.last_n, b.last_n);
+        assert_eq!(a.tc, b.tc);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.last_sign_tok, b.last_sign_tok);
+        assert_eq!(a.typed_calls, b.typed_calls);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.shares, b.shares);
+        assert_eq!(a.wide_share, b.wide_share);
+        assert_eq!(a.gain, b.gain);
+        assert_eq!(a.r, b.r);
+        assert_eq!(a.last_sym, b.last_sym);
+        assert_eq!(a.bit_ring, b.bit_ring);
+        assert_eq!(a.bit_pos, b.bit_pos);
+        assert_eq!(a.sym_active_counts, b.sym_active_counts);
+        assert_eq!(a.sym_active_index, b.sym_active_index);
+        for i in 0..N_COUNTERS {
+            assert_eq!(
+                a.counts[i].p_premasked(p.idxs[i]),
+                b.counts[i].p_premasked(p.idxs[i]),
+                "counts[{i}] at idx {}",
+                p.idxs[i]
+            );
+        }
+        for (slot, &counter) in EXTRA_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra[slot] {
+                assert_eq!(
+                    a.counts[counter].p_premasked(idx),
+                    b.counts[counter].p_premasked(idx),
+                    "extra counts[{counter}]"
+                );
+            }
+        }
+        for (slot, &counter) in EXTRA2_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra2[slot] {
+                assert_eq!(
+                    a.counts[counter].p_premasked(idx),
+                    b.counts[counter].p_premasked(idx),
+                    "extra2 counts[{counter}]"
+                );
+            }
+        }
+        for (j, &idx) in p.scan_idxs.iter().enumerate() {
+            if idx != u32::MAX {
+                assert_eq!(a.newcts[j].p_premasked(idx as usize), b.newcts[j].p_premasked(idx as usize));
+            }
+        }
+        if p.node_tc_idx != u32::MAX {
+            assert_eq!(
+                a.node_tc.p_premasked(p.node_tc_idx as usize),
+                b.node_tc.p_premasked(p.node_tc_idx as usize)
+            );
+        }
+        assert_eq!(a.suffix.len(), b.suffix.len());
+        for (x, y) in a.suffix.iter().zip(b.suffix.iter()) {
+            assert_eq!(x.valid, y.valid);
+            assert_eq!(x.sig, y.sig);
+            assert_eq!(x.pos, y.pos);
+        }
+        assert_eq!(a.sym_entries.len(), b.sym_entries.len());
+        for (x, y) in a.sym_entries.iter().zip(b.sym_entries.iter()) {
+            assert_eq!(x.valid, y.valid);
+            assert_eq!(x.key, y.key);
+            assert_eq!(x.counts, y.counts);
+            assert_eq!(x.total, y.total);
+        }
+    }
+
+    fn r8_verify_history<F, G>(
+        make: F,
+        entries: &[R8Entry],
+        expected: G,
+    ) -> Vec<Prediction>
+    where
+        F: Fn() -> Model,
+        G: Fn(usize, &Prediction, &Prediction) -> i32,
+    {
+        let mut enc = EncState { enc: BitEncoder::new(), model: make() };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let trace = enc.model.trace.clone();
+        let bytes = enc.enc.finish();
+        let mut dec = DecState { dec: BitDecoder::new(&bytes), model: make() };
+        for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            assert_eq!(
+                dec.code_bit(pbase, site, kind, nsym, node, tag, shape),
+                bit,
+                "r8 codec bit {idx}"
+            );
+        }
+        assert_eq!(trace, dec.model.trace, "r8 codec traces differ");
+
+        let mut fire = make();
+        let mut base = make();
+        for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            let p_fire = fire.predict(pbase, site, kind, nsym, node, tag, shape);
+            let saved = base.bit_pos;
+            base.bit_pos = 31;
+            let p_base = base.predict(pbase, site, kind, nsym, node, tag, shape);
+            base.bit_pos = saved;
+            r8_assert_pred_fields_eq(&p_fire, &p_base);
+            assert_eq!(p_fire, trace[idx], "r8 trace mismatch at step {idx}");
+            assert_eq!(p_fire.final_p, expected(idx, &p_fire, &p_base));
+            fire.update(bit, &p_fire);
+            base.update(bit, &p_base);
+            r8_assert_state_eq(&fire, &base, &p_fire);
+        }
+        trace
+    }
+
+    #[test]
+    fn round8_r01_root_tc0_low_pr() {
+        let mut probe = root_state(127, 0, 0);
+        probe.bit_pos = 32;
+        let mut lo = 1i32;
+        let mut hi = 4095i32;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if probe.predict(mid, 7, 4, 4, 0x0001_0004, 0, 0).pr >= 768 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let edge_pbase = lo;
+        assert!(edge_pbase > 1);
+
+        let mut below_m = root_state(127, 0, 0);
+        below_m.bit_pos = 32;
+        let below = below_m.predict(edge_pbase - 1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(below.pr < 768);
+        let h_below = hedge_prob(below.share, below.pr, below.base_p);
+        assert_eq!(below.final_p, below.pr);
+        assert_ne!(below.final_p, h_below);
+
+        let mut edge_m = root_state(127, 0, 0);
+        edge_m.bit_pos = 32;
+        let edge = edge_m.predict(edge_pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(edge.pr >= 768);
+        let h_edge = hedge_prob(edge.share, edge.pr, edge.base_p);
+        assert_eq!(edge.final_p, h_edge);
+
+        // Extreme low and high probabilities.
+        let mut low_m = root_state(127, 0, 0);
+        low_m.bit_pos = 32;
+        let low = low_m.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(low.pr < 768);
+        assert_eq!(low.final_p, low.pr);
+        let mut high_m = root_state(127, 0, 0);
+        high_m.bit_pos = 32;
+        let high = high_m.predict(4095, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(high.pr >= 768);
+        assert_eq!(
+            high.final_p,
+            hedge_prob(high.share, high.pr, high.base_p)
+        );
+
+        // 31/32 committed-bit guard.
+        let mut g31 = root_state(127, 0, 0);
+        g31.bit_pos = 31;
+        let p31 = g31.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(p31.pr < 768);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_ne!(p31.final_p, p31.pr);
+
+        // Non-16 k precedence: root tc0 k=28 with positive R09 transition.
+        let mut k28 = root_state(128, 0, 0);
+        k28.bit_pos = 32;
+        seed_r09_positive(&mut k28, 1);
+        let pk = k28.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pk.inputs[22] >= 1);
+        assert!(pk.pr < 768);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 28));
+        assert_ne!(pk.final_p, pk.pr);
+        assert_ne!(pk.final_p, hk);
+
+        // Off-syntax identity: wrong tc, inner, extension, inactive, kind/nsym/node.
+        for &(tc, node, kind, nsym, scan_ext, active) in &[
+            (0u32, 0x0000_0008u32, 4u32, 4u32, false, true),
+            (1, 0x0000_0008, 4, 4, false, true),
+            (0, 0x0001_0004, 4, 4, true, true),
+            (0, 0x0001_0004, 4, 2, false, false),
+            (0, 0x0001_0004, 1, 4, false, true),
+            (0, 0x0001_0004, 4, 2, false, true),
+            (0, 0x0001_0005, 4, 4, false, true),
+        ] {
+            let mut m = root_state(127, 0, tc);
+            m.bit_pos = 32;
+            m.scan_ext = scan_ext;
+            m.scan_active = active;
+            let p = m.predict(1, 7, kind, nsym, node, 0, 0);
+            assert_eq!(
+                p.final_p,
+                hedge_prob(p.share, p.pr, p.base_p),
+                "off-syntax tc={tc} node={node:#x} kind={kind} nsym={nsym} ext={scan_ext} active={active}"
+            );
+        }
+
+        let make = || {
+            let mut m = root_state(127, 0, 0);
+            m.bit_pos = 32;
+            m
+        };
+        let entries = [
+            (1u32, edge_pbase - 1, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (0, edge_pbase - 1, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, 1, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, 640, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, 1, 7, 4, 4, 0x0005, 0, 0),
+        ];
+        let trace = r8_verify_history(make, &entries, |_idx, p, pbase| {
+            if p.kind == 4
+                && p.nsym == 4
+                && p.node == 0x0001_0004
+                && p.pr < 768
+                && p.final_p == p.pr
+            {
+                p.pr
+            } else {
+                pbase.final_p
+            }
+        });
+        assert_eq!(trace[0].final_p, trace[0].pr);
+        assert_eq!(trace[0].pr, below.pr);
+    }
+
+    #[test]
+    fn round8_r02_root_tc1_upward_departure_blend() {
+        let pbase = 2048;
+        let probe = {
+            let mut m = root_state(127, 0, 1);
+            m.bit_pos = 32;
+            m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+        };
+        let sel = probe.sel;
+        let build = |bias: i32| {
+            let mut m = root_state(127, 0, 1);
+            m.bit_pos = 32;
+            m.bias[sel] = bias;
+            m
+        };
+        let mut lo = -600_000i32;
+        let mut hi = 600_000i32;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut m = build(mid);
+            let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+            if p.pr - p.base_p >= 512 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let edge_bias = lo;
+        let mut below_m = build(edge_bias - 1);
+        let below = below_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(below.pr - below.base_p < 512);
+        assert!(below.pr - below.base_p >= 509);
+        assert_eq!(below.final_p, hedge_prob(below.share, below.pr, below.base_p));
+
+        let mut fire_m = build(edge_bias);
+        let fire = fire_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(fire.pr - fire.base_p >= 512);
+        let h = hedge_prob(fire.share, fire.pr, fire.base_p);
+        assert_eq!(squash(0), 2048);
+        assert_eq!(fire.inputs[15], 0);
+        let neutral = r8_blend(2048, 4, h);
+        assert_eq!(fire.final_p, neutral);
+        assert_ne!(fire.final_p, h);
+
+        // Extreme recurrence votes.
+        let idx = fire.extra[1].expect("R02 input counter must be active");
+        let mut hi_m = build(edge_bias);
+        for _ in 0..40 {
+            hi_m.counts[R02_COUNTER].update_premasked(idx, 1);
+        }
+        let hi_v = hi_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        // Re-seed after predicting (predict is read-only for counters).
+        assert_eq!(hi_v.inputs[15], 768);
+        let h_hi = hedge_prob(hi_v.share, hi_v.pr, hi_v.base_p);
+        assert_eq!(hi_v.final_p, r8_blend(squash(768), 4, h_hi));
+        assert_ne!(hi_v.final_p, neutral);
+
+        let mut lo_m = build(edge_bias);
+        for _ in 0..40 {
+            lo_m.counts[R02_COUNTER].update_premasked(idx, 0);
+        }
+        let lo_v = lo_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(lo_v.inputs[15], -768);
+        let h_lo = hedge_prob(lo_v.share, lo_v.pr, lo_v.base_p);
+        assert_eq!(lo_v.final_p, r8_blend(squash(-768), 4, h_lo));
+        assert_ne!(lo_v.final_p, neutral);
+
+        // 31/32 committed-bit guard.
+        let mut g31 = build(edge_bias);
+        g31.bit_pos = 31;
+        let p31 = g31.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(p31.pr - p31.base_p >= 512);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+
+        // Non-16 k precedence: root tc1 long-scan origin lift k=28.
+        let mut kprobe = root_state(129, 66, 1);
+        kprobe.bit_pos = 32;
+        let kp0 = kprobe.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        let ksel = kp0.sel;
+        let kbuild = |bias: i32| {
+            let mut m = root_state(129, 66, 1);
+            m.bit_pos = 32;
+            m.bias[ksel] = bias;
+            m
+        };
+        let mut klo = -600_000i32;
+        let mut khi = 600_000i32;
+        while klo < khi {
+            let mid = klo + (khi - klo) / 2;
+            let mut m = kbuild(mid);
+            let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+            if p.pr - p.base_p >= 512 {
+                khi = mid;
+            } else {
+                klo = mid + 1;
+            }
+        }
+        let mut k28 = kbuild(klo);
+        let pk = k28.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pk.pr - pk.base_p >= 512);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        let blend_k = r8_blend(squash(pk.inputs[15]), 4, hk);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 28));
+        assert_ne!(pk.final_p, blend_k);
+
+        // Off-syntax identity with condition true.
+        for &(tc, node, kind, nsym, scan_ext, active) in &[
+            (0u32, 0x0000_0008u32, 4u32, 4u32, false, true),
+            (1, 0x0000_0008, 4, 4, false, true),
+            (0, 0x0001_0004, 4, 4, true, true),
+            (0, 0x0001_0004, 4, 2, false, false),
+            (0, 0x0001_0004, 1, 4, false, true),
+            (0, 0x0001_0004, 4, 2, false, true),
+            (0, 0x0001_0005, 4, 4, false, true),
+        ] {
+            let mut m = root_state(127, 0, tc);
+            m.bit_pos = 32;
+            m.scan_ext = scan_ext;
+            m.scan_active = active;
+            let p0 = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            m.bias[p0.sel] = 500_000;
+            let p = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            assert!(p.pr - p.base_p >= 512);
+            assert_eq!(
+                p.final_p,
+                hedge_prob(p.share, p.pr, p.base_p),
+                "off-syntax tc={tc} node={node:#x} kind={kind} nsym={nsym} ext={scan_ext} active={active}"
+            );
+        }
+
+        let make = || build(edge_bias);
+        let entries = [
+            (1u32, pbase, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (0, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, pbase, 7, 4, 4, 0x0000_0008, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0001_0005, 0, 0),
+        ];
+        let trace = r8_verify_history(make, &entries, |idx, p, pbase_pred| {
+            if idx < 3 {
+                assert!(p.kind == 4 && p.nsym == 4 && p.node == 0x0001_0004);
+                assert!(p.pr - p.base_p >= 512);
+                let h = hedge_prob(p.share, p.pr, p.base_p);
+                r8_blend(squash(p.inputs[15]), 4, h)
+            } else {
+                pbase_pred.final_p
+            }
+        });
+        assert_eq!(trace[0].final_p, neutral);
+    }
+
+    #[test]
+    fn round8_r03_root_tc2_strong_recurrence() {
+        let pbase = 2048;
+        let probe = {
+            let mut m = root_state(127, 0, 2);
+            m.bit_pos = 32;
+            m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+        };
+        let idx = probe.extra[1].expect("R02 input counter must be active");
+        let seeded = |target: i32| {
+            let mut m = root_state(127, 0, 2);
+            m.bit_pos = 32;
+            for _ in 0..3 {
+                m.counts[R02_COUNTER].update_premasked_target(idx, target);
+            }
+            m
+        };
+        let mut lo = 0i32;
+        let mut hi = 65535i32;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let m = seeded(mid);
+            let v = stretch(m.counts[R02_COUNTER].p_premasked(idx)).clamp(-768, 768);
+            if v >= 384 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let fire_target = lo;
+        let mut below_m = seeded(fire_target - 1);
+        let below = below_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(below.inputs[15] < 384);
+        assert_eq!(below.inputs[15], 383);
+        assert_eq!(below.final_p, hedge_prob(below.share, below.pr, below.base_p));
+
+        let mut fire_m = seeded(fire_target);
+        let fire = fire_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(fire.inputs[15] >= 384);
+        assert_eq!(fire.inputs[15], 384);
+        assert_ne!(fire.final_p, hedge_prob(fire.share, fire.pr, fire.base_p));
+        assert_eq!(fire.final_p, fire.pr);
+
+        // Neutral and extreme recurrence votes.
+        let neutral = {
+            let mut m = root_state(127, 0, 2);
+            m.bit_pos = 32;
+            m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+        };
+        assert_eq!(neutral.inputs[15], 0);
+        assert_eq!(neutral.final_p, hedge_prob(neutral.share, neutral.pr, neutral.base_p));
+
+        let mut pos_m = root_state(127, 0, 2);
+        pos_m.bit_pos = 32;
+        for _ in 0..40 {
+            pos_m.counts[R02_COUNTER].update_premasked(idx, 1);
+        }
+        let pos = pos_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pos.inputs[15], 768);
+        assert_eq!(pos.final_p, pos.pr);
+
+        let mut neg_m = root_state(127, 0, 2);
+        neg_m.bit_pos = 32;
+        for _ in 0..40 {
+            neg_m.counts[R02_COUNTER].update_premasked(idx, 0);
+        }
+        let neg = neg_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(neg.inputs[15], -768);
+        assert_eq!(neg.final_p, hedge_prob(neg.share, neg.pr, neg.base_p));
+
+        // Extreme pr values on the fire side.
+        for &pb in &[1i32, 4095i32] {
+            let mut m = seeded(fire_target);
+            let p = m.predict(pb, 7, 4, 4, 0x0001_0004, 0, 0);
+            assert_eq!(p.inputs[15], 384);
+            assert_eq!(p.final_p, p.pr);
+        }
+
+        // 31/32 committed-bit guard.
+        let mut g31 = seeded(fire_target);
+        g31.bit_pos = 31;
+        let p31 = g31.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p31.inputs[15], 384);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+
+        // Non-16 k precedence: root tc2 low base k=10.
+        let low_probe = {
+            let mut m = root_state(128, 0, 2);
+            m.bit_pos = 32;
+            m.predict(383, 7, 4, 4, 0x0001_0004, 0, 0)
+        };
+        let low_idx = low_probe.extra[1].expect("R02 input counter active");
+        let mut k10 = root_state(128, 0, 2);
+        k10.bit_pos = 32;
+        for _ in 0..40 {
+            k10.counts[R02_COUNTER].update_premasked(low_idx, 1);
+        }
+        let pk = k10.predict(383, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.base_p, 383);
+        assert!(pk.inputs[15] >= 384);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 10));
+        assert_ne!(pk.final_p, pk.pr);
+
+        // Off-syntax identity with condition true.
+        for &(tc, node, kind, nsym, scan_ext, active) in &[
+            (0u32, 0x0000_0008u32, 4u32, 4u32, false, true),
+            (1, 0x0000_0008, 4, 4, false, true),
+            (0, 0x0001_0004, 4, 4, true, true),
+            (0, 0x0001_0004, 4, 2, false, false),
+            (0, 0x0001_0004, 1, 4, false, true),
+            (0, 0x0001_0004, 4, 2, false, true),
+            (0, 0x0001_0005, 4, 4, false, true),
+        ] {
+            let mut m = root_state(127, 0, tc);
+            m.bit_pos = 32;
+            m.scan_ext = scan_ext;
+            m.scan_active = active;
+            let p0 = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            if let Some(i) = p0.extra[1] {
+                for _ in 0..40 {
+                    m.counts[R02_COUNTER].update_premasked(i, 1);
+                }
+            }
+            let p = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            if p0.extra[1].is_some() {
+                assert_eq!(p.inputs[15], 768);
+            }
+            assert_eq!(
+                p.final_p,
+                hedge_prob(p.share, p.pr, p.base_p),
+                "off-syntax tc={tc} node={node:#x} kind={kind} nsym={nsym} ext={scan_ext} active={active}"
+            );
+        }
+
+        let make = || seeded(fire_target);
+        let entries = [
+            (1u32, pbase, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (1, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0000_0008, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0001_0005, 0, 0),
+        ];
+        let trace = r8_verify_history(make, &entries, |idx, p, pbase_pred| {
+            if idx < 3 {
+                assert!(p.kind == 4 && p.nsym == 4 && p.node == 0x0001_0004);
+                assert!(p.inputs[15] >= 384);
+                p.pr
+            } else {
+                pbase_pred.final_p
+            }
+        });
+        assert_eq!(trace[0].final_p, trace[0].pr);
+        assert_eq!(trace[0].inputs[15], 384);
+    }
+
+    #[test]
+    fn round8_r04_root_tc3_high_occupancy_base_anchor() {
+        let mut below_m = root_state(127, 0, 3);
+        below_m.bit_pos = 32;
+        let below = below_m.predict(2047, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(below.base_p, 2047);
+        let h_below = hedge_prob(below.share, below.pr, below.base_p);
+        assert_eq!(below.final_p, h_below);
+
+        let mut fire_m = root_state(127, 0, 3);
+        fire_m.bit_pos = 32;
+        let fire = fire_m.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(fire.base_p, 2048);
+        let h_fire = hedge_prob(fire.share, fire.pr, fire.base_p);
+        let expected = r8_blend(2048, 12, h_fire);
+        assert_eq!(fire.final_p, expected);
+        assert_ne!(fire.final_p, h_fire);
+
+        // Extreme base_p values: low side no fire, high side blend.
+        let mut low_m = root_state(127, 0, 3);
+        low_m.bit_pos = 32;
+        let low = low_m.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(low.base_p, 1);
+        assert_eq!(low.final_p, hedge_prob(low.share, low.pr, low.base_p));
+        let mut high_m = root_state(127, 0, 3);
+        high_m.bit_pos = 32;
+        let high = high_m.predict(4095, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(high.base_p, 4095);
+        let h_high = hedge_prob(high.share, high.pr, high.base_p);
+        assert_eq!(high.final_p, r8_blend(4095, 12, h_high));
+        assert_eq!(high.final_p, 4094);
+
+        // 31/32 committed-bit guard.
+        let mut g31 = root_state(127, 0, 3);
+        g31.bit_pos = 31;
+        let p31 = g31.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_eq!(p31.final_p, h_fire);
+
+        // Non-16 k precedence: root tc3 long-scan high base k=22.
+        let mut k22 = root_state(128, 0, 3);
+        k22.bit_pos = 32;
+        let pk = k22.predict(2048, 7, 4, 4, 0x0001_0004, 0, 0);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        let blend_k = r8_blend(pk.base_p, 12, hk);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 22));
+        assert_ne!(pk.final_p, blend_k);
+
+        // Off-syntax identity with condition true.
+        for &(tc, node, kind, nsym, scan_ext, active) in &[
+            (0u32, 0x0000_0008u32, 4u32, 4u32, false, true),
+            (1, 0x0000_0008, 4, 4, false, true),
+            (0, 0x0001_0004, 4, 4, true, true),
+            (0, 0x0001_0004, 4, 2, false, false),
+            (0, 0x0001_0004, 1, 4, false, true),
+            (0, 0x0001_0004, 4, 2, false, true),
+            (0, 0x0001_0005, 4, 4, false, true),
+        ] {
+            let mut m = root_state(127, 0, tc);
+            m.bit_pos = 32;
+            m.scan_ext = scan_ext;
+            m.scan_active = active;
+            let p = m.predict(2048, 7, kind, nsym, node, 0, 0);
+            assert_eq!(p.base_p, 2048);
+            assert_eq!(
+                p.final_p,
+                hedge_prob(p.share, p.pr, p.base_p),
+                "off-syntax tc={tc} node={node:#x} kind={kind} nsym={nsym} ext={scan_ext} active={active}"
+            );
+        }
+
+        let make = || {
+            let mut m = root_state(127, 0, 3);
+            m.bit_pos = 32;
+            m
+        };
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (0, 2047, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, 3000, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, 2048, 7, 4, 4, 0x0000_0008, 0, 0),
+            (1, 2048, 7, 4, 4, 0x0001_0005, 0, 0),
+        ];
+        let trace = r8_verify_history(make, &entries, |idx, p, pbase_pred| {
+            if idx < 3 {
+                assert!(p.kind == 4 && p.nsym == 4 && p.node == 0x0001_0004);
+                if p.base_p >= 2048 {
+                    let h = hedge_prob(p.share, p.pr, p.base_p);
+                    r8_blend(p.base_p, 12, h)
+                } else {
+                    pbase_pred.final_p
+                }
+            } else {
+                pbase_pred.final_p
+            }
+        });
+        assert_eq!(trace[0].final_p, expected);
+        assert_eq!(trace[1].final_p, hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p));
+    }
+
+    #[test]
+    fn round8_r05_root_tc4_upward_mixer_blend() {
+        let pbase = 2048;
+        let probe = {
+            let mut m = root_state(128, 0, 4);
+            m.bit_pos = 32;
+            m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+        };
+        let sel = probe.sel;
+        let build = |bias: i32| {
+            let mut m = root_state(128, 0, 4);
+            m.bit_pos = 32;
+            m.bias[sel] = bias;
+            m
+        };
+        let mut lo = -600_000i32;
+        let mut hi = 600_000i32;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut m = build(mid);
+            let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+            if p.pr >= p.base_p {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let edge_bias = lo;
+        let mut below_m = build(edge_bias - 1);
+        let below = below_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(below.pr < below.base_p);
+        assert_eq!(below.final_p, hedge_prob(below.share, below.pr, below.base_p));
+
+        let mut edge_m = build(edge_bias);
+        let edge = edge_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(edge.pr >= edge.base_p);
+        let h_edge = hedge_prob(edge.share, edge.pr, edge.base_p);
+        assert_eq!(edge.final_p, r8_blend(2048, 2, h_edge));
+
+        let fire_bias = edge_bias + 2000;
+        let mut fire_m = build(fire_bias);
+        let fire = fire_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(fire.pr >= fire.base_p);
+        let h = hedge_prob(fire.share, fire.pr, fire.base_p);
+        assert_eq!(fire.inputs[15], 0);
+        let neutral = r8_blend(2048, 2, h);
+        assert_eq!(fire.final_p, neutral);
+        assert_ne!(fire.final_p, h);
+
+        // Neutral and extreme recurrence votes.
+        let idx = fire.extra[1].expect("R02 input counter must be active");
+        let mut hi_m = build(fire_bias);
+        for _ in 0..40 {
+            hi_m.counts[R02_COUNTER].update_premasked(idx, 1);
+        }
+        let hi_v = hi_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(hi_v.inputs[15], 768);
+        let h_hi = hedge_prob(hi_v.share, hi_v.pr, hi_v.base_p);
+        assert_eq!(hi_v.final_p, r8_blend(squash(768), 2, h_hi));
+        assert_ne!(hi_v.final_p, neutral);
+
+        let mut lo_m = build(fire_bias);
+        for _ in 0..40 {
+            lo_m.counts[R02_COUNTER].update_premasked(idx, 0);
+        }
+        let lo_v = lo_m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(lo_v.inputs[15], -768);
+        let h_lo = hedge_prob(lo_v.share, lo_v.pr, lo_v.base_p);
+        assert_eq!(lo_v.final_p, r8_blend(squash(-768), 2, h_lo));
+        assert_ne!(lo_v.final_p, neutral);
+
+        // 31/32 committed-bit guard.
+        let mut g31 = build(fire_bias);
+        g31.bit_pos = 31;
+        let p31 = g31.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(p31.pr >= p31.base_p);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+
+        // Non-16 k precedence: root tc4 short-scan mixer temper k=12.
+        let kbuild = |bias: i32| {
+            let mut m = root_state(127, 0, 4);
+            m.bit_pos = 32;
+            m.bias[sel] = bias;
+            m
+        };
+        let mut klo = -600_000i32;
+        let mut khi = 600_000i32;
+        while klo < khi {
+            let mid = klo + (khi - klo) / 2;
+            let mut m = kbuild(mid);
+            let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+            if p.pr >= p.base_p {
+                khi = mid;
+            } else {
+                klo = mid + 1;
+            }
+        }
+        let mut k12 = kbuild(klo);
+        let pk = k12.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pk.pr >= pk.base_p);
+        assert!(pk.pr >= 1024);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        let blend_k = r8_blend(squash(pk.inputs[15]), 2, hk);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 12));
+        assert_ne!(pk.final_p, blend_k);
+
+        // Off-syntax identity with condition true.
+        for &(tc, node, kind, nsym, scan_ext, active) in &[
+            (0u32, 0x0000_0008u32, 4u32, 4u32, false, true),
+            (1, 0x0000_0008, 4, 4, false, true),
+            (0, 0x0001_0004, 4, 4, true, true),
+            (0, 0x0001_0004, 4, 2, false, false),
+            (0, 0x0001_0004, 1, 4, false, true),
+            (0, 0x0001_0004, 4, 2, false, true),
+            (0, 0x0001_0005, 4, 4, false, true),
+        ] {
+            let mut m = root_state(128, 0, tc);
+            m.bit_pos = 32;
+            m.scan_ext = scan_ext;
+            m.scan_active = active;
+            let p0 = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            m.bias[p0.sel] = 500_000;
+            let p = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            assert!(p.pr >= p.base_p);
+            assert_eq!(
+                p.final_p,
+                hedge_prob(p.share, p.pr, p.base_p),
+                "off-syntax tc={tc} node={node:#x} kind={kind} nsym={nsym} ext={scan_ext} active={active}"
+            );
+        }
+
+        let make = || build(fire_bias);
+        let entries = [
+            (1u32, pbase, 7u32, 4u32, 4u32, 0x0001_0004u32, 0u32, 0u32),
+            (0, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0001_0004, 0, 0),
+            (0, pbase, 7, 4, 4, 0x0000_0008, 0, 0),
+            (1, pbase, 7, 4, 4, 0x0001_0005, 0, 0),
+        ];
+        let trace = r8_verify_history(make, &entries, |idx, p, pbase_pred| {
+            if idx < 3 {
+                assert!(p.kind == 4 && p.nsym == 4 && p.node == 0x0001_0004);
+                if p.pr >= p.base_p {
+                    let h = hedge_prob(p.share, p.pr, p.base_p);
+                    r8_blend(squash(p.inputs[15]), 2, h)
+                } else {
+                    pbase_pred.final_p
+                }
+            } else {
+                pbase_pred.final_p
+            }
+        });
+        assert_eq!(trace[0].final_p, neutral);
+    }
+
+    fn r8_w2_blend(h: i32, v: i32, w: i32) -> i32 {
+        ((16 - w) * h + w * v + 8) >> 4
+    }
+
+    fn r8_assert_counter_eq(a: &CounterTable, b: &CounterTable, label: &str) {
+        let n = a.mask() + 1;
+        assert_eq!(b.mask() + 1, n, "{label} mask");
+        for i in 0..n {
+            assert_eq!(
+                a.p_premasked(i),
+                b.p_premasked(i),
+                "{label}[{i}] differs"
+            );
+        }
+    }
+
+    fn r8_w2_assert_state_eq(a: &Model, b: &Model) {
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.kind_hist, b.kind_hist);
+        assert_eq!(a.prev_kind, b.prev_kind);
+        assert_eq!(a.prev_pb, b.prev_pb);
+        assert_eq!(a.z, b.z);
+        assert_eq!(a.gap, b.gap);
+        assert_eq!(a.level, b.level);
+        assert_eq!(a.ev, b.ev);
+        assert_eq!(a.pbh, b.pbh);
+        assert_eq!(a.prev_shape, b.prev_shape);
+        assert_eq!(a.lit_hist, b.lit_hist);
+        assert_eq!(a.lit_run, b.lit_run);
+        assert_eq!(a.one_run, b.one_run);
+        assert_eq!(a.lit_l, b.lit_l);
+        assert_eq!(a.one_burst, b.one_burst);
+        assert_eq!(a.scan_end, b.scan_end);
+        assert_eq!(a.scan_i, b.scan_i);
+        assert_eq!(a.scan_ext, b.scan_ext);
+        assert_eq!(a.scan_active, b.scan_active);
+        assert_eq!(a.scan_ext_ok, b.scan_ext_ok);
+        assert_eq!(a.at, b.at);
+        assert_eq!(a.scan_list, b.scan_list);
+        assert_eq!(a.scan_len, b.scan_len);
+        assert_eq!(a.scan_cursor, b.scan_cursor);
+        assert_eq!(a.sign_hist, b.sign_hist);
+        assert_eq!(a.six, b.six);
+        assert_eq!(a.byte, b.byte);
+        assert_eq!(a.gaps, b.gaps);
+        assert_eq!(a.calls, b.calls);
+        assert_eq!(a.alphabets, b.alphabets);
+        assert_eq!(a.r4_q, b.r4_q);
+        assert_eq!(a.prev_entry, b.prev_entry);
+        assert_eq!(a.origin, b.origin);
+        assert_eq!(a.compact, b.compact);
+        assert_eq!(a.bool_run, b.bool_run);
+        assert_eq!(a.last_n, b.last_n);
+        assert_eq!(a.tc, b.tc);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.last_sign_tok, b.last_sign_tok);
+        assert_eq!(a.typed_calls, b.typed_calls);
+        for i in 0..N_COUNTERS {
+            r8_assert_counter_eq(&a.counts[i], &b.counts[i], &format!("counts[{i}]"));
+        }
+        for i in 0..NEW_COUNTERS {
+            r8_assert_counter_eq(&a.newcts[i], &b.newcts[i], &format!("newcts[{i}]"));
+        }
+        r8_assert_counter_eq(&a.node_tc, &b.node_tc, "node_tc");
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.shares, b.shares);
+        assert_eq!(a.wide_share, b.wide_share);
+        assert_eq!(a.gain, b.gain);
+        assert_eq!(a.r, b.r);
+        assert_eq!(a.last_sym, b.last_sym);
+        assert_eq!(a.bit_ring, b.bit_ring);
+        assert_eq!(a.bit_pos, b.bit_pos);
+        assert_eq!(a.suffix.len(), b.suffix.len());
+        for (i, (x, y)) in a.suffix.iter().zip(&b.suffix).enumerate() {
+            assert_eq!((x.valid, x.sig, x.pos), (y.valid, y.sig, y.pos), "suffix[{i}]");
+        }
+        assert_eq!(a.sym_entries.len(), b.sym_entries.len());
+        for (i, (x, y)) in a.sym_entries.iter().zip(&b.sym_entries).enumerate() {
+            assert_eq!(
+                (x.valid, x.key, x.counts, x.total),
+                (y.valid, y.key, y.counts, y.total),
+                "sym_entries[{i}]"
+            );
+        }
+        assert_eq!(a.sym_active_counts, b.sym_active_counts);
+        assert_eq!(a.sym_active_index, b.sym_active_index);
+    }
+
+    fn r8_check_state_update_baseline(
+        configure: impl Fn(&mut Model),
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+        bit: u32,
+        expect_final: i32,
+    ) -> Prediction {
+        let mut a = Model::new();
+        configure(&mut a);
+        let mut b = Model::new();
+        configure(&mut b);
+        let pa = a.predict(pbase, site, kind, nsym, node, tag, shape);
+        let pb = b.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(pa, pb);
+        assert_eq!(pa.final_p, expect_final);
+        let mut baseline_pred = pb;
+        baseline_pred.final_p = hedge_prob(pb.share, pb.pr, pb.base_p);
+        assert_eq!(pa.pr, baseline_pred.pr);
+        assert_eq!(pa.share, baseline_pred.share);
+        assert_eq!(pa.inputs, baseline_pred.inputs);
+        assert_eq!(pa.sel, baseline_pred.sel);
+        a.update(bit, &pa);
+        b.update(bit, &baseline_pred);
+        r8_w2_assert_state_eq(&a, &b);
+        pa
+    }
+
+    #[test]
+    fn round8_r06_root_tc5_sparse_base_mixer_pr() {
+        let config = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 0;
+            m.tc = 5;
+            m.bit_pos = 32;
+        };
+
+        let mut hit = Model::new();
+        config(&mut hit);
+        let p = hit.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p.base_p, 767);
+        assert_eq!(p.share, 57344);
+        assert_eq!(p.final_p, p.pr);
+        let sel = p.sel;
+
+        // Extreme and neutral votes.
+        let mut hi = Model::new();
+        config(&mut hi);
+        hi.bias[sel] = 1_000_000;
+        let ph = hi.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(ph.pr, 4095);
+        assert_eq!(ph.share, 57344);
+        let hh = hedge_prob(ph.share, ph.pr, ph.base_p);
+        assert!(hh < 4095);
+        assert_eq!(ph.final_p, 4095);
+
+        let mut lo = Model::new();
+        config(&mut lo);
+        lo.bias[sel] = -1_000_000;
+        let pl = lo.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pl.pr, 1);
+        assert_eq!(pl.share, 57344);
+        let hl = hedge_prob(pl.share, pl.pr, pl.base_p);
+        assert!(hl > 1);
+        assert_eq!(pl.final_p, 1);
+
+        let mut neutral = Model::new();
+        config(&mut neutral);
+        neutral.shares[4] = 65536;
+        let pn = neutral.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pn.share, 65536);
+        assert_eq!(pn.final_p, pn.pr);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+
+        // Threshold neighbor: base_p == 768 does not fire.
+        let mut edge = Model::new();
+        config(&mut edge);
+        edge.bias[sel] = 1_000_000;
+        let pe = edge.predict(768, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pe.base_p, 768);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+        assert_ne!(pe.final_p, pe.pr);
+
+        // Off-syntax identities: tc neighbors, inner node, extension, inactive.
+        for tc in [4u32, 6, 7] {
+            let mut off = Model::new();
+            config(&mut off);
+            off.tc = tc;
+            off.bias[sel] = -1_000_000;
+            let po = off.predict(767, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(po.final_p, hedge_prob(po.share, po.pr, po.base_p), "tc={tc}");
+        }
+        let mut inner = Model::new();
+        config(&mut inner);
+        inner.bias[sel] = 1_000_000;
+        let pi = inner.predict(767, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(pi.final_p, hedge_prob(pi.share, pi.pr, pi.base_p));
+        let mut ext = Model::new();
+        config(&mut ext);
+        ext.scan_ext = true;
+        ext.bias[sel] = 1_000_000;
+        let px = ext.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(px.final_p, hedge_prob(px.share, px.pr, px.base_p));
+        let mut inactive = Model::new();
+        config(&mut inactive);
+        inactive.scan_active = false;
+        inactive.bias[sel] = 1_000_000;
+        let pin = inactive.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pin.final_p, hedge_prob(pin.share, pin.pr, pin.base_p));
+
+        // Non-16 k precedence: adjacent round-7 k overrides stay calibrated.
+        let mut k24 = Model::new();
+        k24.scan_active = true;
+        k24.scan_ext = false;
+        k24.scan_end = 128;
+        k24.scan_i = 0;
+        k24.tc = 6;
+        k24.bit_pos = 32;
+        let p24 = k24.predict(896, 7, 4, 4, 0x10004, 0, 0);
+        let h24 = hedge_prob(p24.share, p24.pr, p24.base_p);
+        assert_eq!(p24.final_p, calibrate_prob(h24, 24));
+        let mut k12 = Model::new();
+        k12.scan_active = true;
+        k12.scan_ext = false;
+        k12.scan_end = 20;
+        k12.scan_i = 0;
+        k12.tc = 4;
+        k12.bit_pos = 32;
+        k12.bias[sel] = 1_000_000;
+        let p12 = k12.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        let h12 = hedge_prob(p12.share, p12.pr, p12.base_p);
+        assert_eq!(p12.final_p, calibrate_prob(h12, 12));
+
+        // 31/32 committed-bit guard; pr/share/inputs/sel unchanged.
+        let mut base = Model::new();
+        config(&mut base);
+        base.bit_pos = 31;
+        base.bias[sel] = 1_000_000;
+        let p31 = base.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        let mut fire = Model::new();
+        config(&mut fire);
+        fire.bias[sel] = 1_000_000;
+        let p32 = fire.predict(767, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p31.pr, p32.pr);
+        assert_eq!(p31.share, p32.share);
+        assert_eq!(p31.base_p, p32.base_p);
+        assert_eq!(p31.inputs, p32.inputs);
+        assert_eq!(p31.sel, p32.sel);
+        assert_eq!(p31.idxs, p32.idxs);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_eq!(p32.final_p, p32.pr);
+
+        // Update state is identical to the pre-round-8 baseline prediction.
+        let base_cfg = |m: &mut Model| {
+            config(m);
+            m.bias[sel] = 1_000_000;
+        };
+        let _ = r8_check_state_update_baseline(
+            base_cfg,
+            767,
+            7,
+            4,
+            4,
+            0x10004,
+            0,
+            0,
+            1,
+            4095,
+        );
+
+        // Encoder/decoder traces around the threshold.
+        let entries = [
+            (1u32, 767i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+            (0, 767, 7, 4, 4, 0x10004, 0, 0),
+            (1, 768, 7, 4, 4, 0x10004, 0, 0),
+        ];
+        let (_, decoded, trace) = run_configured_bits(
+            |m| {
+                config(m);
+                m.bias[sel] = 1_000_000;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, trace[0].pr);
+        assert_eq!(trace[1].final_p, trace[1].pr);
+        assert_eq!(
+            trace[2].final_p,
+            hedge_prob(trace[2].share, trace[2].pr, trace[2].base_p)
+        );
+    }
+
+    #[test]
+    fn round8_r07_root_tc6_dense_short_base_anchor() {
+        let config = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 0;
+            m.tc = 6;
+            m.bit_pos = 32;
+        };
+
+        // Blend rounding and neutral/extreme votes.
+        assert_eq!(r8_w2_blend(2048, 2048, 12), 2048);
+        assert_eq!(r8_w2_blend(1, 4095, 12), 3072);
+        assert_eq!(r8_w2_blend(4095, 1, 12), 1025);
+
+        let mut probe = Model::new();
+        config(&mut probe);
+        let p0 = probe.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        let sel = p0.sel;
+
+        let mut hi = Model::new();
+        config(&mut hi);
+        hi.bias[sel] = 1_000_000;
+        let ph = hi.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(ph.pr, 4095);
+        assert_eq!(ph.base_p, 1536);
+        assert_eq!(ph.share, 57344);
+        let hh = hedge_prob(ph.share, ph.pr, ph.base_p);
+        assert_eq!(ph.final_p, r8_w2_blend(hh, ph.base_p, 12));
+        assert_ne!(ph.final_p, hh);
+        assert!((1..=4095).contains(&ph.final_p));
+
+        let mut lo = Model::new();
+        config(&mut lo);
+        lo.bias[sel] = -1_000_000;
+        let pl = lo.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pl.pr, 1);
+        let hl = hedge_prob(pl.share, pl.pr, pl.base_p);
+        assert_eq!(pl.final_p, r8_w2_blend(hl, pl.base_p, 12));
+        assert_ne!(pl.final_p, hl);
+        assert!((1..=4095).contains(&pl.final_p));
+
+        let mut neutral = Model::new();
+        config(&mut neutral);
+        neutral.shares[4] = 65536;
+        let pn = neutral.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        let hn = hedge_prob(pn.share, pn.pr, pn.base_p);
+        assert_eq!(hn, pn.pr);
+        assert_eq!(pn.final_p, r8_w2_blend(hn, pn.base_p, 12));
+
+        // Threshold neighbor: base_p == 1535 does not fire.
+        let mut edge = Model::new();
+        config(&mut edge);
+        edge.bias[sel] = 1_000_000;
+        let pe = edge.predict(1535, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(pe.base_p, 1535);
+        let he = hedge_prob(pe.share, pe.pr, pe.base_p);
+        assert_eq!(pe.final_p, he);
+        assert_ne!(pe.final_p, r8_w2_blend(he, pe.base_p, 12));
+
+        // Off-syntax identities: tc neighbors, inner node, extension, inactive.
+        for tc in [5u32, 7] {
+            let mut off = Model::new();
+            config(&mut off);
+            off.tc = tc;
+            off.bias[sel] = 1_000_000;
+            let po = off.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+            assert_eq!(po.final_p, hedge_prob(po.share, po.pr, po.base_p), "tc={tc}");
+        }
+        let mut tc4 = Model::new();
+        config(&mut tc4);
+        tc4.tc = 4;
+        tc4.scan_end = 128;
+        let p4 = tc4.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p4.final_p, hedge_prob(p4.share, p4.pr, p4.base_p));
+        let mut inner = Model::new();
+        config(&mut inner);
+        inner.bias[sel] = 1_000_000;
+        let pi = inner.predict(1536, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(pi.final_p, hedge_prob(pi.share, pi.pr, pi.base_p));
+        let mut ext = Model::new();
+        config(&mut ext);
+        ext.scan_ext = true;
+        ext.bias[sel] = 1_000_000;
+        let px = ext.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(px.final_p, hedge_prob(px.share, px.pr, px.base_p));
+        let mut inactive = Model::new();
+        config(&mut inactive);
+        inactive.scan_active = false;
+        inactive.bias[sel] = 1_000_000;
+        let pin = inactive.predict(1536, 7, 4, 2, 0x10004, 0, 0);
+        assert_eq!(pin.final_p, hedge_prob(pin.share, pin.pr, pin.base_p));
+
+        // Non-16 k precedence: long tc6 root uses round-7 k=24 instead.
+        let mut long = Model::new();
+        long.scan_active = true;
+        long.scan_ext = false;
+        long.scan_end = 128;
+        long.scan_i = 0;
+        long.tc = 6;
+        long.bit_pos = 32;
+        long.bias[sel] = 1_000_000;
+        let plong = long.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        let hlong = hedge_prob(plong.share, plong.pr, plong.base_p);
+        assert_eq!(plong.base_p, 1536);
+        assert_eq!(plong.final_p, calibrate_prob(hlong, 24));
+        assert_ne!(plong.final_p, r8_w2_blend(hlong, plong.base_p, 12));
+
+        // 31/32 committed-bit guard; pr/share/inputs/sel unchanged.
+        let mut base = Model::new();
+        config(&mut base);
+        base.bit_pos = 31;
+        base.bias[sel] = 1_000_000;
+        let p31 = base.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        let mut fire = Model::new();
+        config(&mut fire);
+        fire.bias[sel] = 1_000_000;
+        let p32 = fire.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p31.pr, p32.pr);
+        assert_eq!(p31.share, p32.share);
+        assert_eq!(p31.base_p, p32.base_p);
+        assert_eq!(p31.inputs, p32.inputs);
+        assert_eq!(p31.sel, p32.sel);
+        assert_eq!(p31.idxs, p32.idxs);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_eq!(p32.final_p, r8_w2_blend(hh, p32.base_p, 12));
+
+        // Update state is identical to the pre-round-8 baseline prediction.
+        let base_cfg = |m: &mut Model| {
+            config(m);
+            m.bias[sel] = 1_000_000;
+        };
+        let mut probe2 = Model::new();
+        base_cfg(&mut probe2);
+        let pp = probe2.predict(1536, 7, 4, 4, 0x10004, 0, 0);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        let _ = r8_check_state_update_baseline(
+            base_cfg,
+            1536,
+            7,
+            4,
+            4,
+            0x10004,
+            0,
+            0,
+            1,
+            r8_w2_blend(hp, 1536, 12),
+        );
+
+        // Encoder/decoder traces around the threshold.
+        let entries = [
+            (1u32, 1536i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+            (0, 1535, 7, 4, 4, 0x10004, 0, 0),
+            (1, 1536, 7, 4, 4, 0x10004, 0, 0),
+        ];
+        let (_, decoded, trace) = run_configured_bits(
+            |m| {
+                config(m);
+                m.bias[sel] = 1_000_000;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 0, 1]);
+        let h0 = hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p);
+        assert_eq!(trace[0].final_p, r8_w2_blend(h0, trace[0].base_p, 12));
+        let h1 = hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p);
+        assert_eq!(trace[1].final_p, h1);
+        let h2 = hedge_prob(trace[2].share, trace[2].pr, trace[2].base_p);
+        assert_eq!(trace[2].final_p, r8_w2_blend(h2, trace[2].base_p, 12));
+    }
+
+    fn r8_motif_idx(m: &Model, nsym: u32, node: u32) -> usize {
+        let key = k9_key(nsym, node, m.hist);
+        (key as usize) & m.counts[NODE_MOTIF_COUNTER].mask()
+    }
+
+    #[test]
+    fn round8_r09_inner_low_pair_positive_motif_tempering() {
+        let config = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 0;
+            m.bit_pos = 32;
+        };
+
+        let mut probe = Model::new();
+        config(&mut probe);
+        let p0 = probe.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        let idx = p0.idxs[NODE_MOTIF_COUNTER];
+        assert_eq!(idx, r8_motif_idx(&probe, 4, 0x002));
+        let sel = p0.sel;
+
+        // Threshold neighbors: input == 0 off/neutral, input == 1 fires.
+        let mut neutral = Model::new();
+        config(&mut neutral);
+        neutral.bias[sel] = 1_000_000;
+        let pn = neutral.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(pn.inputs[12], 0);
+        let hn = hedge_prob(pn.share, pn.pr, pn.base_p);
+        assert_eq!(pn.final_p, hn);
+        assert_ne!(pn.final_p, pn.pr);
+
+        let mut hit = Model::new();
+        config(&mut hit);
+        hit.counts[NODE_MOTIF_COUNTER].update_premasked_target(idx, 32816);
+        hit.bias[sel] = 1_000_000;
+        let ph = hit.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(ph.inputs[12], 1);
+        assert_eq!(ph.pr, 4095);
+        assert_eq!(ph.share, 57344);
+        let hh = hedge_prob(ph.share, ph.pr, ph.base_p);
+        assert_eq!(ph.final_p, r8_w2_blend(hh, ph.base_p, 6));
+        assert_ne!(ph.final_p, hh);
+        assert!((1..=4095).contains(&ph.final_p));
+
+        let mut neg = Model::new();
+        config(&mut neg);
+        neg.counts[NODE_MOTIF_COUNTER].update_premasked_target(idx, 32700);
+        neg.bias[sel] = 1_000_000;
+        let pneg = neg.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert!(pneg.inputs[12] < 1);
+        assert_eq!(pneg.final_p, hedge_prob(pneg.share, pneg.pr, pneg.base_p));
+
+        // Blend formula neutral/extreme rounding and bounds.
+        assert_eq!(r8_w2_blend(2048, 2048, 6), 2048);
+        assert_eq!(r8_w2_blend(1, 4095, 6), 1536);
+        assert_eq!(r8_w2_blend(4095, 1, 6), 2560);
+        let mut neutral_share = Model::new();
+        config(&mut neutral_share);
+        neutral_share
+            .counts[NODE_MOTIF_COUNTER]
+            .update_premasked_target(idx, 32816);
+        neutral_share.shares[4] = 65536;
+        neutral_share.bias[sel] = 1_000_000;
+        let pns = neutral_share.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        let hns = hedge_prob(pns.share, pns.pr, pns.base_p);
+        assert_eq!(hns, pns.pr);
+        assert_eq!(pns.final_p, r8_w2_blend(hns, pns.base_p, 6));
+
+        // Extreme base_p votes stay in bounds and follow the weighted blend.
+        for base in [1i32, 4095] {
+            let mut be = Model::new();
+            config(&mut be);
+            be.counts[NODE_MOTIF_COUNTER].update_premasked_target(idx, 32816);
+            be.bias[sel] = 1_000_000;
+            let pbe = be.predict(base, 7, 4, 4, 0x002, 0, 0);
+            assert_eq!(pbe.base_p, base);
+            assert_eq!(pbe.inputs[12], 1);
+            let hbe = hedge_prob(pbe.share, pbe.pr, pbe.base_p);
+            assert_eq!(pbe.final_p, r8_w2_blend(hbe, base, 6));
+            assert!((1..=4095).contains(&pbe.final_p));
+        }
+
+        // Extreme motif counter votes: +768 fires, -768 stays baseline.
+        let mut pos_ext = Model::new();
+        config(&mut pos_ext);
+        for _ in 0..48 {
+            pos_ext.counts[NODE_MOTIF_COUNTER].update_premasked(idx, 1);
+        }
+        pos_ext.bias[sel] = 1_000_000;
+        let ppos = pos_ext.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(ppos.inputs[12], 768);
+        let hpos = hedge_prob(ppos.share, ppos.pr, ppos.base_p);
+        assert_eq!(ppos.final_p, r8_w2_blend(hpos, ppos.base_p, 6));
+
+        let mut neg_ext = Model::new();
+        config(&mut neg_ext);
+        for _ in 0..48 {
+            neg_ext.counts[NODE_MOTIF_COUNTER].update_premasked(idx, 0);
+        }
+        neg_ext.bias[sel] = 1_000_000;
+        let pne = neg_ext.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(pne.inputs[12], -768);
+        assert_eq!(pne.final_p, hedge_prob(pne.share, pne.pr, pne.base_p));
+
+        // Off-syntax identities: node neighbors, root, extension, inactive.
+        for node in [0x104u32, 0x204] {
+            let mut off = Model::new();
+            config(&mut off);
+            let oi = r8_motif_idx(&off, 4, node);
+            off.counts[NODE_MOTIF_COUNTER].update_premasked_target(oi, 32816);
+            let po = off.predict(256, 7, 4, 4, node, 0, 0);
+            assert!(po.inputs[12] >= 1);
+            assert_eq!(
+                po.final_p,
+                hedge_prob(po.share, po.pr, po.base_p),
+                "node={node:#x}"
+            );
+        }
+        let mut root = Model::new();
+        config(&mut root);
+        root.tc = 6;
+        let ri = r8_motif_idx(&root, 4, 0x10004);
+        root.counts[NODE_MOTIF_COUNTER].update_premasked_target(ri, 32816);
+        let prt = root.predict(256, 7, 4, 4, 0x10004, 0, 0);
+        assert!(prt.inputs[12] >= 1);
+        assert_eq!(prt.final_p, hedge_prob(prt.share, prt.pr, prt.base_p));
+        let mut ext = Model::new();
+        config(&mut ext);
+        ext.scan_ext = true;
+        let ei = r8_motif_idx(&ext, 4, 0x002);
+        ext.counts[NODE_MOTIF_COUNTER].update_premasked_target(ei, 32816);
+        let px = ext.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert!(px.inputs[12] >= 1);
+        assert_eq!(px.final_p, hedge_prob(px.share, px.pr, px.base_p));
+        let mut inactive = Model::new();
+        config(&mut inactive);
+        inactive.scan_active = false;
+        let ii = r8_motif_idx(&inactive, 4, 0x002);
+        inactive
+            .counts[NODE_MOTIF_COUNTER]
+            .update_premasked_target(ii, 32816);
+        let pin = inactive.predict(256, 7, 4, 4, 0x002, 0, 0);
+        assert!(pin.inputs[12] >= 1);
+        assert_eq!(pin.final_p, hedge_prob(pin.share, pin.pr, pin.base_p));
+
+        // Non-16 k precedence: long saturated node 002 uses round-7 k=11.
+        let mut k11 = Model::new();
+        k11.scan_active = true;
+        k11.scan_ext = false;
+        k11.scan_end = 128;
+        k11.scan_i = 0;
+        k11.bit_pos = 32;
+        let probe11 = k11.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        let sel11 = probe11.sel;
+        let idx11 = probe11.idxs[NODE_MOTIF_COUNTER];
+        k11.counts[NODE_MOTIF_COUNTER].update_premasked(idx11, 1);
+        k11.bias[sel11] = 1_000_000;
+        let pk = k11.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert!(pk.inputs[12] >= 1);
+        assert!(pk.pr >= 3712);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 11));
+        assert_ne!(pk.final_p, r8_w2_blend(hk, pk.base_p, 6));
+
+        // 31/32 committed-bit guard; pr/share/inputs/sel unchanged.
+        let mut base = Model::new();
+        config(&mut base);
+        base.bit_pos = 31;
+        base.counts[NODE_MOTIF_COUNTER].update_premasked_target(idx, 32816);
+        base.bias[sel] = 1_000_000;
+        let p31 = base.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        let mut fire = Model::new();
+        config(&mut fire);
+        fire.counts[NODE_MOTIF_COUNTER].update_premasked_target(idx, 32816);
+        fire.bias[sel] = 1_000_000;
+        let p32 = fire.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(p31.inputs, p32.inputs);
+        assert_eq!(p31.pr, p32.pr);
+        assert_eq!(p31.share, p32.share);
+        assert_eq!(p31.base_p, p32.base_p);
+        assert_eq!(p31.sel, p32.sel);
+        assert_eq!(p31.idxs, p32.idxs);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_eq!(p32.final_p, r8_w2_blend(hh, p32.base_p, 6));
+
+        // Update state is identical to the pre-round-8 baseline prediction.
+        let base_cfg = |m: &mut Model| {
+            config(m);
+            let i = r8_motif_idx(m, 4, 0x002);
+            m.counts[NODE_MOTIF_COUNTER].update_premasked_target(i, 32816);
+            m.bias[sel] = 1_000_000;
+        };
+        let _ = r8_check_state_update_baseline(
+            base_cfg,
+            2048,
+            7,
+            4,
+            4,
+            0x002,
+            0,
+            0,
+            1,
+            r8_w2_blend(hh, 2048, 6),
+        );
+
+        // Encoder/decoder traces: threshold hit vs neutral input 0.
+        let entries = [(1u32, 2048i32, 7u32, 4u32, 4u32, 0x002u32, 0u32, 0u32)];
+        let run = |seed: bool| {
+            run_configured_bits(
+                move |m| {
+                    config(m);
+                    m.bias[sel] = 1_000_000;
+                    if seed {
+                        let i = r8_motif_idx(m, 4, 0x002);
+                        m.counts[NODE_MOTIF_COUNTER].update_premasked_target(i, 32816);
+                    }
+                },
+                &entries,
+            )
+        };
+        let (_, decoded_fire, trace_fire) = run(true);
+        let (_, decoded_edge, trace_edge) = run(false);
+        assert_eq!(decoded_fire, vec![1]);
+        assert_eq!(decoded_edge, vec![1]);
+        assert_eq!(trace_fire[0].inputs[12], 1);
+        let ht = hedge_prob(
+            trace_fire[0].share,
+            trace_fire[0].pr,
+            trace_fire[0].base_p,
+        );
+        assert_eq!(trace_fire[0].final_p, r8_w2_blend(ht, trace_fire[0].base_p, 6));
+        assert_eq!(trace_edge[0].inputs[12], 0);
+        assert_eq!(
+            trace_edge[0].final_p,
+            hedge_prob(trace_edge[0].share, trace_edge[0].pr, trace_edge[0].base_p)
+        );
+    }
+
+    fn r8_edge_idx0(m: &Model, end: u32, scan_i: u32) -> usize {
+        let r = scan_r(end, scan_i);
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let x = u32::from(x8);
+        let y = u32::from(y8);
+        let mm = x.min(y);
+        let side = u32::from(x > y);
+        let d = scan_diag_level(&m.plane, x, y);
+        (mix_hash(2 * mm + side, d) as usize) & m.newcts[0].mask()
+    }
+
+    #[test]
+    fn round8_r10_inner_balanced_diagonal_vote() {
+        let config = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 0;
+            m.bit_pos = 32;
+        };
+
+        let mut probe = Model::new();
+        config(&mut probe);
+        let p0 = probe.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let idx0 = p0.scan_idxs[0] as usize;
+        assert_eq!(idx0, r8_edge_idx0(&probe, 20, 0));
+        let idx14 = p0.extra[0].unwrap();
+        let sel = p0.sel;
+
+        // Threshold neighbors for inputs[35]: -128 fires, -129 does not.
+        let mut hit = Model::new();
+        config(&mut hit);
+        hit.newcts[0].update_premasked_target(idx0, 16656);
+        hit.bias[sel] = 1_000_000;
+        let ph = hit.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(ph.inputs[35], -128);
+        assert_eq!(ph.pr, 4095);
+        let hh = hedge_prob(ph.share, ph.pr, ph.base_p);
+        let vh = squash(ph.inputs[14]);
+        assert_eq!(ph.final_p, r8_w2_blend(hh, vh, 1));
+        assert_ne!(ph.final_p, hh);
+        assert!((1..=4095).contains(&ph.final_p));
+
+        let mut edge = Model::new();
+        config(&mut edge);
+        edge.newcts[0].update_premasked_target(idx0, 16528);
+        edge.bias[sel] = 1_000_000;
+        let pe = edge.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pe.inputs[35], -129);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        // Neutral default input[35] == 0 fires and neutral input[14] == 0
+        // yields squash(0) == 2048.
+        let mut neutral = Model::new();
+        config(&mut neutral);
+        neutral.bias[sel] = 1_000_000;
+        let pn = neutral.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pn.inputs[35], 0);
+        assert_eq!(pn.inputs[14], 0);
+        assert_eq!(squash(pn.inputs[14]), 2048);
+        let hn = hedge_prob(pn.share, pn.pr, pn.base_p);
+        assert_eq!(pn.final_p, r8_w2_blend(hn, 2048, 1));
+
+        // Blend formula neutral/extreme rounding and bounds.
+        assert_eq!(r8_w2_blend(2048, 2048, 1), 2048);
+        assert_eq!(r8_w2_blend(1, 4095, 1), 257);
+        assert_eq!(r8_w2_blend(4095, 1, 1), 3839);
+
+        // Extreme input[14] votes: +/-768 logits.
+        for (bit, want_input) in [(1u32, 768i32), (0, -768)] {
+            let mut iv = Model::new();
+            config(&mut iv);
+            for _ in 0..48 {
+                iv.counts[R01_COUNTER].update_premasked(idx14, bit);
+            }
+            iv.bias[sel] = 1_000_000;
+            let piv = iv.predict(2048, 7, 4, 4, 0x004, 0, 0);
+            assert_eq!(piv.inputs[14], want_input);
+            assert_eq!(piv.inputs[35], 0);
+            let hiv = hedge_prob(piv.share, piv.pr, piv.base_p);
+            let viv = squash(piv.inputs[14]);
+            assert_eq!(piv.final_p, r8_w2_blend(hiv, viv, 1));
+            assert!((1..=4095).contains(&piv.final_p));
+        }
+
+        // Extreme input[35] votes: +768 fires, -768 stays baseline.
+        let mut pos_ext = Model::new();
+        config(&mut pos_ext);
+        for _ in 0..48 {
+            pos_ext.newcts[0].update_premasked(idx0, 1);
+        }
+        pos_ext.bias[sel] = 1_000_000;
+        let ppos = pos_ext.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(ppos.inputs[35], 768);
+        let hpos = hedge_prob(ppos.share, ppos.pr, ppos.base_p);
+        assert_eq!(ppos.final_p, r8_w2_blend(hpos, squash(ppos.inputs[14]), 1));
+
+        let mut neg_ext = Model::new();
+        config(&mut neg_ext);
+        for _ in 0..48 {
+            neg_ext.newcts[0].update_premasked(idx0, 0);
+        }
+        neg_ext.bias[sel] = 1_000_000;
+        let pne = neg_ext.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pne.inputs[35], -768);
+        assert_eq!(pne.final_p, hedge_prob(pne.share, pne.pr, pne.base_p));
+
+        // Off-syntax identities: node neighbors, root, extension, inactive.
+        for node in [0x002u32, 0x104, 0x204] {
+            let mut off = Model::new();
+            config(&mut off);
+            let po = off.predict(256, 7, 4, 4, node, 0, 0);
+            assert_eq!(
+                po.final_p,
+                hedge_prob(po.share, po.pr, po.base_p),
+                "node={node:#x}"
+            );
+        }
+        let mut root = Model::new();
+        config(&mut root);
+        root.tc = 6;
+        let prt = root.predict(256, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(prt.final_p, hedge_prob(prt.share, prt.pr, prt.base_p));
+        let mut ext = Model::new();
+        config(&mut ext);
+        ext.scan_ext = true;
+        let px = ext.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(px.final_p, hedge_prob(px.share, px.pr, px.base_p));
+        let mut inactive = Model::new();
+        config(&mut inactive);
+        inactive.scan_active = false;
+        let pin = inactive.predict(256, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pin.final_p, hedge_prob(pin.share, pin.pr, pin.base_p));
+
+        // Non-16 k precedence: inner node 004 (kind 4, nsym 4, active,
+        // non-extension) has no overlapping round-7 k != 16 rule; the
+        // nearest reachable non-16 path (extension k=22) stays calibrated.
+        let mut k22 = Model::new();
+        k22.scan_active = true;
+        k22.scan_ext = true;
+        k22.scan_end = 20;
+        k22.scan_i = 2;
+        let (mx, my) = XY[17];
+        let (mx, my) = (usize::from(mx), usize::from(my));
+        k22.plane[32 * (mx + 1) + my] = 3;
+        k22.bit_pos = 32;
+        let pk = k22.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let hk = hedge_prob(pk.share, pk.pr, pk.base_p);
+        assert_eq!(pk.final_p, calibrate_prob(hk, 22));
+        assert_ne!(pk.final_p, r8_w2_blend(hk, squash(pk.inputs[14]), 1));
+
+        // 31/32 committed-bit guard; pr/share/inputs/sel unchanged.
+        let mut base = Model::new();
+        config(&mut base);
+        base.bit_pos = 31;
+        base.bias[sel] = 1_000_000;
+        let p31 = base.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let mut fire = Model::new();
+        config(&mut fire);
+        fire.bias[sel] = 1_000_000;
+        let p32 = fire.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(p31.inputs, p32.inputs);
+        assert_eq!(p31.pr, p32.pr);
+        assert_eq!(p31.share, p32.share);
+        assert_eq!(p31.base_p, p32.base_p);
+        assert_eq!(p31.sel, p32.sel);
+        assert_eq!(p31.idxs, p32.idxs);
+        assert_eq!(p31.final_p, hedge_prob(p31.share, p31.pr, p31.base_p));
+        assert_eq!(p32.final_p, r8_w2_blend(hh, vh, 1));
+
+        // Update state is identical to the pre-round-8 baseline prediction.
+        let base_cfg = |m: &mut Model| {
+            config(m);
+            m.bias[sel] = 1_000_000;
+        };
+        let mut probe2 = Model::new();
+        base_cfg(&mut probe2);
+        let pp = probe2.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        let vp = squash(pp.inputs[14]);
+        let _ = r8_check_state_update_baseline(
+            base_cfg,
+            2048,
+            7,
+            4,
+            4,
+            0x004,
+            0,
+            0,
+            1,
+            r8_w2_blend(hp, vp, 1),
+        );
+
+        // Encoder/decoder traces: default hit vs -129 edge.
+        let entries = [(1u32, 2048i32, 7u32, 4u32, 4u32, 0x004u32, 0u32, 0u32)];
+        let run = |edge_seed: bool| {
+            run_configured_bits(
+                move |m| {
+                    config(m);
+                    m.bias[sel] = 1_000_000;
+                    if edge_seed {
+                        let i = r8_edge_idx0(m, 20, 0);
+                        m.newcts[0].update_premasked_target(i, 16528);
+                    }
+                },
+                &entries,
+            )
+        };
+        let (_, decoded_fire, trace_fire) = run(false);
+        let (_, decoded_edge, trace_edge) = run(true);
+        assert_eq!(decoded_fire, vec![1]);
+        assert_eq!(decoded_edge, vec![1]);
+        assert_eq!(trace_fire[0].inputs[35], 0);
+        let ht = hedge_prob(
+            trace_fire[0].share,
+            trace_fire[0].pr,
+            trace_fire[0].base_p,
+        );
+        assert_eq!(
+            trace_fire[0].final_p,
+            r8_w2_blend(ht, squash(trace_fire[0].inputs[14]), 1)
+        );
+        assert_eq!(trace_edge[0].inputs[35], -129);
+        assert_eq!(
+            trace_edge[0].final_p,
+            hedge_prob(trace_edge[0].share, trace_edge[0].pr, trace_edge[0].base_p)
+        );
+    }
+
+    fn round8_blend(h: i32, v: i32, w: i32) -> i32 {
+        ((16 - w) * h + w * v + 8) >> 4
+    }
+
+    fn round8_state_hash(m: &Model, p: &Prediction) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        macro_rules! hz {
+            ($($e:expr),+ $(,)?) => { $( $e.hash(&mut h); )+ };
+        }
+        hz!(
+            m.hist, m.kind_hist, m.prev_kind, m.prev_pb, m.z, m.gap, m.level,
+            m.ev, m.pbh, m.prev_shape, m.lit_hist, m.lit_run, m.one_run,
+            m.lit_l, m.one_burst, m.scan_end, m.scan_i, m.scan_ext,
+            m.scan_active, m.scan_ext_ok, &m.at[..], &m.scan_list[..],
+            m.scan_len, m.scan_cursor, &m.sign_hist[..], m.six, m.byte,
+            m.gaps, m.calls, m.alphabets, m.r4_q, m.prev_entry, m.origin,
+            m.compact, m.bool_run, m.last_n, m.tc, &m.plane[..],
+            m.last_sign_tok, m.typed_calls, &m.weights[..], m.shared, m.bias,
+            m.visits, m.shares, m.wide_share, m.gain, m.r,
+            &m.last_sym[..], &m.bit_ring[..], m.bit_pos,
+            m.sym_active_counts, m.sym_active_index,
+        );
+        for e in &m.suffix {
+            hz!(e.valid, e.sig, e.pos);
+        }
+        for e in &m.sym_entries {
+            hz!(e.valid, e.key, &e.counts[..], e.total);
+        }
+        for (i, &idx) in p.idxs.iter().enumerate() {
+            m.counts[i].p_premasked(idx).hash(&mut h);
+        }
+        for (slot, &c) in EXTRA_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra[slot] {
+                m.counts[c].p_premasked(idx).hash(&mut h);
+            }
+        }
+        for (slot, &c) in EXTRA2_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra2[slot] {
+                m.counts[c].p_premasked(idx).hash(&mut h);
+            }
+        }
+        for (j, &idx) in p.scan_idxs.iter().enumerate() {
+            if idx != u32::MAX {
+                m.newcts[j].p_premasked(idx as usize).hash(&mut h);
+            }
+        }
+        if p.node_tc_idx != u32::MAX {
+            m.node_tc.p_premasked(p.node_tc_idx as usize).hash(&mut h);
+        }
+        if let Some(loc) = p.scan_sign_loc {
+            m.sign_hist[loc].hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn round8_probe<F: Fn() -> Model>(
+        setup: F,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+        bit: u32,
+    ) -> (Prediction, Prediction) {
+        let mut off = setup();
+        off.bit_pos = 31;
+        let p_off = off.predict(pbase, site, kind, nsym, node, tag, shape);
+
+        let mut on = setup();
+        on.bit_pos = 32;
+        let p_on = on.predict(pbase, site, kind, nsym, node, tag, shape);
+        let mut expected = p_off;
+        expected.final_p = p_on.final_p;
+        assert_eq!(p_on, expected, "R guard may only change final_p");
+
+        let mut a = setup();
+        a.bit_pos = 32;
+        let pa = a.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(pa, p_on);
+        let mut b = setup();
+        b.bit_pos = 32;
+        let mut pb = b.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(pb, p_on);
+        pb.final_p = p_off.final_p;
+        a.update(bit, &pa);
+        b.update(bit, &pb);
+        assert_eq!(
+            round8_state_hash(&a, &pa),
+            round8_state_hash(&b, &pb),
+            "R guard must not change post-update state"
+        );
+        (p_on, p_off)
+    }
+
+    #[test]
+    fn round8_r11_inner_high_node_sparse_edge_vote() {
+        let setup = |z: u8| {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 2;
+            m.tc = 0;
+            m.z = z;
+            m
+        };
+        let args = (256, 7, 4, 4, 0x104, 0, 0);
+        let (p, base) = round8_probe(
+            || setup(4), args.0, args.1, args.2, args.3, args.4, args.5, args.6, 1,
+        );
+        let h = hedge_prob(base.share, base.pr, base.base_p);
+        assert_eq!(base.final_p, h);
+        assert_eq!(base.share, 57344);
+        assert!(base.pr < base.base_p);
+        assert_eq!(p.inputs[35], 0);
+        assert_eq!(p.inputs[35], base.inputs[35]);
+        assert_eq!(p.sel, base.sel);
+        assert!((445 + 64..445 + 96).contains(&p.sel));
+        assert_eq!(p.final_p, round8_blend(h, squash(0), 1));
+        assert_ne!(p.final_p, h);
+
+        // Threshold neighbor z == 3 is outside z >= 4.
+        let (edge, edge_base) = round8_probe(
+            || setup(3), 256, 7, 4, 4, 0x104, 0, 0, 1,
+        );
+        assert_eq!(edge_base.final_p, hedge_prob(edge_base.share, edge_base.pr, edge_base.base_p));
+        assert_eq!(edge.final_p, edge_base.final_p);
+
+        // Extreme votes from the pooled edge counter.
+        let seed_vote = |bit: u32| {
+            move || {
+                let mut m = setup(4);
+                let r = scan_r(m.scan_end, m.scan_i);
+                let (x8, y8) = XY[r.saturating_sub(1) as usize];
+                let (x, y) = (u32::from(x8), u32::from(y8));
+                let mmin = x.min(y);
+                let side = u32::from(x > y);
+                let d = scan_diag_level(&m.plane, x, y);
+                let idx = (mix_hash(2 * mmin + side, d) as usize) & m.newcts[0].mask();
+                for _ in 0..40 {
+                    m.newcts[0].update_premasked(idx, bit);
+                }
+                m
+            }
+        };
+        let (pos, pos_base) = round8_probe(seed_vote(1), 256, 7, 4, 4, 0x104, 0, 0, 1);
+        assert!(pos.inputs[35] > 0);
+        assert_eq!(pos.inputs[35], pos_base.inputs[35]);
+        let vpos = squash(pos.inputs[35]);
+        let hpos = hedge_prob(pos.share, pos.pr, pos.base_p);
+        assert_eq!(pos.final_p, round8_blend(hpos, vpos, 1));
+        assert!(vpos > squash(0));
+        assert_ne!(pos.final_p, p.final_p);
+
+        let (neg, neg_base) = round8_probe(seed_vote(0), 256, 7, 4, 4, 0x104, 0, 0, 0);
+        assert!(neg.inputs[35] < 0);
+        assert_eq!(neg.inputs[35], neg_base.inputs[35]);
+        let vneg = squash(neg.inputs[35]);
+        let hneg = hedge_prob(neg.share, neg.pr, neg.base_p);
+        assert_eq!(neg.final_p, round8_blend(hneg, vneg, 1));
+        assert!(vneg < squash(0));
+        assert_ne!(neg.final_p, p.final_p);
+
+        // Off-syntax: z below threshold, wrong node, extension, inactive, kind/nsym.
+        let wrong_node = setup(4).predict(256, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(wrong_node.final_p, hedge_prob(wrong_node.share, wrong_node.pr, wrong_node.base_p));
+        let mut ext = setup(4);
+        ext.scan_ext = true;
+        let pe = ext.predict(256, 7, 4, 4, 0x104, 0, 0);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+        let inactive = Model::new().predict(256, 7, 4, 4, 0x104, 0, 0);
+        assert_eq!(inactive.final_p, hedge_prob(inactive.share, inactive.pr, inactive.base_p));
+        let other_kind = setup(4).predict(256, 7, 4, 6, 0x104, 0, 0);
+        assert_eq!(other_kind.final_p, hedge_prob(other_kind.share, other_kind.pr, other_kind.base_p));
+
+        // Non-16 k precedence: base_p >= 512 gives k = 12 on the same node.
+        let mut prec = setup(4);
+        prec.bit_pos = 32;
+        let pp = prec.predict(512, 7, 4, 4, 0x104, 0, 0);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        assert_eq!(pp.final_p, calibrate_output(hp, 12));
+        assert_ne!(pp.final_p, round8_blend(hp, squash(pp.inputs[35]), 1));
+
+        // Encode/decode trace: R11 fires at bit_pos == 32.
+        let configure = |m: &mut Model| {
+            let mut s = setup(4);
+            std::mem::swap(m, &mut s);
+            m.bit_pos = 32;
+        };
+        let entries = [
+            (1u32, 256i32, 7u32, 4u32, 4u32, 0x104u32, 0u32, 0u32),
+            (0, 256, 7, 4, 4, 0x104, 0, 0),
+            (1, 256, 7, 4, 4, 0x104, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, base.pr);
+        assert_eq!(trace[0].share, base.share);
+        assert_eq!(trace[0].inputs, base.inputs);
+        assert_eq!(trace[0].sel, base.sel);
+    }
+
+    #[test]
+    fn round8_r12_inner_upper_pair_learned_confidence() {
+        let setup = |end: u32, i: u32| {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = end;
+            m.scan_i = i;
+            m.tc = 0;
+            m.z = 0;
+            m
+        };
+        let (p, base) = round8_probe(|| setup(24, 0), 2048, 7, 4, 4, 0x204, 0, 0, 1);
+        let h = hedge_prob(base.share, base.pr, base.base_p);
+        assert_eq!(base.final_p, h);
+        assert_ne!(h, base.pr);
+        assert_eq!(base.share, 57344);
+        assert_eq!(p.pr, base.pr);
+        assert_eq!(p.share, base.share);
+        assert_eq!(p.inputs, base.inputs);
+        assert_eq!(p.sel, base.sel);
+        assert!((445 + 96..445 + 128).contains(&p.sel));
+        assert_eq!(p.final_p, p.pr);
+        assert_ne!(p.final_p, h);
+
+        // Threshold neighbors: geo_r == 23 is outside geo_r >= 24.
+        let (edge, edge_base) = round8_probe(
+            || setup(23, 0), 2048, 7, 4, 4, 0x204, 0, 0, 1,
+        );
+        assert_eq!(scan_r(23, 0), 23);
+        assert_eq!(edge_base.final_p, hedge_prob(edge_base.share, edge_base.pr, edge_base.base_p));
+        assert_eq!(edge.final_p, edge_base.final_p);
+        let (edge2, edge2_base) = round8_probe(
+            || setup(24, 1), 2048, 7, 4, 4, 0x204, 0, 0, 1,
+        );
+        assert_eq!(scan_r(24, 1), 23);
+        assert_eq!(edge2.final_p, edge2_base.final_p);
+
+        // Neutral and extreme probability votes keep pr regardless of hedge.
+        let extreme = |bias_val: i32| {
+            move || {
+                let mut m = setup(24, 0);
+                let sel = m.predict(2048, 7, 4, 4, 0x204, 0, 0).sel;
+                m.bias[sel] = bias_val;
+                m
+            }
+        };
+        let (hi, hi_base) = round8_probe(extreme(1_000_000), 2048, 7, 4, 4, 0x204, 0, 0, 1);
+        assert_eq!(hi.pr, 4095);
+        assert_eq!(hi.pr, hi_base.pr);
+        assert_eq!(hi.final_p, 4095);
+        assert_eq!(hi.final_p, hi.pr);
+        assert_eq!(hi.inputs, hi_base.inputs);
+        assert_eq!(hi.sel, hi_base.sel);
+
+        let (lo, lo_base) = round8_probe(extreme(-1_000_000), 2048, 7, 4, 4, 0x204, 0, 0, 0);
+        assert_eq!(lo.pr, 1);
+        assert_eq!(lo.pr, lo_base.pr);
+        assert_eq!(lo.final_p, 1);
+        assert_eq!(lo.final_p, lo.pr);
+        assert_eq!(lo.inputs, lo_base.inputs);
+        assert_eq!(lo.sel, lo_base.sel);
+
+        // Off-syntax identity: wrong node, extension, inactive, other nsym, root.
+        for (node, kind, nsym) in [
+            (0x104u32, 4u32, 4u32),
+            (0x002, 4, 4),
+            (0x10004, 4, 4),
+            (0x204, 1, 4),
+            (0x204, 4, 6),
+        ] {
+            let pp = setup(24, 0).predict(2048, 7, kind, nsym, node, 0, 0);
+            let hh = hedge_prob(pp.share, pp.pr, pp.base_p);
+            let expected = if node == 0x104 && kind == 4 && nsym == 4 {
+                calibrate_output(hh, 12)
+            } else {
+                hh
+            };
+            assert_eq!(pp.final_p, expected, "node={node} kind={kind} nsym={nsym}");
+        }
+        let mut ext = setup(24, 0);
+        ext.scan_ext = true;
+        let pe = ext.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+        let inactive = Model::new().predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(
+            inactive.final_p,
+            hedge_prob(inactive.share, inactive.pr, inactive.base_p)
+        );
+
+        // Non-16 k precedence: end >= 128 and base_p < 384 give k = 48.
+        let mut prec = setup(128, 0);
+        prec.bit_pos = 32;
+        let pp = prec.predict(256, 7, 4, 4, 0x204, 0, 0);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        assert_eq!(scan_r(128, 0), 128);
+        assert_eq!(pp.final_p, calibrate_output(hp, 48));
+        assert_ne!(pp.final_p, pp.pr);
+
+        // Encode/decode trace: R12 fires at bit_pos == 32.
+        let configure = |m: &mut Model| {
+            let mut s = setup(24, 0);
+            std::mem::swap(m, &mut s);
+            m.bit_pos = 32;
+        };
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x204u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 4, 0x204, 0, 0),
+            (1, 2048, 7, 4, 4, 0x204, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, base.pr);
+        assert_eq!(trace[0].share, base.share);
+        assert_eq!(trace[0].inputs, base.inputs);
+        assert_eq!(trace[0].sel, base.sel);
+    }
+
+    #[test]
+    fn round8_r13_inactive_cdf_event_recurrence_vote() {
+        let setup = || {
+            let mut m = Model::new();
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = 0;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = 0;
+            m
+        };
+        let (p, base) = round8_probe(|| setup(), 768, 7, 4, 4, 0x008, 0, 0, 1);
+        let h = hedge_prob(base.share, base.pr, base.base_p);
+        assert_eq!(base.base_p, 768);
+        assert_eq!(base.final_p, h);
+        assert_eq!(base.share, 57344);
+        assert_eq!(base.sel, (mix_hash(mix_hash(4, 4), 0x008) as usize) & (HASH_SETS - 1));
+        assert_eq!(p.inputs[20], 0);
+        assert_eq!(p.inputs[20], base.inputs[20]);
+        assert_eq!(p.pr, base.pr);
+        assert_eq!(p.share, base.share);
+        assert_eq!(p.inputs, base.inputs);
+        assert_eq!(p.sel, base.sel);
+        assert_eq!(p.final_p, round8_blend(h, squash(0), 2));
+        assert_ne!(p.final_p, h);
+
+        // Threshold neighbor base_p == 767 is outside base_p >= 768.
+        let (edge, edge_base) = round8_probe(|| setup(), 767, 7, 4, 4, 0x008, 0, 0, 1);
+        assert_eq!(edge_base.base_p, 767);
+        assert_eq!(edge_base.final_p, hedge_prob(edge_base.share, edge_base.pr, edge_base.base_p));
+        assert_eq!(edge.final_p, edge_base.final_p);
+
+        // Neutral and extreme R07 event/node recurrence votes.
+        let seed_vote = |bit: u32| {
+            move || {
+                let mut m = setup();
+                let s_key = mix_hash(4, 0x008);
+                let idx = (mix_hash(s_key, m.ev) as usize)
+                    & m.counts[R07_COUNTER].mask();
+                for _ in 0..40 {
+                    m.counts[R07_COUNTER].update_premasked(idx, bit);
+                }
+                m
+            }
+        };
+        let (pos, pos_base) = round8_probe(seed_vote(1), 768, 7, 4, 4, 0x008, 0, 0, 1);
+        assert!(pos.inputs[20] > 0);
+        assert_eq!(pos.inputs[20], pos_base.inputs[20]);
+        assert_eq!(pos.pr, pos_base.pr);
+        assert_eq!(pos.share, pos_base.share);
+        assert_eq!(pos.sel, pos_base.sel);
+        let vpos = squash(pos.inputs[20]);
+        let hpos = hedge_prob(pos.share, pos.pr, pos.base_p);
+        assert_eq!(pos.final_p, round8_blend(hpos, vpos, 2));
+        assert!(vpos > squash(0));
+        assert_ne!(pos.final_p, p.final_p);
+
+        let (neg, neg_base) = round8_probe(seed_vote(0), 768, 7, 4, 4, 0x008, 0, 0, 0);
+        assert!(neg.inputs[20] < 0);
+        assert_eq!(neg.inputs[20], neg_base.inputs[20]);
+        assert_eq!(neg.pr, neg_base.pr);
+        assert_eq!(neg.share, neg_base.share);
+        assert_eq!(neg.sel, neg_base.sel);
+        let vneg = squash(neg.inputs[20]);
+        let hneg = hedge_prob(neg.share, neg.pr, neg.base_p);
+        assert_eq!(neg.final_p, round8_blend(hneg, vneg, 2));
+        assert!(vneg < squash(0));
+        assert_ne!(neg.final_p, p.final_p);
+
+        // Off-syntax identity: active scan, other nsym/kind, below threshold, flagged root.
+        let mut active = setup();
+        active.scan_active = true;
+        active.scan_end = 20;
+        let pa = active.predict(768, 7, 4, 4, 0x008, 0, 0);
+        assert_eq!(pa.final_p, hedge_prob(pa.share, pa.pr, pa.base_p));
+        for (kind, nsym, node) in [(1u32, 4u32, 0x008u32), (4, 6, 0x008), (4, 2, 0x008), (4, 4, 0x10004)] {
+            let pp = setup().predict(768, 7, kind, nsym, node, 0, 0);
+            let hh = hedge_prob(pp.share, pp.pr, pp.base_p);
+        let expected = hh;
+        assert_eq!(
+            pp.final_p,
+            expected,
+            "kind={kind} nsym={nsym} node={node}"
+        );
+        }
+
+        // Non-16 k precedence on nearby hash path (R13 is disjoint from non-16 k).
+        let mut prec = setup();
+        prec.bit_pos = 32;
+        prec.scan_len = 8;
+        let idx = (mix_hash(0, 0) as usize) & prec.counts[15].mask();
+        prec.counts[15].update_premasked(idx, 0);
+        let pp = prec.predict(2048, 7, 4, 6, 0x0006, 55, 0);
+        assert!(pp.inputs[18] < -256);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        assert_eq!(pp.final_p, calibrate_output(hp, 14));
+        assert_ne!(pp.final_p, hp);
+
+        // Encode/decode trace: R13 fires at bit_pos == 32.
+        let configure = |m: &mut Model| {
+            let mut s = setup();
+            std::mem::swap(m, &mut s);
+            m.bit_pos = 32;
+        };
+        let entries = [
+            (1u32, 768i32, 7u32, 4u32, 4u32, 0x008u32, 0u32, 0u32),
+            (0, 768, 7, 4, 4, 0x008, 0, 0),
+            (1, 768, 7, 4, 4, 0x008, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, base.pr);
+        assert_eq!(trace[0].share, base.share);
+        assert_eq!(trace[0].inputs, base.inputs);
+        assert_eq!(trace[0].sel, base.sel);
+    }
+
+    #[test]
+    fn round8_r14_long_scan_entry_call_sequence_vote() {
+        let setup = |end: u32| {
+            let mut m = Model::new();
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = end;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = 0;
+            m
+        };
+        let (p, base) = round8_probe(|| setup(64), 2048, 7, 4, 3, 0x003, 0, 0, 1);
+        let h = hedge_prob(base.share, base.pr, base.base_p);
+        assert_eq!(base.final_p, h);
+        assert_eq!(base.share, 57344);
+        assert_eq!(p.inputs[28], 0);
+        assert_eq!(p.inputs[28], base.inputs[28]);
+        assert_eq!(p.pr, base.pr);
+        assert_eq!(p.share, base.share);
+        assert_eq!(p.inputs, base.inputs);
+        assert_eq!(p.sel, base.sel);
+        assert_eq!(p.final_p, round8_blend(h, squash(0), 2));
+        if h != squash(0) {
+            assert_ne!(p.final_p, h);
+        }
+
+        // Threshold neighbor end == 63 is outside end >= 64.
+        let (edge, edge_base) = round8_probe(
+            || setup(63), 2048, 7, 4, 3, 0x003, 0, 0, 1,
+        );
+        assert_eq!(edge_base.final_p, hedge_prob(edge_base.share, edge_base.pr, edge_base.base_p));
+        assert_eq!(edge.final_p, edge_base.final_p);
+
+        // Neutral and extreme call-sequence votes.
+        let seed_vote = |bit: u32| {
+            move || {
+                let mut m = setup(64);
+                let s_key = mix_hash(3, 0x003);
+                let idx = (mix_hash(s_key, m.calls) as usize)
+                    & m.counts[CALL_SEQ_COUNTER].mask();
+                for _ in 0..40 {
+                    m.counts[CALL_SEQ_COUNTER].update_premasked(idx, bit);
+                }
+                m
+            }
+        };
+        let (pos, pos_base) = round8_probe(seed_vote(1), 2048, 7, 4, 3, 0x003, 0, 0, 1);
+        assert!(pos.inputs[28] > 0);
+        assert_eq!(pos.inputs[28], pos_base.inputs[28]);
+        assert_eq!(pos.pr, pos_base.pr);
+        assert_eq!(pos.share, pos_base.share);
+        assert_eq!(pos.inputs, pos_base.inputs);
+        assert_eq!(pos.sel, pos_base.sel);
+        let vpos = squash(pos.inputs[28]);
+        let hpos = hedge_prob(pos.share, pos.pr, pos.base_p);
+        assert_eq!(pos.final_p, round8_blend(hpos, vpos, 2));
+        assert!(vpos > squash(0));
+
+        let (neg, neg_base) = round8_probe(seed_vote(0), 2048, 7, 4, 3, 0x003, 0, 0, 0);
+        assert!(neg.inputs[28] < 0);
+        assert_eq!(neg.inputs[28], neg_base.inputs[28]);
+        assert_eq!(neg.pr, neg_base.pr);
+        assert_eq!(neg.share, neg_base.share);
+        assert_eq!(neg.inputs, neg_base.inputs);
+        assert_eq!(neg.sel, neg_base.sel);
+        let vneg = squash(neg.inputs[28]);
+        let hneg = hedge_prob(neg.share, neg.pr, neg.base_p);
+        assert_eq!(neg.final_p, round8_blend(hneg, vneg, 2));
+        assert!(vneg < squash(0));
+
+        // Off-syntax identity: wrong kind, wrong nsym, below threshold, active scan.
+        for (kind, nsym) in [(1u32, 3u32), (4, 2), (4, 4), (4, 6)] {
+            let pp = setup(64).predict(512, 7, kind, nsym, 0x003, 0, 0);
+            let hh = hedge_prob(pp.share, pp.pr, pp.base_p);
+            assert_eq!(pp.final_p, hh, "kind={kind} nsym={nsym}");
+        }
+        let mut active = setup(64);
+        active.scan_active = true;
+        active.scan_end = 20;
+        let pa = active.predict(256, 7, 4, 4, 0x104, 0, 0);
+        assert_eq!(pa.final_p, hedge_prob(pa.share, pa.pr, pa.base_p));
+
+        // Non-16 k precedence on nearby hash path (R14 is disjoint from non-16 k).
+        let mut prec = setup(64);
+        prec.bit_pos = 32;
+        prec.scan_len = 8;
+        let idx = (mix_hash(0, 0) as usize) & prec.counts[15].mask();
+        prec.counts[15].update_premasked(idx, 0);
+        let pp = prec.predict(2048, 7, 4, 6, 0x0006, 55, 0);
+        assert!(pp.inputs[18] < -256);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        assert_eq!(pp.final_p, calibrate_output(hp, 14));
+        assert_ne!(pp.final_p, hp);
+
+        // Encode/decode trace: R14 fires at bit_pos == 32.
+        let configure = |m: &mut Model| {
+            let mut s = setup(64);
+            std::mem::swap(m, &mut s);
+            m.bit_pos = 32;
+        };
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 3u32, 0x003u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 3, 0x003, 0, 0),
+            (1, 2048, 7, 4, 3, 0x003, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, base.pr);
+        assert_eq!(trace[0].share, base.share);
+        assert_eq!(trace[0].inputs, base.inputs);
+        assert_eq!(trace[0].sel, base.sel);
+    }
+
+    #[test]
+    fn round8_r15_five_way_low_child_shape_vote() {
+        let setup = |node: u32, z: u8, prev_shape: u32| {
+            let mut m = Model::new();
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = 0;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = z;
+            m.prev_shape = prev_shape;
+            let _ = node;
+            m
+        };
+        // Find the pr >= 256 threshold (k = 12) on the same five-way path.
+        let mut probe = Model::new();
+        let mut lo = 1i32;
+        let mut hi = 4095i32;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if probe.predict(mid, 7, 4, 5, 3, 0, 0).pr >= 256 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let k12_base = lo;
+        let k16_base = lo - 1;
+        assert!(k16_base >= 1);
+        let (p, base) = round8_probe(
+            || setup(3, 0, 0), k16_base, 7, 4, 5, 3, 0, 0, 1,
+        );
+        assert!(base.pr < 256);
+        let h = hedge_prob(base.share, base.pr, base.base_p);
+        assert_eq!(base.final_p, h);
+        assert_eq!(base.share, 57344);
+        assert_eq!(p.inputs[23], 0);
+        assert_eq!(p.inputs[23], base.inputs[23]);
+        assert_eq!(p.pr, base.pr);
+        assert_eq!(p.share, base.share);
+        assert_eq!(p.inputs, base.inputs);
+        assert_eq!(p.sel, base.sel);
+        assert_eq!(p.final_p, round8_blend(h, squash(0), 1));
+        assert_ne!(p.final_p, h);
+
+        // Threshold neighbor node == 4 is outside node < 4.
+        let (edge, edge_base) = round8_probe(
+            || setup(4, 0, 0), k16_base, 7, 4, 5, 4, 0, 0, 1,
+        );
+        assert!(edge_base.pr < 256);
+        assert_eq!(edge_base.final_p, hedge_prob(edge_base.share, edge_base.pr, edge_base.base_p));
+        assert_eq!(edge.final_p, edge_base.final_p);
+
+        // Neutral and extreme R10 shape votes.
+        let seed_vote = |bit: u32| {
+            move || {
+                let mut m = setup(3, 0, 0);
+                let idx = (mix_hash(0, 0) as usize) & m.counts[R10_COUNTER].mask();
+                for _ in 0..40 {
+                    m.counts[R10_COUNTER].update_premasked(idx, bit);
+                }
+                m
+            }
+        };
+        let (pos, pos_base) = round8_probe(seed_vote(1), k16_base, 7, 4, 5, 3, 0, 0, 1);
+        assert!(pos.inputs[23] > 0);
+        assert_eq!(pos.inputs[23], pos_base.inputs[23]);
+        assert_eq!(pos.pr, pos_base.pr);
+        assert_eq!(pos.share, pos_base.share);
+        assert_eq!(pos.inputs, pos_base.inputs);
+        assert_eq!(pos.sel, pos_base.sel);
+        let vpos = squash(pos.inputs[23]);
+        let hpos = hedge_prob(pos.share, pos.pr, pos.base_p);
+        assert_eq!(pos.final_p, round8_blend(hpos, vpos, 1));
+        assert!(vpos > squash(0));
+        assert_ne!(pos.final_p, p.final_p);
+
+        let (neg, neg_base) = round8_probe(seed_vote(0), k16_base, 7, 4, 5, 3, 0, 0, 0);
+        assert!(neg.inputs[23] < 0);
+        assert_eq!(neg.inputs[23], neg_base.inputs[23]);
+        assert_eq!(neg.pr, neg_base.pr);
+        assert_eq!(neg.share, neg_base.share);
+        assert_eq!(neg.inputs, neg_base.inputs);
+        assert_eq!(neg.sel, neg_base.sel);
+        let vneg = squash(neg.inputs[23]);
+        let hneg = hedge_prob(neg.share, neg.pr, neg.base_p);
+        assert_eq!(neg.final_p, round8_blend(hneg, vneg, 1));
+        assert!(vneg < squash(0));
+        assert_ne!(neg.final_p, p.final_p);
+
+        // Off-syntax identity: wrong kind, wrong nsym, node >= 4.
+        for (kind, nsym) in [(1u32, 5u32), (4, 4), (4, 6)] {
+            let pp = setup(3, 0, 0).predict(512, 7, kind, nsym, 3, 0, 0);
+            let hh = hedge_prob(pp.share, pp.pr, pp.base_p);
+            assert_eq!(pp.final_p, hh, "kind={kind} nsym={nsym}");
+        }
+
+        // Non-16 k precedence: pr >= 256 sets k = 12 while node < 4 holds.
+        let mut prec = setup(3, 0, 0);
+        prec.bit_pos = 32;
+        let pp = prec.predict(k12_base, 7, 4, 5, 3, 0, 0);
+        assert!(pp.pr >= 256);
+        let hp = hedge_prob(pp.share, pp.pr, pp.base_p);
+        assert_eq!(pp.final_p, calibrate_output(hp, 12));
+        assert_ne!(pp.final_p, round8_blend(hp, squash(pp.inputs[23]), 1));
+
+        // Encode/decode trace: R15 fires at bit_pos == 32.
+        let configure = |m: &mut Model| {
+            let mut s = setup(3, 0, 0);
+            std::mem::swap(m, &mut s);
+            m.bit_pos = 32;
+        };
+        let entries = [
+            (1u32, k16_base, 7u32, 4u32, 5u32, 3u32, 0u32, 0u32),
+            (0, k16_base, 7, 4, 5, 3, 0, 0),
+            (1, k16_base, 7, 4, 5, 3, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(configure, &entries);
+        assert_eq!(decoded, vec![1, 0, 1]);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, base.pr);
+        assert_eq!(trace[0].share, base.share);
+        assert_eq!(trace[0].inputs, base.inputs);
+        assert_eq!(trace[0].sel, base.sel);
+    }
+
+    fn round8_blend_ref(h: i32, v: i32, w: i32) -> i32 {
+        ((16 - w) * h + w * v + 8) >> 4
+    }
+
+    fn round7_k_ref(m: &Model, p: &Prediction) -> i64 {
+        let kind = p.kind;
+        let nsym = p.nsym;
+        let node = p.node;
+        let end = m.scan_end;
+        let active = kind == 4 && nsym == 4 && m.scan_active;
+        let flagged = active && node == 0x0001_0004;
+        let root = flagged && !m.scan_ext;
+        let inner = active && !flagged && !m.scan_ext;
+        let geo_r = if active { scan_r(m.scan_end, m.scan_i) } else { 0 };
+        let geo_mass = if active {
+            let (x8, y8) = XY[geo_r.saturating_sub(1) as usize];
+            scan_mass(&m.plane, u32::from(x8), u32::from(y8))
+        } else {
+            0
+        };
+        let sign = sign_literal_gate(
+            kind,
+            nsym,
+            m.prev_kind,
+            m.scan_cursor,
+            m.scan_len,
+        );
+        let mut k = 16i64;
+        if root && m.tc == 0 && end >= 128 && p.inputs[22] >= 1 {
+            k = 28;
+        }
+        if root && m.tc == 1 && end >= 128 && geo_r < 64 {
+            k = 28;
+        }
+        if root && m.tc == 2 && end >= 128 && p.base_p < 384 {
+            k = 10;
+        }
+        if root && m.tc == 3 && end >= 128 && p.base_p >= 896 {
+            k = 22;
+        }
+        if root && m.tc == 4 && end < 128 && p.pr >= 1024 {
+            k = 12;
+        }
+        if root && m.tc == 6 && end >= 128 && p.base_p >= 896 {
+            k = 24;
+        }
+        if root && m.tc == 7 && p.inputs[5] < -384 {
+            k = 10;
+        }
+        if inner && node == 0x002 && end >= 128 && p.pr >= 3712 {
+            k = 11;
+        }
+        if inner && node == 0x104 && p.base_p >= 512 {
+            k = 12;
+        }
+        if inner && node == 0x204 && end >= 128 && p.base_p < 384 {
+            k = 48;
+        }
+        if active && m.scan_ext && geo_mass >= 3 {
+            k = 22;
+        }
+        if kind == 4 && nsym == 5 && p.pr >= 256 {
+            k = 12;
+        }
+        if kind == 4 && nsym == 6 && m.scan_len >= 8 && p.inputs[18] < -256 {
+            k = 14;
+        }
+        if kind == 4 && nsym == 8 && m.scan_len >= 8 && m.prev_pb < 10 {
+            k = 28;
+        }
+        if kind == 4 && nsym == 8 && m.scan_len < 8 && p.inputs[19] >= 256 {
+            k = 10;
+        }
+        if sign && m.bool_run >= 4 {
+            k = 9;
+        }
+        if kind == 2 && nsym >= 3 && p.inputs[2] < 1 {
+            k = 14;
+        }
+        k
+    }
+
+    fn round8_reference_final(m: &Model, p: &Prediction, bit_pos: u64) -> i32 {
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        let k = round7_k_ref(m, p);
+        let mut out = calibrate_output(h, k);
+        if k == 16 && bit_pos >= 32 {
+            let blend = |v: i32, w: i32| round8_blend_ref(h, v, w);
+            let kind = p.kind;
+            let nsym = p.nsym;
+            let node = p.node;
+            let inputs = &p.inputs;
+            if kind == 4 && nsym == 6 && node >= 8 {
+                out = blend(squash(inputs[18]), 1);
+            }
+            if kind == 4 && nsym == 8 && m.scan_len >= 1 {
+                out = blend(squash(inputs[2]), 1);
+            }
+            if kind == 0 && m.bool_run == 0 && m.one_run >= 1 {
+                out = blend(p.base_p, 6);
+            }
+        }
+        out
+    }
+
+    fn assert_round8_state_eq(a: &Model, b: &Model, p: &Prediction) {
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.kind_hist, b.kind_hist);
+        assert_eq!(a.prev_kind, b.prev_kind);
+        assert_eq!(a.prev_pb, b.prev_pb);
+        assert_eq!(a.z, b.z);
+        assert_eq!(a.gap, b.gap);
+        assert_eq!(a.level, b.level);
+        assert_eq!(a.ev, b.ev);
+        assert_eq!(a.pbh, b.pbh);
+        assert_eq!(a.prev_shape, b.prev_shape);
+        assert_eq!(a.lit_hist, b.lit_hist);
+        assert_eq!(a.lit_run, b.lit_run);
+        assert_eq!(a.one_run, b.one_run);
+        assert_eq!(a.lit_l, b.lit_l);
+        assert_eq!(a.one_burst, b.one_burst);
+        assert_eq!(a.scan_end, b.scan_end);
+        assert_eq!(a.scan_i, b.scan_i);
+        assert_eq!(a.scan_ext, b.scan_ext);
+        assert_eq!(a.scan_active, b.scan_active);
+        assert_eq!(a.scan_ext_ok, b.scan_ext_ok);
+        assert_eq!(a.at, b.at);
+        assert_eq!(a.scan_list, b.scan_list);
+        assert_eq!(a.scan_len, b.scan_len);
+        assert_eq!(a.scan_cursor, b.scan_cursor);
+        assert_eq!(a.sign_hist, b.sign_hist);
+        assert_eq!(a.six, b.six);
+        assert_eq!(a.byte, b.byte);
+        assert_eq!(a.gaps, b.gaps);
+        assert_eq!(a.calls, b.calls);
+        assert_eq!(a.alphabets, b.alphabets);
+        assert_eq!(a.r4_q, b.r4_q);
+        assert_eq!(a.prev_entry, b.prev_entry);
+        assert_eq!(a.origin, b.origin);
+        assert_eq!(a.compact, b.compact);
+        assert_eq!(a.bool_run, b.bool_run);
+        assert_eq!(a.last_n, b.last_n);
+        assert_eq!(a.tc, b.tc);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.last_sign_tok, b.last_sign_tok);
+        assert_eq!(a.typed_calls, b.typed_calls);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.shares, b.shares);
+        assert_eq!(a.wide_share, b.wide_share);
+        assert_eq!(a.gain, b.gain);
+        assert_eq!(a.r, b.r);
+        assert_eq!(a.last_sym, b.last_sym);
+        assert_eq!(a.bit_ring, b.bit_ring);
+        assert_eq!(a.bit_pos, b.bit_pos);
+        assert_eq!(a.sym_active_counts, b.sym_active_counts);
+        assert_eq!(a.sym_active_index, b.sym_active_index);
+        let sa = a.suffix[p.suffix_idx];
+        let sb = b.suffix[p.suffix_idx];
+        assert_eq!(sa.valid, sb.valid);
+        assert_eq!(sa.sig, sb.sig);
+        assert_eq!(sa.pos, sb.pos);
+        let ea = a.sym_entries[a.sym_active_index];
+        let eb = b.sym_entries[b.sym_active_index];
+        assert_eq!(ea.valid, eb.valid);
+        assert_eq!(ea.key, eb.key);
+        assert_eq!(ea.counts, eb.counts);
+        assert_eq!(ea.total, eb.total);
+        for i in 0..BASE_COUNTERS {
+            assert_eq!(
+                a.counts[i].p_premasked(p.idxs[i]),
+                b.counts[i].p_premasked(p.idxs[i])
+            );
+        }
+        for c in [LAST_SYM_COUNTER, RUN_COUNTER, NODE_MOTIF_COUNTER, PROB_TRANS_COUNTER] {
+            assert_eq!(
+                a.counts[c].p_premasked(p.idxs[c]),
+                b.counts[c].p_premasked(p.idxs[c])
+            );
+        }
+        for (slot, &counter) in EXTRA_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra[slot] {
+                assert_eq!(
+                    a.counts[counter].p_premasked(idx),
+                    b.counts[counter].p_premasked(idx)
+                );
+            }
+        }
+        for (slot, &counter) in EXTRA2_COUNTERS.iter().enumerate() {
+            if let Some(idx) = p.extra2[slot] {
+                assert_eq!(
+                    a.counts[counter].p_premasked(idx),
+                    b.counts[counter].p_premasked(idx)
+                );
+            }
+        }
+        for j in 0..NEW_COUNTERS {
+            if p.scan_idxs[j] != u32::MAX {
+                let idx = p.scan_idxs[j] as usize;
+                assert_eq!(
+                    a.newcts[j].p_premasked(idx),
+                    b.newcts[j].p_premasked(idx)
+                );
+            }
+        }
+        if p.node_tc_idx != u32::MAX {
+            let idx = p.node_tc_idx as usize;
+            assert_eq!(
+                a.node_tc.p_premasked(idx),
+                b.node_tc.p_premasked(idx)
+            );
+        }
+    }
+
+    fn round8_guard_pair<F: Fn(&mut Model)>(
+        configure: F,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+    ) -> (Prediction, Prediction, Prediction, i64) {
+        let mut off = Model::new();
+        configure(&mut off);
+        off.bit_pos = 31;
+        let mut on = Model::new();
+        configure(&mut on);
+        on.bit_pos = 32;
+        let p_off = off.predict(pbase, site, kind, nsym, node, tag, shape);
+        let p_on = on.predict(pbase, site, kind, nsym, node, tag, shape);
+        let mut a = p_off;
+        let mut b = p_on;
+        a.final_p = 0;
+        b.final_p = 0;
+        assert_eq!(a, b, "non-final_p prediction fields must match the guard-off baseline");
+        let h = hedge_prob(p_on.share, p_on.pr, p_on.base_p);
+        let k = round7_k_ref(&off, &p_off);
+        assert_eq!(p_off.final_p, calibrate_output(h, k));
+        assert_eq!(p_on.final_p, round8_reference_final(&off, &p_on, 32));
+
+        let mut new_state = Model::new();
+        configure(&mut new_state);
+        new_state.bit_pos = 32;
+        let p_new = new_state.predict(pbase, site, kind, nsym, node, tag, shape);
+        let mut base_state = Model::new();
+        configure(&mut base_state);
+        base_state.bit_pos = 32;
+        let p_base_raw = base_state.predict(pbase, site, kind, nsym, node, tag, shape);
+        let mut p_base = p_base_raw;
+        p_base.final_p = calibrate_output(
+            hedge_prob(p_base.share, p_base.pr, p_base.base_p),
+            k,
+        );
+        assert_eq!(p_new.final_p, p_on.final_p);
+        new_state.update(1, &p_new);
+        base_state.update(1, &p_base);
+        assert_round8_state_eq(&new_state, &base_state, &p_new);
+        (p_off, p_on, p_base, k)
+    }
+
+    fn assert_round8_trace<F: Fn(&mut Model) + Copy>(
+        configure: F,
+        steps: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> Vec<Prediction> {
+        let mut enc_model = Model::new();
+        configure(&mut enc_model);
+        let mut dec_model = Model::new();
+        configure(&mut dec_model);
+        let trace = round7_run_model_trace(enc_model, dec_model, steps);
+        let mut replay = Model::new();
+        configure(&mut replay);
+        let mut baseline = Model::new();
+        configure(&mut baseline);
+        for (i, p) in trace.iter().enumerate() {
+            let bit_pos = replay.bit_pos;
+            let h = hedge_prob(p.share, p.pr, p.base_p);
+            let k = round7_k_ref(&replay, p);
+            assert_eq!(p.final_p, round8_reference_final(&replay, p, bit_pos), "trace {i}");
+            let mut p_base = *p;
+            p_base.final_p = calibrate_output(h, k);
+            replay.update(steps[i].0, p);
+            baseline.update(steps[i].0, &p_base);
+            assert_round8_state_eq(&replay, &baseline, p);
+        }
+        trace
+    }
+
+    #[test]
+    fn round8_r16_six_way_position_suffix() {
+        let h_for = |p: &Prediction| hedge_prob(p.share, p.pr, p.base_p);
+
+        // Neutral vote: fresh position-suffix counter gives input 18 == 0.
+        let (_, neutral, _, k) = round8_guard_pair(
+            |_| {},
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert_eq!(k, 16);
+        assert_eq!(neutral.inputs[18], 0);
+        let h = h_for(&neutral);
+        assert_eq!(neutral.final_p, round8_blend_ref(h, 2048, 1));
+        assert_ne!(neutral.final_p, h);
+
+        // Threshold neighbor node < 8 does not fire; node == 8 does.
+        let (_, node7, _, _) = round8_guard_pair(
+            |_| {},
+            1500,
+            7,
+            4,
+            6,
+            7,
+            55,
+            0,
+        );
+        assert_eq!(node7.final_p, h_for(&node7));
+        let (_, node8, _, _) = round8_guard_pair(
+            |_| {},
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert_eq!(
+            node8.final_p,
+            round8_blend_ref(h_for(&node8), squash(node8.inputs[18]), 1)
+        );
+
+        // Extreme positive and negative position votes.
+        let seed_vote = |bit: u32| {
+            move |x: &mut Model| {
+                let idx = (mix_hash(x.six, x.byte) as usize)
+                    & x.counts[R05_COUNTER].mask();
+                for _ in 0..200 {
+                    x.counts[R05_COUNTER].update_premasked(idx, bit);
+                }
+            }
+        };
+        let (_, neg, _, _) = round8_guard_pair(
+            seed_vote(0),
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert!(neg.inputs[18] <= -256);
+        assert_eq!(
+            neg.final_p,
+            round8_blend_ref(h_for(&neg), squash(neg.inputs[18]), 1)
+        );
+        assert!(neg.final_p < h_for(&neg));
+        let (_, pos, _, _) = round8_guard_pair(
+            seed_vote(1),
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert!(pos.inputs[18] >= 256);
+        assert_eq!(
+            pos.final_p,
+            round8_blend_ref(h_for(&pos), squash(pos.inputs[18]), 1)
+        );
+        assert!(pos.final_p > h_for(&pos));
+
+        // Off-syntax identities.
+        for (kind, nsym, node) in [
+            (4u32, 5u32, 8u32),
+            (4, 7, 8),
+            (4, 6, 7),
+            (0, 6, 8),
+            (2, 1, 8),
+        ] {
+            let (_, p, _, k) = round8_guard_pair(
+                |_| {},
+                1500,
+                7,
+                kind,
+                nsym,
+                node,
+                55,
+                0,
+            );
+            assert_eq!(p.final_p, calibrate_output(h_for(&p), k));
+        }
+
+        // Non-16 k precedence: R05 < -256 and scan_len >= 8 select k=14;
+        // round-7 calibration wins and R16 must not override it.
+        let (_, k14, _, k) = round8_guard_pair(
+            move |x: &mut Model| {
+                x.scan_len = 8;
+                let idx = (mix_hash(x.six, x.byte) as usize)
+                    & x.counts[R05_COUNTER].mask();
+                for _ in 0..200 {
+                    x.counts[R05_COUNTER].update_premasked(idx, 0);
+                }
+            },
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert_eq!(k, 14);
+        assert!(k14.inputs[18] <= -256);
+        assert_eq!(
+            k14.final_p,
+            calibrate_output(h_for(&k14), 14)
+        );
+        assert_ne!(
+            k14.final_p,
+            round8_blend_ref(h_for(&k14), squash(k14.inputs[18]), 1)
+        );
+        // Same state with scan_len 7 keeps k=16 and fires.
+        let (_, k16, _, k7) = round8_guard_pair(
+            move |x: &mut Model| {
+                x.scan_len = 7;
+                let idx = (mix_hash(x.six, x.byte) as usize)
+                    & x.counts[R05_COUNTER].mask();
+                for _ in 0..200 {
+                    x.counts[R05_COUNTER].update_premasked(idx, 0);
+                }
+            },
+            1500,
+            7,
+            4,
+            6,
+            8,
+            55,
+            0,
+        );
+        assert_eq!(k7, 16);
+        assert_eq!(
+            k16.final_p,
+            round8_blend_ref(h_for(&k16), squash(k16.inputs[18]), 1)
+        );
+
+        // 31/32 committed-bit guard and identical history.
+        let mut g31 = Model::new();
+        g31.bit_pos = 31;
+        let p31 = g31.predict(1500, 7, 4, 6, 8, 55, 0);
+        assert_eq!(p31.final_p, h_for(&p31));
+        let mut g32 = Model::new();
+        g32.bit_pos = 32;
+        let p32 = g32.predict(1500, 7, 4, 6, 8, 55, 0);
+        assert_eq!(p32.final_p, round8_blend_ref(h_for(&p32), 2048, 1));
+        let mut p31_fields = p31;
+        let mut p32_fields = p32;
+        p31_fields.final_p = 0;
+        p32_fields.final_p = 0;
+        assert_eq!(p31_fields, p32_fields);
+
+        // Encode/decode trace, including node threshold and k=14 path.
+        let trace = assert_round8_trace(
+            |m| m.bit_pos = 30,
+            &[
+                (1, 1500, 7, 4, 6, 8, 55, 0),
+                (0, 1500, 7, 4, 6, 7, 55, 0),
+                (1, 1500, 7, 4, 6, 8, 55, 0),
+            ],
+        );
+        assert_eq!(trace[0].final_p, h_for(&trace[0]));
+        assert_eq!(trace[1].final_p, h_for(&trace[1]));
+        assert_eq!(
+            trace[2].final_p,
+            round8_blend_ref(h_for(&trace[2]), squash(trace[2].inputs[18]), 1)
+        );
+    }
+
+    #[test]
+    fn round8_r18_eight_way_scan_list_k2() {
+        let h_for = |p: &Prediction| hedge_prob(p.share, p.pr, p.base_p);
+        let node = 8u32;
+
+        // Threshold neighbors: scan_len 0 does not fire, scan_len 1 fires.
+        let (_, zero_len, _, k0) = round8_guard_pair(
+            |_| {},
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert_eq!(k0, 16);
+        assert_eq!(zero_len.inputs[2], 0);
+        assert_eq!(zero_len.final_p, h_for(&zero_len));
+
+        let (_, one_len, _, k1) = round8_guard_pair(
+            |x| x.scan_len = 1,
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert_eq!(k1, 16);
+        assert_eq!(one_len.inputs[2], 0);
+        assert_eq!(
+            one_len.final_p,
+            round8_blend_ref(h_for(&one_len), 2048, 1)
+        );
+        assert_ne!(one_len.final_p, h_for(&one_len));
+
+        // Extreme positive and negative typed-call K2 votes.
+        let k2_idx = |m: &Model| {
+            let key = mix_hash(mix_hash(8, node), m.typed_calls);
+            (key as usize) & m.counts[1].mask()
+        };
+        let seed_vote = move |bit: u32| {
+            move |x: &mut Model| {
+                x.scan_len = 1;
+                let idx = k2_idx(x);
+                for _ in 0..200 {
+                    x.counts[1].update_premasked(idx, bit);
+                }
+            }
+        };
+        let (_, neg, _, _) = round8_guard_pair(
+            seed_vote(0),
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert!(neg.inputs[2] <= -256, "input2={}", neg.inputs[2]);
+        assert_eq!(
+            neg.final_p,
+            round8_blend_ref(h_for(&neg), squash(neg.inputs[2]), 1)
+        );
+        assert!(neg.final_p < h_for(&neg));
+        let (_, pos, _, _) = round8_guard_pair(
+            seed_vote(1),
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert!(pos.inputs[2] >= 256, "input2={}", pos.inputs[2]);
+        assert_eq!(
+            pos.final_p,
+            round8_blend_ref(h_for(&pos), squash(pos.inputs[2]), 1)
+        );
+        assert!(pos.final_p > h_for(&pos));
+
+        // Off-syntax identities.
+        for (kind, nsym, node_off, scan_len) in [
+            (4u32, 5u32, 8u32, 1usize),
+            (4, 6, 0, 1),
+            (4, 7, 0, 1),
+            (0, 8, 8, 1),
+            (2, 1, 8, 1),
+        ] {
+            let (_, p, _, k) = round8_guard_pair(
+                move |x| x.scan_len = scan_len,
+                1500,
+                7,
+                kind,
+                nsym,
+                node_off,
+                55,
+                0,
+            );
+            assert_eq!(p.final_p, calibrate_output(h_for(&p), k));
+        }
+        // nsym=6 with node 0 keeps R16 off; scan_len 1 keeps k 16.
+        let (_, nsym6, _, k6) = round8_guard_pair(
+            |x| x.scan_len = 1,
+            1500,
+            7,
+            4,
+            6,
+            0,
+            55,
+            0,
+        );
+        assert_eq!(k6, 16);
+        assert_eq!(nsym6.final_p, h_for(&nsym6));
+
+        // Non-16 k precedence: scan_len >= 8 and prev_pb < 10 select k=28;
+        // R18 must not override.
+        let (_, k28, _, k_hi) = round8_guard_pair(
+            |x| x.scan_len = 8,
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert_eq!(k_hi, 28);
+        assert_eq!(k28.final_p, calibrate_output(h_for(&k28), 28));
+        assert_ne!(
+            k28.final_p,
+            round8_blend_ref(h_for(&k28), squash(k28.inputs[2]), 1)
+        );
+        // Short list with positive gap counter selects k=10; R18 must not override.
+        let (_, k10, _, k_short) = round8_guard_pair(
+            move |x: &mut Model| {
+                x.scan_len = 1;
+                let idx = (mix_hash(0u32, 0u32) as usize)
+                    & x.counts[R06_COUNTER].mask();
+                for _ in 0..200 {
+                    x.counts[R06_COUNTER].update_premasked(idx, 1);
+                }
+            },
+            1500,
+            7,
+            4,
+            8,
+            node,
+            55,
+            0,
+        );
+        assert_eq!(k_short, 10);
+        assert!(k10.inputs[19] >= 256, "input19={}", k10.inputs[19]);
+        assert_eq!(k10.final_p, calibrate_output(h_for(&k10), 10));
+        assert_ne!(
+            k10.final_p,
+            round8_blend_ref(h_for(&k10), squash(k10.inputs[2]), 1)
+        );
+
+        // 31/32 committed-bit guard.
+        let mut g31 = Model::new();
+        g31.scan_len = 1;
+        g31.bit_pos = 31;
+        let p31 = g31.predict(1500, 7, 4, 8, node, 55, 0);
+        assert_eq!(p31.final_p, h_for(&p31));
+        let mut g32 = Model::new();
+        g32.scan_len = 1;
+        g32.bit_pos = 32;
+        let p32 = g32.predict(1500, 7, 4, 8, node, 55, 0);
+        assert_eq!(
+            p32.final_p,
+            round8_blend_ref(h_for(&p32), 2048, 1)
+        );
+        let mut f31 = p31;
+        let mut f32 = p32;
+        f31.final_p = 0;
+        f32.final_p = 0;
+        assert_eq!(f31, f32);
+
+        // Encode/decode trace across the guard transition.
+        let trace = assert_round8_trace(
+            |m| {
+                m.scan_len = 1;
+                m.bit_pos = 30;
+            },
+            &[
+                (0, 1500, 7, 4, 8, node, 55, 0),
+                (0, 1500, 7, 4, 8, node, 55, 0),
+                (1, 1500, 7, 4, 8, node, 55, 0),
+            ],
+        );
+        assert_eq!(trace[0].final_p, h_for(&trace[0]));
+        assert_eq!(trace[1].final_p, h_for(&trace[1]));
+        assert!(trace[2].inputs[19] < 256);
+        assert_eq!(
+            trace[2].final_p,
+            round8_blend_ref(h_for(&trace[2]), squash(trace[2].inputs[2]), 1)
+        );
+    }
+
+    #[test]
+    fn round8_r19_first_bool_after_one_bit() {
+        let h_for = |p: &Prediction| hedge_prob(p.share, p.pr, p.base_p);
+
+        // Threshold neighbors: one_run 0 baseline, one_run 1 fires; bool_run > 0 off.
+        let (_, one0, _, k0) = round8_guard_pair(
+            |_| {},
+            1500,
+            7,
+            0,
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(k0, 16);
+        assert_eq!(one0.final_p, h_for(&one0));
+        let (_, one1, _, k1) = round8_guard_pair(
+            |x| x.one_run = 1,
+            1500,
+            7,
+            0,
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(k1, 16);
+        assert_eq!(one1.base_p, 1500);
+        assert_eq!(
+            one1.final_p,
+            round8_blend_ref(h_for(&one1), one1.base_p, 6)
+        );
+        assert_ne!(one1.final_p, h_for(&one1));
+        let (_, one4, _, _) = round8_guard_pair(
+            |x| x.one_run = 4,
+            1500,
+            7,
+            0,
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            one4.final_p,
+            round8_blend_ref(h_for(&one4), one4.base_p, 6)
+        );
+
+        for br in [1u32, 2, 7] {
+            let (_, p, _, k) = round8_guard_pair(
+                move |x| {
+                    x.bool_run = br;
+                    x.one_run = 1;
+                },
+                1500,
+                7,
+                0,
+                2,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(k, 16);
+            assert_eq!(p.final_p, calibrate_output(h_for(&p), k));
+        }
+
+        // Neutral and extreme base_p votes. A bias shifts pr so the neutral
+        // vote moves the prediction toward 2048.
+        let (_, neutral, _, _) = round8_guard_pair(
+            |x| {
+                x.one_run = 1;
+                x.bias[BOOL_CONT_SEL + 1] = 4096;
+            },
+            2048,
+            7,
+            0,
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(neutral.base_p, 2048);
+        assert_ne!(neutral.pr, 2048);
+        assert_eq!(
+            neutral.final_p,
+            round8_blend_ref(h_for(&neutral), 2048, 6)
+        );
+        assert_ne!(neutral.final_p, h_for(&neutral));
+        for pbase in [1i32, 4095] {
+            let (_, extreme, _, _) = round8_guard_pair(
+                |x| x.one_run = 1,
+                pbase,
+                7,
+                0,
+                2,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(extreme.base_p, pbase);
+            assert_eq!(
+                extreme.final_p,
+                round8_blend_ref(h_for(&extreme), pbase, 6)
+            );
+            assert!((1..=4095).contains(&extreme.final_p));
+        }
+
+        // Off-syntax identities.
+        for (kind, nsym, node) in [
+            (1u32, 2u32, 0u32),
+            (2, 1, 0),
+            (4, 2, 0),
+            (4, 6, 0),
+            (4, 7, 0),
+            (4, 8, 0),
+        ] {
+            let (_, p, _, k) = round8_guard_pair(
+                move |x| {
+                    x.one_run = 1;
+                },
+                1500,
+                7,
+                kind,
+                nsym,
+                node,
+                0,
+                0,
+            );
+            assert_eq!(p.final_p, calibrate_output(h_for(&p), k));
+        }
+
+        // kind==0 has no round-7 k override, so k stays 16 for all states.
+        let (_, wide, _, k) = round8_guard_pair(
+            move |x: &mut Model| {
+                x.one_run = 1;
+                x.scan_active = true;
+                x.scan_ext = true;
+                x.scan_end = 300;
+                x.scan_len = 16;
+                x.prev_pb = 31;
+            },
+            1500,
+            7,
+            0,
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(k, 16);
+        assert_eq!(
+            wide.final_p,
+            round8_blend_ref(h_for(&wide), wide.base_p, 6)
+        );
+
+        // 31/32 committed-bit guard.
+        let mut g31 = Model::new();
+        g31.one_run = 1;
+        g31.bit_pos = 31;
+        let p31 = g31.predict(1500, 7, 0, 2, 0, 0, 0);
+        assert_eq!(p31.final_p, h_for(&p31));
+        let mut g32 = Model::new();
+        g32.one_run = 1;
+        g32.bit_pos = 32;
+        let p32 = g32.predict(1500, 7, 0, 2, 0, 0, 0);
+        assert_eq!(
+            p32.final_p,
+            round8_blend_ref(h_for(&p32), p32.base_p, 6)
+        );
+        let mut f31 = p31;
+        let mut f32 = p32;
+        f31.final_p = 0;
+        f32.final_p = 0;
+        assert_eq!(f31, f32);
+
+        // Encode/decode trace: guard off at 31, fire at 33 after bool reset.
+        let trace = assert_round8_trace(
+            |m| m.bit_pos = 30,
+            &[
+                (1, 1500, 7, 2, 1, 0, 0, 0),
+                (0, 1500, 7, 0, 2, 0, 0, 0),
+                (0, 1500, 7, 2, 1, 0, 0, 0),
+                (1, 1500, 7, 0, 2, 0, 0, 0),
+            ],
+        );
+        assert_eq!(trace[0].final_p, h_for(&trace[0]));
+        assert_eq!(trace[1].final_p, h_for(&trace[1]));
+        assert_eq!(trace[2].final_p, h_for(&trace[2]));
+        assert_eq!(
+            trace[3].final_p,
+            round8_blend_ref(h_for(&trace[3]), trace[3].base_p, 6)
+        );
+        assert_ne!(trace[3].final_p, h_for(&trace[3]));
+    }
+
+    fn r8_w5_blend(h: i32, v: i32, w: i32) -> i32 {
+        ((16 - w) * h + w * v + 8) >> 4
+    }
+
+    fn r8_baseline_h(p: &Prediction) -> i32 {
+        hedge_prob(p.share, p.pr, p.base_p)
+    }
+
+    fn r8_assert_same_non_final(a: &Prediction, b: &Prediction) {
+        let mut a2 = *a;
+        let mut b2 = *b;
+        a2.final_p = 0;
+        b2.final_p = 0;
+        assert_eq!(a2, b2, "non-final prediction fields differ");
+    }
+
+    fn r8_set_fresh_p12(table: &mut CounterTable, idx: usize, p12: i32) {
+        assert_eq!(table.p_premasked(idx), 2048);
+        let p16 = p12 * 16 - 8;
+        assert!((16384..=49151).contains(&p16));
+        let target = 32768 + 2 * (p16 - 32768);
+        assert!((0..=65535).contains(&target));
+        table.update_premasked_target(idx, target);
+        assert_eq!(table.p_premasked(idx), p12);
+    }
+
+    fn r8_saturate(table: &mut CounterTable, idx: usize, positive: bool) {
+        let target = if positive { 65535 } else { 0 };
+        for _ in 0..500 {
+            let s = stretch(table.p_premasked(idx));
+            if (positive && s >= 768) || (!positive && s <= -768) {
+                return;
+            }
+            table.update_premasked_target(idx, target);
+        }
+        panic!("counter did not saturate");
+    }
+
+    fn r8_assert_model_state_eq(a: &Model, b: &Model, pred: &Prediction) {
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.kind_hist, b.kind_hist);
+        assert_eq!(a.prev_kind, b.prev_kind);
+        assert_eq!(a.prev_pb, b.prev_pb);
+        assert_eq!(a.z, b.z);
+        assert_eq!(a.gap, b.gap);
+        assert_eq!(a.level, b.level);
+        assert_eq!(a.ev, b.ev);
+        assert_eq!(a.pbh, b.pbh);
+        assert_eq!(a.prev_shape, b.prev_shape);
+        assert_eq!(a.lit_hist, b.lit_hist);
+        assert_eq!(a.lit_run, b.lit_run);
+        assert_eq!(a.one_run, b.one_run);
+        assert_eq!(a.lit_l, b.lit_l);
+        assert_eq!(a.one_burst, b.one_burst);
+        assert_eq!(a.scan_end, b.scan_end);
+        assert_eq!(a.scan_i, b.scan_i);
+        assert_eq!(a.scan_ext, b.scan_ext);
+        assert_eq!(a.scan_active, b.scan_active);
+        assert_eq!(a.scan_ext_ok, b.scan_ext_ok);
+        assert_eq!(a.at, b.at);
+        assert_eq!(a.scan_list, b.scan_list);
+        assert_eq!(a.scan_len, b.scan_len);
+        assert_eq!(a.scan_cursor, b.scan_cursor);
+        assert_eq!(a.sign_hist, b.sign_hist);
+        assert_eq!(a.six, b.six);
+        assert_eq!(a.byte, b.byte);
+        assert_eq!(a.gaps, b.gaps);
+        assert_eq!(a.calls, b.calls);
+        assert_eq!(a.alphabets, b.alphabets);
+        assert_eq!(a.r4_q, b.r4_q);
+        assert_eq!(a.prev_entry, b.prev_entry);
+        assert_eq!(a.origin, b.origin);
+        assert_eq!(a.compact, b.compact);
+        assert_eq!(a.bool_run, b.bool_run);
+        assert_eq!(a.last_n, b.last_n);
+        assert_eq!(a.tc, b.tc);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.last_sign_tok, b.last_sign_tok);
+        assert_eq!(a.typed_calls, b.typed_calls);
+        assert_eq!(a.weights, b.weights);
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(a.bias, b.bias);
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.shares, b.shares);
+        assert_eq!(a.wide_share, b.wide_share);
+        assert_eq!(a.gain, b.gain);
+        assert_eq!(a.r, b.r);
+        assert_eq!(a.last_sym, b.last_sym);
+        assert_eq!(a.bit_ring, b.bit_ring);
+        assert_eq!(a.bit_pos, b.bit_pos);
+        assert_eq!(a.sym_active_counts, b.sym_active_counts);
+        assert_eq!(a.sym_active_index, b.sym_active_index);
+        let ea = a.suffix[pred.suffix_idx];
+        let eb = b.suffix[pred.suffix_idx];
+        assert_eq!((ea.valid, ea.sig, ea.pos), (eb.valid, eb.sig, eb.pos));
+        for i in 0..BASE_COUNTERS {
+            let idx = pred.idxs[i];
+            assert_eq!(
+                a.counts[i].p_premasked(idx),
+                b.counts[i].p_premasked(idx),
+                "base counter {i}"
+            );
+        }
+        if pred.kind == 4 {
+            for c in [LAST_SYM_COUNTER, RUN_COUNTER, NODE_MOTIF_COUNTER, PROB_TRANS_COUNTER] {
+                let idx = pred.idxs[c];
+                assert_eq!(
+                    a.counts[c].p_premasked(idx),
+                    b.counts[c].p_premasked(idx),
+                    "kind4 counter {c}"
+                );
+            }
+        }
+        for (slot, &c) in EXTRA_COUNTERS.iter().enumerate() {
+            if let Some(idx) = pred.extra[slot] {
+                assert_eq!(
+                    a.counts[c].p_premasked(idx),
+                    b.counts[c].p_premasked(idx),
+                    "extra counter {c}"
+                );
+            }
+        }
+        for (slot, &c) in EXTRA2_COUNTERS.iter().enumerate() {
+            if let Some(idx) = pred.extra2[slot] {
+                assert_eq!(
+                    a.counts[c].p_premasked(idx),
+                    b.counts[c].p_premasked(idx),
+                    "extra2 counter {c}"
+                );
+            }
+        }
+        for j in 0..NEW_COUNTERS {
+            if pred.scan_idxs[j] != u32::MAX {
+                let idx = pred.scan_idxs[j] as usize;
+                assert_eq!(
+                    a.newcts[j].p_premasked(idx),
+                    b.newcts[j].p_premasked(idx),
+                    "scan counter {j}"
+                );
+            }
+        }
+        if pred.node_tc_idx != u32::MAX {
+            let idx = pred.node_tc_idx as usize;
+            assert_eq!(
+                a.node_tc.p_premasked(idx),
+                b.node_tc.p_premasked(idx),
+                "node_tc counter"
+            );
+        }
+    }
+
+    fn r8_check_update_matches_baseline<F: Fn() -> Model>(
+        make: F,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+        bit: u32,
+    ) -> Prediction {
+        let mut a = make();
+        let p = a.predict(pbase, site, kind, nsym, node, tag, shape);
+        let mut baseline = p;
+        baseline.final_p = hedge_prob(p.share, p.pr, p.base_p);
+        assert_eq!(baseline.pr, p.pr);
+        assert_eq!(baseline.share, p.share);
+        assert_eq!(baseline.inputs, p.inputs);
+        assert_eq!(baseline.sel, p.sel);
+        assert_eq!(baseline.base_p, p.base_p);
+        let mut b = make();
+        let p2 = b.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(p, p2);
+        a.update(bit, &p);
+        b.update(bit, &baseline);
+        r8_assert_model_state_eq(&a, &b, &p);
+        p
+    }
+
+    fn r8_sign_model(bool_run: u32, bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.prev_kind = 5;
+        m.scan_len = 2;
+        m.scan_cursor = 0;
+        m.scan_list[0] = (5u16 << 3) | 1;
+        m.scan_list[1] = (17u16 << 3) | 3;
+        m.bool_run = bool_run;
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    #[test]
+    fn round8_r21_sign_after_bool_half_weight() {
+        assert_eq!(squash(0), 2048);
+        assert_eq!(squash(768), 3902);
+        assert_eq!(squash(-768), 194);
+
+        // Neutral vote at pbase 1000: h=1000 and blend pulls half-way to 2048.
+        let mut neutral = r8_sign_model(1, 32);
+        let pn = neutral.predict(1000, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pn.inputs[4], 0);
+        let hn = r8_baseline_h(&pn);
+        assert_ne!(hn, 2048);
+        assert_eq!(pn.final_p, r8_w5_blend(hn, 2048, 8));
+        assert_eq!(pn.final_p, 1525);
+        assert_ne!(pn.final_p, hn);
+
+        // Threshold neighbour: bool_run == 0 does not fire.
+        let mut below = r8_sign_model(0, 32);
+        let pb = below.predict(1000, 7, 2, 1, 0, 0, 0);
+        r8_assert_same_non_final(&pn, &pb);
+        assert_eq!(pb.final_p, r8_baseline_h(&pb));
+        assert_eq!(pb.final_p, hn);
+
+        // Extreme positive and negative votes.
+        let mut probe = r8_sign_model(1, 32);
+        let probe_p = probe.predict(2048, 7, 2, 1, 0, 0, 0);
+        let k4_idx = probe_p.idxs[3];
+        let mut pos = r8_sign_model(1, 32);
+        r8_saturate(&mut pos.counts[3], k4_idx, true);
+        let pp = pos.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pp.inputs[4], 768);
+        assert_eq!(squash(pp.inputs[4]), 3902);
+        let hp = r8_baseline_h(&pp);
+        assert_eq!(hp, 2048);
+        assert_eq!(pp.final_p, r8_w5_blend(hp, 3902, 8));
+        assert_eq!(pp.final_p, 2975);
+
+        let mut neg = r8_sign_model(1, 32);
+        r8_saturate(&mut neg.counts[3], k4_idx, false);
+        let pneg = neg.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pneg.inputs[4], -768);
+        assert_eq!(squash(pneg.inputs[4]), 194);
+        let hneg = r8_baseline_h(&pneg);
+        assert_eq!(hneg, 2048);
+        assert_eq!(pneg.final_p, r8_w5_blend(hneg, 194, 8));
+        assert_eq!(pneg.final_p, 1121);
+
+        // 31/32 committed bit guard and off-syntax identity.
+        let mut guard31 = r8_sign_model(1, 31);
+        r8_saturate(&mut guard31.counts[3], k4_idx, true);
+        let p31 = guard31.predict(2048, 7, 2, 1, 0, 0, 0);
+        r8_assert_same_non_final(&pp, &p31);
+        assert_eq!(p31.final_p, r8_baseline_h(&p31));
+        assert_eq!(p31.final_p, 2048);
+        assert_ne!(p31.final_p, pp.final_p);
+
+        // Off-syntax: non-sign literal / CDF / bool paths keep h.
+        let mut off_kind = r8_sign_model(1, 32);
+        let po = off_kind.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(po.final_p, r8_baseline_h(&po));
+        let mut off_bool = r8_sign_model(1, 32);
+        let pbool = off_bool.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pbool.final_p, r8_baseline_h(&pbool));
+
+        // Non-16 k precedence: bool_run >= 4 already selects k=9.
+        let mut k9 = r8_sign_model(4, 32);
+        let pk9 = k9.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pk9.inputs[4], 0);
+        let hk9 = r8_baseline_h(&pk9);
+        assert_eq!(pk9.final_p, calibrate_prob(hk9, 9));
+        assert_eq!(pk9.final_p, 1475);
+        assert_ne!(pk9.final_p, r8_w5_blend(hk9, 2048, 8));
+        let mut k3 = r8_sign_model(3, 32);
+        let pk3 = k3.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pk3.final_p, r8_w5_blend(r8_baseline_h(&pk3), 2048, 8));
+
+        // Post-update state is identical to the pre-round-8 h baseline.
+        let upd = r8_check_update_matches_baseline(
+            || r8_sign_model(1, 32),
+            2048,
+            7,
+            2,
+            1,
+            0,
+            0,
+            0,
+            1,
+        );
+        assert_eq!(upd.final_p, r8_w5_blend(r8_baseline_h(&upd), squash(upd.inputs[4]), 8));
+
+        // Encode/decode trace: bit_pos 31 skips R21, later sign after a bool fires it.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 1u32, 0u32, 0u32, 0u32),
+            (1, 2048, 7, 0, 2, 0, 0, 0),
+            (0, 2048, 7, 2, 1, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                *m = r8_sign_model(1, 31);
+                m.scan_len = 2;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 1, 0]);
+        assert_eq!(trace[0].final_p, r8_baseline_h(&trace[0]));
+        assert_eq!(
+            trace[2].final_p,
+            r8_w5_blend(r8_baseline_h(&trace[2]), squash(trace[2].inputs[4]), 8)
+        );
+        assert_ne!(trace[2].final_p, r8_baseline_h(&trace[2]));
+    }
+
+    fn r8_wide_model(prev_pb: u32, bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.prev_pb = prev_pb;
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    #[test]
+    fn round8_r23_width_two_prefix_quarter_weight() {
+        // Neutral K2 vote shrinks a non-neutral h at quarter weight.
+        let mut neutral = r8_wide_model(0, 32);
+        let pn = neutral.predict(1000, 7, 2, 2, 0, 0, 0);
+        assert_eq!(pn.inputs[2], 0);
+        let hn = r8_baseline_h(&pn);
+        assert_ne!(hn, 2048);
+        assert_eq!(pn.final_p, r8_w5_blend(hn, 2048, 4));
+        assert_ne!(pn.final_p, hn);
+
+        // Threshold neighbour: prev_pb 23 fires, prev_pb 24 does not.
+        let mut p23m = r8_wide_model(23, 32);
+        let p23 = p23m.predict(2048, 7, 2, 2, 0, 0, 0);
+        let h23 = r8_baseline_h(&p23);
+        assert_eq!(p23.final_p, r8_w5_blend(h23, squash(p23.inputs[2]), 4));
+        assert_ne!(p23.final_p, h23);
+
+        let mut p24m = r8_wide_model(24, 32);
+        let p24 = p24m.predict(2048, 7, 2, 2, 0, 0, 0);
+        r8_assert_same_non_final(&p23, &p24);
+        assert_eq!(p24.final_p, r8_baseline_h(&p24));
+        assert_ne!(p24.final_p, p23.final_p);
+
+        let mut p22m = r8_wide_model(22, 32);
+        let p22 = p22m.predict(2048, 7, 2, 2, 0, 0, 0);
+        assert_eq!(
+            p22.final_p,
+            r8_w5_blend(r8_baseline_h(&p22), squash(p22.inputs[2]), 4)
+        );
+
+        // Extreme K2 votes +/-768.
+        let idx2 = pn.idxs[1];
+        let mut pos = r8_wide_model(0, 32);
+        r8_saturate(&mut pos.counts[1], idx2, true);
+        let pp = pos.predict(1000, 7, 2, 2, 0, 0, 0);
+        assert_eq!(pp.inputs[2], 768);
+        assert_eq!(squash(pp.inputs[2]), 3902);
+        let hp = r8_baseline_h(&pp);
+        assert_eq!(pp.final_p, r8_w5_blend(hp, 3902, 4));
+
+        let mut neg = r8_wide_model(0, 32);
+        r8_saturate(&mut neg.counts[1], idx2, false);
+        let pneg = neg.predict(1000, 7, 2, 2, 0, 0, 0);
+        assert_eq!(pneg.inputs[2], -768);
+        assert_eq!(squash(pneg.inputs[2]), 194);
+        let hneg = r8_baseline_h(&pneg);
+        assert_eq!(pneg.final_p, r8_w5_blend(hneg, 194, 4));
+
+        // 31/32 committed bit guard.
+        let mut guard31 = r8_wide_model(0, 31);
+        let p31 = guard31.predict(1000, 7, 2, 2, 0, 0, 0);
+        r8_assert_same_non_final(&pn, &p31);
+        assert_eq!(p31.final_p, r8_baseline_h(&p31));
+        assert_ne!(p31.final_p, pn.final_p);
+
+        // Off-syntax identity.
+        let mut wide1 = r8_wide_model(0, 32);
+        wide1.prev_kind = 3;
+        let pw1 = wide1.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pw1.final_p, r8_baseline_h(&pw1));
+        let mut cdf = r8_wide_model(0, 32);
+        let pc = cdf.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pc.final_p, r8_baseline_h(&pc));
+        let mut bool_m = r8_wide_model(0, 32);
+        let pbool = bool_m.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pbool.final_p, r8_baseline_h(&pbool));
+
+        // Non-16 k precedence: nsym >= 3 with inputs[2] < 1 selects k=14.
+        let mut probe = r8_wide_model(0, 32);
+        let p3probe = probe.predict(2048, 7, 2, 3, 0, 0, 0);
+        let idx2_3 = p3probe.idxs[1];
+        let mut wk = r8_wide_model(0, 32);
+        r8_saturate(&mut wk.counts[1], idx2_3, false);
+        let pwk = wk.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert!(pwk.inputs[2] < 1);
+        let hwk = r8_baseline_h(&pwk);
+        assert_eq!(pwk.final_p, calibrate_prob(hwk, 14));
+        assert_ne!(pwk.final_p, r8_w5_blend(hwk, squash(pwk.inputs[2]), 4));
+
+        // Post-update state matches the h baseline for the same history.
+        let upd = r8_check_update_matches_baseline(
+            || r8_wide_model(0, 32),
+            1000,
+            7,
+            2,
+            2,
+            0,
+            0,
+            0,
+            1,
+        );
+        assert_eq!(
+            upd.final_p,
+            r8_w5_blend(r8_baseline_h(&upd), squash(upd.inputs[2]), 4)
+        );
+
+        // Encode/decode trace: bit_pos 31 skips R23; next wide bit has prev_pb 16.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 2, 2, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) =
+            run_configured_bits(|m| *m = r8_wide_model(0, 31), &entries);
+        assert_eq!(decoded, vec![1, 0]);
+        assert_eq!(trace[0].final_p, r8_baseline_h(&trace[0]));
+        let h1 = r8_baseline_h(&trace[1]);
+        assert_eq!(
+            trace[1].final_p,
+            r8_w5_blend(h1, squash(trace[1].inputs[2]), 4)
+        );
+        assert_ne!(trace[1].final_p, h1);
+    }
+
+    fn r8_first_wide_model(bool_run: u32, bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.bool_run = bool_run;
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    #[test]
+    fn round8_r24_first_wide_after_bool_half_weight() {
+        // K2 counter key for kind=2, nsym=3, node=0, fresh hist=0.
+        let idx2 = (mix_hash(mix_hash(3, 0), 0) as usize)
+            & r8_first_wide_model(0, 32).counts[1].mask();
+
+        // Near-neutral positive vote: inputs[2] = 1 keeps k=16 and fires R24.
+        let mut near = r8_first_wide_model(1, 32);
+        r8_set_fresh_p12(&mut near.counts[1], idx2, 2050);
+        let pn = near.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pn.inputs[2], 1);
+        assert_eq!(squash(pn.inputs[2]), 2052);
+        let hn = r8_baseline_h(&pn);
+        assert_eq!(pn.final_p, r8_w5_blend(hn, 2052, 8));
+        assert_ne!(pn.final_p, hn);
+        assert_eq!(r8_w5_blend(2048, 2048, 8), 2048);
+
+        // Threshold neighbour bool_run == 0 does not fire (still k=16).
+        let mut below = r8_first_wide_model(0, 32);
+        r8_set_fresh_p12(&mut below.counts[1], idx2, 2050);
+        let pb = below.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pb.inputs[2], 1);
+        r8_assert_same_non_final(&pn, &pb);
+        assert_eq!(pb.final_p, r8_baseline_h(&pb));
+        assert_ne!(pb.final_p, pn.final_p);
+
+        // Positive extreme vote uses the blend; negative extreme/neutral hit k=14.
+        let mut pos = r8_first_wide_model(1, 32);
+        r8_saturate(&mut pos.counts[1], idx2, true);
+        let pp = pos.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pp.inputs[2], 768);
+        assert_eq!(squash(pp.inputs[2]), 3902);
+        let hp = r8_baseline_h(&pp);
+        assert_eq!(pp.final_p, r8_w5_blend(hp, 3902, 8));
+        assert_ne!(pp.final_p, hp);
+
+        let mut neg = r8_first_wide_model(1, 32);
+        r8_saturate(&mut neg.counts[1], idx2, false);
+        let pneg = neg.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pneg.inputs[2], -768);
+        let hneg = r8_baseline_h(&pneg);
+        assert_eq!(pneg.final_p, calibrate_prob(hneg, 14));
+        assert_ne!(pneg.final_p, r8_w5_blend(hneg, squash(pneg.inputs[2]), 8));
+
+        let mut neutral = r8_first_wide_model(1, 32);
+        let pz = neutral.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert_eq!(pz.inputs[2], 0);
+        let hz = r8_baseline_h(&pz);
+        assert_eq!(pz.final_p, calibrate_prob(hz, 14));
+
+        // Threshold neighbour nsym == 2 is not R24 (and prev_pb=24 disables R23).
+        let mut nsym2 = r8_first_wide_model(1, 32);
+        nsym2.prev_pb = 24;
+        let p2 = nsym2.predict(2048, 7, 2, 2, 0, 0, 0);
+        assert_eq!(p2.final_p, r8_baseline_h(&p2));
+
+        // 31/32 committed bit guard.
+        let mut guard31 = r8_first_wide_model(1, 31);
+        r8_set_fresh_p12(&mut guard31.counts[1], idx2, 2050);
+        let p31 = guard31.predict(2048, 7, 2, 3, 0, 0, 0);
+        r8_assert_same_non_final(&pn, &p31);
+        assert_eq!(p31.final_p, r8_baseline_h(&p31));
+        assert_ne!(p31.final_p, pn.final_p);
+
+        // Off-syntax identity.
+        let mut wide1 = r8_first_wide_model(1, 32);
+        wide1.prev_kind = 3;
+        let pw1 = wide1.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pw1.final_p, r8_baseline_h(&pw1));
+        let mut cdf = r8_first_wide_model(1, 32);
+        let pc = cdf.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pc.final_p, r8_baseline_h(&pc));
+        let mut bool_m = r8_first_wide_model(1, 32);
+        let pbool = bool_m.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pbool.final_p, r8_baseline_h(&pbool));
+
+        // Post-update state matches the h baseline for the same history.
+        let upd = r8_check_update_matches_baseline(
+            || {
+                let mut m = r8_first_wide_model(1, 32);
+                r8_set_fresh_p12(&mut m.counts[1], idx2, 2050);
+                m
+            },
+            2048,
+            7,
+            2,
+            3,
+            0,
+            0,
+            0,
+            1,
+        );
+        assert_eq!(
+            upd.final_p,
+            r8_w5_blend(r8_baseline_h(&upd), squash(upd.inputs[2]), 8)
+        );
+
+        // Encode/decode trace: first wide bit fires R24; bool restores bool_run;
+        // the next positive-prefix-empty wide bit takes k=14.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 3u32, 0u32, 0u32, 0u32),
+            (1, 2048, 7, 0, 2, 0, 0, 0),
+            (0, 2048, 7, 2, 3, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                let mut mm = r8_first_wide_model(1, 32);
+                r8_set_fresh_p12(&mut mm.counts[1], idx2, 2050);
+                *m = mm;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 1, 0]);
+        assert_eq!(trace[0].inputs[2], 1);
+        assert_eq!(
+            trace[0].final_p,
+            r8_w5_blend(r8_baseline_h(&trace[0]), squash(trace[0].inputs[2]), 8)
+        );
+        assert_ne!(trace[0].final_p, r8_baseline_h(&trace[0]));
+        assert!(trace[2].inputs[2] < 1);
+        assert_eq!(
+            trace[2].final_p,
+            calibrate_prob(r8_baseline_h(&trace[2]), 14)
+        );
+    }
+
+    fn r8_unary_model(bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    #[test]
+    fn round8_r25_unary_keep_learned_stop_probability() {
+        assert_eq!(squash(768), 3902);
+        assert_eq!(squash(-768), 194);
+
+        // Neutral K4 vote: out=pr overrides hedge h.
+        let mut neutral = r8_unary_model(32);
+        let pn = neutral.predict(2048, 7, 3, 4, 0, 0, 0);
+        assert_eq!(pn.inputs[4], 0);
+        assert_eq!(pn.pr, 2550);
+        let hn = r8_baseline_h(&pn);
+        assert_ne!(pn.pr, hn);
+        assert_eq!(pn.final_p, pn.pr);
+        assert_ne!(pn.final_p, hn);
+
+        // Threshold neighbours: inputs[4] == -128 fires, -129 does not.
+        let idx4 = pn.idxs[3];
+        let mut at_edge = r8_unary_model(32);
+        r8_set_fresh_p12(&mut at_edge.counts[3], idx4, 1545);
+        let pe = at_edge.predict(2048, 7, 3, 4, 0, 0, 0);
+        assert_eq!(pe.inputs[4], -128);
+        assert_eq!(pe.pr, pn.pr);
+        assert_eq!(pe.final_p, pe.pr);
+        assert_ne!(pe.final_p, r8_baseline_h(&pe));
+
+        let mut below = r8_unary_model(32);
+        r8_set_fresh_p12(&mut below.counts[3], idx4, 1544);
+        let pb = below.predict(2048, 7, 3, 4, 0, 0, 0);
+        assert_eq!(pb.inputs[4], -129);
+        assert_eq!(pb.pr, pn.pr);
+        assert_eq!(pb.final_p, r8_baseline_h(&pb));
+        assert_ne!(pb.final_p, pb.pr);
+
+        // Extreme positive vote still fires; negative extreme is off-syntax.
+        let mut pos = r8_unary_model(32);
+        r8_saturate(&mut pos.counts[3], idx4, true);
+        let pp = pos.predict(2048, 7, 3, 4, 0, 0, 0);
+        assert_eq!(pp.inputs[4], 768);
+        assert_eq!(pp.final_p, pp.pr);
+        assert_ne!(pp.final_p, r8_baseline_h(&pp));
+
+        let mut neg = r8_unary_model(32);
+        r8_saturate(&mut neg.counts[3], idx4, false);
+        let pneg = neg.predict(2048, 7, 3, 4, 0, 0, 0);
+        assert_eq!(pneg.inputs[4], -768);
+        assert_eq!(pneg.final_p, r8_baseline_h(&pneg));
+        assert_ne!(pneg.final_p, pneg.pr);
+
+        // 31/32 committed bit guard.
+        let mut guard31 = r8_unary_model(31);
+        let p31 = guard31.predict(2048, 7, 3, 4, 0, 0, 0);
+        r8_assert_same_non_final(&pn, &p31);
+        assert_eq!(p31.final_p, r8_baseline_h(&p31));
+        assert_ne!(p31.final_p, pn.final_p);
+
+        // Off-syntax identity: wide literal, CDF and bool.
+        let mut wide2 = r8_first_wide_model(1, 32);
+        wide2.prev_pb = 24;
+        let pw2 = wide2.predict(2048, 7, 2, 2, 0, 0, 0);
+        assert_eq!(pw2.final_p, r8_baseline_h(&pw2));
+        let mut cdf = r8_unary_model(32);
+        let pc = cdf.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(pc.final_p, r8_baseline_h(&pc));
+        let mut bool_m = r8_unary_model(32);
+        let pbool = bool_m.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pbool.final_p, r8_baseline_h(&pbool));
+
+        // Non-16 k precedence still applies globally; unary itself has no k rule.
+        let mut probe = r8_first_wide_model(0, 32);
+        let pr0 = probe.predict(2048, 7, 2, 3, 0, 0, 0);
+        let idx2 = pr0.idxs[1];
+        let mut wk = r8_first_wide_model(0, 32);
+        r8_saturate(&mut wk.counts[1], idx2, false);
+        let pwk = wk.predict(2048, 7, 2, 3, 0, 0, 0);
+        assert!(pwk.inputs[2] < 1);
+        assert_eq!(
+            pwk.final_p,
+            calibrate_prob(r8_baseline_h(&pwk), 14)
+        );
+
+        // Post-update state matches the h baseline for the same history.
+        let upd = r8_check_update_matches_baseline(
+            || r8_unary_model(32),
+            2048,
+            7,
+            3,
+            4,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(upd.final_p, upd.pr);
+        assert_ne!(upd.final_p, r8_baseline_h(&upd));
+
+        // Encode/decode trace: bit_pos 31 skips R25; next unary bit fires it.
+        let entries = [
+            (0u32, 2048i32, 7u32, 3u32, 4u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 3, 4, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) =
+            run_configured_bits(|m| *m = r8_unary_model(31), &entries);
+        assert_eq!(decoded, vec![0, 0]);
+        assert_eq!(trace[0].final_p, r8_baseline_h(&trace[0]));
+        assert!(trace[1].inputs[4] >= -128);
+        assert_eq!(trace[1].final_p, trace[1].pr);
+        assert_ne!(trace[1].final_p, r8_baseline_h(&trace[1]));
     }
 }
