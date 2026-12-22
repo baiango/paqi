@@ -1507,6 +1507,78 @@ impl Model {
         if kind == 4 && nsym != 4 && self.bool_run >= 3 {
             dot -= 128_i64 * 65536;
         }
+        if self.bit_pos >= 64 {
+            let u = scan_plane_at(&self.plane, x + 1, y);
+            let v = scan_plane_at(&self.plane, x, y + 1);
+            let bh = self.kind_hist[0] & 7;
+            let cdf = kind == 4;
+            if root && u + v == 1 && inputs[38] < 0 {
+                dot -= 64_i64 << 16;
+            }
+            if inner && node == 2 && (shape >> 8) & 15 == 0 && inputs[19] < 0 {
+                dot += 128_i64 << 16;
+            }
+            if inner && node == 4 && geo_m > 0 && inputs[10] > 0 {
+                dot -= 128_i64 << 16;
+            }
+            if inner && node == 0x104 && geo_m > 0 && inputs[26] < 0 {
+                dot -= 128_i64 << 16;
+            }
+            if inner && node == 0x204 && geo_m > 0 && inputs[36] < 0 {
+                dot -= 160_i64 << 16;
+            }
+            if inner && node == 0x104 && m == 0 && inputs[38] > 0 {
+                dot += 320_i64 << 16;
+            }
+            if cdf && nsym == 4 && !active && bh == 6 && inputs[20] < 0 {
+                dot -= 160_i64 << 16;
+            }
+            if cdf && nsym == 4 && !active && (shape >> 8) & 15 == 13 {
+                dot -= 160_i64 << 16;
+            }
+            if cdf && nsym == 4 && !active && end >= 384 {
+                dot += 160_i64 << 16;
+            }
+            if kind == 0 && self.level == 0 && inputs[7] > 0 {
+                dot += 256_i64 << 16;
+            }
+            if kind == 0 && self.ev & 15 == 5 {
+                dot -= 64_i64 << 16;
+            }
+            if sign && bh == 6 && inputs[17] < 0 {
+                dot += 96_i64 << 16;
+            }
+            if kind == 2 && nsym == 1 && !sign && self.last_sign_tok == 6 && inputs[4] > 0 {
+                dot -= 128_i64 << 16;
+            }
+            if kind == 2 && nsym == 2 && self.hist & 7 == 3 && inputs[4] < 0 {
+                dot += 288_i64 << 16;
+            }
+            if kind == 2 && nsym == 2 && (self.prev_shape >> 8) & 15 == 1 && inputs[4] > 0 {
+                dot -= 160_i64 << 16;
+            }
+            if kind == 2 && nsym >= 3 && node == 7 {
+                dot -= 192_i64 << 16;
+            }
+            if cdf && nsym == 2 && self.r4_q == 1 && inputs[12] > 0 {
+                dot += 256_i64 << 16;
+            }
+            if cdf && nsym == 5 && self.z != self.gap && inputs[4] < 0 {
+                dot -= 128_i64 << 16;
+            }
+            if cdf && nsym == 6 && self.six == 3 && inputs[11] < 0 {
+                dot += 96_i64 << 16;
+            }
+            if cdf && nsym == 6 && end >= 384 && inputs[18] > 0 {
+                dot += 96_i64 << 16;
+            }
+            if cdf && nsym == 7 && (self.ev & 15) == 1 && inputs[5] < 0 {
+                dot -= 96_i64 << 16;
+            }
+            if cdf && nsym == 8 && (self.ev & 15) == 6 && inputs[6] < 0 {
+                dot += 288_i64 << 16;
+            }
+        }
         let pr = squash((dot >> 16) as i32).clamp(1, 4095);
         let base_p = pbase12.clamp(1, 4095);
         let share = if kind == 2 && nsym > 1 {
@@ -9916,5 +9988,2856 @@ mod tests {
         assert!(trace[1].inputs[4] >= -128);
         assert_eq!(trace[1].final_p, trace[1].pr);
         assert_ne!(trace[1].final_p, r8_baseline_h(&trace[1]));
+    }
+
+    fn r9_base_dot(m: &Model, p: &Prediction, pbase12: i32) -> i64 {
+        let kind = p.kind;
+        let nsym = p.nsym;
+        let node = p.node;
+        let x0 = stretch(pbase12);
+        let pb = p.pb;
+        let active = kind == 4 && nsym == 4 && m.scan_active;
+        let flagged = active && node == 0x0001_0004;
+        let root = flagged && !m.scan_ext;
+        let inner = active && !flagged && !m.scan_ext;
+        let geo_r = if active { scan_r(m.scan_end, m.scan_i) } else { 0 };
+        let (geo_x, geo_y, geo_m, geo_side) = if active {
+            let (x8, y8) = XY[geo_r.saturating_sub(1) as usize];
+            let x = u32::from(x8);
+            let y = u32::from(y8);
+            (x, y, x.min(y), u32::from(x > y))
+        } else {
+            (0, 0, 0, 0)
+        };
+        let geo_mass = if active { scan_mass(&m.plane, geo_x, geo_y) } else { 0 };
+        let tc = m.tc;
+        let z = u32::from(m.z);
+        let mut dot = m.raw_dot(p.sel, kind as usize, kind, x0, &p.inputs);
+        dot += wide_literal_prefix_seed(kind, nsym, p.inputs[2]);
+        if kind == 4 {
+            dot += (m.gain[pb as usize] as i64) * (x0 as i64);
+            let delta = (dot >> 16) - x0 as i64;
+            dot += (m.r as i64) * delta;
+            dot += 8192_i64 * (p.inputs[CDF_SHAPE_INPUT] as i64);
+        }
+        if flagged {
+            dot -= 16384_i64 * (p.inputs[SYM_INPUT] as i64);
+            dot += 16384_i64 * 256;
+        }
+        if kind == 4 && nsym == 6 {
+            dot += 32768_i64 * (p.inputs[R05_INPUT] as i64);
+        }
+        if kind == 4 && nsym != 4 {
+            dot += 16384_i64 * (p.inputs[R07_INPUT] as i64);
+        }
+        if kind == 4 && nsym == 4 {
+            dot += 49152_i64 * (p.inputs[R01_INPUT] as i64);
+            dot += 16384_i64 * (p.inputs[R03_INPUT] as i64);
+            dot -= 8192_i64 * (x0 as i64);
+        }
+        if kind == 2 && nsym > 1 {
+            dot += 32768_i64 * (p.inputs[CDF_SHAPE_INPUT] as i64);
+        }
+        if kind == 0 {
+            dot += 16384_i64 * (p.inputs[CDF_SHAPE_INPUT] as i64);
+            dot -= 40960_i64 * (x0 as i64);
+        }
+        dot += active_root_transition_adjustment(flagged, &p.inputs);
+        dot += wide_compact_seed(kind, nsym, p.inputs[R14_INPUT]);
+        dot += unary_stop_seed(kind);
+        dot += bool_compact_seed(kind, p.inputs[R11_INPUT]);
+        dot += bool_stage_seed(kind, p.inputs[R13_INPUT]);
+        dot += bool_short_suffix_seed(kind, p.inputs[6]);
+        dot += six_way_posterior_cancel(kind, nsym, p.inputs[SYM_INPUT]);
+        dot += non_four_call_seed(kind, nsym, p.inputs[CALL_SEQ_INPUT]);
+        dot += wide_cdf_departure_gain(kind, nsym, dot, x0);
+        dot += inactive_four_way_base_slope(kind, nsym, m.scan_active, x0);
+        if active {
+            let at_zero = m.at[geo_r as usize] == 0;
+            dot += r21_adjustment(flagged, at_zero, m.scan_end, geo_x, m.z);
+            dot += r23_shrink_adjustment(active, dot, p.inputs[0]);
+            dot += r24_adjustment(flagged, at_zero, m.scan_end, geo_m);
+            dot += r25_adjustment(flagged, at_zero, m.scan_end, geo_m, geo_mass);
+        }
+        if inner && node == 0x002 && (tc & 2) != 0 {
+            dot += 256_i64 * 65536;
+        }
+        if inner && node == 0x204 {
+            dot -= 256_i64 * 65536;
+        }
+        dot += r06_adjustment(root, tc, m.scan_end, pb);
+        dot += r07_adjustment(root, tc, pb);
+        dot += r08_adjustment(root, pb);
+        dot += r09_adjustment(root, tc, geo_mass);
+        dot += r10_adjustment(root, z);
+        dot += r16_adjustment(kind, nsym, m.prev_pb);
+        dot += r17_adjustment(kind, nsym, node, pb, m.prev_pb);
+        dot += r18_adjustment(kind, pb, m.six);
+        dot += r19_adjustment(kind, p.inputs[SUFFIX_INPUT]);
+        dot += r20_adjustment(kind, nsym, p.inputs[NODE_MOTIF_INPUT]);
+        if root {
+            dot += 8192_i64 * i64::from(p.inputs[SCAN_EDGE_INPUT]);
+        }
+        if inner && geo_mass == 0 {
+            dot -= 256_i64 * 65536;
+        }
+        if root && m.scan_end < 128 && geo_mass == 0 {
+            dot -= 64_i64 * 65536;
+        }
+        if kind == 4 && nsym != 4 && m.bool_run >= 3 {
+            dot -= 128_i64 * 65536;
+        }
+        dot
+    }
+
+    fn r9_expected_delta(m: &Model, p: &Prediction, shape: u32) -> i64 {
+        if m.bit_pos < 64 {
+            return 0;
+        }
+        let kind = p.kind;
+        let nsym = p.nsym;
+        let node = p.node;
+        let active = kind == 4 && nsym == 4 && m.scan_active;
+        let flagged = active && node == 0x0001_0004;
+        let root = flagged && !m.scan_ext;
+        let inner = active && !flagged && !m.scan_ext;
+        let geo_r = if active { scan_r(m.scan_end, m.scan_i) } else { 0 };
+        let (geo_x, geo_y, geo_m) = if active {
+            let (x8, y8) = XY[geo_r.saturating_sub(1) as usize];
+            let x = u32::from(x8);
+            let y = u32::from(y8);
+            (x, y, x.min(y))
+        } else {
+            (0, 0, 0)
+        };
+        let u = scan_plane_at(&m.plane, geo_x + 1, geo_y);
+        let v = scan_plane_at(&m.plane, geo_x, geo_y + 1);
+        let mut delta = 0i64;
+        if root && u + v == 1 && p.inputs[38] < 0 {
+            delta -= 64_i64 << 16;
+        }
+        if inner && node == 2 && (shape >> 8) & 15 == 0 && p.inputs[19] < 0 {
+            delta += 128_i64 << 16;
+        }
+        if inner && node == 4 && geo_m > 0 && p.inputs[10] > 0 {
+            delta -= 128_i64 << 16;
+        }
+        if inner && node == 0x104 && geo_m > 0 && p.inputs[26] < 0 {
+            delta -= 128_i64 << 16;
+        }
+        if inner && node == 0x204 && geo_m > 0 && p.inputs[36] < 0 {
+            delta -= 160_i64 << 16;
+        }
+        delta
+    }
+
+    fn r9_assert_term(m: &Model, p: &Prediction, pbase12: i32, shape: u32, want_delta: i64) {
+        let got_delta = r9_expected_delta(m, p, shape);
+        assert_eq!(got_delta, want_delta, "expected delta mismatch");
+        let base_dot = r9_base_dot(m, p, pbase12);
+        let base_pr = squash((base_dot >> 16) as i32).clamp(1, 4095);
+        let want_pr = squash(((base_dot + got_delta) >> 16) as i32).clamp(1, 4095);
+        assert_eq!(p.pr, want_pr, "pr must equal baseline dot plus term sum");
+        if got_delta != 0 {
+            assert_ne!(p.pr, base_pr, "term must change pr");
+        } else {
+            assert_eq!(p.pr, base_pr, "gate-false must leave pr unchanged");
+        }
+    }
+
+    fn r9_assert_initial_weights(m: &Model) {
+        assert_eq!(m.weights.len(), N_SETS * N_INPUTS);
+        for s in 0..N_SETS {
+            for i in 0..N_INPUTS {
+                let want = match i {
+                    0 => 1 << 16,
+                    3 => 8192,
+                    _ => 0,
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want, "row {s} input {i}");
+            }
+        }
+        assert_eq!(m.shared, [[0; N_INPUTS]; 5]);
+        assert_eq!(m.bias, [0; N_SETS]);
+        assert_eq!(m.visits, [0u8; N_SETS]);
+        assert_eq!(m.shares, [57344; 5]);
+        assert_eq!(m.wide_share, [57344; 25]);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
+    }
+
+    fn r9_snapshot(m: &Model) -> (Vec<i32>, [[i32; N_INPUTS]; 5], [i32; N_SETS], [u8; N_SETS]) {
+        (m.weights.clone(), m.shared, m.bias, m.visits)
+    }
+
+    fn r9_assert_no_weight_mutation(
+        m: &Model,
+        snap: &(Vec<i32>, [[i32; N_INPUTS]; 5], [i32; N_SETS], [u8; N_SETS]),
+    ) {
+        assert_eq!(&m.weights, &snap.0);
+        assert_eq!(&m.shared, &snap.1);
+        assert_eq!(&m.bias, &snap.2);
+        assert_eq!(&m.visits, &snap.3);
+        assert_eq!(m.shares, [57344; 5]);
+        assert_eq!(m.wide_share, [57344; 25]);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
+    }
+
+    fn r9_active_scan(bit_pos: u64, scan_end: u32, scan_i: u32) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = scan_end;
+        m.scan_i = scan_i;
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    fn r9_root_model(bit_pos: u64, u: u8, v: u8, diag: u8) -> Model {
+        let mut m = r9_active_scan(bit_pos, 5, 0); // r=5 -> (x,y)=(1,1)
+        m.plane[32 * 2 + 1] = u;
+        m.plane[32 * 1 + 2] = v;
+        m.plane[32 * 2 + 2] = diag;
+        m
+    }
+
+    fn r9_node_tc_idx(m: &Model, node: u32) -> usize {
+        let geo_r = scan_r(m.scan_end, m.scan_i);
+        let key = mix_hash(mix_hash(4, node), 8 * geo_r + m.tc);
+        (key as usize) & m.node_tc.mask()
+    }
+
+    fn r9_seed_node_tc_neg(m: &mut Model, node: u32) {
+        let idx = r9_node_tc_idx(m, node);
+        m.node_tc.update_premasked(idx, 0);
+    }
+
+    fn r9_r06_idx(m: &Model) -> usize {
+        let key = mix_hash(
+            (u32::from(m.gap) << 2) | u32::from(m.level),
+            u32::from(m.z),
+        );
+        (key as usize) & m.counts[R06_COUNTER].mask()
+    }
+
+    fn r9_seed_r06_neg(m: &mut Model) {
+        let idx = r9_r06_idx(m);
+        m.counts[R06_COUNTER].update_premasked(idx, 0);
+    }
+
+    fn r9_pos_extent_idx(m: &Model) -> usize {
+        let r = scan_r(m.scan_end, m.scan_i);
+        let key = mix_hash(r, m.scan_end >> 8);
+        (key as usize) & m.counts[POS_EXTENT_COUNTER].mask()
+    }
+
+    fn r9_seed_pos_extent_neg(m: &mut Model) {
+        let idx = r9_pos_extent_idx(m);
+        m.counts[POS_EXTENT_COUNTER].update_premasked(idx, 0);
+    }
+
+    fn r9_scan_mass_idx(m: &Model) -> usize {
+        let geo_r = scan_r(m.scan_end, m.scan_i);
+        let (x8, y8) = XY[geo_r.saturating_sub(1) as usize];
+        let mass = scan_mass(&m.plane, u32::from(x8), u32::from(y8));
+        let key = mix_hash(mass, 0);
+        (key as usize) & m.newcts[1].mask()
+    }
+
+    fn r9_seed_scan_mass_neg(m: &mut Model) {
+        let idx = r9_scan_mass_idx(m);
+        m.newcts[1].update_premasked(idx, 0);
+    }
+
+    #[test]
+    fn round9_r01_root_nearest_axes_isolation() {
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_SETS, 573);
+        r9_assert_initial_weights(&Model::new());
+
+        // bit_pos 64 gate hit: u+v==1 and negative node TC subtract 64.
+        let mut fire = r9_root_model(64, 1, 0, 0);
+        r9_seed_node_tc_neg(&mut fire, 0x10004);
+        let snap = r9_snapshot(&fire);
+        let p_fire = fire.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_no_weight_mutation(&fire, &snap);
+        assert!(p_fire.inputs[38] < 0);
+        assert_eq!(r9_expected_delta(&fire, &p_fire, 0), -(64_i64 << 16));
+        r9_assert_term(&fire, &p_fire, 2048, 0, -(64_i64 << 16));
+
+        // bit_pos 63 gate off; same state must have zero term.
+        let mut g63 = r9_root_model(63, 1, 0, 0);
+        r9_seed_node_tc_neg(&mut g63, 0x10004);
+        let snap63 = r9_snapshot(&g63);
+        let p63 = g63.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_no_weight_mutation(&g63, &snap63);
+        assert!(p63.inputs[38] < 0);
+        r9_assert_term(&g63, &p63, 2048, 0, 0);
+        assert_ne!(p63.pr, p_fire.pr);
+
+        // u+v==2 gate off, same nonzero mass and diag level as fire.
+        let mut uv2 = r9_root_model(64, 1, 1, 0);
+        r9_seed_node_tc_neg(&mut uv2, 0x10004);
+        let p_uv2 = uv2.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p_uv2.inputs[38], p_fire.inputs[38]);
+        r9_assert_term(&uv2, &p_uv2, 2048, 0, 0);
+
+        // Negative node-TC condition boundary: fresh input 38 == 0 is off.
+        let mut pos = r9_root_model(64, 1, 0, 0);
+        let p_pos = pos.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(p_pos.inputs[38], 0);
+        r9_assert_term(&pos, &p_pos, 2048, 0, 0);
+
+        // Not root: inner node 004 and extension stay off.
+        let mut inner = r9_root_model(64, 1, 0, 0);
+        r9_seed_node_tc_neg(&mut inner, 0x004);
+        let p_inner = inner.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert!(p_inner.inputs[38] < 0);
+        r9_assert_term(&inner, &p_inner, 2048, 0, 0);
+        let mut ext = r9_root_model(64, 1, 0, 0);
+        r9_seed_node_tc_neg(&mut ext, 0x10004);
+        ext.scan_ext = true;
+        let p_ext = ext.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_term(&ext, &p_ext, 2048, 0, 0);
+
+        // Encoder/decoder trace and roundtrip with the gate hit, then edge.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+            (0u32, 2048i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+        ];
+        let run = |bit_pos: u64, uv: (u8, u8)| {
+            run_configured_bits(
+                move |m| {
+                    *m = r9_root_model(bit_pos, uv.0, uv.1, 0);
+                    r9_seed_node_tc_neg(m, 0x10004);
+                },
+                &entries,
+            )
+        };
+        let (_b_fire, dec_fire, trace_fire) = run(64, (1, 0));
+        assert_eq!(dec_fire, vec![1, 0]);
+        assert_eq!(trace_fire[0], p_fire);
+        let (_b_edge, dec_edge, trace_edge) = run(63, (1, 0));
+        assert_eq!(dec_edge, vec![1, 0]);
+        assert_eq!(trace_edge[0], p63);
+        assert_ne!(trace_fire[0].pr, trace_edge[0].pr);
+    }
+
+    #[test]
+    fn round9_r02_inner_node2_zero_shape_negative_gap_level() {
+        // Gate hit at bit_pos 64, shape nibble 0, negative input 19.
+        let mut fire = r9_active_scan(64, 5, 0);
+        r9_seed_r06_neg(&mut fire);
+        let snap = r9_snapshot(&fire);
+        let p_fire = fire.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        r9_assert_no_weight_mutation(&fire, &snap);
+        assert!(p_fire.inputs[19] < 0);
+        assert_eq!((0u32 >> 8) & 15, 0);
+        assert_eq!(r9_expected_delta(&fire, &p_fire, 0), 128_i64 << 16);
+        r9_assert_term(&fire, &p_fire, 2048, 0, 128_i64 << 16);
+
+        // bit_pos 63 gate off.
+        let mut g63 = r9_active_scan(63, 5, 0);
+        r9_seed_r06_neg(&mut g63);
+        let p63 = g63.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert!(p63.inputs[19] < 0);
+        r9_assert_term(&g63, &p63, 2048, 0, 0);
+        assert_ne!(p63.pr, p_fire.pr);
+
+        // Shape nibble != 0 gate off (nibble 1 and 15 boundaries).
+        for bad_shape in [1u32 << 8, 15u32 << 8] {
+            let mut shape_off = r9_active_scan(64, 5, 0);
+            r9_seed_r06_neg(&mut shape_off);
+            let p = shape_off.predict(2048, 7, 4, 4, 0x002, 0, bad_shape);
+            assert!(p.inputs[19] < 0);
+            r9_assert_term(&shape_off, &p, 2048, bad_shape, 0);
+        }
+
+        // Nonnegative input 19 gate off.
+        let mut nonneg = r9_active_scan(64, 5, 0);
+        let p_nonneg = nonneg.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(p_nonneg.inputs[19], 0);
+        r9_assert_term(&nonneg, &p_nonneg, 2048, 0, 0);
+
+        // Node != 2 gate off.
+        let mut node_off = r9_active_scan(64, 5, 0);
+        r9_seed_r06_neg(&mut node_off);
+        let p_node = node_off.predict(2048, 7, 4, 4, 0x008, 0, 0);
+        r9_assert_term(&node_off, &p_node, 2048, 0, 0);
+
+        // Not inner: root and extension gate off (R01 also off with u+v==0).
+        let mut root_off = r9_active_scan(64, 5, 0);
+        r9_seed_r06_neg(&mut root_off);
+        let p_root = root_off.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_term(&root_off, &p_root, 2048, 0, 0);
+        let mut ext = r9_active_scan(64, 5, 0);
+        r9_seed_r06_neg(&mut ext);
+        ext.scan_ext = true;
+        let p_ext = ext.predict(2048, 7, 4, 4, 0x002, 0, 0);
+        r9_assert_term(&ext, &p_ext, 2048, 0, 0);
+
+        // Encoder/decoder trace and roundtrip at gate hit and 63 edge.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x002u32, 0u32, 0u32),
+            (0u32, 2048i32, 7u32, 4u32, 4u32, 0x002u32, 0u32, 0u32),
+        ];
+        let run = |bit_pos: u64| {
+            run_configured_bits(
+                move |m| {
+                    *m = r9_active_scan(bit_pos, 5, 0);
+                    r9_seed_r06_neg(m);
+                },
+                &entries,
+            )
+        };
+        let (_b_fire, dec_fire, trace_fire) = run(64);
+        assert_eq!(dec_fire, vec![1, 0]);
+        assert_eq!(trace_fire[0], p_fire);
+        let (_b_edge, dec_edge, trace_edge) = run(63);
+        assert_eq!(dec_edge, vec![1, 0]);
+        assert_eq!(trace_edge[0], p63);
+        assert_ne!(trace_fire[0].pr, trace_edge[0].pr);
+    }
+
+    #[test]
+    fn round9_r03_inner_node4_interior_positive_sym_residual() {
+        // Gate hit: inner node 004, geo_m > 0, positive input 10.
+        let mut fire = r9_active_scan(64, 5, 0); // r=5 -> (1,1), geo_m=1
+        fire.sym_active_counts[2] = 1;
+        let snap = r9_snapshot(&fire);
+        let p_fire = fire.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        r9_assert_no_weight_mutation(&fire, &snap);
+        assert!(p_fire.inputs[10] > 0);
+        assert_eq!(r9_expected_delta(&fire, &p_fire, 0), -(128_i64 << 16));
+        r9_assert_term(&fire, &p_fire, 2048, 0, -(128_i64 << 16));
+
+        // bit_pos 63 gate off.
+        let mut g63 = r9_active_scan(63, 5, 0);
+        g63.sym_active_counts[2] = 1;
+        let p63 = g63.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert!(p63.inputs[10] > 0);
+        r9_assert_term(&g63, &p63, 2048, 0, 0);
+        assert_ne!(p63.pr, p_fire.pr);
+
+        // Zero and negative input 10 gate off (threshold boundary > 0).
+        let mut zero = r9_active_scan(64, 5, 0);
+        let p_zero = zero.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(p_zero.inputs[10], 0);
+        r9_assert_term(&zero, &p_zero, 2048, 0, 0);
+        let mut neg = r9_active_scan(64, 5, 0);
+        neg.sym_active_counts[0] = 1;
+        let p_neg = neg.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert!(p_neg.inputs[10] < 0);
+        r9_assert_term(&neg, &p_neg, 2048, 0, 0);
+
+        // geo_m == 0 gate off (r=1 -> (0,0)).
+        let mut geo0 = r9_active_scan(64, 1, 0);
+        geo0.sym_active_counts[2] = 1;
+        let p_geo0 = geo0.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert!(p_geo0.inputs[10] > 0);
+        r9_assert_term(&geo0, &p_geo0, 2048, 0, 0);
+
+        // Node != 4 gate off.
+        let mut node_off = r9_active_scan(64, 5, 0);
+        node_off.sym_active_counts[2] = 1;
+        let p_node = node_off.predict(2048, 7, 4, 4, 0x008, 0, 0);
+        r9_assert_term(&node_off, &p_node, 2048, 0, 0);
+
+        // Not inner: root and extension gate off (R01 off with u+v==0).
+        let mut root_off = r9_active_scan(64, 5, 0);
+        root_off.sym_active_counts[2] = 1;
+        let p_root = root_off.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_term(&root_off, &p_root, 2048, 0, 0);
+        let mut ext = r9_active_scan(64, 5, 0);
+        ext.sym_active_counts[2] = 1;
+        ext.scan_ext = true;
+        let p_ext = ext.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        r9_assert_term(&ext, &p_ext, 2048, 0, 0);
+
+        // Encoder/decoder trace and roundtrip at gate hit and 63 edge.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x004u32, 0u32, 0u32),
+            (0u32, 2048i32, 7u32, 4u32, 4u32, 0x004u32, 0u32, 0u32),
+        ];
+        let run = |bit_pos: u64| {
+            run_configured_bits(
+                move |m| {
+                    *m = r9_active_scan(bit_pos, 5, 0);
+                    m.sym_active_counts[2] = 1;
+                },
+                &entries,
+            )
+        };
+        let (_b_fire, dec_fire, trace_fire) = run(64);
+        assert_eq!(dec_fire, vec![1, 0]);
+        assert_eq!(trace_fire[0], p_fire);
+        let (_b_edge, dec_edge, trace_edge) = run(63);
+        assert_eq!(dec_edge, vec![1, 0]);
+        assert_eq!(trace_edge[0], p63);
+        assert_ne!(trace_fire[0].pr, trace_edge[0].pr);
+    }
+
+    #[test]
+    fn round9_r04_inner_node104_interior_negative_pos_extent() {
+        // Gate hit: inner node 104, geo_m > 0, negative input 26.
+        let mut fire = r9_active_scan(64, 5, 0); // r=5 -> (1,1), geo_m=1
+        r9_seed_pos_extent_neg(&mut fire);
+        let snap = r9_snapshot(&fire);
+        let p_fire = fire.predict(2048, 7, 4, 4, 0x104, 0, 0);
+        r9_assert_no_weight_mutation(&fire, &snap);
+        assert!(p_fire.inputs[26] < 0);
+        assert_eq!(r9_expected_delta(&fire, &p_fire, 0), -(128_i64 << 16));
+        r9_assert_term(&fire, &p_fire, 2048, 0, -(128_i64 << 16));
+
+        // bit_pos 63 gate off.
+        let mut g63 = r9_active_scan(63, 5, 0);
+        r9_seed_pos_extent_neg(&mut g63);
+        let p63 = g63.predict(2048, 7, 4, 4, 0x104, 0, 0);
+        assert!(p63.inputs[26] < 0);
+        r9_assert_term(&g63, &p63, 2048, 0, 0);
+        assert_ne!(p63.pr, p_fire.pr);
+
+        // Nonnegative input 26 gate off (threshold boundary < 0).
+        let mut nonneg = r9_active_scan(64, 5, 0);
+        let p_nonneg = nonneg.predict(2048, 7, 4, 4, 0x104, 0, 0);
+        assert_eq!(p_nonneg.inputs[26], 0);
+        r9_assert_term(&nonneg, &p_nonneg, 2048, 0, 0);
+
+        // geo_m == 0 gate off (r=1 -> (0,0)).
+        let mut geo0 = r9_active_scan(64, 1, 0);
+        r9_seed_pos_extent_neg(&mut geo0);
+        let p_geo0 = geo0.predict(2048, 7, 4, 4, 0x104, 0, 0);
+        assert!(p_geo0.inputs[26] < 0);
+        r9_assert_term(&geo0, &p_geo0, 2048, 0, 0);
+
+        // Node != 0x104 gate off.
+        let mut node_off = r9_active_scan(64, 5, 0);
+        r9_seed_pos_extent_neg(&mut node_off);
+        let p_node = node_off.predict(2048, 7, 4, 4, 0x008, 0, 0);
+        r9_assert_term(&node_off, &p_node, 2048, 0, 0);
+
+        // Not inner: root and extension gate off (R01 off with u+v==0).
+        let mut root_off = r9_active_scan(64, 5, 0);
+        r9_seed_pos_extent_neg(&mut root_off);
+        let p_root = root_off.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_term(&root_off, &p_root, 2048, 0, 0);
+        let mut ext = r9_active_scan(64, 5, 0);
+        r9_seed_pos_extent_neg(&mut ext);
+        ext.scan_ext = true;
+        let p_ext = ext.predict(2048, 7, 4, 4, 0x104, 0, 0);
+        r9_assert_term(&ext, &p_ext, 2048, 0, 0);
+
+        // Encoder/decoder trace and roundtrip at gate hit and 63 edge.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x104u32, 0u32, 0u32),
+            (0u32, 2048i32, 7u32, 4u32, 4u32, 0x104u32, 0u32, 0u32),
+        ];
+        let run = |bit_pos: u64| {
+            run_configured_bits(
+                move |m| {
+                    *m = r9_active_scan(bit_pos, 5, 0);
+                    r9_seed_pos_extent_neg(m);
+                },
+                &entries,
+            )
+        };
+        let (_b_fire, dec_fire, trace_fire) = run(64);
+        assert_eq!(dec_fire, vec![1, 0]);
+        assert_eq!(trace_fire[0], p_fire);
+        let (_b_edge, dec_edge, trace_edge) = run(63);
+        assert_eq!(dec_edge, vec![1, 0]);
+        assert_eq!(trace_edge[0], p63);
+        assert_ne!(trace_fire[0].pr, trace_edge[0].pr);
+    }
+
+    #[test]
+    fn round9_r05_inner_node204_interior_negative_scan_mass() {
+        // Gate hit: inner node 204, geo_m > 0, negative input 36.
+        let mut fire = r9_active_scan(64, 5, 0); // r=5 -> (1,1), geo_m=1
+        r9_seed_scan_mass_neg(&mut fire);
+        let snap = r9_snapshot(&fire);
+        let p_fire = fire.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        r9_assert_no_weight_mutation(&fire, &snap);
+        assert!(p_fire.inputs[36] < 0);
+        assert_eq!(r9_expected_delta(&fire, &p_fire, 0), -(160_i64 << 16));
+        r9_assert_term(&fire, &p_fire, 2048, 0, -(160_i64 << 16));
+
+        // bit_pos 63 gate off.
+        let mut g63 = r9_active_scan(63, 5, 0);
+        r9_seed_scan_mass_neg(&mut g63);
+        let p63 = g63.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert!(p63.inputs[36] < 0);
+        r9_assert_term(&g63, &p63, 2048, 0, 0);
+        assert_ne!(p63.pr, p_fire.pr);
+
+        // Nonnegative input 36 gate off (threshold boundary < 0).
+        let mut nonneg = r9_active_scan(64, 5, 0);
+        let p_nonneg = nonneg.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert_eq!(p_nonneg.inputs[36], 0);
+        r9_assert_term(&nonneg, &p_nonneg, 2048, 0, 0);
+
+        // geo_m == 0 gate off (r=1 -> (0,0)).
+        let mut geo0 = r9_active_scan(64, 1, 0);
+        r9_seed_scan_mass_neg(&mut geo0);
+        let p_geo0 = geo0.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        assert!(p_geo0.inputs[36] < 0);
+        r9_assert_term(&geo0, &p_geo0, 2048, 0, 0);
+
+        // Node != 0x204 gate off.
+        let mut node_off = r9_active_scan(64, 5, 0);
+        r9_seed_scan_mass_neg(&mut node_off);
+        let p_node = node_off.predict(2048, 7, 4, 4, 0x008, 0, 0);
+        r9_assert_term(&node_off, &p_node, 2048, 0, 0);
+
+        // Not inner: root and extension gate off (R01 off with u+v==0).
+        let mut root_off = r9_active_scan(64, 5, 0);
+        r9_seed_scan_mass_neg(&mut root_off);
+        let p_root = root_off.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        r9_assert_term(&root_off, &p_root, 2048, 0, 0);
+        let mut ext = r9_active_scan(64, 5, 0);
+        r9_seed_scan_mass_neg(&mut ext);
+        ext.scan_ext = true;
+        let p_ext = ext.predict(2048, 7, 4, 4, 0x204, 0, 0);
+        r9_assert_term(&ext, &p_ext, 2048, 0, 0);
+
+        // Encoder/decoder trace and roundtrip at gate hit and 63 edge.
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x204u32, 0u32, 0u32),
+            (0u32, 2048i32, 7u32, 4u32, 4u32, 0x204u32, 0u32, 0u32),
+        ];
+        let run = |bit_pos: u64| {
+            run_configured_bits(
+                move |m| {
+                    *m = r9_active_scan(bit_pos, 5, 0);
+                    r9_seed_scan_mass_neg(m);
+                },
+                &entries,
+            )
+        };
+        let (_b_fire, dec_fire, trace_fire) = run(64);
+        assert_eq!(dec_fire, vec![1, 0]);
+        assert_eq!(trace_fire[0], p_fire);
+        let (_b_edge, dec_edge, trace_edge) = run(63);
+        assert_eq!(dec_edge, vec![1, 0]);
+        assert_eq!(trace_edge[0], p63);
+        assert_ne!(trace_fire[0].pr, trace_edge[0].pr);
+    }
+
+    fn r9_assert_initial_model_contract() {
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1, 36);
+        let m = Model::new();
+        assert_eq!(m.weights.len(), N_SETS * N_INPUTS);
+        for s in 0..N_SETS {
+            for i in 0..N_INPUTS {
+                let want = if i == 0 {
+                    1 << 16
+                } else if i == 3 {
+                    8192
+                } else {
+                    0
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want, "weight s={s} i={i}");
+            }
+        }
+        assert_eq!(m.shared, [[0; N_INPUTS]; 5]);
+        assert_eq!(m.bias, [0; N_SETS]);
+        assert_eq!(m.visits, [0; N_SETS]);
+        assert_eq!(m.shares, [57344; 5]);
+        assert_eq!(m.wide_share, [57344; 25]);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
+        assert_eq!(m.last_sym, [16; 17]);
+        assert_eq!(m.kind_hist, [0; 5]);
+        assert_eq!(m.prev_kind, 5);
+        assert_eq!(m.bit_pos, 0);
+        let bits = [
+            18u32, 18, 18, 18, 18, 18, 18, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 14, 14, 15, 14, 15, 14, 14, 14, 14, 14,
+        ];
+        for i in 0..N_COUNTERS {
+            assert_eq!(m.counts[i].mask(), (1usize << bits[i]) - 1, "counts mask {i}");
+        }
+        assert_eq!(m.newcts[0].mask(), (1usize << 10) - 1);
+        assert_eq!(m.newcts[1].mask(), (1usize << 8) - 1);
+        assert_eq!(m.newcts[2].mask(), (1usize << 14) - 1);
+        assert_eq!(m.node_tc.mask(), (1usize << 14) - 1);
+    }
+
+    fn r9_pred_at<F: Fn(&mut Model)>(
+        cfg: &F,
+        bit_pos: u64,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+    ) -> Prediction {
+        let mut m = Model::new();
+        cfg(&mut m);
+        m.bit_pos = bit_pos;
+        m.predict(pbase, site, kind, nsym, node, tag, shape)
+    }
+
+    fn r9_predict_untrained<F: Fn(&mut Model)>(
+        cfg: &F,
+        bit_pos: u64,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+    ) -> Prediction {
+        let mut m = Model::new();
+        cfg(&mut m);
+        m.bit_pos = bit_pos;
+        let w = m.weights.clone();
+        let shared = m.shared;
+        let bias = m.bias;
+        let visits = m.visits;
+        let shares = m.shares;
+        let wide_share = m.wide_share;
+        let p = m.predict(pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(m.weights, w, "predict changed weights");
+        assert_eq!(m.shared, shared, "predict changed shared weights");
+        assert_eq!(m.bias, bias, "predict changed bias");
+        assert_eq!(m.visits, visits, "predict changed visits");
+        assert_eq!(m.shares, shares, "predict changed shares");
+        assert_eq!(m.wide_share, wide_share, "predict changed wide_share");
+        p
+    }
+
+    fn r9_assert_guard_off<F: Fn(&mut Model)>(
+        cfg: &F,
+        pbase: i32,
+        site: u32,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        tag: u32,
+        shape: u32,
+    ) -> Prediction {
+        let p63 = r9_pred_at(cfg, 63, pbase, site, kind, nsym, node, tag, shape);
+        let p64 = r9_pred_at(cfg, 64, pbase, site, kind, nsym, node, tag, shape);
+        assert_eq!(p63, p64, "bit_pos 63/64 changed an inactive gate");
+        p64
+    }
+
+
+
+    fn r9_w2_node_tc_idx(
+        m: &Model,
+        nsym: u32,
+        node: u32,
+        scan_end: u32,
+        scan_i: u32,
+        tc: u32,
+    ) -> usize {
+        let r = scan_r(scan_end, scan_i);
+        let sk = mix_hash(nsym, node);
+        let key = mix_hash(sk, 8 * r + tc);
+        (key as usize) & m.node_tc.mask()
+    }
+
+    #[test]
+    fn round9_r06_inner_104_empty_mass_positive_node_tc() {
+        r9_assert_initial_model_contract();
+        let base_cfg = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 0;
+            m.tc = 0;
+        };
+        let hit_cfg = |m: &mut Model| {
+            base_cfg(m);
+            let i = r9_w2_node_tc_idx(m, 4, 0x104, 20, 0, 0);
+            r8_set_fresh_p12(&mut m.node_tc, i, 2100);
+        };
+        let args = (2048, 7, 4, 4, 0x104, 0, 0);
+
+        // Bit guard: predicate true at bit_pos 64, off at 63.
+        let p63_hit = r9_pred_at(&hit_cfg, 63, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        let p64_hit = r9_predict_untrained(
+            &hit_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(p64_hit.inputs[38] > 0);
+        assert_ne!(p63_hit.pr, p64_hit.pr);
+        assert_ne!(p63_hit.final_p, p64_hit.final_p);
+
+        // Gate false: neutral/negative node-TC, wrong node, nonzero mass,
+        // flagged root, and extension (inner false).
+        let off_fresh = r9_assert_guard_off(
+            &base_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(off_fresh.inputs[38], 0);
+        let neg_cfg = |m: &mut Model| {
+            base_cfg(m);
+            let i = r9_w2_node_tc_idx(m, 4, 0x104, 20, 0, 0);
+            r8_set_fresh_p12(&mut m.node_tc, i, 1990);
+        };
+        let neg = r9_assert_guard_off(
+            &neg_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(neg.inputs[38] < 0);
+        let other_node_cfg = |m: &mut Model| {
+            base_cfg(m);
+            let i = r9_w2_node_tc_idx(m, 4, 0x004, 20, 0, 0);
+            r8_set_fresh_p12(&mut m.node_tc, i, 2100);
+        };
+        let other = r9_assert_guard_off(
+            &other_node_cfg,
+            2048, 7, 4, 4, 0x004, 0, 0,
+        );
+        assert!(other.inputs[38] > 0);
+        let mass_cfg = |m: &mut Model| {
+            hit_cfg(m);
+            let (x8, y8) = XY[19];
+            let (x, y) = (usize::from(x8), usize::from(y8));
+            m.plane[32 * (x + 1) + y] = 1;
+        };
+        let mass = r9_assert_guard_off(
+            &mass_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        let mut mass_probe = Model::new();
+        mass_cfg(&mut mass_probe);
+        let (mx, my) = XY[19];
+        assert!(scan_mass(&mass_probe.plane, u32::from(mx), u32::from(my)) > 0);
+        assert_eq!(mass.inputs[38], p64_hit.inputs[38]);
+        let root_cfg = |m: &mut Model| {
+            base_cfg(m);
+            let i = r9_w2_node_tc_idx(m, 4, 0x10004, 20, 0, 0);
+            r8_set_fresh_p12(&mut m.node_tc, i, 2100);
+        };
+        let root = r9_assert_guard_off(
+            &root_cfg,
+            2048, 7, 4, 4, 0x10004, 0, 0,
+        );
+        assert!(root.inputs[38] > 0);
+        let ext_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.scan_ext = true;
+            let i = r9_w2_node_tc_idx(m, 4, 0x104, 20, 0, 0);
+            r8_set_fresh_p12(&mut m.node_tc, i, 2100);
+        };
+        let ext = r9_assert_guard_off(
+            &ext_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(ext.inputs[38] > 0);
+
+        // Exact +320 stretch-unit shift off the known -256 inner empty-mass base.
+        assert_eq!(off_fresh.pr, squash(-256));
+        assert_eq!(p63_hit.pr, off_fresh.pr);
+        assert_eq!(p64_hit.pr, squash(-256 + 320));
+        assert_eq!(p64_hit.pr, squash(64));
+        let share = p64_hit.share;
+        let h = hedge_prob(share, p64_hit.pr, p64_hit.base_p);
+        assert_eq!(p64_hit.final_p, calibrate_prob(h, 12));
+        let h_off = hedge_prob(share, off_fresh.pr, off_fresh.base_p);
+        assert_eq!(off_fresh.final_p, calibrate_prob(h_off, 12));
+        assert_ne!(p64_hit.pr, squash(-256 + 319));
+        assert_ne!(p64_hit.pr, squash(-256 + 321));
+
+        // Encoder/decoder trace and roundtrip around the 63/64 boundary.
+        let entries = [
+            (1u32, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+            (0, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+        ];
+        let (_, decoded64, trace64) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 64;
+            },
+            &entries,
+        );
+        assert_eq!(decoded64, vec![1, 0]);
+        assert_eq!(trace64[0], p64_hit);
+        let (_, decoded63, trace63) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 63;
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1, 0]);
+        assert_eq!(trace63[0], p63_hit);
+        assert_ne!(trace63[1].pr, trace63[0].pr);
+    }
+
+    fn r9_event_idx(m: &Model, nsym: u32, node: u32, ev: u32) -> usize {
+        let s_key = mix_hash(nsym, node);
+        let key = mix_hash(s_key, ev);
+        (key as usize) & m.counts[R07_COUNTER].mask()
+    }
+
+    #[test]
+    fn round9_r08_inactive_four_way_bool_110_negative_event() {
+        r9_assert_initial_model_contract();
+        let base_cfg = |m: &mut Model| {
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = 0;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = 0;
+        };
+        let seed_neg = |m: &mut Model, nsym: u32, node: u32| {
+            let i = r9_event_idx(m, nsym, node, m.ev);
+            r8_set_fresh_p12(&mut m.counts[R07_COUNTER], i, 1990);
+        };
+        let seed_pos = |m: &mut Model, nsym: u32, node: u32| {
+            let i = r9_event_idx(m, nsym, node, m.ev);
+            r8_set_fresh_p12(&mut m.counts[R07_COUNTER], i, 2100);
+        };
+        let hit_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+            seed_neg(m, 4, 0x008);
+        };
+        let args = (2048, 7, 4, 4, 0x008, 0, 0);
+
+        // Bit guard: predicate true at bit_pos 64, off at 63.
+        let p63_hit = r9_pred_at(&hit_cfg, 63, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        let p64_hit = r9_predict_untrained(
+            &hit_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(p64_hit.inputs[20] < 0);
+        assert_eq!(p64_hit.pr, squash(-160));
+        assert_ne!(p63_hit.pr, p64_hit.pr);
+        assert_ne!(p63_hit.final_p, p64_hit.final_p);
+
+        // Exact -160 stretch-unit shift; bh is masked to 3 bits.
+        let masked_cfg = |m: &mut Model| {
+            hit_cfg(m);
+            m.kind_hist[0] = 14;
+        };
+        let masked = r9_pred_at(&masked_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        let mut masked_model = Model::new();
+        masked_cfg(&mut masked_model);
+        assert_eq!(masked_model.kind_hist[0] & 7, 6);
+        assert_eq!(masked.pr, squash(-160));
+        assert_ne!(p64_hit.pr, squash(-159));
+        assert_ne!(p64_hit.pr, squash(-161));
+        assert_eq!(p64_hit.share, 57344);
+        let h_hit = hedge_prob(p64_hit.share, p64_hit.pr, p64_hit.base_p);
+        assert_eq!(
+            p64_hit.final_p,
+            r8_w2_blend(h_hit, squash(p64_hit.inputs[20]), 2)
+        );
+
+        // Gate false: bh 5/7, neutral/positive event vote, active, nsym != 4,
+        // and non-CDF kind.
+        for bh in [5u8, 7] {
+            let cfg = |m: &mut Model| {
+                hit_cfg(m);
+                m.kind_hist[0] = bh;
+            };
+            let p = r9_assert_guard_off(
+                &cfg,
+                args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+            );
+            assert!(p.inputs[20] < 0);
+            assert_eq!(p.pr, 2048);
+        }
+        let fresh_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+        };
+        let fresh = r9_assert_guard_off(
+            &fresh_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(fresh.inputs[20], 0);
+        assert_eq!(fresh.pr, 2048);
+        let pos_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+            seed_pos(m, 4, 0x008);
+        };
+        let pos = r9_assert_guard_off(
+            &pos_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(pos.inputs[20] > 0);
+        let active_cfg = |m: &mut Model| {
+            hit_cfg(m);
+            m.scan_active = true;
+            m.scan_end = 20;
+        };
+        let active = r9_assert_guard_off(
+            &active_cfg,
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(active.inputs[20] < 0);
+        let nsym5_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+            seed_neg(m, 5, 0x008);
+        };
+        let nsym5 = r9_assert_guard_off(
+            &nsym5_cfg,
+            2048, 7, 4, 5, 0x008, 0, 0,
+        );
+        assert!(nsym5.inputs[20] < 0);
+        let kind2_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+        };
+        let kind2 = r9_assert_guard_off(
+            &kind2_cfg,
+            2048, 7, 2, 4, 0x008, 0, 0,
+        );
+        assert_eq!(kind2.pr, 2048);
+
+        // Encoder/decoder trace and roundtrip around the 63/64 boundary.
+        let entries = [
+            (1u32, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+            (0, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+        ];
+        let (_, decoded64, trace64) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 64;
+            },
+            &entries,
+        );
+        assert_eq!(decoded64, vec![1, 0]);
+        assert_eq!(trace64[0], p64_hit);
+        let (_, decoded63, trace63) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 63;
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1, 0]);
+        assert_eq!(trace63[0], p63_hit);
+        assert_ne!(trace63[1].pr, trace63[0].pr);
+    }
+
+    #[test]
+    fn round9_r09_inactive_four_way_first_cut_thirteen() {
+        r9_assert_initial_model_contract();
+        let base_cfg = |m: &mut Model| {
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = 0;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = 0;
+        };
+        let shape_hit = (4u32 << 12) | (13 << 8) | (3 << 4) | 1;
+        let shape_lo = (4u32 << 12) | (12 << 8) | (3 << 4) | 1;
+        let shape_hi = (4u32 << 12) | (14 << 8) | (3 << 4) | 1;
+        assert_eq!((shape_hit >> 8) & 15, 13);
+        assert_eq!((shape_lo >> 8) & 15, 12);
+        assert_eq!((shape_hi >> 8) & 15, 14);
+        let args = (2048, 7, 4, 4, 0x008, 0, shape_hit);
+
+        // Bit guard: predicate true at bit_pos 64, off at 63.
+        let p63_hit = r9_pred_at(&base_cfg, 63, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        let p64_hit = r9_predict_untrained(
+            &base_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(p64_hit.pr, squash(-160));
+        assert_ne!(p63_hit.pr, p64_hit.pr);
+        assert_ne!(p63_hit.final_p, p64_hit.final_p);
+
+        // Exact -160 shift; alternate other shape nibbles still hit.
+        assert_ne!(p64_hit.pr, squash(-159));
+        assert_ne!(p64_hit.pr, squash(-161));
+        let alt_shape = (4u32 << 12) | (13 << 8);
+        assert_eq!((alt_shape >> 8) & 15, 13);
+        let alt = r9_pred_at(
+            &base_cfg, 64, 2048, 7, 4, 4, 0x008, 0, alt_shape,
+        );
+        assert_eq!(alt.pr, squash(-160));
+        assert_eq!(p64_hit.share, 57344);
+        let h_hit = hedge_prob(p64_hit.share, p64_hit.pr, p64_hit.base_p);
+        assert_eq!(
+            p64_hit.final_p,
+            r8_w2_blend(h_hit, squash(p64_hit.inputs[20]), 2)
+        );
+
+        // Gate false: cuts 12/14, active scan, other nsym, non-CDF kind.
+        for shape in [shape_lo, shape_hi] {
+            let p = r9_assert_guard_off(
+                &base_cfg, 2048, 7, 4, 4, 0x008, 0, shape,
+            );
+            assert_eq!(p.pr, 2048);
+            let h = hedge_prob(p.share, p.pr, p.base_p);
+            assert_eq!(p.final_p, r8_w2_blend(h, squash(p.inputs[20]), 2));
+        }
+        let active_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.scan_active = true;
+            m.scan_end = 20;
+        };
+        let active = r9_assert_guard_off(
+            &active_cfg, 2048, 7, 4, 4, 0x008, 0, shape_hit,
+        );
+        assert_ne!(active.pr, squash(-160));
+        let nsym3 = r9_assert_guard_off(
+            &base_cfg, 2048, 7, 4, 3, 0x008, 0, shape_hit,
+        );
+        assert_ne!(nsym3.pr, squash(-160));
+        let kind2 = r9_assert_guard_off(
+            &base_cfg, 2048, 7, 2, 4, 0x008, 0, shape_hit,
+        );
+        assert_eq!(kind2.pr, 2048);
+
+        // Overlap with R08: both negative votes sum to -320.
+        let both_cfg = |m: &mut Model| {
+            base_cfg(m);
+            m.kind_hist[0] = 6;
+            let i = r9_event_idx(m, 4, 0x008, m.ev);
+            r8_set_fresh_p12(&mut m.counts[R07_COUNTER], i, 1990);
+        };
+        let both = r9_pred_at(
+            &both_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert!(both.inputs[20] < 0);
+        assert_eq!(both.pr, squash(-160 - 160));
+        let h_both = hedge_prob(both.share, both.pr, both.base_p);
+        assert_eq!(
+            both.final_p,
+            r8_w2_blend(h_both, squash(both.inputs[20]), 2)
+        );
+        assert_ne!(both.pr, squash(-160));
+
+        // Encoder/decoder trace and roundtrip around the 63/64 boundary.
+        let entries = [
+            (1u32, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+            (0, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+        ];
+        let (_, decoded64, trace64) = run_configured_bits(
+            |m| {
+                base_cfg(m);
+                m.bit_pos = 64;
+            },
+            &entries,
+        );
+        assert_eq!(decoded64, vec![1, 0]);
+        assert_eq!(trace64[0], p64_hit);
+        let (_, decoded63, trace63) = run_configured_bits(
+            |m| {
+                base_cfg(m);
+                m.bit_pos = 63;
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1, 0]);
+        assert_eq!(trace63[0], p63_hit);
+        assert_ne!(trace63[1].pr, trace63[0].pr);
+    }
+
+    #[test]
+    fn round9_r10_inactive_four_way_long_extent() {
+        r9_assert_initial_model_contract();
+        let set_end = |m: &mut Model, end: u32| {
+            m.scan_active = false;
+            m.scan_ext = false;
+            m.scan_end = end;
+            m.scan_i = 0;
+            m.tc = 0;
+            m.z = 0;
+        };
+        let hit_cfg = |m: &mut Model| set_end(m, 384);
+        let args = (2048, 7, 4, 4, 0x008, 0, 0);
+
+        // Bit guard: predicate true at bit_pos 64, off at 63.
+        let p63_hit = r9_pred_at(&hit_cfg, 63, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        let p64_hit = r9_predict_untrained(
+            &hit_cfg, 64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(p64_hit.pr, squash(160));
+        assert_ne!(p63_hit.pr, p64_hit.pr);
+        assert_ne!(p63_hit.final_p, p64_hit.final_p);
+
+        // Exact +160 shift, boundary 383/384, and higher extent.
+        assert_eq!(p63_hit.pr, 2048);
+        assert_ne!(p64_hit.pr, squash(159));
+        assert_ne!(p64_hit.pr, squash(161));
+        let hit512 = r9_pred_at(
+            &|m| set_end(m, 512),
+            64, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(hit512.pr, squash(160));
+        assert_eq!(p64_hit.share, 57344);
+        let h_hit = hedge_prob(p64_hit.share, p64_hit.pr, p64_hit.base_p);
+        assert_eq!(
+            p64_hit.final_p,
+            r8_w2_blend(h_hit, squash(p64_hit.inputs[20]), 2)
+        );
+
+        // Gate false: end 383, active scan, other nsym, non-CDF kind.
+        let edge_cfg = |m: &mut Model| set_end(m, 383);
+        let edge = r9_assert_guard_off(
+            &edge_cfg, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_eq!(edge.pr, 2048);
+        let active_cfg = |m: &mut Model| {
+            set_end(m, 384);
+            m.scan_active = true;
+        };
+        let active = r9_assert_guard_off(
+            &active_cfg, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+        );
+        assert_ne!(active.pr, squash(160));
+        let nsym3 = r9_assert_guard_off(
+            &hit_cfg, 2048, 7, 4, 3, 0x008, 0, 0,
+        );
+        assert_ne!(nsym3.pr, squash(160));
+        let kind2 = r9_assert_guard_off(
+            &hit_cfg, 2048, 7, 2, 4, 0x008, 0, 0,
+        );
+        assert_eq!(kind2.pr, 2048);
+
+        // Overlap sums for R08, R09 and R10 on the shared inactive gate.
+        let shape_hit = (4u32 << 12) | (13 << 8) | (3 << 4) | 1;
+        let check_final = |p: &Prediction| {
+            let h = hedge_prob(p.share, p.pr, p.base_p);
+            assert_eq!(p.final_p, r8_w2_blend(h, squash(p.inputs[20]), 2));
+        };
+        let check_final_ref = &check_final;
+        let seed_neg = |m: &mut Model| {
+            let i = r9_event_idx(m, 4, 0x008, m.ev);
+            r8_set_fresh_p12(&mut m.counts[R07_COUNTER], i, 1990);
+        };
+        let r08_only = r9_pred_at(
+            &|m| {
+                set_end(m, 383);
+                m.kind_hist[0] = 6;
+                seed_neg(m);
+            },
+            64, 2048, 7, 4, 4, 0x008, 0, 0,
+        );
+        assert!(r08_only.inputs[20] < 0);
+        assert_eq!(r08_only.pr, squash(-160));
+        check_final_ref(&r08_only);
+        let r09_only = r9_pred_at(
+            &|m| set_end(m, 383),
+            64, 2048, 7, 4, 4, 0x008, 0, shape_hit,
+        );
+        assert_eq!(r09_only.pr, squash(-160));
+        check_final_ref(&r09_only);
+        let r10_only = p64_hit;
+        assert_eq!(r10_only.pr, squash(160));
+        check_final_ref(&r10_only);
+        let r08_r10 = r9_pred_at(
+            &|m| {
+                set_end(m, 384);
+                m.kind_hist[0] = 6;
+                seed_neg(m);
+            },
+            64, 2048, 7, 4, 4, 0x008, 0, 0,
+        );
+        assert!(r08_r10.inputs[20] < 0);
+        assert_eq!(r08_r10.pr, squash(0));
+        check_final_ref(&r08_r10);
+        let r09_r10 = r9_pred_at(
+            &|m| set_end(m, 384),
+            64, 2048, 7, 4, 4, 0x008, 0, shape_hit,
+        );
+        assert_eq!(r09_r10.pr, squash(0));
+        check_final_ref(&r09_r10);
+        let all_three = r9_pred_at(
+            &|m| {
+                set_end(m, 384);
+                m.kind_hist[0] = 6;
+                seed_neg(m);
+            },
+            64, 2048, 7, 4, 4, 0x008, 0, shape_hit,
+        );
+        assert!(all_three.inputs[20] < 0);
+        assert_eq!(all_three.pr, squash(-160));
+        check_final_ref(&all_three);
+
+        // Encoder/decoder trace and roundtrip around the 63/64 boundary.
+        let entries = [
+            (1u32, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+            (0, args.0, args.1, args.2, args.3, args.4, args.5, args.6),
+        ];
+        let (_, decoded64, trace64) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 64;
+            },
+            &entries,
+        );
+        assert_eq!(decoded64, vec![1, 0]);
+        assert_eq!(trace64[0], p64_hit);
+        let (_, decoded63, trace63) = run_configured_bits(
+            |m| {
+                hit_cfg(m);
+                m.bit_pos = 63;
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1, 0]);
+        assert_eq!(trace63[0], p63_hit);
+        assert_ne!(trace63[1].pr, trace63[0].pr);
+    }
+
+    fn r9_model(bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.bit_pos = bit_pos;
+        m
+    }
+
+    fn r9_w3_assert_initial_weights(m: &Model) {
+        assert_eq!(m.weights.len(), N_SETS * N_INPUTS);
+        for s in 0..N_SETS {
+            for i in 0..N_INPUTS {
+                let want = if i == 0 {
+                    1 << 16
+                } else if i == 3 {
+                    8192
+                } else {
+                    0
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want, "set {s} input {i}");
+            }
+        }
+        assert!(m.shared.iter().all(|row| row.iter().all(|&v| v == 0)));
+        assert!(m.bias.iter().all(|&v| v == 0));
+        assert!(m.visits.iter().all(|&v| v == 0));
+        assert_eq!(m.shares, [57344; 5]);
+        assert_eq!(m.wide_share, [57344; 25]);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
+    }
+
+    fn r9_set_fresh_p12(table: &mut CounterTable, idx: usize, p12: i32) {
+        r8_set_fresh_p12(table, idx, p12);
+    }
+
+    #[test]
+    fn round9_r11_bool_level_zero_positive_k7() {
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_SETS, 573);
+
+        // Gate on (bit_pos 64): level=0 and positive k7 add 256 stretch units.
+        let mut hit = r9_model(64);
+        let idx7 = (mix_hash(hit.ev, hit.bool_run) as usize) & hit.counts[6].mask();
+        r9_set_fresh_p12(&mut hit.counts[6], idx7, 2050);
+        let s = stretch(hit.counts[6].p_premasked(idx7)).clamp(-768, 768);
+        assert!(s > 0);
+        r9_w3_assert_initial_weights(&hit);
+        let ph = hit.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(ph.inputs[7], s);
+        assert_eq!(ph.pr, squash(256).clamp(1, 4095));
+        assert_ne!(ph.pr, squash(0));
+        r9_w3_assert_initial_weights(&hit);
+
+        // Gate off at bit_pos 63: identical state leaves pr at the base dot.
+        let mut off_bit = r9_model(63);
+        let idx7 = (mix_hash(off_bit.ev, off_bit.bool_run) as usize)
+            & off_bit.counts[6].mask();
+        r9_set_fresh_p12(&mut off_bit.counts[6], idx7, 2050);
+        let p63 = off_bit.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(p63.inputs[7], s);
+        assert_eq!(p63.pr, squash(0).clamp(1, 4095));
+        r9_w3_assert_initial_weights(&off_bit);
+
+        // Predicate misses: level != 0, k7 == 0, negative k7, and kind != 0.
+        let mut lvl = r9_model(64);
+        lvl.level = 1;
+        let idx7 = (mix_hash(lvl.ev, lvl.bool_run) as usize) & lvl.counts[6].mask();
+        r9_set_fresh_p12(&mut lvl.counts[6], idx7, 2050);
+        let pl = lvl.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pl.inputs[7], s);
+        assert_eq!(pl.pr, squash(0).clamp(1, 4095));
+
+        let zero = r9_model(64).predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(zero.inputs[7], 0);
+        assert_eq!(zero.pr, squash(0).clamp(1, 4095));
+
+        let mut neg = r9_model(64);
+        let idx7 = (mix_hash(neg.ev, neg.bool_run) as usize) & neg.counts[6].mask();
+        r9_set_fresh_p12(&mut neg.counts[6], idx7, 2046);
+        assert!(stretch(neg.counts[6].p_premasked(idx7)) < 0);
+        let pn = neg.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert!(pn.inputs[7] < 0);
+        assert_eq!(pn.pr, squash(0).clamp(1, 4095));
+
+        let mut other_kind = r9_model(64);
+        let idx7 = (mix_hash(7u32, 0u32) as usize) & other_kind.counts[6].mask();
+        r9_set_fresh_p12(&mut other_kind.counts[6], idx7, 2050);
+        let pk = other_kind.predict(2048, 7, 1, 2, 0, 0, 0);
+        assert!(pk.inputs[7] > 0);
+        assert_eq!(pk.pr, squash(0).clamp(1, 4095));
+
+        // Encoder/decoder trace and roundtrip with hit then miss.
+        let entries = [
+            (1u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 1, 2, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                *m = r9_model(64);
+                let idx7 = (mix_hash(m.ev, m.bool_run) as usize) & m.counts[6].mask();
+                r9_set_fresh_p12(&mut m.counts[6], idx7, 2050);
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 0]);
+        assert_eq!(trace[0].pr, squash(256).clamp(1, 4095));
+        assert_eq!(trace[1].pr, squash(0).clamp(1, 4095));
+    }
+
+    #[test]
+    fn round9_r12_bool_event_alias_discount() {
+        // Gate on (bit_pos 64), ev low nibble 5: subtracts 64 stretch units.
+        let mut hit = r9_model(64);
+        hit.ev = 5;
+        r9_w3_assert_initial_weights(&hit);
+        let ph = hit.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(ph.pr, squash(-64).clamp(1, 4095));
+        assert_ne!(ph.pr, squash(0));
+        r9_w3_assert_initial_weights(&hit);
+
+        // Alias in upper bits also fires (ev & 15 == 5).
+        let mut alias = r9_model(64);
+        alias.ev = 0x1234_5675;
+        assert_eq!(alias.predict(2048, 7, 0, 2, 0, 0, 0).pr, ph.pr);
+
+        // Gate off at bit_pos 63.
+        let mut off = r9_model(63);
+        off.ev = 5;
+        let p63 = off.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(p63.pr, squash(0).clamp(1, 4095));
+        r9_w3_assert_initial_weights(&off);
+
+        // Predicate misses: other low nibbles and other kinds.
+        for &ev in &[0u32, 4, 6, 0x15 & 0x10, 0x1234_5674] {
+            let mut miss = r9_model(64);
+            miss.ev = ev;
+            assert_ne!(ev & 15, 5);
+            let pm = miss.predict(2048, 7, 0, 2, 0, 0, 0);
+            assert_eq!(pm.pr, squash(0).clamp(1, 4095), "ev {ev:#x}");
+        }
+        let mut other_kind = r9_model(64);
+        other_kind.ev = 5;
+        assert_eq!(
+            other_kind.predict(2048, 7, 1, 2, 0, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+
+        // Overlap: R11 (+256) and R12 (-64) sum to +192 when both fire.
+        let mut both = r9_model(64);
+        both.ev = 5;
+        let idx7 = (mix_hash(both.ev, both.bool_run) as usize) & both.counts[6].mask();
+        r9_set_fresh_p12(&mut both.counts[6], idx7, 2050);
+        let pb = both.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert!(pb.inputs[7] > 0);
+        assert_eq!(pb.pr, squash(192).clamp(1, 4095));
+        assert_ne!(pb.pr, ph.pr);
+        assert_ne!(pb.pr, squash(256).clamp(1, 4095));
+        r9_w3_assert_initial_weights(&both);
+
+        let mut both_63 = r9_model(63);
+        both_63.ev = 5;
+        let idx7 = (mix_hash(both_63.ev, both_63.bool_run) as usize)
+            & both_63.counts[6].mask();
+        r9_set_fresh_p12(&mut both_63.counts[6], idx7, 2050);
+        assert_eq!(
+            both_63.predict(2048, 7, 0, 2, 0, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+
+        // Encoder/decoder trace and roundtrip: hit at 64, miss on kind 1.
+        let entries = [
+            (1u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 1, 2, 0, 0, 0),
+        ];
+        let (_bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                *m = r9_model(64);
+                m.ev = 5;
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1, 0]);
+        assert_eq!(trace[0].pr, squash(-64).clamp(1, 4095));
+        assert_eq!(trace[1].pr, squash(0).clamp(1, 4095));
+
+        let (_bytes63, decoded63, trace63) = run_configured_bits(
+            |m| {
+                *m = r9_model(63);
+                m.ev = 5;
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1, 0]);
+        assert_eq!(trace63[0].pr, squash(0).clamp(1, 4095));
+    }
+
+    fn r9_sign_model(bit_pos: u64) -> Model {
+        let mut m = r9_model(bit_pos);
+        m.prev_kind = 5;
+        m.scan_len = 2;
+        m.scan_cursor = 0;
+        m.scan_list[0] = (5u16 << 3) | 1;
+        m.scan_list[1] = (17u16 << 3) | 3;
+        m.kind_hist[0] = 6;
+        m
+    }
+
+    fn r9_r13_negative_r04(m: &mut Model) {
+        let idx = (mix_hash(5u32, 1u32) as usize) & m.counts[R04_COUNTER].mask();
+        r9_set_fresh_p12(&mut m.counts[R04_COUNTER], idx, 2000);
+    }
+
+    #[test]
+    fn round9_r13_sign_bool_history_six_damps_negative_r04() {
+        let mut hit = r9_sign_model(64);
+        r9_r13_negative_r04(&mut hit);
+        r9_w3_assert_initial_weights(&hit);
+        let ph = hit.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(ph.inputs[17] < 0);
+        assert_eq!(ph.pr, squash(96).clamp(1, 4095));
+        assert_ne!(ph.pr, squash(0));
+        r9_w3_assert_initial_weights(&hit);
+
+        // Alias in upper bits of bh still matches (kind_hist[0] & 7 == 6).
+        let mut alias = r9_sign_model(64);
+        alias.kind_hist[0] = 0x16;
+        r9_r13_negative_r04(&mut alias);
+        assert_eq!(alias.predict(2048, 7, 2, 1, 0, 0, 0).pr, ph.pr);
+
+        // Gate off at bit_pos 63.
+        let mut off = r9_sign_model(63);
+        r9_r13_negative_r04(&mut off);
+        let p63 = off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(p63.inputs[17] < 0);
+        assert_eq!(p63.pr, squash(0).clamp(1, 4095));
+
+        // Predicate misses: bh != 6, inputs[17] >= 0, and sign false.
+        for &kh in &[0u8, 5, 7] {
+            let mut miss = r9_sign_model(64);
+            miss.kind_hist[0] = kh;
+            r9_r13_negative_r04(&mut miss);
+            assert_eq!(
+                miss.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+                squash(0).clamp(1, 4095),
+                "kh {kh}"
+            );
+        }
+        let mut zero_r04 = r9_sign_model(64);
+        assert_eq!(
+            zero_r04.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+        let mut pos_r04 = r9_sign_model(64);
+        let idx = (mix_hash(5u32, 1u32) as usize) & pos_r04.counts[R04_COUNTER].mask();
+        r9_set_fresh_p12(&mut pos_r04.counts[R04_COUNTER], idx, 2100);
+        let pp = pos_r04.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(pp.inputs[17] > 0);
+        assert_eq!(pp.pr, squash(0).clamp(1, 4095));
+
+        let mut no_sign = r9_sign_model(64);
+        no_sign.prev_kind = 3;
+        r9_r13_negative_r04(&mut no_sign);
+        assert_eq!(
+            no_sign.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+        let mut no_scan = r9_sign_model(64);
+        no_scan.scan_len = 0;
+        r9_r13_negative_r04(&mut no_scan);
+        assert_eq!(
+            no_scan.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+            squash(0).clamp(1, 4095)
+        );
+
+        // Additive with an existing raw-dot term (input 3 weight 8192).
+        let idx3 = {
+            let mut probe = r9_sign_model(64);
+            r9_r13_negative_r04(&mut probe);
+            probe.predict(2048, 7, 2, 1, 0, 0, 0).idxs[2]
+        };
+        let mut sum = r9_sign_model(64);
+        r9_r13_negative_r04(&mut sum);
+        r9_set_fresh_p12(&mut sum.counts[2], idx3, 2050);
+        let s3 = stretch(sum.counts[2].p_premasked(idx3)).clamp(-768, 768);
+        assert!(s3 > 0);
+        let ps = sum.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(ps.inputs[3], s3);
+        let base_dot = 8192_i64 * i64::from(s3);
+        assert_eq!(
+            ps.pr,
+            squash(((base_dot + (96_i64 << 16)) >> 16) as i32).clamp(1, 4095)
+        );
+        let mut sum63 = r9_sign_model(63);
+        r9_r13_negative_r04(&mut sum63);
+        r9_set_fresh_p12(&mut sum63.counts[2], idx3, 2050);
+        assert_eq!(
+            sum63.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+            squash((base_dot >> 16) as i32).clamp(1, 4095)
+        );
+
+        // No overlap with R11/R12 (kind 0) or R14 (!sign).
+        let mut other = r9_sign_model(64);
+        r9_r13_negative_r04(&mut other);
+        other.ev = 5;
+        other.level = 0;
+        other.last_sign_tok = 6;
+        let idx4 = (width_one_literal_k4_key(other.origin, other.ev) as usize)
+            & other.counts[3].mask();
+        r9_set_fresh_p12(&mut other.counts[3], idx4, 2050);
+        let po = other.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(po.inputs[4] > 0);
+        assert_eq!(po.pr, squash(96).clamp(1, 4095));
+
+        // Encoder/decoder trace and roundtrip: hit at 64 and miss at 63.
+        let entries = [(1u32, 2048i32, 7u32, 2u32, 1u32, 0u32, 0u32, 0u32)];
+        let (_bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                *m = r9_sign_model(64);
+                r9_r13_negative_r04(m);
+            },
+            &entries,
+        );
+        assert_eq!(decoded, vec![1]);
+        assert_eq!(trace[0].pr, squash(96).clamp(1, 4095));
+        let (_bytes63, decoded63, trace63) = run_configured_bits(
+            |m| {
+                *m = r9_sign_model(63);
+                r9_r13_negative_r04(m);
+            },
+            &entries,
+        );
+        assert_eq!(decoded63, vec![1]);
+        assert_eq!(trace63[0].pr, squash(0).clamp(1, 4095));
+    }
+
+    fn r9_r14_model(bit_pos: u64) -> Model {
+        let mut m = r9_model(bit_pos);
+        m.last_sign_tok = 6;
+        let idx = (width_one_literal_k4_key(m.origin, m.ev) as usize)
+            & m.counts[3].mask();
+        r9_set_fresh_p12(&mut m.counts[3], idx, 2050);
+        m
+    }
+
+    #[test]
+    fn round9_r14_nonsign_after_max_scan_token_discount() {
+        // Gate on (bit_pos 64): kind 2, nsym 1, !sign, last_sign_tok 6, k4 > 0.
+        let mut hit = r9_r14_model(64);
+        r9_w3_assert_initial_weights(&hit);
+        let ph = hit.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(ph.inputs[4] > 0);
+        assert_eq!(ph.pr, squash(-128).clamp(1, 4095));
+        assert_ne!(ph.pr, squash(0));
+        r9_w3_assert_initial_weights(&hit);
+
+        // Gate off at bit_pos 63.
+        let mut off = r9_r14_model(63);
+        let p63 = off.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(p63.inputs[4] > 0);
+        assert_eq!(p63.pr, squash(0).clamp(1, 4095));
+
+        // Predicate misses: token != 6, k4 <= 0, sign true, nsym > 1.
+        for &tok in &[0u32, 5, 7] {
+            let mut miss = r9_r14_model(64);
+            miss.last_sign_tok = tok;
+            assert_eq!(
+                miss.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+                squash(0).clamp(1, 4095),
+                "tok {tok}"
+            );
+        }
+        let mut zero = r9_model(64);
+        zero.last_sign_tok = 6;
+        let pz = zero.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(pz.inputs[4], 0);
+        assert_eq!(pz.pr, squash(0).clamp(1, 4095));
+
+        let idx4 = (width_one_literal_k4_key(0u32, 0u32) as usize)
+            & r9_model(64).counts[3].mask();
+        let mut negm = r9_model(64);
+        negm.last_sign_tok = 6;
+        r9_set_fresh_p12(&mut negm.counts[3], idx4, 2046);
+        let pn = negm.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(pn.inputs[4] < 0);
+        assert_eq!(pn.pr, squash(0).clamp(1, 4095));
+
+        let mut sign_true = r9_r14_model(64);
+        sign_true.prev_kind = 5;
+        sign_true.scan_len = 2;
+        sign_true.scan_cursor = 0;
+        sign_true.scan_list[0] = (5u16 << 3) | 1;
+        sign_true.scan_list[1] = (17u16 << 3) | 3;
+        let ps = sign_true.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(ps.inputs[4] > 0);
+        assert_eq!(ps.pr, squash(0).clamp(1, 4095));
+
+        let mut nsym2 = r9_model(64);
+        nsym2.last_sign_tok = 6;
+        let idx_w = (wide_literal_k4_key(2, 0, 0) as usize) & nsym2.counts[3].mask();
+        r9_set_fresh_p12(&mut nsym2.counts[3], idx_w, 2050);
+        let pw = nsym2.predict(2048, 7, 2, 2, 0, 0, 0);
+        assert!(pw.inputs[4] > 0);
+        assert_eq!(pw.pr, squash(0).clamp(1, 4095));
+
+        // Additive with existing raw-dot term (input 3 weight 8192).
+        let idx3 = {
+            let mut probe = r9_r14_model(64);
+            probe.predict(2048, 7, 2, 1, 0, 0, 0).idxs[2]
+        };
+        let mut sum = r9_r14_model(64);
+        r9_set_fresh_p12(&mut sum.counts[2], idx3, 2050);
+        let s3 = stretch(sum.counts[2].p_premasked(idx3)).clamp(-768, 768);
+        assert!(s3 > 0);
+        let psum = sum.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(psum.inputs[3], s3);
+        let base_dot = 8192_i64 * i64::from(s3);
+        assert_eq!(
+            psum.pr,
+            squash(((base_dot - (128_i64 << 16)) >> 16) as i32).clamp(1, 4095)
+        );
+        let mut sum63 = r9_r14_model(63);
+        r9_set_fresh_p12(&mut sum63.counts[2], idx3, 2050);
+        assert_eq!(
+            sum63.predict(2048, 7, 2, 1, 0, 0, 0).pr,
+            squash((base_dot >> 16) as i32).clamp(1, 4095)
+        );
+
+        // No overlap with R11/R12 (kind 0), R13 (sign), R15 (kind 3).
+        let mut other = r9_r14_model(64);
+        other.ev = 5;
+        other.level = 0;
+        other.kind_hist[0] = 6;
+        other.one_burst = 8;
+        r9_r13_negative_r04(&mut other);
+        let idx4 = (width_one_literal_k4_key(other.origin, other.ev) as usize)
+            & other.counts[3].mask();
+        r9_set_fresh_p12(&mut other.counts[3], idx4, 2050);
+        let idx7 = (mix_hash(7u32, other.hist) as usize) & other.counts[6].mask();
+        r9_set_fresh_p12(&mut other.counts[6], idx7, 2050);
+        let po = other.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert!(po.inputs[4] > 0);
+        assert!(po.inputs[7] > 0);
+        assert_eq!(po.pr, squash(-128).clamp(1, 4095));
+
+        // Encoder/decoder trace and roundtrip: hit at 64 and miss at 63.
+        let entries = [(1u32, 2048i32, 7u32, 2u32, 1u32, 0u32, 0u32, 0u32)];
+        let (_bytes, decoded, trace) =
+            run_configured_bits(|m| *m = r9_r14_model(64), &entries);
+        assert_eq!(decoded, vec![1]);
+        assert_eq!(trace[0].pr, squash(-128).clamp(1, 4095));
+        let (_bytes63, decoded63, trace63) =
+            run_configured_bits(|m| *m = r9_r14_model(63), &entries);
+        assert_eq!(decoded63, vec![1]);
+        assert_eq!(trace63[0].pr, squash(0).clamp(1, 4095));
+    }
+
+    fn r9_assert_layout_and_initial_weights(m: &Model) {
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(N_INPUTS, 39);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(m.counts.len() + m.newcts.len() + 1, 36);
+        for s in 0..N_SETS {
+            for i in 0..N_INPUTS {
+                let want = if i == 0 {
+                    1 << 16
+                } else if i == 3 {
+                    8192
+                } else {
+                    0
+                };
+                assert_eq!(m.weights[s * N_INPUTS + i], want, "weights[{s},{i}]");
+            }
+        }
+        assert_eq!(m.shared, [[0; N_INPUTS]; 5]);
+        assert!(m.bias.iter().all(|&b| b == 0));
+    }
+
+    fn r9_pred<F: Fn() -> Model>(
+        setup: &F,
+        bit_pos: u64,
+        args: (i32, u32, u32, u32, u32, u32, u32),
+    ) -> Prediction {
+        let mut m = setup();
+        r9_assert_layout_and_initial_weights(&m);
+        let weights_before = m.weights.clone();
+        let shared_before = m.shared;
+        let bias_before = m.bias;
+        m.bit_pos = bit_pos;
+        let p = m.predict(args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        assert_eq!(m.weights, weights_before, "predict mutated weights");
+        assert_eq!(m.shared, shared_before, "predict mutated shared");
+        assert_eq!(m.bias, bias_before, "predict mutated bias");
+        p
+    }
+
+    fn r9_check_fire<F: Fn() -> Model>(
+        setup: F,
+        coeff: i64,
+        args: (i32, u32, u32, u32, u32, u32, u32),
+    ) -> (Prediction, Prediction) {
+        let p62 = r9_pred(&setup, 62, args);
+        let p63 = r9_pred(&setup, 63, args);
+        let p64 = r9_pred(&setup, 64, args);
+        let p65 = r9_pred(&setup, 65, args);
+        assert_eq!(p62, p63, "guard must stay off below bit_pos 64");
+        assert_eq!(p65, p64, "guard must stay on at bit_pos >= 64");
+        assert_ne!(p63.pr, p64.pr, "firing feature must change pr");
+        let mut ref_m = setup();
+        r9_assert_layout_and_initial_weights(&ref_m);
+        ref_m.bit_pos = 63;
+        let p_ref0 = ref_m.predict(args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        assert_eq!(p_ref0, p63);
+        let sel = p63.sel;
+        ref_m.bias[sel] = ref_m.bias[sel]
+            .checked_add((coeff * 256) as i32)
+            .expect("bias overflow");
+        let p_ref = ref_m.predict(args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        assert_eq!(
+            p64, p_ref,
+            "feature must add exactly ({coeff} << 16) to dot on top of all other terms"
+        );
+        (p63, p64)
+    }
+
+    fn r9_check_inactive<F: Fn() -> Model>(
+        setup: F,
+        args: (i32, u32, u32, u32, u32, u32, u32),
+    ) -> Prediction {
+        let p63 = r9_pred(&setup, 63, args);
+        let p64 = r9_pred(&setup, 64, args);
+        assert_eq!(p63, p64, "inactive gate must not change the prediction");
+        p64
+    }
+
+    fn r9_roundtrip_trace<F: Fn(&mut Model)>(
+        configure: F,
+        entries: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> Vec<Prediction> {
+        let mut enc_model = Model::new();
+        configure(&mut enc_model);
+        r9_assert_layout_and_initial_weights(&enc_model);
+        let mut enc = EncState { enc: BitEncoder::new(), model: enc_model };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let enc_trace = enc.model.trace.clone();
+        let bytes = enc.enc.finish();
+        let mut dec_model = Model::new();
+        configure(&mut dec_model);
+        r9_assert_layout_and_initial_weights(&dec_model);
+        let mut dec = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
+        for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in entries.iter().enumerate() {
+            assert_eq!(
+                dec.code_bit(pbase, site, kind, nsym, node, tag, shape),
+                bit,
+                "step {idx}"
+            );
+        }
+        assert_eq!(enc.model.trace, dec.model.trace, "prediction traces differ");
+        assert_eq!(enc.model.trace, enc_trace);
+        let last = *enc_trace.last().expect("trace must not be empty");
+        assert_eq!(
+            round8_state_hash(&enc.model, &last),
+            round8_state_hash(&dec.model, &last),
+            "encoder and decoder model state differ"
+        );
+        assert_eq!(enc.model.weights, dec.model.weights);
+        enc_trace
+    }
+
+    fn r9_r16_model(hist: u32, neg: bool, kind: u32, nsym: u32, node: u32, bit_pos: u64) -> Model {
+        let mut m = Model::new();
+        m.hist = hist;
+        m.bit_pos = bit_pos;
+        if neg && kind == 2 && nsym == 2 {
+            let idx = (wide_literal_k4_key(nsym, node, hist) as usize) & m.counts[3].mask();
+            r8_saturate(&mut m.counts[3], idx, false);
+        }
+        m
+    }
+
+    #[test]
+    fn round9_r16_literal_two_symbol_011_reversal() {
+        let args = (2048, 7, 2, 2, 1, 0, 0);
+        let make_on = || r9_r16_model(3, true, 2, 2, 1, 64);
+        let probe = r9_pred(&make_on, 64, args);
+        assert_eq!(probe.inputs[4], -768);
+        assert!(probe.inputs[4] < 0);
+        let (p63, p64) = r9_check_fire(make_on, 288, args);
+        assert_eq!(p63.inputs[4], p64.inputs[4]);
+        assert!(p64.pr > p63.pr);
+        assert_eq!(p63.final_p, r8_baseline_h(&p63));
+        assert_ne!(p64.final_p, p63.final_p);
+
+        // Gate false: hist low three bits != 3, input not negative, or wrong kind/nsym.
+        let hist2 = r9_check_inactive(|| r9_r16_model(2, true, 2, 2, 1, 64), args);
+        assert!(hist2.inputs[4] < 0);
+        let neutral = r9_check_inactive(|| r9_r16_model(3, false, 2, 2, 1, 64), args);
+        assert_eq!(neutral.inputs[4], 0);
+        let pos = r9_check_inactive(
+            || {
+                let mut m = r9_r16_model(3, false, 2, 2, 1, 64);
+                let idx = (wide_literal_k4_key(2, 1, 3) as usize) & m.counts[3].mask();
+                r8_saturate(&mut m.counts[3], idx, true);
+                m
+            },
+            args,
+        );
+        assert!(pos.inputs[4] > 0);
+        r9_check_inactive(|| r9_r16_model(3, false, 2, 3, 1, 64), (2048, 7, 2, 3, 1, 0, 0));
+        r9_check_inactive(|| r9_r16_model(3, false, 4, 2, 1, 64), (2048, 7, 4, 2, 1, 0, 0));
+
+        // Encode/decode trace equality with the feature firing on the first bit.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 2u32, 1u32, 0u32, 0u32),
+            (0, 2048, 7, 2, 2, 1, 0, 0),
+        ];
+        let trace = r9_roundtrip_trace(|m| *m = r9_r16_model(3, true, 2, 2, 1, 64), &entries);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0], p64);
+        assert_eq!(trace[0].inputs[4], -768);
+    }
+
+    fn r9_r17_model(
+        prev_shape: u32,
+        pos: bool,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        bit_pos: u64,
+    ) -> Model {
+        let mut m = Model::new();
+        m.prev_shape = prev_shape;
+        m.bit_pos = bit_pos;
+        if pos && kind == 2 && nsym == 2 {
+            let idx = (wide_literal_k4_key(nsym, node, m.hist) as usize) & m.counts[3].mask();
+            r8_saturate(&mut m.counts[3], idx, true);
+        }
+        m
+    }
+
+    #[test]
+    fn round9_r17_literal_two_symbol_prior_first_cut_discount() {
+        let args = (2048, 7, 2, 2, 1, 0, 0);
+        let make_on = || r9_r17_model(0x100, true, 2, 2, 1, 64);
+        let probe = r9_pred(&make_on, 64, args);
+        assert_eq!(probe.inputs[4], 768);
+        assert!((probe.inputs[4]) > 0);
+        let (p63, p64) = r9_check_fire(make_on, -160, args);
+        assert_eq!(p63.inputs[4], p64.inputs[4]);
+        assert!(p64.pr < p63.pr);
+        assert_eq!(p63.final_p, r8_baseline_h(&p63));
+        assert_ne!(p64.final_p, p63.final_p);
+
+        // Low octet is ignored; the first-cut nibble at bits 8..11 is 1.
+        let make_low = || r9_r17_model(0x1FF, true, 2, 2, 1, 64);
+        let (_, low64) = r9_check_fire(make_low, -160, args);
+        assert_eq!(low64.pr, p64.pr);
+
+        // Gate false: prior shape nibble != 1, non-positive vote, or wrong kind/nsym.
+        let shape2 = r9_check_inactive(|| r9_r17_model(0x200, true, 2, 2, 1, 64), args);
+        assert_eq!(shape2.inputs[4], 768);
+        let neutral = r9_check_inactive(|| r9_r17_model(0x100, false, 2, 2, 1, 64), args);
+        assert_eq!(neutral.inputs[4], 0);
+        let neg = r9_check_inactive(
+            || {
+                let mut m = r9_r17_model(0x100, false, 2, 2, 1, 64);
+                let idx = (wide_literal_k4_key(2, 1, 0) as usize) & m.counts[3].mask();
+                r8_saturate(&mut m.counts[3], idx, false);
+                m
+            },
+            args,
+        );
+        assert_eq!(neg.inputs[4], -768);
+        r9_check_inactive(
+            || r9_r17_model(0x100, false, 2, 3, 1, 64),
+            (2048, 7, 2, 3, 1, 0, 0),
+        );
+        r9_check_inactive(
+            || r9_r17_model(0x100, false, 4, 2, 1, 64),
+            (2048, 7, 4, 2, 1, 0, 0),
+        );
+
+        // Encode/decode trace equality with the feature firing on the first bit.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 2u32, 1u32, 0u32, 0u32),
+            (0, 2048, 7, 2, 2, 1, 0, 0),
+        ];
+        let trace = r9_roundtrip_trace(
+            |m| *m = r9_r17_model(0x100, true, 2, 2, 1, 64),
+            &entries,
+        );
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0], p64);
+        assert_eq!(trace[0].inputs[4], 768);
+    }
+
+    #[test]
+    fn round9_r18_literal_low_eighth_bit_bias() {
+        let args = (2048, 7, 2, 8, 7, 0, 0);
+        let make_fresh = || Model::new();
+        let (p63, p64) = r9_check_fire(make_fresh, -192, args);
+        assert!(p64.pr < p63.pr);
+        assert_ne!(p64.final_p, p63.final_p);
+
+        // Lower boundary nsym == 3 also fires the pooled node-7 bias.
+        let (p3_63, p3_64) = r9_check_fire(make_fresh, -192, (2048, 7, 2, 3, 7, 0, 0));
+        assert!(p3_64.pr < p3_63.pr);
+
+        // Overlap-additivity: same exact dot shift alongside the round-8 wide wrapper.
+        let overlap = || {
+            let mut m = Model::new();
+            m.bool_run = 1;
+            let idx = (mix_hash(mix_hash(8, 7), 0) as usize) & m.counts[1].mask();
+            r8_saturate(&mut m.counts[1], idx, true);
+            m
+        };
+        let (ov63, p64_ov) = r9_check_fire(overlap, -192, args);
+        assert!(ov63.inputs[2] > 0);
+        assert_eq!(ov63.inputs[2], p64_ov.inputs[2]);
+        assert_eq!(
+            p64_ov.final_p,
+            r8_w5_blend(r8_baseline_h(&p64_ov), squash(p64_ov.inputs[2]), 8)
+        );
+        assert_ne!(p64_ov.final_p, r8_baseline_h(&p64_ov));
+
+        // Gate false: wrong node, nsym below 3, or wrong kind.
+        let node6 = r9_check_inactive(make_fresh, (2048, 7, 2, 8, 6, 0, 0));
+        assert_eq!(node6.node, 6);
+        let node8 = r9_check_inactive(make_fresh, (2048, 7, 2, 8, 8, 0, 0));
+        assert_eq!(node8.node, 8);
+        let nsym2 = r9_check_inactive(make_fresh, (2048, 7, 2, 2, 7, 0, 0));
+        assert_eq!(nsym2.nsym, 2);
+        let kind4 = r9_check_inactive(make_fresh, (2048, 7, 4, 8, 7, 0, 0));
+        assert_eq!(kind4.kind, 4);
+
+        // Encode/decode trace equality: node 7 fires, node 6 does not.
+        let entries = [
+            (1u32, 2048i32, 7u32, 2u32, 8u32, 7u32, 0u32, 0u32),
+            (0, 2048, 7, 2, 8, 6, 0, 0),
+        ];
+        let trace = r9_roundtrip_trace(|m| m.bit_pos = 64, &entries);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0], p64);
+        assert_eq!(trace[1].node, 6);
+    }
+
+    fn r9_r19_model(
+        r4_q: u32,
+        sign: i8,
+        kind: u32,
+        nsym: u32,
+        node: u32,
+        bit_pos: u64,
+    ) -> Model {
+        let mut m = Model::new();
+        m.r4_q = r4_q;
+        m.bit_pos = bit_pos;
+        if sign != 0 && kind == 4 && nsym == 2 {
+            let idx =
+                (k9_key(nsym, node, m.hist) as usize) & m.counts[NODE_MOTIF_COUNTER].mask();
+            r8_saturate(&mut m.counts[NODE_MOTIF_COUNTER], idx, sign > 0);
+        }
+        m
+    }
+
+    #[test]
+    fn round9_r19_binary_cdf_after_unary_quotient_one() {
+        let args = (1500, 7, 4, 2, 2, 0, 0);
+        let make_on = || r9_r19_model(1, 1, 4, 2, 2, 64);
+        let probe = r9_pred(&make_on, 64, args);
+        assert_eq!(probe.inputs[12], 768);
+        let (p63, p64) = r9_check_fire(make_on, 256, args);
+        assert_eq!(p63.inputs[12], p64.inputs[12]);
+        assert!(p64.pr > p63.pr);
+        assert_eq!(p63.final_p, r8_baseline_h(&p63));
+        assert_eq!(p64.final_p, r8_baseline_h(&p64));
+        assert_ne!(p64.final_p, p63.final_p);
+
+        // Gate false: quotient != 1, non-positive motif vote, or wrong kind/nsym.
+        let q0 = r9_check_inactive(|| r9_r19_model(0, 1, 4, 2, 2, 64), args);
+        assert_eq!(q0.inputs[12], 768);
+        let q2 = r9_check_inactive(|| r9_r19_model(2, 1, 4, 2, 2, 64), args);
+        assert_eq!(q2.inputs[12], 768);
+        let neutral = r9_check_inactive(|| r9_r19_model(1, 0, 4, 2, 2, 64), args);
+        assert_eq!(neutral.inputs[12], 0);
+        let neg = r9_check_inactive(|| r9_r19_model(1, -1, 4, 2, 2, 64), args);
+        assert_eq!(neg.inputs[12], -768);
+        let wrong_nsym = r9_check_inactive(
+            || {
+                let mut m = r9_r19_model(1, 0, 4, 3, 3, 64);
+                let idx = (k9_key(3, 3, m.hist) as usize)
+                    & m.counts[NODE_MOTIF_COUNTER].mask();
+                r8_saturate(&mut m.counts[NODE_MOTIF_COUNTER], idx, true);
+                m
+            },
+            (1500, 7, 4, 3, 3, 0, 0),
+        );
+        assert_eq!(wrong_nsym.inputs[12], 768);
+        let wrong_kind = r9_check_inactive(
+            || r9_r19_model(1, 0, 2, 2, 2, 64),
+            (1500, 7, 2, 2, 2, 0, 0),
+        );
+        assert_eq!(wrong_kind.kind, 2);
+
+        // Encode/decode trace equality with the feature firing on the first bit.
+        let entries = [
+            (1u32, 1500i32, 7u32, 4u32, 2u32, 2u32, 0u32, 0u32),
+            (0, 1500, 7, 4, 2, 2, 0, 0),
+        ];
+        let trace = r9_roundtrip_trace(
+            |m| *m = r9_r19_model(1, 1, 4, 2, 2, 64),
+            &entries,
+        );
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0], p64);
+        assert_eq!(trace[0].inputs[12], 768);
+    }
+
+    fn r9_assert_fresh_weights(m: &Model) {
+        assert_eq!(m.weights.len(), N_SETS * N_INPUTS);
+        for s in 0..N_SETS {
+            let row = &m.weights[s * N_INPUTS..(s + 1) * N_INPUTS];
+            assert_eq!(row[0], 1 << 16, "row {s} input 0");
+            assert_eq!(row[3], 8192, "row {s} input 3");
+            for i in 0..N_INPUTS {
+                if i != 0 && i != 3 {
+                    assert_eq!(row[i], 0, "row {s} input {i}");
+                }
+            }
+        }
+        assert_eq!(m.shared, [[0; N_INPUTS]; 5]);
+        assert_eq!(m.bias, [0; N_SETS]);
+        assert_eq!(m.visits, [0; N_SETS]);
+        assert_eq!(m.shares, [57344; 5]);
+        assert_eq!(m.wide_share, [57344; 25]);
+        assert_eq!(m.gain, [0; 32]);
+        assert_eq!(m.r, 0);
+    }
+
+    #[test]
+    fn round9_r21_five_way_unequal_gap_negative_k4() {
+        let pbase = 2048;
+        let pb = p_bucket(pbase);
+        let mask = Model::new().counts[3].mask();
+        let k4_idx = (mix_hash(mix_hash(5, 8), pb) as usize) & mask;
+        let r21_term = -128_i64 << 16;
+
+        // bit_pos 63 is outside the warmup gate; 64 fires.
+        let mut on63 = Model::new();
+        on63.bit_pos = 63;
+        on63.z = 3;
+        on63.gap = 2;
+        r8_saturate(&mut on63.counts[3], k4_idx, false);
+        r9_assert_fresh_weights(&on63);
+        let p63 = on63.predict(pbase, 7, 4, 5, 8, 0, 0);
+        assert_eq!(p63.inputs[4], -768);
+        assert_eq!(p63.pr, 2048);
+        r9_assert_fresh_weights(&on63);
+
+        let mut on64 = Model::new();
+        on64.bit_pos = 64;
+        on64.z = 3;
+        on64.gap = 2;
+        r8_saturate(&mut on64.counts[3], k4_idx, false);
+        r9_assert_fresh_weights(&on64);
+        let p64 = on64.predict(pbase, 7, 4, 5, 8, 0, 0);
+        assert_eq!(p64.inputs[4], -768);
+        assert_eq!(
+            p64.pr,
+            squash((r21_term >> 16) as i32).clamp(1, 4095)
+        );
+        assert!(p64.pr < p63.pr);
+        assert_eq!(p64.share, 57344);
+        let h = hedge_prob(p64.share, p64.pr, p64.base_p);
+        assert_eq!(p64.final_p, calibrate_prob(h, 12));
+        assert_ne!(p64.final_p, h);
+        r9_assert_fresh_weights(&on64);
+
+        // Gate false: equal current/completed gap, non-negative k4 vote, neutral k4, wrong nsym, non-CDF kind.
+        let mut equal = Model::new();
+        equal.bit_pos = 64;
+        equal.z = 2;
+        equal.gap = 2;
+        r8_saturate(&mut equal.counts[3], k4_idx, false);
+        let peq = equal.predict(pbase, 7, 4, 5, 8, 0, 0);
+        assert_eq!(peq.inputs[4], -768);
+        assert_eq!(peq.pr, 2048);
+
+        let mut pos = Model::new();
+        pos.bit_pos = 64;
+        pos.z = 3;
+        pos.gap = 2;
+        r8_saturate(&mut pos.counts[3], k4_idx, true);
+        let ppos = pos.predict(pbase, 7, 4, 5, 8, 0, 0);
+        assert_eq!(ppos.inputs[4], 768);
+        assert_eq!(ppos.pr, 2048);
+
+        let mut neutral = Model::new();
+        neutral.bit_pos = 64;
+        neutral.z = 3;
+        neutral.gap = 2;
+        let pn = neutral.predict(pbase, 7, 4, 5, 8, 0, 0);
+        assert_eq!(pn.inputs[4], 0);
+        assert_eq!(pn.pr, 2048);
+
+        for nsym in [4u32, 6] {
+            let idx = (mix_hash(mix_hash(nsym, 8), pb) as usize) & mask;
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.z = 3;
+            m64.gap = 2;
+            r8_saturate(&mut m64.counts[3], idx, false);
+            let a64 = m64.predict(pbase, 7, 4, nsym, 8, 0, 0);
+            assert!(a64.inputs[4] < 0);
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.z = 3;
+            m63.gap = 2;
+            r8_saturate(&mut m63.counts[3], idx, false);
+            let a63 = m63.predict(pbase, 7, 4, nsym, 8, 0, 0);
+            assert_eq!(a64, a63);
+        }
+
+        let kind2_idx = Model::new().predict(pbase, 7, 2, 5, 8, 0, 0).idxs[3];
+        let mut k2_64 = Model::new();
+        k2_64.bit_pos = 64;
+        k2_64.z = 3;
+        k2_64.gap = 2;
+        r8_saturate(&mut k2_64.counts[3], kind2_idx, false);
+        let pk2 = k2_64.predict(pbase, 7, 2, 5, 8, 0, 0);
+        assert!(pk2.inputs[4] < 0);
+        let mut k2_63 = Model::new();
+        k2_63.bit_pos = 63;
+        k2_63.z = 3;
+        k2_63.gap = 2;
+        r8_saturate(&mut k2_63.counts[3], kind2_idx, false);
+        assert_eq!(pk2, k2_63.predict(pbase, 7, 2, 5, 8, 0, 0));
+
+        // Encoder/decoder trace: bool bit advances bit_pos 63 -> 64, then the
+        // five-way CDF with unequal gaps applies R21 at offset 64.
+        let k4_after_bool = (mix_hash(mix_hash(5, 8), (pb << 5) | pb) as usize) & mask;
+        let entries = [
+            (0u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 5, 8, 0, 0),
+        ];
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.prev_pb = pb;
+                m.z = 3;
+                m.gap = 2;
+                r8_saturate(&mut m.counts[3], k4_after_bool, false);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![0, 0]);
+        assert_eq!(trace[0].pr, 2048);
+        assert_eq!(trace[1].inputs[4], -768);
+        assert_eq!(
+            trace[1].pr,
+            squash((r21_term >> 16) as i32).clamp(1, 4095)
+        );
+        assert_eq!(
+            trace[1].final_p,
+            calibrate_prob(hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p), 12)
+        );
+    }
+
+    #[test]
+    fn round9_r22_six_way_fourth_call_negative_run() {
+        let pbase = 2048;
+        let pb = p_bucket(pbase);
+        let mask8 = Model::new().counts[RUN_COUNTER].mask();
+        let run_idx = (mix_hash(0, pb) as usize) & mask8;
+        let r22_term = 96_i64 << 16;
+
+        let mut on63 = Model::new();
+        on63.bit_pos = 63;
+        on63.six = 3;
+        r8_saturate(&mut on63.counts[RUN_COUNTER], run_idx, false);
+        r9_assert_fresh_weights(&on63);
+        let p63 = on63.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p63.inputs[11], -768);
+        assert_eq!(p63.pr, 2048);
+        r9_assert_fresh_weights(&on63);
+
+        let mut on64 = Model::new();
+        on64.bit_pos = 64;
+        on64.six = 3;
+        r8_saturate(&mut on64.counts[RUN_COUNTER], run_idx, false);
+        r9_assert_fresh_weights(&on64);
+        let p64 = on64.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p64.inputs[11], -768);
+        assert_eq!(
+            p64.pr,
+            squash(((r22_term >> 16) as i32).clamp(-2047, 2047)).clamp(1, 4095)
+        );
+        assert!(p64.pr > p63.pr);
+        assert_eq!(p64.share, 57344);
+        let h = hedge_prob(p64.share, p64.pr, p64.base_p);
+        assert_eq!(p64.final_p, h);
+        r9_assert_fresh_weights(&on64);
+
+        // Gate false: six != 3, wrong nsym, non-negative/neutral run vote, non-CDF kind.
+        for six in [2u32, 4] {
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.six = six;
+            r8_saturate(&mut m64.counts[RUN_COUNTER], run_idx, false);
+            let a64 = m64.predict(pbase, 7, 4, 6, 0, 0, 0);
+            assert_eq!(a64.inputs[11], -768);
+            assert_eq!(a64.pr, 2048);
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.six = six;
+            r8_saturate(&mut m63.counts[RUN_COUNTER], run_idx, false);
+            assert_eq!(a64, m63.predict(pbase, 7, 4, 6, 0, 0, 0));
+        }
+
+        let mut pos = Model::new();
+        pos.bit_pos = 64;
+        pos.six = 3;
+        r8_saturate(&mut pos.counts[RUN_COUNTER], run_idx, true);
+        let ppos = pos.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(ppos.inputs[11], 768);
+        assert_eq!(ppos.pr, 2048);
+
+        let mut neutral = Model::new();
+        neutral.bit_pos = 64;
+        neutral.six = 3;
+        let pn = neutral.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(pn.inputs[11], 0);
+        assert_eq!(pn.pr, 2048);
+
+        let mut wrong_nsym64 = Model::new();
+        wrong_nsym64.bit_pos = 64;
+        wrong_nsym64.six = 3;
+        r8_saturate(&mut wrong_nsym64.counts[RUN_COUNTER], run_idx, false);
+        let wn64 = wrong_nsym64.predict(pbase, 7, 4, 5, 0, 0, 0);
+        assert_eq!(wn64.inputs[11], -768);
+        let mut wrong_nsym63 = Model::new();
+        wrong_nsym63.bit_pos = 63;
+        wrong_nsym63.six = 3;
+        r8_saturate(&mut wrong_nsym63.counts[RUN_COUNTER], run_idx, false);
+        assert_eq!(wn64, wrong_nsym63.predict(pbase, 7, 4, 5, 0, 0, 0));
+
+        let mut k2_64 = Model::new();
+        k2_64.bit_pos = 64;
+        k2_64.six = 3;
+        let pk2 = k2_64.predict(pbase, 7, 2, 6, 0, 0, 0);
+        let mut k2_63 = Model::new();
+        k2_63.bit_pos = 63;
+        k2_63.six = 3;
+        assert_eq!(pk2, k2_63.predict(pbase, 7, 2, 6, 0, 0, 0));
+
+        // Encoder/decoder trace: bool bit advances bit_pos 63 -> 64, then the
+        // six-way CDF with six == 3 and negative run vote applies R22.
+        let run_after_bool = (mix_hash(0, (pb << 5) | pb) as usize) & mask8;
+        let entries = [
+            (1u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 6, 0, 0, 0),
+        ];
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.six = 3;
+                m.prev_pb = pb;
+                r8_saturate(&mut m.counts[RUN_COUNTER], run_after_bool, false);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![1, 0]);
+        assert_eq!(trace[0].pr, 2048);
+        assert_eq!(trace[1].inputs[11], -768);
+        assert_eq!(
+            trace[1].pr,
+            squash(((r22_term >> 16) as i32).clamp(-2047, 2047)).clamp(1, 4095)
+        );
+        assert_eq!(
+            trace[1].final_p,
+            hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p)
+        );
+    }
+
+    #[test]
+    fn round9_r23_six_way_high_extent_positive_r05() {
+        let pbase = 2048;
+        let pb = p_bucket(pbase);
+        let mask_r05 = Model::new().counts[R05_COUNTER].mask();
+        let r05_idx0 = (mix_hash(0, 0) as usize) & mask_r05;
+        let base_r05 = 32768_i64 * 768;
+        assert_eq!(base_r05 >> 16, 384);
+        let r23_term = 96_i64 << 16;
+
+        let mut on63 = Model::new();
+        on63.bit_pos = 63;
+        on63.scan_end = 384;
+        r8_saturate(&mut on63.counts[R05_COUNTER], r05_idx0, true);
+        r9_assert_fresh_weights(&on63);
+        let p63 = on63.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p63.inputs[18], 768);
+        assert_eq!(
+            p63.pr,
+            squash((base_r05 >> 16) as i32).clamp(1, 4095)
+        );
+        r9_assert_fresh_weights(&on63);
+
+        let mut on64 = Model::new();
+        on64.bit_pos = 64;
+        on64.scan_end = 384;
+        r8_saturate(&mut on64.counts[R05_COUNTER], r05_idx0, true);
+        r9_assert_fresh_weights(&on64);
+        let p64 = on64.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p64.inputs[18], 768);
+        let expected_x = ((base_r05 + r23_term) >> 16) as i32;
+        assert_eq!(expected_x, 480);
+        assert_eq!(p64.pr, squash(expected_x).clamp(1, 4095));
+        assert!(p64.pr > p63.pr);
+        assert_eq!(p64.share, 57344);
+        let h = hedge_prob(p64.share, p64.pr, p64.base_p);
+        assert_eq!(p64.final_p, h);
+        r9_assert_fresh_weights(&on64);
+
+        // Gate false: end threshold 383, neutral/negative R05 vote, wrong nsym, non-CDF kind.
+        let mut short64 = Model::new();
+        short64.bit_pos = 64;
+        short64.scan_end = 383;
+        r8_saturate(&mut short64.counts[R05_COUNTER], r05_idx0, true);
+        let ps64 = short64.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(ps64.inputs[18], 768);
+        assert_eq!(ps64.pr, p63.pr);
+        let mut short63 = Model::new();
+        short63.bit_pos = 63;
+        short63.scan_end = 383;
+        r8_saturate(&mut short63.counts[R05_COUNTER], r05_idx0, true);
+        assert_eq!(ps64, short63.predict(pbase, 7, 4, 6, 0, 0, 0));
+
+        let mut neutral = Model::new();
+        neutral.bit_pos = 64;
+        neutral.scan_end = 384;
+        let pn = neutral.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(pn.inputs[18], 0);
+        assert_eq!(pn.pr, 2048);
+
+        let mut neg = Model::new();
+        neg.bit_pos = 64;
+        neg.scan_end = 384;
+        r8_saturate(&mut neg.counts[R05_COUNTER], r05_idx0, false);
+        let pneg = neg.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(pneg.inputs[18], -768);
+        assert_eq!(pneg.pr, squash(-384).clamp(1, 4095));
+        let mut neg63 = Model::new();
+        neg63.bit_pos = 63;
+        neg63.scan_end = 384;
+        r8_saturate(&mut neg63.counts[R05_COUNTER], r05_idx0, false);
+        assert_eq!(pneg, neg63.predict(pbase, 7, 4, 6, 0, 0, 0));
+
+        let mut wrong_nsym64 = Model::new();
+        wrong_nsym64.bit_pos = 64;
+        wrong_nsym64.scan_end = 384;
+        r8_saturate(&mut wrong_nsym64.counts[R05_COUNTER], r05_idx0, true);
+        let wn64 = wrong_nsym64.predict(pbase, 7, 4, 5, 0, 0, 0);
+        assert_eq!(wn64.inputs[18], 0);
+        let mut wrong_nsym63 = Model::new();
+        wrong_nsym63.bit_pos = 63;
+        wrong_nsym63.scan_end = 384;
+        r8_saturate(&mut wrong_nsym63.counts[R05_COUNTER], r05_idx0, true);
+        assert_eq!(wn64, wrong_nsym63.predict(pbase, 7, 4, 5, 0, 0, 0));
+
+        let mut k2_64 = Model::new();
+        k2_64.bit_pos = 64;
+        k2_64.scan_end = 384;
+        let pk2 = k2_64.predict(pbase, 7, 2, 6, 0, 0, 0);
+        let mut k2_63 = Model::new();
+        k2_63.bit_pos = 63;
+        k2_63.scan_end = 384;
+        assert_eq!(pk2, k2_63.predict(pbase, 7, 2, 6, 0, 0, 0));
+
+        // Overlap: R22 (six==3, negative run) and R23 (end>=384, positive R05)
+        // stack additively on top of the existing R05 seed.
+        let mask_run = Model::new().counts[RUN_COUNTER].mask();
+        let run_idx0 = (mix_hash(0, pb) as usize) & mask_run;
+        let r05_idx3 = (mix_hash(3, 0) as usize) & mask_r05;
+
+        let mut both = Model::new();
+        both.bit_pos = 64;
+        both.six = 3;
+        both.scan_end = 384;
+        r8_saturate(&mut both.counts[RUN_COUNTER], run_idx0, false);
+        r8_saturate(&mut both.counts[R05_COUNTER], r05_idx3, true);
+        let pboth = both.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(pboth.inputs[11], -768);
+        assert_eq!(pboth.inputs[18], 768);
+        assert_eq!(pboth.pr, squash((384 + 96 + 96) as i32).clamp(1, 4095));
+
+        let mut r22_only = Model::new();
+        r22_only.bit_pos = 64;
+        r22_only.six = 3;
+        r22_only.scan_end = 383;
+        r8_saturate(&mut r22_only.counts[RUN_COUNTER], run_idx0, false);
+        r8_saturate(&mut r22_only.counts[R05_COUNTER], r05_idx3, true);
+        let p22 = r22_only.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p22.pr, squash((384 + 96) as i32).clamp(1, 4095));
+
+        let mut r23_only = Model::new();
+        r23_only.bit_pos = 64;
+        r23_only.six = 0;
+        r23_only.scan_end = 384;
+        r8_saturate(&mut r23_only.counts[R05_COUNTER], r05_idx0, true);
+        let p23 = r23_only.predict(pbase, 7, 4, 6, 0, 0, 0);
+        assert_eq!(p23.pr, squash((384 + 96) as i32).clamp(1, 4095));
+        assert_ne!(pboth.pr, p22.pr);
+
+        // Encoder/decoder trace: bool bit advances bit_pos 63 -> 64, then R23 fires.
+        let entries = [
+            (0u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 6, 0, 0, 0),
+        ];
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.scan_end = 384;
+                r8_saturate(&mut m.counts[R05_COUNTER], r05_idx0, true);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![0, 0]);
+        assert_eq!(trace[0].pr, 2048);
+        assert_eq!(trace[1].inputs[18], 768);
+        assert_eq!(trace[1].pr, squash(480).clamp(1, 4095));
+        assert_eq!(
+            trace[1].final_p,
+            hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p)
+        );
+
+        // Same trace with R22+R23 overlapping sums to +192.
+        let run_after_bool = (mix_hash(0, (pb << 5) | pb) as usize) & mask_run;
+        let (bytes2, decoded2, trace2) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.six = 3;
+                m.scan_end = 384;
+                m.prev_pb = pb;
+                r8_saturate(&mut m.counts[RUN_COUNTER], run_after_bool, false);
+                r8_saturate(&mut m.counts[R05_COUNTER], r05_idx3, true);
+            },
+            &entries,
+        );
+        assert!(!bytes2.is_empty());
+        assert_eq!(decoded2, vec![0, 0]);
+        assert_eq!(trace2[0].pr, 2048);
+        assert_eq!(trace2[1].inputs[11], -768);
+        assert_eq!(trace2[1].inputs[18], 768);
+        assert_eq!(trace2[1].pr, squash(576).clamp(1, 4095));
+        assert_eq!(
+            trace2[1].final_p,
+            hedge_prob(trace2[1].share, trace2[1].pr, trace2[1].base_p)
+        );
+    }
+
+    #[test]
+    fn round9_r24_seven_way_event_one_negative_k5() {
+        let pbase = 2048;
+        let mask5 = Model::new().counts[4].mask();
+        let k5_idx = (mix_hash(0, 0) as usize) & mask5;
+        let r24_term = -96_i64 << 16;
+        let base_dot_for = |v: i64| {
+            let shape_dot = 8192_i64 * v;
+            shape_dot + 8192_i64 * (shape_dot >> 16)
+        };
+        assert_eq!(base_dot_for(-768) >> 16, -108);
+        assert_eq!((base_dot_for(-768) + r24_term) >> 16, -204);
+
+        let mut on63 = Model::new();
+        on63.bit_pos = 63;
+        on63.ev = 1;
+        r8_saturate(&mut on63.counts[4], k5_idx, false);
+        r9_assert_fresh_weights(&on63);
+        let p63 = on63.predict(pbase, 7, 4, 7, 0, 0, 0);
+        assert_eq!(p63.inputs[5], -768);
+        assert_eq!(
+            p63.pr,
+            squash(((base_dot_for(-768)) >> 16) as i32).clamp(1, 4095)
+        );
+        r9_assert_fresh_weights(&on63);
+
+        let mut on64 = Model::new();
+        on64.bit_pos = 64;
+        on64.ev = 1;
+        r8_saturate(&mut on64.counts[4], k5_idx, false);
+        r9_assert_fresh_weights(&on64);
+        let p64 = on64.predict(pbase, 7, 4, 7, 0, 0, 0);
+        assert_eq!(p64.inputs[5], -768);
+        assert_eq!(
+            p64.pr,
+            squash(((base_dot_for(-768) + r24_term) >> 16) as i32).clamp(1, 4095)
+        );
+        assert!(p64.pr < p63.pr);
+        assert_eq!(p64.share, 57344);
+        let h = hedge_prob(p64.share, p64.pr, p64.base_p);
+        assert_eq!(p64.final_p, h);
+        r9_assert_fresh_weights(&on64);
+
+        // Gate false: ev low nibble != 1 (including bitmask edge 0x10/0x11),
+        // non-negative/neutral k5 vote, wrong nsym, non-CDF kind.
+        let mut ev11 = Model::new();
+        ev11.bit_pos = 64;
+        ev11.ev = 0x11;
+        r8_saturate(&mut ev11.counts[4], k5_idx, false);
+        let p11 = ev11.predict(pbase, 7, 4, 7, 0, 0, 0);
+        assert_eq!(p11.pr, p64.pr);
+
+        for ev in [0u32, 2, 0x10] {
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.ev = ev;
+            r8_saturate(&mut m64.counts[4], k5_idx, false);
+            let a64 = m64.predict(pbase, 7, 4, 7, 0, 0, 0);
+            assert_eq!(a64.inputs[5], -768);
+            assert_eq!(
+                a64.pr,
+                squash((base_dot_for(-768) >> 16) as i32).clamp(1, 4095)
+            );
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.ev = ev;
+            r8_saturate(&mut m63.counts[4], k5_idx, false);
+            assert_eq!(a64, m63.predict(pbase, 7, 4, 7, 0, 0, 0));
+        }
+
+        let mut pos = Model::new();
+        pos.bit_pos = 64;
+        pos.ev = 1;
+        r8_saturate(&mut pos.counts[4], k5_idx, true);
+        let ppos = pos.predict(pbase, 7, 4, 7, 0, 0, 0);
+        assert_eq!(ppos.inputs[5], 768);
+        assert_eq!(
+            ppos.pr,
+            squash((base_dot_for(768) >> 16) as i32).clamp(1, 4095)
+        );
+        let mut pos63 = Model::new();
+        pos63.bit_pos = 63;
+        pos63.ev = 1;
+        r8_saturate(&mut pos63.counts[4], k5_idx, true);
+        assert_eq!(ppos, pos63.predict(pbase, 7, 4, 7, 0, 0, 0));
+
+        let mut neutral = Model::new();
+        neutral.bit_pos = 64;
+        neutral.ev = 1;
+        let pn = neutral.predict(pbase, 7, 4, 7, 0, 0, 0);
+        assert_eq!(pn.inputs[5], 0);
+        assert_eq!(pn.pr, 2048);
+
+        for nsym in [6u32, 8] {
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.ev = 1;
+            r8_saturate(&mut m64.counts[4], k5_idx, false);
+            let a64 = m64.predict(pbase, 7, 4, nsym, 0, 0, 0);
+            assert_eq!(a64.inputs[5], -768);
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.ev = 1;
+            r8_saturate(&mut m63.counts[4], k5_idx, false);
+            assert_eq!(a64, m63.predict(pbase, 7, 4, nsym, 0, 0, 0));
+        }
+
+        let mut kind2_64 = Model::new();
+        kind2_64.bit_pos = 64;
+        kind2_64.ev = 1;
+        let pk2 = kind2_64.predict(pbase, 7, 2, 7, 0, 0, 0);
+        let mut kind2_63 = Model::new();
+        kind2_63.bit_pos = 63;
+        kind2_63.ev = 1;
+        assert_eq!(pk2, kind2_63.predict(pbase, 7, 2, 7, 0, 0, 0));
+
+        // Encoder/decoder trace: bool bit 1 advances bit_pos 63 -> 64 and
+        // sets ev low nibble to 1; the seven-way CDF then applies R24.
+        let bool_k5 = (mix_hash(p_bucket(pbase), 0) as usize) & mask5;
+        assert_ne!(bool_k5, k5_idx);
+        let entries = [
+            (1u32, 2048i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 7, 0, 0, 0),
+        ];
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.ev = 0;
+                m.prev_pb = p_bucket(pbase);
+                r8_saturate(&mut m.counts[4], k5_idx, false);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![1, 0]);
+        assert_eq!(trace[0].pr, 2048);
+        assert_eq!(trace[1].inputs[5], -768);
+        assert_eq!(
+            trace[1].pr,
+            squash(((base_dot_for(-768) + r24_term) >> 16) as i32).clamp(1, 4095)
+        );
+        assert_eq!(
+            trace[1].final_p,
+            hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p)
+        );
+    }
+
+    #[test]
+    fn round9_r25_eight_way_event_six_negative_k6() {
+        let pbase = 2048;
+        let mask6 = Model::new().counts[5].mask();
+        let k6_idx = (mix_hash(7, 0) as usize) & mask6;
+        let r25_term = 288_i64 << 16;
+
+        let mut on63 = Model::new();
+        on63.bit_pos = 63;
+        on63.ev = 6;
+        r8_saturate(&mut on63.counts[5], k6_idx, false);
+        r9_assert_fresh_weights(&on63);
+        let p63 = on63.predict(pbase, 7, 4, 8, 0, 0, 0);
+        assert_eq!(p63.inputs[6], -768);
+        assert_eq!(p63.pr, 2048);
+        r9_assert_fresh_weights(&on63);
+
+        let mut on64 = Model::new();
+        on64.bit_pos = 64;
+        on64.ev = 6;
+        r8_saturate(&mut on64.counts[5], k6_idx, false);
+        r9_assert_fresh_weights(&on64);
+        let p64 = on64.predict(pbase, 7, 4, 8, 0, 0, 0);
+        assert_eq!(p64.inputs[6], -768);
+        assert_eq!(
+            p64.pr,
+            squash(((r25_term >> 16) as i32).clamp(-2047, 2047)).clamp(1, 4095)
+        );
+        assert!(p64.pr > p63.pr);
+        assert_eq!(p64.share, 57344);
+        let h = hedge_prob(p64.share, p64.pr, p64.base_p);
+        assert_eq!(p64.final_p, h);
+        r9_assert_fresh_weights(&on64);
+
+        // Gate false: ev low nibble != 6 (including bitmask edge 0x15/0x16),
+        // non-negative/neutral k6 vote, wrong nsym, non-CDF kind.
+        let mut ev16 = Model::new();
+        ev16.bit_pos = 64;
+        ev16.ev = 0x16;
+        r8_saturate(&mut ev16.counts[5], k6_idx, false);
+        let p16 = ev16.predict(pbase, 7, 4, 8, 0, 0, 0);
+        assert_eq!(p16.pr, p64.pr);
+
+        for ev in [0u32, 7, 0x15] {
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.ev = ev;
+            r8_saturate(&mut m64.counts[5], k6_idx, false);
+            let a64 = m64.predict(pbase, 7, 4, 8, 0, 0, 0);
+            assert_eq!(a64.inputs[6], -768);
+            assert_eq!(a64.pr, 2048);
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.ev = ev;
+            r8_saturate(&mut m63.counts[5], k6_idx, false);
+            assert_eq!(a64, m63.predict(pbase, 7, 4, 8, 0, 0, 0));
+        }
+
+        let mut pos = Model::new();
+        pos.bit_pos = 64;
+        pos.ev = 6;
+        r8_saturate(&mut pos.counts[5], k6_idx, true);
+        let ppos = pos.predict(pbase, 7, 4, 8, 0, 0, 0);
+        assert_eq!(ppos.inputs[6], 768);
+        assert_eq!(ppos.pr, 2048);
+        let mut pos63 = Model::new();
+        pos63.bit_pos = 63;
+        pos63.ev = 6;
+        r8_saturate(&mut pos63.counts[5], k6_idx, true);
+        assert_eq!(ppos, pos63.predict(pbase, 7, 4, 8, 0, 0, 0));
+
+        let mut neutral = Model::new();
+        neutral.bit_pos = 64;
+        neutral.ev = 6;
+        let pn = neutral.predict(pbase, 7, 4, 8, 0, 0, 0);
+        assert_eq!(pn.inputs[6], 0);
+        assert_eq!(pn.pr, 2048);
+
+        for nsym in [6u32, 7] {
+            let mut m64 = Model::new();
+            m64.bit_pos = 64;
+            m64.ev = 6;
+            r8_saturate(&mut m64.counts[5], k6_idx, false);
+            let a64 = m64.predict(pbase, 7, 4, nsym, 0, 0, 0);
+            assert_eq!(a64.inputs[6], -768);
+            let mut m63 = Model::new();
+            m63.bit_pos = 63;
+            m63.ev = 6;
+            r8_saturate(&mut m63.counts[5], k6_idx, false);
+            assert_eq!(a64, m63.predict(pbase, 7, 4, nsym, 0, 0, 0));
+        }
+
+        let mut kind2_64 = Model::new();
+        kind2_64.bit_pos = 64;
+        kind2_64.ev = 6;
+        r8_saturate(&mut kind2_64.counts[5], k6_idx, false);
+        let pk2 = kind2_64.predict(pbase, 7, 2, 8, 0, 0, 0);
+        assert_eq!(pk2.inputs[6], -768);
+        let mut kind2_63 = Model::new();
+        kind2_63.bit_pos = 63;
+        kind2_63.ev = 6;
+        r8_saturate(&mut kind2_63.counts[5], k6_idx, false);
+        assert_eq!(pk2, kind2_63.predict(pbase, 7, 2, 8, 0, 0, 0));
+
+        // Encoder/decoder trace: unary bit 0 advances bit_pos 63 -> 64 and
+        // sets ev low nibble to 6; the eight-way CDF then applies R25.
+        let unary_k6 = (mix_hash(9, 0) as usize) & mask6;
+        assert_ne!(unary_k6, k6_idx);
+        let cdf_k5 = (mix_hash(0, 0) as usize) & Model::new().counts[4].mask();
+        let unary_k5 = (mix_hash(mix_hash(9, 0), p_bucket(pbase)) as usize)
+            & Model::new().counts[4].mask();
+        assert_ne!(unary_k5, cdf_k5);
+        let entries = [
+            (0u32, 2048i32, 9u32, 3u32, 4u32, 0u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 8, 0, 0, 0),
+        ];
+        let (bytes, decoded, trace) = run_configured_bits(
+            |m| {
+                m.bit_pos = 63;
+                m.ev = 0;
+                r8_saturate(&mut m.counts[5], k6_idx, false);
+            },
+            &entries,
+        );
+        assert!(!bytes.is_empty());
+        assert_eq!(decoded, vec![0, 0]);
+        assert_eq!(trace[0].pr, squash(128));
+        assert_eq!(trace[1].inputs[6], -768);
+        assert_eq!(
+            trace[1].pr,
+            squash(((r25_term >> 16) as i32).clamp(-2047, 2047)).clamp(1, 4095)
+        );
+        assert_eq!(
+            trace[1].final_p,
+            hedge_prob(trace[1].share, trace[1].pr, trace[1].base_p)
+        );
     }
 }
