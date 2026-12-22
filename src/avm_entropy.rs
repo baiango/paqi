@@ -921,6 +921,8 @@ struct Model {
     fit16: Vec<(i64, i64)>,
     list16: [(u8, i8); 25],
     n16: usize,
+    fit17: [[i64; 5]; 26],
+    job17: (usize, i64, i64, i32),
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1095,6 +1097,8 @@ impl Model {
             fit16: vec![(0, 0); 25 * 9],
             list16: [(0, 0); 25],
             n16: 0,
+            fit17: [[0; 5]; 26],
+            job17: (0, 0, 0, 0),
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2329,6 +2333,82 @@ impl Model {
                 1 << 24,
             ) as i32)
             .clamp(1, 4095);
+        // P17: (j,raw) from exactly one route below, default (0usize,0i32).
+        let (j, raw) = if root && r <= 4 {
+            (1usize, 256 * I(r) - 640)
+        } else if root && r > 4 && x == 0 {
+            (2usize, 128 * I(y) - 1024)
+        } else if root && r > 4 && x > 0 && y == 0 {
+            (3usize, 128 * I(x) - 1024)
+        } else if root && r > 4 && x * y != 0 && m == 0 {
+            (4usize, 128 * I(z.min(16)) - 512)
+        } else if root && r > 4 && x * y != 0 && m != 0 {
+            (5usize, 256 * I(u * v) - 256 * I(u + v))
+        } else if inner && node == 2 {
+            (6usize, 256 * I(tc & 1) - 128)
+        } else if inner && node == 4 {
+            (7usize, 128 * I((x + y).min(16)) - 768)
+        } else if inner && node == 0x104 {
+            (8usize, 256 * I(u.max(v)) - 256)
+        } else if inner && node == 0x204 {
+            (9usize, 128 * I(m) - 384)
+        } else if active && self.scan_ext {
+            (10usize, 256 * I(self.scan_len.min(8) as u32) - 512)
+        } else if kind == 4 && !active {
+            if nsym == 2 || nsym == 3 {
+                (11usize, 128 * I(end.max(1).ilog2()) - 640)
+            } else if nsym == 4 {
+                (12usize, 128 * I((self.gaps & 31).min(12)) - 384)
+            } else if nsym == 5 || nsym == 6 {
+                (13usize, 256 * I(self.six.min(6)) - 512)
+            } else if nsym == 7 || nsym == 8 {
+                (14usize, 256 * I(self.bool_run.min(6)) - 256)
+            } else if nsym >= 9 {
+                (15usize, 128 * I(mid15) - 512)
+            } else {
+                (0usize, 0i32)
+            }
+        } else if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let loc = usize::from(en >> 3).min(1023);
+            let (a, b) = XY[loc];
+            let sh = self.sign_hist[loc];
+            let k0 = self.scan_cursor;
+            if k0 == 0 {
+                (16usize, 256 * S(sh & 1 != 0))
+            } else if k0 > 0 && a == 0 {
+                (17usize, 256 * S(self.signs12 & 1 != 0) * S(b & 1 != 0))
+            } else if k0 > 0 && a != 0 && b == 0 {
+                (18usize, 256 * S(self.signs12 & 1 != 0) * S(a & 1 != 0))
+            } else if k0 > 0 && a != 0 && b != 0 && en & 7 == 1 {
+                (19usize, 128 * (I((sh & 255).count_ones()) - 4))
+            } else if k0 > 0 && a != 0 && b != 0 && en & 7 != 1 {
+                (20usize, 256 * S(sh & 1 != 0) * S(sh & 2 != 0))
+            } else {
+                (0usize, 0i32)
+            }
+        } else if kind == 0 && self.bool_run > 0 {
+            (22usize, 128 * I(self.bool_run.min(12)) - 512)
+        } else if kind == 2 && nsym == 1 && !sign {
+            (23usize, 256 * I(self.r4_q.min(6)) - 256)
+        } else if kind == 3 && nsym <= 24 && node < nsym {
+            (25usize, 128 * (I(self.uq14[nsym as usize]) - I(node)))
+        } else {
+            (0usize, 0i32)
+        };
+        let f = i64::from(((base_p - out) / 64).clamp(-16, 16));
+        let g = i64::from((raw / 64).clamp(-16, 16));
+        self.job17 = (j, f, g, out);
+        if j != 0 && self.bit_pos >= 32768 {
+            let [a, b, c, s, t] = self.fit17[j];
+            let (a, c) = (a + (1 << 25), c + (1 << 25));
+            let det = (a * c - b * b) >> 12;
+            let d = (f * ((s * c - t * b) / det).clamp(-512, 512)
+                + g * ((t * a - s * b) / det).clamp(-512, 512))
+                .clamp(-2048, 2048);
+            let p = i64::from(out);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2420,6 +2500,24 @@ impl Model {
             }
         }
         self.n16 = 0;
+        // U17: collect from bit zero, even below output warmup.
+        let (j, f, g, p) = self.job17;
+        if j != 0 {
+            let p = i64::from(p);
+            let e = 4096 * i64::from(bit) - p;
+            let v = (p * (4096 - p) + 2048) >> 12;
+            let w = &mut self.fit17[j];
+            w[0] += f * f * v;
+            w[1] += f * g * v;
+            w[2] += g * g * v;
+            w[3] += f * e;
+            w[4] += g * e;
+            if w[0] + w[2] >= 1 << 29 || w[3].abs().max(w[4].abs()) >= 1 << 29 {
+                for a in w {
+                    *a /= 2;
+                }
+            }
+        }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
         if pred.kind == 4 && (pred.node == pred.nsym || pred.node == 0x10004) {
@@ -21292,5 +21390,65 @@ mod tests {
                 assert!(s.abs() <= 4095 * (h + 1));
             }
         }
+    }
+
+    #[test]
+    fn round17_fit17_scaffold_and_routing_smoke() {
+        let fresh = Model::new();
+        assert_eq!(fresh.fit17, [[0i64; 5]; 26]);
+        assert_eq!(fresh.job17, (0usize, 0i64, 0i64, 0i32));
+
+        let mut sign = Model::new();
+        sign.scan_len = 1;
+        sign.scan_cursor = 0;
+        sign.scan_list[0] = 0;
+        sign.prev_kind = 2;
+        let ps = sign.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(sign.job17.0, 16);
+        assert_eq!(ps.final_p, sign.job17.3);
+
+        let mut b = Model::new();
+        b.bool_run = 1;
+        let pb = b.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(b.job17.0, 22);
+        assert_eq!(pb.final_p, b.job17.3);
+
+        let mut l = Model::new();
+        l.one_run = 1;
+        l.prev_kind = 2;
+        let pl = l.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(l.job17.0, 23);
+        assert_eq!(pl.final_p, l.job17.3);
+
+        let mut u = Model::new();
+        u.uq14[4] = 3;
+        let pu = u.predict(2048, 7, 3, 4, 2, 0, 0);
+        assert_eq!(u.job17.0, 25);
+        assert_eq!(pu.final_p, u.job17.3);
+
+        let active = Model::new();
+        let _ = active;
+        let mut c = Model::new();
+        let pc = c.predict(2048, 7, 4, 3, 2, 0, 0);
+        assert_eq!(c.job17.0, 11);
+        assert_eq!(pc.final_p, c.job17.3);
+
+        let mut inner = Model::new();
+        inner.scan_active = true;
+        inner.scan_ext = false;
+        inner.scan_end = 20;
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.job17.0, 6);
+        assert_eq!(pi.final_p, inner.job17.3);
+
+        let mut warm = Model::new();
+        warm.bit_pos = 32768;
+        warm.bool_run = 1;
+        warm.fit17[22] = [1 << 25, 0, 1 << 25, 0, 1 << 27];
+        let pw = warm.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(warm.job17.0, 22);
+        assert_ne!(pw.final_p, warm.job17.3);
+        warm.update(1, &pw);
+        assert_ne!(warm.fit17[22], [0; 5]);
     }
 }
