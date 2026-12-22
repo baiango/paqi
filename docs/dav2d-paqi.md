@@ -17,7 +17,7 @@ streams.
   `libpaqi.dylib` (set `PAQI_ENTROPY_LIB` on Linux/other platforms). It is
   currently single-frame, single-trailing-tile, and not thread-safe.
 
-## Results on q210 OBUs
+## Results on still OBUs
 
 | OBU | original OBU | PAQI stream | `.paqi` file | saved |
 | --- | ---: | ---: | ---: | ---: |
@@ -25,15 +25,17 @@ streams.
 | `no_lf_q210.obu` | 10,839 B | 10,683 B | 10,715 B | +124 B |
 | `q210.obu` | 10,911 B | 10,721 B | 10,804 B | +107 B |
 | `cu2_q210.obu` | 11,062 B | 10,866 B | 10,958 B | +104 B |
+| `q130.obu` | 191,688 B | 191,296 B | 191,413 B | +275 B |
 
-Current integrated AV2 entropy model results across the fixed 144-OBU corpus:
+Current integrated AV2 entropy model results across the fixed 145-OBU corpus:
 
 | corpus | n | original OBU | PAQI stream | `.paqi` | saved |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | q210 stills | 4 | 43,667 B | 42,979 B | 43,219 B | +448 B |
+| q130 still | 1 | 191,688 B | 191,296 B | 191,413 B | +275 B |
 | adversarial clips | 5 | 13,094 B | 5,532 B | 5,745 B | +7,349 B |
 | `image_benchmark` adversarial images | 135 | 36,328 B | 29,259 B | 33,015 B | +3,313 B |
-| **total** | **144** | **93,089 B** | **77,770 B** | **81,979 B** | **+11,110 B** |
+| **total** | **145** | **284,777 B** | **269,066 B** | **273,392 B** | **+11,385 B** |
 
 Each `.paqi` file decoded with `PAQI_DECODE=inline` patches dav2d to y4m output
 whose MD5 exactly matches decoding the original OBU with the same dav2d build.
