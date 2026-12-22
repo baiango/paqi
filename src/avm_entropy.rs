@@ -948,6 +948,16 @@ struct Model {
     mom22: [i32; 6],
     prior22: [i16; 1024],
     signs22: [i32; 4],
+    fit23: [(i64, i64); 400],
+    jobs23: [(usize, i64); 25],
+    n23: usize,
+    res23: [i32; 5],
+    bank23: [i32; 5],
+    rx23: [u32; 32],
+    ry23: [u32; 32],
+    shape23: [i32; 4],
+    count23: i32,
+    last23: i32,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1149,6 +1159,16 @@ impl Model {
             mom22: [0; 6],
             prior22: [0; 1024],
             signs22: [0; 4],
+            fit23: [(0, 0); 400],
+            jobs23: [(0, 0); 25],
+            n23: 0,
+            res23: [0; 5],
+            bank23: [0; 5],
+            rx23: [0; 32],
+            ry23: [0; 32],
+            shape23: [0; 4],
+            count23: 0,
+            last23: 0,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2901,6 +2921,98 @@ impl Model {
             let d = rounddiv(sum22, 2).clamp(-2048, 2048);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P23: routed signed-error residual slopes trained from final error.
+        self.n23 = 0;
+        let mut sum23 = 0i64;
+        let mut add23 = |id: usize, k: u32, f: i32| {
+            if f == 0 {
+                return;
+            }
+            let i = (id - 1) * 16 + k as usize;
+            let f = i64::from(f.clamp(-8, 8));
+            let (a, b) = self.fit23[i];
+            sum23 += (4096 * a * f / (b + (1 << 25))).clamp(-1024, 1024);
+            self.jobs23[self.n23] = (i, f);
+            self.n23 += 1;
+        };
+        let g23 = 4 * B(x * y == 0) + 2 * B(m > 0) + B(end >= 64);
+        let j23 = 2 * match node {
+            2 => 0,
+            4 => 1,
+            0x104 => 2,
+            0x204 => 3,
+            _ => 4,
+        } + B(x * y == 0);
+        if root || inner {
+            let a = I(scan_plane_at(&self.plane, y, x + 1));
+            let b = I(scan_plane_at(&self.plane, y + 1, x));
+            let k = 2 * g23 + ((x + y) & 1);
+            if root {
+                add23(1, k, 3 * (a + b - I(u + v)));
+                add23(2, k, 4 * (a - b));
+            } else {
+                add23(5, j23, 3 * (a + b - I(u + v)));
+            }
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let (a, b) = XY[usize::from(en >> 3).min(1023)];
+            let (a, b) = (i32::from(a), i32::from(b));
+            let k = 8 * B(en & 7 > 1) + 4 * B(a == 0) + 2 * B(b == 0) + B((a + b) & 1 != 0);
+            let t = |i: i32, j: i32| {
+                if (0..32).contains(&i) && (0..32).contains(&j) {
+                    self.sig20[(32 * i + j) as usize]
+                } else {
+                    0
+                }
+            };
+            let l = t(b, a + 1);
+            let h = t(b + 1, a);
+            add23(6, k, 6 * l);
+            add23(7, k, 6 * h);
+        }
+        if (root || inner) && r > 0 {
+            let axis = |mask: u32, p: u32| (mask >> p).trailing_zeros().min(9) as i32;
+            let dx = axis(self.ry23[y as usize], x);
+            let dy = axis(self.rx23[x as usize], y);
+            let nx = 9 - dx;
+            let ny = 9 - dy;
+            if root {
+                add23(11, g23, nx.min(ny));
+                add23(13, g23, 2 * (nx.max(ny) - 4) * S(x + y >= 8));
+                add23(14, g23, 6 * I(B(dx == dy && dx < 9)));
+            } else {
+                add23(15, j23, nx + ny - 8);
+            }
+        }
+        let rr = &self.res23;
+        let bk = &self.bank23;
+        if root {
+            add23(16, g23, (rr[0] - rr[1]) * S(x > y) / 1024);
+            add23(17, g23, rr[2] / 1024);
+            add23(18, g23, (bk[0] + bk[1]) / 2048);
+        }
+        if inner {
+            add23(19, j23, (rr[0] + rr[1]) / 1024);
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            add23(20, 2 * B(en & 7 > 1) + B(self.scan_cursor == 0), bk[4] / 1024);
+        }
+        if (root || inner) && self.count23 > 0 {
+            let n = self.count23;
+            let d = |i: usize| (I(self.masses14[i]) / 8 - self.shape23[i] / n) / 128;
+            if root {
+                add23(21, g23, d(0));
+                add23(22, g23, d(1) - d(2) - d(3));
+                add23(24, g23, (self.last23 - self.shape23[0] / n) / 128);
+            }
+        }
+        if self.bit_pos >= 32768 {
+            let p = i64::from(out);
+            let d = rounddiv(sum23, 2).clamp(-2048, 2048);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -3071,6 +3183,29 @@ impl Model {
             let (a, b) = XY[loc.min(1023)];
             let z = &mut self.signs22[(2 * (a & 1) + (b & 1)) as usize];
             *z = (*z + 2 * bit as i32 - 1).clamp(-32, 32);
+        }
+        // U23: train routed residual slopes from bit zero and update residuals.
+        for &(i, f) in &self.jobs23[..self.n23] {
+            let (a, b) = &mut self.fit23[i];
+            *a += f * e15;
+            *b += f * f * h15;
+            if a.abs().max(*b) >= 1 << 32 {
+                *a /= 2;
+                *b /= 2;
+            }
+        }
+        let slot = if self.pos21 < 1024 {
+            usize::from(self.pos21 / 32 <= self.pos21 % 32)
+        } else if pred.kind == 4 && pred.nsym == 4 && self.scan_active && !self.scan_ext {
+            2
+        } else if pred.scan_sign_loc.is_some() {
+            4
+        } else {
+            3
+        };
+        if slot != 3 {
+            let a = &mut self.res23[slot];
+            *a += e15 as i32 - *a / 32;
         }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
@@ -3391,7 +3526,30 @@ impl Model {
         }
         let visit = nsyms == 4 && self.scan_active && !self.scan_ext;
         let (a, b) = XY[scan_r(self.scan_end, self.scan_i).saturating_sub(1) as usize];
+        if nsyms == 3 {
+            self.rx23 = [0; 32];
+            self.ry23 = [0; 32];
+            let (i, j) = XY[self.scan_end.min(1023) as usize];
+            self.rx23[i as usize] = 1 << j;
+            self.ry23[j as usize] = 1 << i;
+            self.bank23 = self.res23;
+            self.res23 = [0; 5];
+            self.count23 = 0;
+            self.shape23 = [0; 4];
+            self.last23 = 0;
+        }
         if visit {
+            if lo != 0 {
+                self.rx23[a as usize] |= 1 << b;
+                self.ry23[b as usize] |= 1 << a;
+            }
+            if self.count23 < 1024 {
+                self.count23 += 1;
+                for h in 0..4 {
+                    self.shape23[h] += (self.masses14[h] / 8) as i32;
+                }
+            }
+            self.last23 = (self.masses14[0] / 8) as i32;
             if lo != 0 && self.mom22[0] < 1024 {
                 self.mom22[0] += 1;
                 self.mom22[1] += i32::from(a > b);
@@ -22803,6 +22961,7 @@ mod tests {
         assert_eq!(learn.p20, pre20);
 
         // Next bit at 32768 applies the freshly learned cell/gain.
+        learn.fit23.fill((0, 0));
         learn.bit_pos = 32768;
         let p2 = r19_root_predict(&mut learn, 2048);
         let de2 = (4096 * a1 / (b1 + 131072)).clamp(-2048, 2048);
@@ -23886,5 +24045,81 @@ mod tests {
         s.sym_end(4, 3, 0);
         assert_eq!(s.mom22, saved_mom);
         assert_eq!(s.prior22, saved_prior);
+    }
+
+    #[test]
+    fn round23_integrated_scaffold_routes_state_and_warmup() {
+        let fresh = Model::new();
+        assert_eq!(fresh.fit23, [(0i64, 0i64); 400]);
+        assert_eq!(fresh.jobs23, [(0usize, 0i64); 25]);
+        assert_eq!(fresh.n23, 0);
+        assert_eq!(fresh.res23, [0i32; 5]);
+        assert_eq!(fresh.bank23, [0i32; 5]);
+        assert_eq!(fresh.rx23, [0u32; 32]);
+        assert_eq!(fresh.ry23, [0u32; 32]);
+        assert_eq!(fresh.shape23, [0i32; 4]);
+        assert_eq!(fresh.count23, 0);
+        assert_eq!(fresh.last23, 0);
+
+        // D root feature emits bank 15; update trains fit23 and residual slot.
+        let mut m = r19_root_model(9, &[]);
+        m.res23 = [1500, -500, 0, 0, 0];
+        let p = r19_root_predict(&mut m, 1000);
+        assert!(m.n23 > 0);
+        assert!(m.jobs23[..m.n23].iter().any(|&(i, f)| i == 15 * 16 && f == 1));
+        for &(i, f) in &m.jobs23[..m.n23] {
+            let id = i / 16 + 1;
+            assert!(matches!(id, 1 | 2 | 5 | 6 | 7 | 11 | 13 | 14 | 15 | 16..=22 | 24));
+            assert!((-8..=8).contains(&f));
+        }
+        let old_res = m.res23;
+        m.update(1, &p);
+        assert!(m.fit23[15 * 16].0 != 0 || m.fit23[15 * 16].1 != 0);
+        assert_ne!(m.res23[0], old_res[0]);
+
+        // Warm gate: armed slope trains at 32767 and applies at 32768.
+        let mut pre = r19_root_model(9, &[]);
+        pre.res23 = [1500, -500, 0, 0, 0];
+        pre.fit23[15 * 16] = (1 << 18, 0);
+        pre.bit_pos = 32767;
+        let pp = r19_root_predict(&mut pre, 1000);
+        assert_eq!(pp.final_p, pre.p20);
+        pre.update(1, &pp);
+        assert_ne!(pre.fit23[15 * 16], (1 << 18, 0));
+        let mut warm = r19_root_model(9, &[]);
+        warm.res23 = [1500, -500, 0, 0, 0];
+        warm.fit23[15 * 16] = (1 << 18, 0);
+        warm.bit_pos = 32768;
+        let pw = r19_root_predict(&mut warm, 1000);
+        assert_ne!(pw.final_p, warm.p20);
+
+        // Lifecycle visits update rx/ry/shape/count/last; seed snapshots and resets.
+        let mut s = Model::new();
+        s.scan_active = true;
+        s.scan_ext = false;
+        s.scan_end = 8;
+        s.scan_i = 0;
+        s.masses14[0] = 8192;
+        s.masses14[1] = 800;
+        s.masses14[2] = 400;
+        s.masses14[3] = 1600;
+        let r = scan_r(8, 0);
+        let (ea, eb) = XY[r.saturating_sub(1) as usize];
+        s.sym_end(4, 2, 0);
+        assert_eq!(s.count23, 1);
+        assert_eq!(s.shape23, [1024, 100, 50, 200]);
+        assert_eq!(s.last23, 1024);
+        assert_ne!(s.rx23[ea as usize] & (1 << eb), 0);
+        assert_ne!(s.ry23[eb as usize] & (1 << ea), 0);
+        s.res23 = [11, -22, 33, -44, 55];
+        s.sym_end(3, 0, 0);
+        assert_eq!(s.bank23, [11, -22, 33, -44, 55]);
+        assert_eq!(s.res23, [0; 5]);
+        assert_eq!(s.count23, 0);
+        assert_eq!(s.shape23, [0; 4]);
+        assert_eq!(s.last23, 0);
+        let (si, sj) = XY[s.scan_end.min(1023) as usize];
+        assert_eq!(s.rx23[si as usize], 1 << sj);
+        assert_eq!(s.ry23[sj as usize], 1 << si);
     }
 }
