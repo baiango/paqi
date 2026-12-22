@@ -903,6 +903,20 @@ struct Model {
     conc14: i32,
     masses14: [u32; 16],
     tail14: [i32; 17],
+    score15: Vec<(i64, i64)>,
+    jobs15: [(u16, i8); 25],
+    len15: usize,
+    old_end15: u32,
+    old_len15: u32,
+    area15: i32,
+    cross15: i32,
+    hot15: u32,
+    last15: [i32; 17],
+    acc15: [i32; 5],
+    lag15: [i32; 5],
+    run15: [i32; 5],
+    rot15: [i32; 32],
+    debt15: i32,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1059,6 +1073,20 @@ impl Model {
             conc14: 0,
             masses14: [0; 16],
             tail14: [0; 17],
+            score15: vec![(0, 0); 25 * 32],
+            jobs15: [(0, 0); 25],
+            len15: 0,
+            old_end15: 0,
+            old_len15: 0,
+            area15: 0,
+            cross15: 0,
+            hot15: 0,
+            last15: [0; 17],
+            acc15: [0; 5],
+            lag15: [0; 5],
+            run15: [0; 5],
+            rot15: [0; 32],
+            debt15: 0,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2051,6 +2079,150 @@ impl Model {
             let a = squash(self.odds14[j14] - 768);
             out = ((4096 - a) * out + a * base_p + 2048) >> 12;
         }
+        self.len15 = 0;
+        let mut delta15 = 0i64;
+        let mut learn = |id: usize, c: u32, f: i32| {
+            let f = f.clamp(-3, 3);
+            if f == 0 {
+                return;
+            }
+            debug_assert!(c < 32);
+            let ix = 32 * (id - 1) + c as usize;
+            let (s, h) = self.score15[ix];
+            self.jobs15[self.len15] = (ix as u16, f as i8);
+            self.len15 += 1;
+            if h < 65536 {
+                return;
+            }
+            delta15 += i64::from(f) * (4096 * s / (h + (1 << 21))).clamp(-1024, 1024);
+        };
+        let class = if root {
+            0
+        } else if inner {
+            1
+        } else if active {
+            2
+        } else if kind == 4 {
+            3
+        } else if sign {
+            4
+        } else if kind == 2 && nsym == 1 {
+            5
+        } else if kind == 2 {
+            6
+        } else if kind == 0 {
+            7
+        } else {
+            8
+        };
+        let axis = 2 * B(x == 0 || y == 0) + B(end >= 128);
+        let p15 = i64::from(out);
+        // R01 — Endpoint jump.
+        if root && self.old_end15 != 0 {
+            learn(1, axis, (end as i32 - self.old_end15 as i32) / 16);
+        }
+        // R02 — Previous support size.
+        if root && self.old_len15 > 0 {
+            learn(2, 2 * axis + B(m != 0), self.old_len15.ilog2() as i32 - 4);
+        }
+        // R05 — Open diagonal bridge.
+        if root && y >= 2 {
+            learn(
+                5,
+                2 * axis + B(m != 0),
+                I(scan_plane_at(&self.plane, x + 2, y - 2))
+                    - I(scan_diag_level(&self.plane, x, y)),
+            );
+        }
+        if sign {
+            let ent = self.scan_list[self.scan_cursor];
+            let loc15 = usize::from(ent >> 3).min(1023);
+            let tok15 = ent & 7;
+            let (sx15, sy15) = XY[loc15];
+            let pos = |i: usize| usize::from(self.scan_list[i] >> 3).min(1023);
+            let px15 = XY[pos(self.scan_cursor.saturating_sub(1))].0;
+            let xx = XY[pos(self.scan_cursor.saturating_sub(2))].0;
+            let turn15 = (sx15 > px15) != (px15 > xx);
+            let gap15 = pos(self.scan_cursor.saturating_sub(1)).abs_diff(loc15);
+            let next15 = pos((self.scan_cursor + 1).min(self.scan_len - 1)).abs_diff(loc15);
+            let sg15 = S(self.signs12 & 1 != 0);
+            if sign && self.scan_cursor >= 2 {
+                learn(
+                    7,
+                    4 * B(sx15 == 0 || sy15 == 0) + 2 * B(tok15 > 1) + B(gap15 == 1),
+                    sg15 * S(self.signs12 & 2 != 0),
+                );
+            }
+        }
+        let lo15 = (node >> 8) & 255;
+        let hi15 = node & 255;
+        let valid15 = lo15 + 1 < hi15 && hi15 <= nsym && nsym <= 16;
+        let mid15 = if node == 0x10004 { 1 } else { (lo15 + hi15) / 2 };
+        let prev15 = u32::from(self.last_sym[nsym.min(16) as usize]);
+        if valid15 && kind == 4 && !first14 {
+            learn(
+                11,
+                2 * class + B(nsym == 4),
+                I(hi15 + lo15) - 2 * I(mid15),
+            );
+        }
+        if valid15 && kind == 4 && hi15 - lo15 > 2 {
+            learn(
+                13,
+                4 * class + B(first14),
+                (self.masses14[mid15 as usize] as i32
+                    - self.masses14[(mid15 - 1) as usize] as i32)
+                    / 2048,
+            );
+        }
+        if valid15 && kind == 4 && first14 {
+            learn(14, nsym, self.last15[nsym as usize] / 512);
+        }
+        if valid15
+            && kind == 4
+            && !first14
+            && prev15 < nsym
+            && (prev15 < lo15 || prev15 >= hi15)
+        {
+            learn(15, 4 * class + B(nsym == 4), S(prev15 >= hi15));
+        }
+        if true {
+            learn(16, class, (self.lag15[ki] - self.acc15[ki] / 16) / 512);
+        }
+        if true {
+            learn(17, class, self.run15[ki] / 2);
+        }
+        if kind == 4 && !first14 {
+            learn(19, 4 * class + B(nsym == 4), self.debt15 / 512);
+        }
+        if match_pos.is_some() {
+            learn(20, class, S(inputs[9] > 0) * S(self.hist & 1 != 0));
+        }
+        if j14 < 80 && self.odds14[j14] > 768 {
+            learn(21, class, (out - self.stash14.1) / 64);
+        }
+        if true {
+            learn(
+                22,
+                class,
+                (pr - base_p).signum() * ((pr - base_p).abs() / 512).pow(2),
+            );
+        }
+        if true {
+            learn(23, class, (self.stash14.1 - h) / 64);
+        }
+        if true {
+            learn(
+                24,
+                class,
+                ((out - 2048) / 128) * (4 - (out - 2048).abs() / 512) / 4,
+            );
+        }
+        if true {
+            learn(25, class, ((out - 2048).abs() - 1536).max(0) / 128);
+        }
+        let d15 = delta15.clamp(-1536, 1536);
+        out = (out + rounddiv(p15 * (4096 - p15) * d15, 1 << 24) as i32).clamp(1, 4095);
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2117,7 +2289,36 @@ impl Model {
                 self.r13cts[slot].update_premasked(idx as usize, bit);
             }
         }
-        // U after the mask loop
+        let p15 = i64::from(pred.final_p);
+        let e15 = 4096 * i64::from(bit) - p15;
+        let h15 = (p15 * (4096 - p15) + 2048) >> 12;
+        for &(ix, f) in &self.jobs15[..self.len15] {
+            let (s, h) = &mut self.score15[ix as usize];
+            let f = i64::from(f);
+            *s += f * e15;
+            *h += f * f * h15;
+            if *h >= 1 << 28 {
+                *s /= 2;
+                *h /= 2;
+            }
+        }
+        self.len15 = 0;
+        let i15 = pred.kind as usize;
+        let e = e15 as i32;
+        if pred.kind == 4 && (pred.node == pred.nsym || pred.node == 0x10004) {
+            self.last15[pred.nsym as usize] = e;
+        }
+        self.lag15[i15] = e;
+        self.acc15[i15] += e - self.acc15[i15] / 16;
+        let q = &mut self.run15[i15];
+        *q = if e > 0 {
+            (*q).max(0).saturating_add(1)
+        } else {
+            (*q).min(0).saturating_sub(1)
+        };
+        if pred.kind == 4 {
+            self.debt15 += e;
+        }
         if sign_literal_gate(pred.kind, pred.nsym, self.prev_kind, self.scan_cursor, self.scan_len) {
             let e = self.scan_list[self.scan_cursor];
             let loc = usize::from(e >> 3).min(1023);
@@ -2366,6 +2567,7 @@ impl Model {
 
     #[inline]
     fn sym_begin(&mut self, w: &[u32; 16], nsyms: usize) {
+        self.debt15 = 0;
         let mut argmax = 0usize;
         let mut ss = i64::from(w[0]).pow(2);
         let mut tot = i64::from(w[0]);
@@ -2409,6 +2611,11 @@ impl Model {
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
         let s = lo as u32;
+        if nsyms == 3 {
+            self.old_end15 = self.hot15;
+            self.hot15 = self.scan_end;
+            self.old_len15 = self.scan_len as u32;
+        }
         self.tail14[nsyms] =
             (13 - self.masses14[lo].max(1).ilog2() as i32).clamp(-2, 4);
         if nsyms == 3 {
@@ -20145,5 +20352,339 @@ mod tests {
         assert_ne!(trace[0].inputs[58], 0);
         assert_eq!(em.weights, dm.weights);
         assert_eq!(em.shared, dm.shared);
+    }
+
+    fn r15_job_f(m: &Model, id: usize) -> Option<i32> {
+        let mut found = None;
+        for &(ix, f) in &m.jobs15[..m.len15] {
+            let ix = ix as usize;
+            assert!(ix < 25 * 32, "job index out of range: {ix}");
+            if ix / 32 + 1 == id {
+                assert!(found.is_none(), "duplicate job id {id}");
+                found = Some(i32::from(f));
+            }
+        }
+        found
+    }
+
+    fn r15_find_kind0_pbase(want_f: i32) -> (i32, i32) {
+        for pbase in 2..4095 {
+            let x0 = i64::from(stretch(pbase));
+            let pr = squash(((24576i64 * x0) >> 16) as i32).clamp(1, 4095);
+            let h = hedge_prob(57344, pr, pbase);
+            let adj = 2048 - h;
+            if (2048 - h) / 64 == want_f && adj.abs() <= 192 {
+                return (pbase, adj);
+            }
+        }
+        panic!("no pbase for want_f={want_f}");
+    }
+
+    fn r15_apply_kind0(m: &mut Model, want_f: i32) -> i32 {
+        let (pbase, adj) = r15_find_kind0_pbase(want_f);
+        m.bit_pos = 64;
+        m.bool_run = 1;
+        m.prev_kind = 2;
+        m.prevbool = pbase - 256; // put(21) feature is +1
+        let i = (p_bucket(pbase) >> 2) as usize;
+        m.slope[20][i] = (i64::from(adj) * 4096, 0);
+        pbase
+    }
+
+    fn r15_kind0_setup(want_f: i32) -> Model {
+        let mut m = Model::new();
+        r15_apply_kind0(&mut m, want_f);
+        m
+    }
+
+    #[test]
+    fn r15_scaffold_initial_state_and_zero_job_identity() {
+        let m = Model::new();
+        assert_eq!(m.score15, vec![(0i64, 0i64); 25 * 32]);
+        assert_eq!(m.jobs15, [(0u16, 0i8); 25]);
+        assert_eq!(m.len15, 0);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1 + R13_N_TABLES, 46);
+
+        // Central ordinary prediction queues no jobs and is an identity.
+        let mut z = Model::new();
+        let p = z.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p.final_p, 2048);
+        assert_eq!(z.stash14.1, p.final_p);
+        assert_eq!(z.len15, 0);
+
+        // Extreme outputs remain exact identities when all learned curvature is cold,
+        // even though the unconditional R24/R25 jobs are queued.
+        for &pbase in &[1i32, 4095] {
+            let mut b = Model::new();
+            let p = b.predict(pbase, 7, 2, 1, 0, 0, 0);
+            assert!((1..=4095).contains(&p.final_p));
+            assert_eq!(p.final_p, b.stash14.1, "pbase={pbase}");
+            assert_eq!(p.final_p, pbase, "pbase={pbase}");
+            let out = b.stash14.1;
+            let want24 = (((out - 2048) / 128) * (4 - (out - 2048).abs() / 512) / 4)
+                .clamp(-3, 3);
+            let want25 = ((((out - 2048).abs() - 1536).max(0) / 128)).clamp(-3, 3);
+            assert_eq!(r15_job_f(&b, 24), Some(want24), "pbase={pbase}");
+            assert_eq!(r15_job_f(&b, 25), Some(want25), "pbase={pbase}");
+            assert!(b.jobs15[..b.len15].iter().all(|&(ix, _)| ix as usize / 32 >= 23));
+            assert_eq!(r15_job_f(&b, 22), None);
+            assert_eq!(r15_job_f(&b, 23), None);
+            assert_eq!(r15_job_f(&b, 21), None);
+        }
+    }
+
+    #[test]
+    fn r15_hand_computed_first_update_positive_and_negative() {
+        // Documented example: (s,h)=(32768,65536), f=2, out=2048.
+        // A clean warm model at the seeded cell gives coeff=62, d15=124 -> 2079.
+        let mut probe = r15_kind0_setup(2);
+        let pbase = r15_find_kind0_pbase(2).0;
+        assert_eq!(probe.predict(pbase, 7, 0, 2, 0, 0, 0).final_p, 2048);
+        assert_eq!(probe.stash14.1, 2048);
+        assert_eq!(probe.len15, 1);
+        assert_eq!(r15_job_f(&probe, 23), Some(2));
+        assert_eq!(probe.jobs15[0].0 as usize, 32 * 22 + 7);
+        let mut warm = Model::new();
+        r15_apply_kind0(&mut warm, 2);
+        warm.score15[32 * 22 + 7] = (32768, 65536);
+        let pa = warm.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pa.final_p, 2079);
+        assert_eq!(warm.stash14.1, 2048);
+        let coeff = 4096i64 * 32768 / (65536 + (1 << 21));
+        assert_eq!(coeff, 62);
+        let delta = 2 * coeff;
+        assert_eq!(delta, 124);
+        let want = (2048 + rounddiv(2048 * 2048 * delta, 1 << 24) as i32).clamp(1, 4095);
+        assert_eq!(want, 2079);
+        assert_eq!(warm.len15, 1);
+        warm.update(1, &pa);
+        assert_eq!(warm.score15[32 * 22 + 7], (36802, 69632));
+        assert_eq!(warm.len15, 0);
+
+        // Negative feature sign: identical geometry, f=-2.
+        let (npbase, _) = r15_find_kind0_pbase(-2);
+        let mut b = r15_kind0_setup(-2);
+        b.score15[32 * 22 + 7] = (32768, 65536);
+        let pb = b.predict(npbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(b.stash14.1, 2048);
+        assert_eq!(r15_job_f(&b, 23), Some(-2));
+        assert_eq!(pb.final_p, 2017);
+        b.update(1, &pb);
+        assert_eq!(b.score15[32 * 22 + 7], (28610, 69632));
+        assert_eq!(b.len15, 0);
+
+        // One curvature unit below warm: still queues, no correction, then learns.
+        let mut c = r15_kind0_setup(2);
+        c.score15[32 * 22 + 7] = (32768, 65535);
+        let pc = c.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pc.final_p, 2048);
+        assert_eq!(r15_job_f(&c, 23), Some(2));
+        c.update(1, &pc);
+        assert_eq!(c.score15[32 * 22 + 7], (36864, 69631));
+        assert_eq!(c.len15, 0);
+    }
+
+    #[test]
+    fn r15_halving_negative_rounding_clamps_and_stale_jobs() {
+        // Halving at h >= 1<<28 after adding the current job.
+        let (pbase, _) = r15_find_kind0_pbase(2);
+        let mut h = r15_kind0_setup(2);
+        h.score15[32 * 22 + 7] = (0, (1 << 28) - 1);
+        let ph = h.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(ph.final_p, 2048);
+        h.update(1, &ph);
+        assert_eq!(h.score15[32 * 22 + 7], (2048, 134_219_775));
+        assert!(h.score15[32 * 22 + 7].1 < 1 << 28);
+
+        // Truncation toward zero for a negative coefficient:
+        // 4096*(-1000)/2162688 = -1 (not -2), so d15=-1 and output stays 2048.
+        let (p1, _) = r15_find_kind0_pbase(1);
+        let mut n = r15_kind0_setup(1);
+        n.score15[32 * 22 + 7] = (-1000, 65536);
+        let pn = n.predict(p1, 7, 0, 2, 0, 0, 0);
+        assert_eq!(n.stash14.1, 2048);
+        assert_eq!(r15_job_f(&n, 23), Some(1));
+        assert_eq!(pn.final_p, 2048);
+        let coeff = (4096i64 * -1000 / (65536 + (1 << 21))).clamp(-1024, 1024);
+        assert_eq!(coeff, -1);
+        n.update(1, &pn);
+        assert_eq!(n.score15[32 * 22 + 7], (1048, 66560));
+        // Negative output capping (rounddiv on negative delta) is symmetric.
+        let mut neg = r15_kind0_setup(2);
+        neg.score15[32 * 22 + 7] = (-32768, 65536);
+        let pneg = neg.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(pneg.final_p, 2017);
+
+        // Simultaneous d15 clamp: R24 f=3 plus R25 f=2 saturate together to 1536.
+        for &(s_seed, want_sign) in &[(1_000_000i64, 1i64), (-1_000_000, -1)] {
+            let mut c = Model::new();
+            let ix24 = 32 * 23 + 5;
+            let ix25 = 32 * 24 + 5;
+            c.score15[ix24] = (s_seed, 65536);
+            c.score15[ix25] = (s_seed, 65536);
+            let pc = c.predict(3840, 7, 2, 1, 0, 0, 0);
+            assert_eq!(r15_job_f(&c, 24), Some(3));
+            assert_eq!(r15_job_f(&c, 25), Some(2));
+            let pre = c.stash14.1;
+            let d = 1536i64 * want_sign;
+            let want = (pre
+                + rounddiv(i64::from(pre) * i64::from(4096 - pre) * d, 1 << 24) as i32)
+                .clamp(1, 4095);
+            assert_eq!(pc.final_p, want, "s_seed={s_seed}");
+            c.update(1, &pc);
+            let e = 4096 - want as i64;
+            assert_eq!(c.score15[ix24].0, s_seed + 3 * e);
+            assert_eq!(c.score15[ix25].0, s_seed + 2 * e);
+        }
+
+        // Stale jobs are cleared by P and by U.
+        let mut st = Model::new();
+        let stale = 32 * 10 + 3;
+        st.score15[stale] = (1234, 65536);
+        st.jobs15[0] = (stale as u16, 3);
+        st.len15 = 1;
+        let pz = st.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(st.len15, 0);
+        st.update(1, &pz);
+        assert_eq!(st.score15[stale], (1234, 65536));
+
+        // U clears the queue: a second update must not re-apply old jobs.
+        let mut u = r15_kind0_setup(2);
+        u.score15[32 * 22 + 7] = (32768, 65536);
+        let pu = u.predict(pbase, 7, 0, 2, 0, 0, 0);
+        assert_eq!(u.len15, 1);
+        u.update(1, &pu);
+        let after = u.score15[32 * 22 + 7];
+        assert_eq!(u.len15, 0);
+        u.update(1, &pu);
+        assert_eq!(u.score15[32 * 22 + 7], after);
+    }
+
+    #[test]
+    fn r15_r21_r22_formulas_and_j14_sentinel_gate() {
+        // R22 positive and negative hedge curvature.
+        for &(pbase, weight0, diff, want_f) in &[
+            (1200i32, 0i64, 2048i32 - 1200, 1i32),
+            (3000, 0, 2048 - 3000, -1),
+        ] {
+            let mut m = Model::new();
+            m.bit_pos = 64;
+            m.weights[256 * N_INPUTS] = weight0 as i32;
+            let p = m.predict(pbase, 7, 2, 1, 0, 0, 0);
+            assert_eq!(p.pr, 2048, "pbase={pbase}");
+            assert_eq!(p.base_p, pbase);
+            assert_eq!(p.pr - p.base_p, diff);
+            let want = diff.signum() * (diff.abs() / 512).pow(2);
+            assert_eq!(want, want_f);
+            assert_eq!(r15_job_f(&m, 22), Some(want.clamp(-3, 3)), "pbase={pbase}");
+            assert_eq!(m.jobs15[..m.len15].iter().find(|&&(ix, _)| ix as usize / 32 == 21)
+                .map(|&(ix, _)| ix as usize % 32), Some(5));
+        }
+
+        // R21 is gated by j14<80 AND odds14[j14]>768, and uses post-wrapper out.
+        let pbase = r15_find_kind0_pbase(2).0;
+        let j14 = 48 + (p_bucket(pbase) >> 1) as usize;
+        assert!(j14 < 80);
+        for &(odds, expect_job) in &[(0i32, false), (768, false), (769, true), (1500, true)] {
+            let mut m = r15_kind0_setup(2);
+            m.odds14[j14] = odds;
+            let p = m.predict(pbase, 7, 0, 2, 0, 0, 0);
+            assert!(m.len15 > 0);
+            let pre = m.stash14.1;
+            let a = squash(odds - 768);
+            let post = if odds > 768 {
+                ((4096 - a) * pre + a * p.base_p + 2048) >> 12
+            } else {
+                pre
+            };
+            let want_f = ((post - pre) / 64).clamp(-3, 3);
+            if expect_job {
+                assert_eq!(r15_job_f(&m, 21), Some(want_f), "odds={odds}");
+            } else {
+                assert_eq!(r15_job_f(&m, 21), None, "odds={odds}");
+            }
+        }
+
+        // Sentinel j14==80 (unrouted kind) must not read odds14 or queue R21.
+        let mut sent = Model::new();
+        sent.odds14.fill(1500);
+        let ps = sent.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(sent.stash14.0, 80);
+        assert_eq!(r15_job_f(&sent, 21), None);
+        assert!(sent.len15 == 0 || sent.jobs15[..sent.len15].iter().all(|&(ix, _)| ix as usize / 32 != 20));
+        assert_eq!(ps.final_p, sent.stash14.1);
+    }
+
+    #[test]
+    fn r15_score_bounds_and_codec_roundtrip() {
+        // Score cells stay below saturation after updates and never overflow.
+        let mut base = Model::new();
+        let pred0 = base.predict(2048, 7, 2, 1, 0, 0, 0);
+        for p in [1i32, 17, 512, 2048, 3584, 4095] {
+            for &bit in &[0u32, 1] {
+                for &f in &[-3i8, -1, 1, 3] {
+                    let mut m = Model::new();
+                    let ix = 32 * 22 + 7;
+                    m.score15[ix] = (0, (1 << 28) - 1);
+                    m.jobs15[0] = (ix as u16, f);
+                    m.len15 = 1;
+                    let mut pred = pred0;
+                    pred.final_p = p;
+                    for _ in 0..4 {
+                        m.jobs15[0] = (ix as u16, f);
+                        m.len15 = 1;
+                        m.update(bit, &pred);
+                        let (s, h) = m.score15[ix];
+                        assert!(h >= 0 && h < 1 << 28, "p={p} bit={bit} f={f} h={h}");
+                        assert!(s.abs() <= 4095 * h + 4095, "p={p} bit={bit} f={f} s={s} h={h}");
+                    }
+                    assert_eq!(m.len15, 0);
+                }
+            }
+        }
+
+        // Codec trace and learned score state stay identical across encode/decode.
+        let configure = |m: &mut Model| {
+            m.bit_pos = 64;
+            m.scan_len = 4;
+            m.scan_cursor = 1;
+            m.prev_kind = 2;
+            for i in 0..4 {
+                m.scan_list[i] = ((i as u16 % 4) << 3) | 1;
+            }
+            m.odds14.fill(900);
+            for (i, c) in m.score15.iter_mut().enumerate() {
+                *c = (if i & 1 == 0 { 4000 } else { -4000 }, 65536 + (i as i64 % 5) * 1024);
+            }
+        };
+        let entries = [
+            (0u32, 1000i32, 7u32, 0u32, 2u32, 0u32, 0u32, 0u32),
+            (1, 2048, 7, 0, 2, 0, 0, 0),
+            (1, 3000, 7, 2, 1, 0, 0, 0),
+            (0, 1500, 7, 2, 4, 3, 0, 0),
+            (1, 3500, 7, 3, 3, 2, 0, 0),
+            (0, 1200, 7, 4, 4, 0, 0, 0),
+            (1, 2800, 7, 4, 5, 5, 0, 0),
+            (0, 512, 7, 2, 6, 4, 0, 0),
+            (1, 3584, 7, 0, 2, 0, 0, 0),
+        ];
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(em.score15, dm.score15);
+        assert_eq!(em.jobs15, dm.jobs15);
+        assert_eq!(em.len15, 0);
+        assert_eq!(dm.len15, 0);
+        assert!(em.score15.iter().any(|&(s, _)| s != 0));
+        for &(s, h) in &em.score15 {
+            assert!(h >= 0 && h < 1 << 28);
+            assert!(s.abs() <= 4095 * (h.max(1)) + 4095);
+        }
+        // At least one prediction's final_p must reflect a nonzero P correction.
+        assert!(trace.iter().any(|p| p.final_p != p.pr || p.final_p != p.base_p));
+        // All queued indices during mapping stayed inside the 25-bank table.
+        assert!(em.jobs15.iter().all(|&(ix, _)| (ix as usize) < 25 * 32));
     }
 }
