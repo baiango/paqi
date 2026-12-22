@@ -917,6 +917,10 @@ struct Model {
     run15: [i32; 5],
     rot15: [i32; 32],
     debt15: i32,
+    mean16: Vec<i32>,
+    fit16: Vec<(i64, i64)>,
+    list16: [(u8, i8); 25],
+    n16: usize,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1087,6 +1091,10 @@ impl Model {
             run15: [0; 5],
             rot15: [0; 32],
             debt15: 0,
+            mean16: vec![0; 25 * 9 * 4],
+            fit16: vec![(0, 0); 25 * 9],
+            list16: [(0, 0); 25],
+            n16: 0,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2223,6 +2231,104 @@ impl Model {
         }
         let d15 = delta15.clamp(-1536, 1536);
         out = (out + rounddiv(p15 * (4096 - p15) * d15, 1 << 24) as i32).clamp(1, 4095);
+        self.n16 = 0;
+        let mut sum16 = 0i64;
+        let mut center = |id: usize, raw: i32| {
+            let i = (id - 1) * 9 + class as usize;
+            let a = &mut self.mean16[4 * i + (out as usize >> 10)];
+            let diff = raw.clamp(-1024, 1024) - *a / 128;
+            *a += diff;
+            let f = (diff / 96).clamp(-6, 6);
+            if f == 0 {
+                return;
+            }
+            self.list16[self.n16] = (i as u8, f as i8);
+            self.n16 += 1;
+            let (s, h) = self.fit16[i];
+            if self.bit_pos >= 32768 && h >= 1 << 19 {
+                sum16 += i64::from(f) * (4096 * s / (h + (1 << 23))).clamp(-384, 384);
+            }
+        };
+        if root {
+            center(1, I(r) * 2 - I(end));
+        }
+        if root {
+            center(
+                2,
+                I(self.scan_len.min(1024) as u32) * 32 - I(self.scan_i.min(1024)) * 4,
+            );
+        }
+        if active {
+            let entry = self.at[r as usize];
+            center(
+                5,
+                I((entry & 0x55).count_ones()) * 256 - I((entry & 0xaa).count_ones()) * 256,
+            );
+        }
+        let xx = |i: usize| inputs[i];
+        let w16 = |i: u32| self.masses14[i as usize] as i32;
+        if kind == 4 {
+            center(6, xx(19) - xx(27));
+        }
+        if kind == 4 {
+            center(7, xx(21) - xx(13));
+        }
+        if kind == 4 && nsym != 4 {
+            center(8, xx(28) - xx(29));
+        }
+        if active {
+            center(9, xx(14) - xx(26));
+        }
+        if active {
+            center(10, xx(38) - xx(37));
+        }
+        if valid15 && kind == 4 && hi15 - lo15 >= 3 {
+            center(11, (w16(hi15 - 1) - w16(lo15)) / 16);
+        }
+        if valid15 && kind == 4 && lo15 > 0 {
+            center(12, w16(lo15 - 1) / 16);
+        }
+        if valid15 && kind == 4 && prev15 < nsym {
+            center(14, S(prev15 >= mid15) * (w16(prev15) / 16));
+        }
+        if valid15 && kind == 4 {
+            center(
+                15,
+                128 * (i32::from(self.sym_active_counts[mid15 as usize])
+                    - i32::from(self.sym_active_counts[(mid15 - 1) as usize])),
+            );
+        }
+        if sign {
+            center(16, xx(17) - xx(31));
+        }
+        if kind == 0 {
+            center(17, xx(32) - xx(33));
+        }
+        if kind == 2 && nsym > 1 {
+            center(18, xx(34) - xx(2));
+        }
+        if kind == 3 {
+            center(20, xx(1) - xx(4));
+        }
+        if true {
+            center(21, ((dot >> 16) as i32).clamp(-2048, 2048) - stretch(h));
+        }
+        if kind == 4 {
+            center(22, ((i64::from(self.gain[pb as usize]) * i64::from(x0)) >> 13) as i32);
+        }
+        if true {
+            center(24, ((i64::from(self.shared[ki][0]) * i64::from(x0)) >> 14) as i32);
+        }
+        if true {
+            center(25, xx(3) - stretch(pr));
+        }
+        let p16 = i64::from(out);
+        out = (out
+            + rounddiv(
+                p16 * (4096 - p16) * sum16.clamp(-1536, 1536),
+                1 << 24,
+            ) as i32)
+            .clamp(1, 4095);
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2303,6 +2409,17 @@ impl Model {
             }
         }
         self.len15 = 0;
+        for &(i, f) in &self.list16[..self.n16] {
+            let (s, h) = &mut self.fit16[i as usize];
+            let f = i64::from(f);
+            *s += f * e15;
+            *h += f * f * h15;
+            if *h >= 1 << 29 {
+                *s /= 2;
+                *h /= 2;
+            }
+        }
+        self.n16 = 0;
         let i15 = pred.kind as usize;
         let e = e15 as i32;
         if pred.kind == 4 && (pred.node == pred.nsym || pred.node == 0x10004) {
@@ -20686,5 +20803,494 @@ mod tests {
         assert!(trace.iter().any(|p| p.final_p != p.pr || p.final_p != p.base_p));
         // All queued indices during mapping stayed inside the 25-bank table.
         assert!(em.jobs15.iter().all(|&(ix, _)| (ix as usize) < 25 * 32));
+    }
+
+    fn r16_w5_job_f(m: &Model, idx: usize) -> Option<i8> {
+        m.list16[..m.n16]
+            .iter()
+            .find(|&&(i, _)| i as usize == idx)
+            .map(|&(_, f)| f)
+    }
+
+    #[test]
+    fn r16_w5_scaffold_dimensions_and_r21_formula() {
+        let m = Model::new();
+        assert_eq!(m.mean16, vec![0i32; 25 * 9 * 4]);
+        assert_eq!(m.fit16, vec![(0i64, 0i64); 25 * 9]);
+        assert_eq!(m.list16, [(0u8, 0i8); 25]);
+        assert_eq!(m.n16, 0);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+        assert_eq!(N_COUNTERS + NEW_COUNTERS + 1 + R13_N_TABLES, 46);
+
+        // R21 is unconditional and indexes ID 21 / class 8 on the fresh kind-1 path.
+        for &pbase in &[3000i32, 1000] {
+            let sel = Model::new().predict(2048, 7, 1, 1, 0, 0, 0).sel;
+            let mut b = Model::new();
+            b.weights[sel * N_INPUTS] = 4 << 16;
+            let p = b.predict(pbase, 7, 1, 1, 0, 0, 0);
+            let x0 = stretch(pbase);
+            let dot = b.raw_dot(p.sel, 1, 1, x0, &p.inputs);
+            let raw = ((dot >> 16) as i32).clamp(-2048, 2048)
+                - stretch(hedge_prob(p.share, p.pr, p.base_p));
+            let rawc = raw.clamp(-1024, 1024);
+            let i = 20 * 9 + 8;
+            if rawc > 0 {
+                assert!(pbase == 3000);
+            } else {
+                assert!(pbase == 1000);
+            }
+            let q = (p.final_p >> 10) as usize;
+            assert_eq!(b.mean16[4 * i + q], rawc, "pbase={pbase}");
+            let f = (rawc / 96).clamp(-6, 6);
+            assert_eq!(r16_w5_job_f(&b, i), if f == 0 { None } else { Some(f as i8) });
+            assert_ne!(rawc, 0, "pbase={pbase}");
+            assert_eq!(p.final_p, b.stash14.1);
+        }
+
+        // Zero raw and zero difference do not queue or change means.
+        let mut z = Model::new();
+        let pz = z.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(z.mean16.iter().map(|&x| x.abs()).sum::<i32>(), 0);
+        assert_eq!(z.n16, 0);
+        assert_eq!(r16_w5_job_f(&z, 20 * 9 + 8), None);
+        assert_eq!(pz.final_p, z.stash14.1);
+
+        // Negative difference from a settled mean uses truncation toward zero.
+        let i = 20 * 9 + 8;
+        let qi = (pz.final_p >> 10) as usize;
+        let mut n = Model::new();
+        n.mean16[4 * i + qi] = 128 * 192;
+        let pn = n.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(n.mean16[4 * i + qi], 128 * 192 - 192);
+        assert_eq!(r16_w5_job_f(&n, i), Some(-2));
+        assert_eq!(pn.final_p, n.stash14.1);
+
+        // Constant input settles: repeated predictions converge to mean=128*raw and stop queuing.
+        let sel = Model::new().predict(2048, 7, 1, 1, 0, 0, 0).sel;
+        let mut c = Model::new();
+        c.weights[sel * N_INPUTS] = 4 << 16;
+        let pc = c.predict(3000, 7, 1, 1, 0, 0, 0);
+        let raw = ((c.raw_dot(pc.sel, 1, 1, stretch(3000), &pc.inputs) >> 16) as i32)
+            .clamp(-2048, 2048)
+            - stretch(hedge_prob(pc.share, pc.pr, pc.base_p));
+        let rawc = raw.clamp(-1024, 1024);
+        assert!(rawc > 0);
+        let qi = (pc.final_p >> 10) as usize;
+        let idx = 20 * 9 + 8;
+        let mut settled = false;
+        for step in 0..5000 {
+            let p = c.predict(3000, 7, 1, 1, 0, 0, 0);
+            assert_eq!(p.final_p, c.stash14.1);
+            if c.mean16[4 * idx + qi] == 128 * rawc
+                && r16_w5_job_f(&c, idx).is_none()
+            {
+                settled = true;
+                let a = c.mean16[4 * idx + qi];
+                let _ = c.predict(3000, 7, 1, 1, 0, 0, 0);
+                assert_eq!(c.mean16[4 * idx + qi], a);
+                assert_eq!(r16_w5_job_f(&c, idx), None);
+                assert!(step > 100);
+                break;
+            }
+        }
+        assert!(settled, "R21 constant mean did not settle");
+
+        // Stale queue entries are cleared by predict and are not applied by update.
+        let mut s = Model::new();
+        let stale = 20 * 9 + 8;
+        s.fit16[stale] = (1234, 1 << 20);
+        s.list16[0] = (stale as u8, 3);
+        s.n16 = 1;
+        let ps = s.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(s.n16, 0);
+        s.update(1, &ps);
+        assert_eq!(s.fit16[stale], (1234, 1 << 20));
+        assert_eq!(s.n16, 0);
+    }
+
+    #[test]
+    fn r16_w5_r21_warmup_gate_and_h_boundaries() {
+        let idx = 20 * 9 + 8;
+        let sel = Model::new().predict(2048, 7, 1, 1, 0, 0, 0).sel;
+        let run = |bit_pos: u64, h: i64, s: i64| {
+            let mut base = Model::new();
+            base.weights[sel * N_INPUTS] = 4 << 16;
+            let pre = base.predict(3000, 7, 1, 1, 0, 0, 0);
+            assert_eq!(pre.final_p, base.stash14.1);
+            let raw = ((base.raw_dot(pre.sel, 1, 1, stretch(3000), &pre.inputs) >> 16) as i32)
+                .clamp(-2048, 2048)
+                - stretch(hedge_prob(pre.share, pre.pr, pre.base_p));
+            let rawc = raw.clamp(-1024, 1024);
+            let f = (rawc / 96).clamp(-6, 6);
+            assert_ne!(f, 0);
+            let mut m = Model::new();
+            m.weights[sel * N_INPUTS] = 4 << 16;
+            m.bit_pos = bit_pos;
+            m.fit16[idx] = (s, h);
+            let p = m.predict(3000, 7, 1, 1, 0, 0, 0);
+            assert_eq!(r16_w5_job_f(&m, idx), Some(f as i8));
+            if bit_pos >= 32768 && h >= 1 << 19 {
+                let sum = i64::from(f)
+                    * (4096 * s / (h + (1 << 23))).clamp(-384, 384);
+                let sum = sum.clamp(-1536, 1536);
+                let p16 = i64::from(pre.final_p);
+                let want = (pre.final_p
+                    + rounddiv(p16 * (4096 - p16) * sum, 1 << 24) as i32)
+                    .clamp(1, 4095);
+                assert_eq!(p.final_p, want, "bit_pos={bit_pos} h={h}");
+                assert_ne!(p.final_p, pre.final_p);
+            } else {
+                assert_eq!(p.final_p, pre.final_p, "bit_pos={bit_pos} h={h}");
+            }
+            p.final_p
+        };
+        let cold = run(32768, (1 << 19) - 1, 65536);
+        assert!(cold > 0);
+        run(32767, 1 << 20, 65536);
+        run(32768, 1 << 19, 65536);
+        // H=524287 does not fire; H=524288 does.
+        let mut base = Model::new();
+        base.weights[sel * N_INPUTS] = 4 << 16;
+        let pre = base.predict(3000, 7, 1, 1, 0, 0, 0);
+        let mut lo = Model::new();
+        lo.weights[sel * N_INPUTS] = 4 << 16;
+        lo.bit_pos = 32768;
+        lo.fit16[idx] = (65536, (1 << 19) - 1);
+        assert_eq!(lo.predict(3000, 7, 1, 1, 0, 0, 0).final_p, pre.final_p);
+        let mut hi = Model::new();
+        hi.weights[sel * N_INPUTS] = 4 << 16;
+        hi.bit_pos = 32768;
+        hi.fit16[idx] = (65536, 1 << 19);
+        assert_ne!(hi.predict(3000, 7, 1, 1, 0, 0, 0).final_p, pre.final_p);
+
+        // U trains immediately during warm-up and clears the queue.
+        let mut w = Model::new();
+        w.weights[sel * N_INPUTS] = 4 << 16;
+        let pw = w.predict(3000, 7, 1, 1, 0, 0, 0);
+        let f = r16_w5_job_f(&w, idx).unwrap();
+        assert!(w.n16 >= 1);
+        let p = i64::from(pw.final_p);
+        let e = 4096 - p;
+        let hh = (p * (4096 - p) + 2048) >> 12;
+        w.update(1, &pw);
+        assert_eq!(w.n16, 0);
+        assert_eq!(w.fit16[idx], (i64::from(f) * e, i64::from(f) * i64::from(f) * hh));
+        let after = w.fit16[idx];
+        w.update(1, &pw);
+        assert_eq!(w.fit16[idx], after);
+    }
+
+    #[test]
+    fn r16_w5_r22_gain_gate_and_index() {
+        for &(pbase, gain_v) in &[(3000i32, 8192i32), (1000, 8192), (3000, -8192)] {
+            let pb = p_bucket(pbase);
+            let x0 = stretch(pbase);
+            let mut m = Model::new();
+            m.gain[pb as usize] = gain_v;
+            let p = m.predict(pbase, 7, 4, 4, 0, 0, 0);
+            let raw = (i64::from(gain_v) * i64::from(x0) >> 13) as i32;
+            let rawc = raw.clamp(-1024, 1024);
+            let i = 21 * 9 + 3;
+            let q = (p.final_p >> 10) as usize;
+            assert_eq!(p.final_p, m.stash14.1);
+            assert_eq!(m.mean16[4 * i + q], rawc, "pbase={pbase} gain={gain_v}");
+            let f = (rawc / 96).clamp(-6, 6);
+            assert_eq!(r16_w5_job_f(&m, i), if f == 0 { None } else { Some(f as i8) });
+            assert_ne!(rawc, 0);
+        }
+
+        // pbase 2048 gives x0=0, so the gain contribution is exactly zero.
+        let mut z = Model::new();
+        z.gain.fill(12345);
+        let pz = z.predict(2048, 7, 4, 4, 0, 0, 0);
+        assert_eq!(r16_w5_job_f(&z, 21 * 9 + 3), None);
+        assert_eq!(z.mean16[4 * (21 * 9 + 3) + (pz.final_p >> 10) as usize], 0);
+
+        // Gate is kind==4 only: a kind-1 prediction never touches ID 22.
+        let mut b = Model::new();
+        b.gain.fill(12345);
+        b.predict(3000, 7, 1, 1, 0, 0, 0);
+        assert_eq!(r16_w5_job_f(&b, 21 * 9 + 3), None);
+        assert!(b.mean16[4 * (21 * 9)..4 * (22 * 9)].iter().all(|&x| x == 0));
+
+        // Raw clipping through a large gain term.
+        let pbase = 4095i32;
+        let pb = p_bucket(pbase);
+        let x0 = stretch(pbase);
+        let mut big = Model::new();
+        big.gain[pb as usize] = i32::MAX / 2;
+        let pbig = big.predict(pbase, 7, 4, 4, 0, 0, 0);
+        let raw = ((i64::from(big.gain[pb as usize]) * i64::from(x0)) >> 13) as i32;
+        assert!(raw > 1024);
+        let i = 21 * 9 + 3;
+        let q = (pbig.final_p >> 10) as usize;
+        assert_eq!(big.mean16[4 * i + q], 1024);
+    }
+
+    #[test]
+    fn r16_w5_r24_shared_formula_ki_classes_and_quartiles() {
+        // Positive/negative/zero shared contributions use shared[kind][0]*x0 >> 14.
+        for &(pbase, shared_v) in &[(3000i32, 8192i32), (1000, 8192), (3000, -8192)] {
+            let x0 = stretch(pbase);
+            let mut m = Model::new();
+            m.shared[1][0] = shared_v;
+            let p = m.predict(pbase, 7, 1, 1, 0, 0, 0);
+            let raw = (i64::from(shared_v) * i64::from(x0) >> 14) as i32;
+            let rawc = raw.clamp(-1024, 1024);
+            assert_eq!(p.final_p, m.stash14.1);
+            let idx = 23 * 9 + 8;
+            let q = (p.final_p >> 10) as usize;
+            assert_eq!(m.mean16[4 * idx + q], rawc, "pbase={pbase} shared={shared_v}");
+            let f = (rawc / 96).clamp(-6, 6);
+            assert_eq!(r16_w5_job_f(&m, idx), if f == 0 { None } else { Some(f as i8) });
+            assert_ne!(rawc, 0);
+        }
+        // Uniform literal pbase=2048 has x0=0, hence zero contribution.
+        let mut z = Model::new();
+        z.shared.fill([12345; N_INPUTS]);
+        let pz = z.predict(2048, 7, 1, 1, 0, 0, 0);
+        assert_eq!(r16_w5_job_f(&z, 23 * 9 + 8), None);
+        assert_eq!(z.mean16[4 * (23 * 9 + 8) + (pz.final_p >> 10) as usize], 0);
+
+        // All nine classes map ID 24 to 9*(24-1)+class and use shared[kind][0].
+        let setups: [(u32, u32, u32, bool, bool, u32, i32); 9] = [
+            (4, 4, 0x10004, true, false, 5, 3000), // 0 root
+            (4, 4, 0x002, true, false, 5, 3000),   // 1 inner
+            (4, 4, 0x002, true, true, 5, 3000),    // 2 other active
+            (4, 4, 0, false, false, 5, 3000),      // 3 other CDF
+            (2, 1, 0, false, false, 5, 3000),      // 4 sign
+            (2, 1, 0, false, false, 5, 3000),      // 5 one-bit literal
+            (2, 2, 0, false, false, 5, 3000),      // 6 wide literal
+            (0, 2, 0, false, false, 5, 3000),      // 7 bool
+            (1, 1, 0, false, false, 5, 3000),      // 8 other
+        ];
+        for (class, &(kind, nsym, node, scan_active, scan_ext, prev_kind, pbase)) in
+            setups.iter().enumerate()
+        {
+            let mut m = Model::new();
+            m.prev_kind = prev_kind;
+            if class <= 2 {
+                m.scan_active = scan_active;
+                m.scan_ext = scan_ext;
+                m.scan_end = 0;
+                m.scan_i = 0;
+            }
+            if class == 4 {
+                m.scan_len = 1;
+                m.scan_cursor = 0;
+                m.scan_list[0] = 1;
+            }
+            // Give each kind's shared row a distinct coefficient; only its own row may fire.
+            for k in 0..5 {
+                m.shared[k][0] = 8192 * (k as i32 + 1);
+            }
+            let p = m.predict(pbase, 7, kind, nsym, node, 0, 0);
+            let x0 = stretch(pbase);
+            let raw = (i64::from(m.shared[kind as usize][0]) * i64::from(x0) >> 14) as i32;
+            let rawc = raw.clamp(-1024, 1024);
+            assert_ne!(rawc, 0, "class={class}");
+            let idx = 23 * 9 + class;
+            let q = (p.final_p >> 10) as usize;
+            assert_eq!(m.mean16[4 * idx + q], rawc, "class={class}");
+            // No other class slot for ID 24 was touched.
+            for other in 0..9 {
+                if other != class {
+                    let start = 4 * (23 * 9 + other);
+                    assert!(m.mean16[start..start + 4].iter().all(|&x| x == 0));
+                }
+            }
+        }
+
+        // Quartiles of `out` address separate mean slots for the same ID/class.
+        let idx = 23 * 9 + 8;
+        for &(pbase, want_q) in &[(128i32, 0usize), (1500, 1), (2600, 2), (3900, 3)] {
+            let mut probe = Model::new();
+            let pp = probe.predict(pbase, 7, 1, 1, 0, 0, 0);
+            let q = (pp.final_p >> 10) as usize;
+            assert_eq!(q, want_q, "pbase={pbase}");
+            let mut m = Model::new();
+            let seeded = [1024i32, -1024, 2048, -2048];
+            for quart in 0..4 {
+                m.mean16[4 * idx + quart] = seeded[quart];
+            }
+            let p = m.predict(pbase, 7, 1, 1, 0, 0, 0);
+            assert_eq!((p.final_p >> 10) as usize, q);
+            let a = seeded[q];
+            let want = a - a / 128; // shared is zero, raw is zero
+            assert_eq!(m.mean16[4 * idx + q], want, "pbase={pbase} q={q}");
+            for quart in 0..4 {
+                if quart != q {
+                    assert_eq!(m.mean16[4 * idx + quart], seeded[quart]);
+                }
+            }
+        }
+
+        // Raw clipping via a large shared coefficient.
+        let mut big = Model::new();
+        big.shared[1][0] = i32::MAX / 2;
+        let pbig = big.predict(4095, 7, 1, 1, 0, 0, 0);
+        let x0 = stretch(4095);
+        let raw = (i64::from(big.shared[1][0]) * i64::from(x0) >> 14) as i32;
+        assert!(raw > 1024);
+        let idx = 23 * 9 + 8;
+        let q = (pbig.final_p >> 10) as usize;
+        assert_eq!(big.mean16[4 * idx + q], 1024);
+    }
+
+    #[test]
+    fn r16_w5_r25_dissent_formula_classes_and_input3() {
+        // Fresh kind-1 model: inputs[3]=0 while stretch(pr) is signed.
+        for &(pbase, want_pos) in &[(1000i32, true), (3000, false)] {
+            let mut m = Model::new();
+            let p = m.predict(pbase, 7, 1, 1, 0, 0, 0);
+            assert_eq!(p.inputs[3], 0);
+            let raw = (p.inputs[3] - stretch(p.pr)).clamp(-1024, 1024);
+            assert_eq!(raw > 0, want_pos, "pbase={pbase}");
+            assert_ne!(raw, 0);
+            let idx = 24 * 9 + 8;
+            let q = (p.final_p >> 10) as usize;
+            assert_eq!(p.final_p, m.stash14.1);
+            assert_eq!(m.mean16[4 * idx + q], raw, "pbase={pbase}");
+            let f = (raw / 96).clamp(-6, 6);
+            assert_eq!(r16_w5_job_f(&m, idx), if f == 0 { None } else { Some(f as i8) });
+        }
+
+        // Nonzero inputs[3] enters the dissent formula directly.
+        let mut w = Model::new();
+        let p0 = w.predict(1000, 7, 1, 1, 0, 0, 0);
+        let cidx = p0.idxs[2];
+        for _ in 0..32 {
+            w.counts[2].update_premasked(cidx, 1);
+        }
+        let p = w.predict(1000, 7, 1, 1, 0, 0, 0);
+        assert_ne!(p.inputs[3], 0);
+        let raw = (p.inputs[3] - stretch(p.pr)).clamp(-1024, 1024);
+        let idx = 24 * 9 + 8;
+        let q = (p.final_p >> 10) as usize;
+        assert_eq!(w.mean16[4 * idx + q], raw);
+        let f = (raw / 96).clamp(-6, 6);
+        assert_eq!(r16_w5_job_f(&w, idx), if f == 0 { None } else { Some(f as i8) });
+
+        // Other classes use their own ID 25 class slot (kind 4 / class 3).
+        let mut k4 = Model::new();
+        let p4 = k4.predict(2800, 7, 4, 4, 0, 0, 0);
+        let raw4 = (p4.inputs[3] - stretch(p4.pr)).clamp(-1024, 1024);
+        assert_ne!(raw4, 0);
+        let idx4 = 24 * 9 + 3;
+        let q4 = (p4.final_p >> 10) as usize;
+        assert_eq!(k4.mean16[4 * idx4 + q4], raw4);
+        // ID 25 / class 8 (max fit index 224) was not touched by this kind-4 call.
+        assert!(k4.fit16[24 * 9 + 8] == (0, 0));
+
+        // Zero rational difference: fresh central kind-4 has pr=2048 and inputs[3]=0.
+        let mut z = Model::new();
+        let pz = z.predict(2048, 7, 4, 4, 0, 0, 0);
+        if pz.inputs[3] == 0 && stretch(pz.pr) == 0 {
+            assert_eq!(r16_w5_job_f(&z, 24 * 9 + 3), None);
+        }
+    }
+
+    #[test]
+    fn r16_w5_u16_halving_clipping_and_codec_roundtrip() {
+        let pred = Model::new().predict(2048, 7, 1, 1, 0, 0, 0);
+        let p = i64::from(pred.final_p);
+        let h15 = (p * (4096 - p) + 2048) >> 12;
+        assert_eq!(pred.final_p, 2048);
+        assert_eq!(h15, 1024);
+        let idx = 24 * 9 + 8;
+        let f = 2i64;
+
+        // One below the 2^29 halving boundary keeps both moments untouched.
+        let mut below = Model::new();
+        let hb = (1i64 << 29) - f * f * h15 - 1;
+        below.fit16[idx] = (-3, hb);
+        below.list16[0] = (idx as u8, f as i8);
+        below.n16 = 1;
+        below.update(1, &pred);
+        assert_eq!(below.fit16[idx], (-3 + f * (4096 - p), hb + f * f * h15));
+        assert_eq!(below.n16, 0);
+
+        // At 2^29 halve both s and h; negative odd s truncates toward zero.
+        let mut pos = Model::new();
+        pos.fit16[idx] = (-3, (1i64 << 29) - f * f * h15);
+        pos.list16[0] = (idx as u8, f as i8);
+        pos.n16 = 1;
+        pos.update(1, &pred);
+        assert_eq!(pos.fit16[idx], ((-3 + f * (4096 - p)) / 2, 1i64 << 28));
+
+        let mut neg = Model::new();
+        neg.fit16[idx] = (-3, (1i64 << 29) - f * f * h15);
+        neg.list16[0] = (idx as u8, f as i8);
+        neg.n16 = 1;
+        neg.update(0, &pred);
+        assert_eq!(neg.fit16[idx], ((-3 - f * p) / 2, 1i64 << 28));
+        assert_eq!(neg.fit16[idx].0, -2049);
+
+        // P clamps pooled correction at +/-1536 and fit coefficient at +/-384.
+        for &(s_seed, sign) in &[(1_000_000i64, 1i64), (-1_000_000, -1)] {
+            let mut base = Model::new();
+            base.shared[1][0] = i32::MAX / 2;
+            let pre = base.predict(3000, 7, 1, 1, 0, 0, 0);
+            assert_eq!(pre.final_p, base.stash14.1);
+            let mut m = Model::new();
+            m.shared[1][0] = i32::MAX / 2;
+            m.bit_pos = 32768;
+            let idx24 = 23 * 9 + 8;
+            m.fit16[idx24] = (s_seed, 1 << 19);
+            let pm = m.predict(3000, 7, 1, 1, 0, 0, 0);
+            assert_eq!(r16_w5_job_f(&m, idx24), Some(6));
+            let raw24 = ((i64::from(m.shared[1][0]) * i64::from(stretch(3000))) >> 14) as i32;
+            assert!(raw24 > 1024);
+            let coeff = (4096 * s_seed / ((1 << 19) + (1 << 23))).clamp(-384, 384);
+            assert_eq!(coeff, sign * 384);
+            let sum = (sign * 6 * 384).clamp(-1536, 1536);
+            assert_eq!(sum, sign * 1536);
+            let p16 = i64::from(pre.final_p);
+            let want = (pre.final_p
+                + rounddiv(p16 * (4096 - p16) * sum, 1 << 24) as i32)
+                .clamp(1, 4095);
+            assert_eq!(pm.final_p, want, "s_seed={s_seed}");
+            assert_ne!(pm.final_p, pre.final_p, "s_seed={s_seed}");
+        }
+
+        // Codec roundtrip with warm fit/mean state and active P/U corrections.
+        let configure = |m: &mut Model| {
+            m.bit_pos = 32768;
+            m.prev_kind = 2;
+            for k in 0..5 {
+                m.shared[k][0] = 16384;
+            }
+            m.bias.fill(1536);
+            m.fit16.fill((65536, 1 << 19));
+            for (i, x) in m.mean16.iter_mut().enumerate() {
+                *x = (i as i32 % 7 - 3) * 64;
+            }
+        };
+        let entries = [
+            (0u32, 2048i32, 7u32, 1u32, 1u32, 0u32, 0u32, 0u32),
+            (1, 1000, 7, 2, 1, 0, 0, 0),
+            (0, 3000, 7, 2, 2, 0, 0, 0),
+            (1, 2800, 7, 0, 2, 0, 0, 0),
+            (0, 1500, 7, 4, 4, 0, 0, 0),
+            (1, 3600, 7, 4, 4, 0, 0, 0),
+            (0, 700, 7, 1, 1, 0, 0, 0),
+            (1, 3300, 7, 3, 4, 2, 0, 0),
+        ];
+        let (trace, em, dm) = r13_run_codec(configure, &entries);
+        assert_eq!(trace.len(), entries.len());
+        assert_eq!(em.mean16, dm.mean16);
+        assert_eq!(em.fit16, dm.fit16);
+        assert_eq!(em.list16, dm.list16);
+        assert_eq!(em.n16, 0);
+        assert_eq!(dm.n16, 0);
+        assert!(em.mean16.iter().any(|&x| x != 0));
+        assert!(em.fit16.iter().any(|&(s, h)| (s, h) != (65536, 1 << 19)));
+        for &(s, h) in &em.fit16 {
+            assert!(h >= 0);
+            if h != 0 {
+                assert!(s.abs() <= 4095 * (h + 1));
+            }
+        }
     }
 }
