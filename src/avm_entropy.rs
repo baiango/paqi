@@ -926,6 +926,16 @@ struct Model {
     w19: [[i64; 8]; 26],
     visits19: [u32; 26],
     task19: (usize, [i32; 8]),
+    cell20: Vec<(i64, i64)>,
+    meta20: [(i64, i64); 25],
+    work20: [(usize, i64, i64); 10],
+    len20: usize,
+    p20: i32,
+    rows20: [u32; 32],
+    cols20: [u32; 32],
+    hits20: u32,
+    ext20: u32,
+    sig20: [i32; 1024],
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1105,6 +1115,16 @@ impl Model {
             w19: [[0; 8]; 26],
             visits19: [0; 26],
             task19: (0, [0; 8]),
+            cell20: vec![(0, 0); 25 * 512],
+            meta20: [(0, 0); 25],
+            work20: [(0, 0, 0); 10],
+            len20: 0,
+            p20: 0,
+            rows20: [0; 32],
+            cols20: [0; 32],
+            hits20: 0,
+            ext20: 0,
+            sig20: [0; 1024],
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2506,6 +2526,128 @@ impl Model {
                     .clamp(1, 4095);
             }
         }
+        // P20: learned out-of-sample votes from selected context families.
+        self.p20 = out;
+        self.len20 = 0;
+        let mut sum20 = 0i64;
+        let mut emit = |j: usize, key: u32, s: i32| {
+            if s == 0 {
+                return;
+            }
+            let i = (j - 1) * 512 + (key as usize & 511);
+            let (a, b) = self.cell20[i];
+            let d = (4096 * a / (b + 131072)).clamp(-2048, 2048) * i64::from(s);
+            let (t, w) = self.meta20[j - 1];
+            sum20 += d * (t * 256 / (w + (1 << 39))).clamp(0, 192);
+            self.work20[self.len20] = (i, i64::from(s), d);
+            self.len20 += 1;
+        };
+        let H = self.hits20;
+        let C = H.count_ones();
+        let E = self.ext20;
+        let L = self.scan_len.min(7) as u32;
+        if root {
+            emit(
+                1,
+                16 * self.rows20[x as usize].min(15) + self.cols20[y as usize].min(15),
+                1,
+            );
+        }
+        if root {
+            emit(2, 32 * (x + y).min(15) + C.min(31), 1);
+        }
+        if root {
+            emit(3, 64 * (x + y).min(7) + 8 * x.min(7) + y.min(7), 1);
+        }
+        if root {
+            emit(4, 64 * m.min(7) + 8 * E.min(7) + L, 1);
+        }
+        if root {
+            emit(5, 64 * tc + 8 * (H & 7) + ((H >> 3) & 7), 1);
+        }
+        let pxy20 = scan_plane_at(&self.plane, x + 1, y + 1);
+        let diag20 = scan_diag_level(&self.plane, x, y);
+        let masses20 = self.masses14;
+        let cnt20 = self.hits20.count_ones();
+        let at20 = u32::from(self.at[r as usize]);
+        if root {
+            emit(6, 64 * (x + y).min(7) + 16 * u + 4 * v + pxy20, 1);
+        }
+        if root {
+            emit(7, 64 * geo_side + 16 * diag20 + 4 * u + v, 1);
+        }
+        if root {
+            emit(8, 16 * end.max(1).ilog2() + ((32 * r) / (end + 1)).min(15), 1);
+        }
+        if root {
+            emit(9, 16 * pb + (masses20[3] >> 9).min(15), 1);
+        }
+        if root {
+            emit(10, 16 * (at20 & 15) + cnt20.min(15), 1);
+        }
+        if inner || (active && self.scan_ext) {
+            let j: u32 = match node {
+                2 => 0,
+                4 => 1,
+                0x104 => 2,
+                0x204 => 3,
+                _ => 4,
+            };
+            emit(11, 64 * j + 8 * x.min(7) + y.min(7), 1);
+            let P = scan_plane_at(&self.plane, x + 1, y + 1);
+            emit(12, 64 * j + 16 * u + 4 * v + P, 1);
+            let H = self.hits20;
+            let C = H.count_ones();
+            let E = self.ext20;
+            emit(13, 64 * j + 8 * E.min(7) + C.min(7), 1);
+            let A = u32::from(self.at[r as usize]);
+            emit(14, 64 * j + 8 * tc + (A & 7), 1);
+            emit(15, 64 * j + 32 * B(self.scan_ext) + pb, 1);
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let loc = usize::from(en >> 3).min(1023);
+            let (a, b) = XY[loc];
+            let (a, b) = (a as usize, b as usize);
+            let at = |i: usize, k: usize| if i < 32 && k < 32 { self.sig20[32 * i + k] } else { 0 };
+            let g = 4 * B(en & 7 > 1) + 2 * B(a == 0) + B(b == 0);
+            let tok = u32::from(en & 7);
+            emit(16, 8 * g + tok, at(a + 1, b));
+            emit(17, 8 * g + tok, at(a, b + 1));
+            emit(18, 8 * g + tok, if b > 0 { at(a + 1, b - 1) } else { 0 });
+            emit(19, 64 * g + 8 * (a.min(7) as u32) + b.min(7) as u32, 1);
+            if self.scan_cursor > 0 {
+                emit(
+                    20,
+                    64 * g + 8 * (self.prev_entry & 7) + tok,
+                    S(self.signs12 & 1 != 0),
+                );
+            }
+        }
+        #[allow(non_snake_case)]
+        let M = self.masses14;
+        let sk = mix_hash(nsym, node);
+        if q && nsym >= 2 {
+            emit(21, 32 * (nsym - 2) + 2 * self.last_n.min(15) + B(first14), 1);
+        }
+        if q {
+            emit(22, mix_hash(sk, (M[0] >> 10) + 32 * (M[1] >> 11)), 1);
+        }
+        if kind == 0 {
+            emit(23, 16 * pb + 4 * self.bool_run.min(3) + (self.typed_calls & 3), 1);
+        }
+        if kind == 3 {
+            emit(
+                25,
+                64 * node.min(7) + 8 * self.last_sign_tok.min(7) + (self.prev_entry >> 3).min(7),
+                1,
+            );
+        }
+        if self.bit_pos >= 32768 {
+            let p = i64::from(out);
+            let d = rounddiv(sum20, 256).clamp(-2048, 2048);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2626,6 +2768,29 @@ impl Model {
                 *w = (*w + step * i64::from(f19[i])).clamp(-(1 << 27), 1 << 27);
             }
         }
+        // U20: train from bit zero, even below output warmup.
+        let p = i64::from(self.p20);
+        let v = (p * (4096 - p) + 2048) >> 12;
+        for &(i, s, d) in &self.work20[..self.len20] {
+            let (a, b) = &mut self.cell20[i];
+            *a += s * (4096 * i64::from(bit) - p);
+            *b += v;
+            if *b >= 1 << 27 || a.abs() >= 1 << 27 {
+                *a /= 2;
+                *b /= 2;
+            }
+            let (t, w) = &mut self.meta20[i / 512];
+            *t += d * e15 * 4096;
+            *w += d * d * v;
+            if *w >= 1 << 48 || t.abs() >= 1 << 48 {
+                *t /= 2;
+                *w /= 2;
+            }
+        }
+        if let Some(loc) = pred.scan_sign_loc {
+            let (a, b) = XY[loc.min(1023)];
+            self.sig20[32 * a as usize + b as usize] = 2 * bit as i32 - 1;
+        }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
         if pred.kind == 4 && (pred.node == pred.nsym || pred.node == 0x10004) {
@@ -2687,6 +2852,10 @@ impl Model {
         if let Some(loc) = pred.scan_sign_loc {
             self.sign_hist[loc] =
                 ((u32::from(self.sign_hist[loc]) << 1) | (bit & 1)) as u16;
+        }
+        if let Some(loc) = pred.scan_sign_loc {
+            let (a, b) = XY[loc.min(1023)];
+            self.sig20[32 * a as usize + b as usize] = 2 * bit as i32 - 1;
         }
         let err = (bit as i64) * 4096 - pred.pr as i64;
         for i in self.live {
@@ -2933,6 +3102,27 @@ impl Model {
 
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
+        if nsyms == 3 {
+            self.rows20 = [0; 32];
+            self.cols20 = [0; 32];
+            self.sig20 = [0; 1024];
+            self.hits20 = 1;
+            self.ext20 = 0;
+            let (a, b) = XY[self.scan_end.min(1023) as usize];
+            self.rows20[a as usize] = 1;
+            self.cols20[b as usize] = 1;
+        } else if nsyms == 4 && self.scan_active {
+            if self.scan_ext {
+                self.ext20 = self.ext20.saturating_add(u32::from(lo != 0));
+            } else {
+                self.hits20 = (self.hits20 << 1) | u32::from(lo != 0);
+                if lo != 0 {
+                    let (a, b) = XY[scan_r(self.scan_end, self.scan_i).saturating_sub(1) as usize];
+                    self.rows20[a as usize] = self.rows20[a as usize].saturating_add(1);
+                    self.cols20[b as usize] = self.cols20[b as usize].saturating_add(1);
+                }
+            }
+        }
         let s = lo as u32;
         if nsyms == 3 {
             self.old_end15 = self.hot15;
@@ -22162,5 +22352,769 @@ mod tests {
             assert!(enc.model.visits19[want_id] > 0);
             assert!(enc.model.w19[want_id].iter().any(|&w| w != 0));
         }
+    }
+
+    fn r20_apply(out: i32, sum: i64) -> i32 {
+        let p = i64::from(out);
+        let d = rounddiv(sum, 256).clamp(-2048, 2048);
+        (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095)
+    }
+
+    fn r20_assert_models_equal(a: &Model, b: &Model) {
+        r19_assert_models_equal(a, b);
+        assert_eq!(a.cell20, b.cell20);
+        assert_eq!(a.meta20, b.meta20);
+        assert_eq!(a.work20, b.work20);
+        assert_eq!(a.len20, b.len20);
+        assert_eq!(a.p20, b.p20);
+        assert_eq!(a.rows20, b.rows20);
+        assert_eq!(a.cols20, b.cols20);
+        assert_eq!(a.hits20, b.hits20);
+        assert_eq!(a.ext20, b.ext20);
+        assert_eq!(a.sig20, b.sig20);
+    }
+
+    #[test]
+    fn round20_scaffold_fresh_zero_vote_and_defaults() {
+        let fresh = Model::new();
+        assert_eq!(fresh.cell20.len(), 25 * 512);
+        assert!(fresh.cell20.iter().all(|&(a, b)| a == 0 && b == 0));
+        assert_eq!(fresh.meta20, [(0i64, 0i64); 25]);
+        assert_eq!(fresh.work20, [(0usize, 0i64, 0i64); 10]);
+        assert_eq!(fresh.len20, 0);
+        assert_eq!(fresh.p20, 0);
+        assert_eq!(fresh.rows20, [0u32; 32]);
+        assert_eq!(fresh.cols20, [0u32; 32]);
+        assert_eq!(fresh.hits20, 0);
+        assert_eq!(fresh.ext20, 0);
+        assert_eq!(fresh.sig20, [0i32; 1024]);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+
+        // Fresh root has one zero-vote R01 job: key 0, bank 0, d == 0.
+        let mut m = r19_root_model(5, &[]);
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        assert_eq!(m.work20[0], (0usize, 1i64, 0i64));
+        assert_eq!(m.work20[1], (512 + 32 * 2, 1, 0));
+        assert_eq!(m.p20, p.final_p);
+        // Learning still updates the cell from bit zero, but a zero d leaves
+        // the family gain numerator/denominator at zero.
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        assert_eq!(m.cell20[0], (4096 - p20, v));
+        assert_eq!(m.cell20[512 + 32 * 2], (4096 - p20, v));
+        assert_eq!(m.meta20[0], (0, 0));
+        assert_eq!(m.meta20[1], (0, 0));
+
+        // Non-root integrated contexts emit only their own banks; R01 bank stays cold.
+        let mut ext = r19_root_model(5, &[]);
+        ext.scan_ext = true;
+        let pe = r19_root_predict(&mut ext, 2048);
+        assert_eq!(ext.len20, 5);
+        ext.update(1, &pe);
+        assert!(ext.cell20[..512].iter().all(|&(a, b)| a == 0 && b == 0));
+        assert_eq!(ext.meta20[0], (0, 0));
+
+        let mut inner = r19_root_model(5, &[]);
+        let pi = inner.predict(2048, 7, 4, 4, 2, 0, 0);
+        assert_eq!(inner.len20, 5);
+        inner.update(1, &pi);
+        assert!(inner.cell20[..512].iter().all(|&(a, b)| a == 0 && b == 0));
+
+        let mut inact = r19_root_model(5, &[]);
+        inact.scan_active = false;
+        let pa = r19_root_predict(&mut inact, 2048);
+        assert_eq!(inact.len20, 2);
+        inact.update(1, &pa);
+        assert!(inact.cell20[..512].iter().all(|&(a, b)| a == 0 && b == 0));
+
+        let mut boolm = Model::new();
+        let pbool = boolm.predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(boolm.len20, 1);
+        boolm.update(1, &pbool);
+        assert!(boolm.cell20[..512].iter().all(|&(a, b)| a == 0 && b == 0));
+    }
+
+    #[test]
+    fn round20_warmup_learning_at_32767_and_application_at_32768() {
+        let a = 50_000i64;
+        let b = 10_000i64;
+        let t = 1i64 << 39;
+        let w = 1i64 << 40;
+        let de = (4096 * a / (b + 131072)).clamp(-2048, 2048);
+        let g = (t * 256 / (w + (1 << 39))).clamp(0, 192);
+        assert_ne!(de, 0);
+        assert!(g > 0 && g < 192);
+
+        // Baseline with an empty vote at 32768; P20 leaves final_p unchanged.
+        let mut base = r19_root_model(5, &[]);
+        base.bit_pos = 32768;
+        let pb = r19_root_predict(&mut base, 2048);
+        let out0 = base.p20;
+        assert_eq!(pb.final_p, out0);
+
+        // Same root state with a trained cell/gain applies D(out, d) exactly.
+        let mut m = r19_root_model(5, &[]);
+        m.bit_pos = 32768;
+        m.cell20[0] = (a, b);
+        m.meta20[0] = (t, w);
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.p20, out0);
+        assert!(m.len20 >= 1);
+        assert_eq!(m.work20[0], (0, 1, de));
+        assert_eq!(p.final_p, r20_apply(out0, de * g));
+        assert_ne!(p.final_p, m.p20);
+
+        // At 32767 the vote is emitted but not applied.
+        let mut pre = r19_root_model(5, &[]);
+        pre.bit_pos = 32767;
+        pre.cell20[0] = (a, b);
+        pre.meta20[0] = (t, w);
+        let pp = r19_root_predict(&mut pre, 2048);
+        assert!(pre.len20 >= 1);
+        assert_eq!(pre.work20[0], (0, 1, de));
+        assert_eq!(pp.final_p, pre.p20);
+
+        // Update at 32767 trains cell and meta from zero using pre-P20 p and e15.
+        let mut learn = r19_root_model(5, &[]);
+        learn.bit_pos = 32767;
+        learn.cell20[0] = (a, b);
+        learn.meta20[0] = (t, w);
+        let p1 = r19_root_predict(&mut learn, 2048);
+        let d1 = learn.work20[0].2;
+        assert_eq!(d1, de);
+        let pre20 = learn.p20;
+        learn.update(1, &p1);
+        let p20 = i64::from(pre20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let e15 = 4096 - i64::from(p1.final_p);
+        let a1 = a + (4096 - p20);
+        let b1 = b + v;
+        let t1 = t + d1 * e15 * 4096;
+        let w1 = w + d1 * d1 * v;
+        assert!(a1.abs() < 1 << 27 && b1 < 1 << 27);
+        assert!(t1.abs() < 1 << 48 && w1 < 1 << 48);
+        assert_eq!(learn.cell20[0], (a1, b1));
+        assert_eq!(learn.meta20[0], (t1, w1));
+        assert_eq!(learn.p20, pre20);
+
+        // Next bit at 32768 applies the freshly learned cell/gain.
+        learn.bit_pos = 32768;
+        let p2 = r19_root_predict(&mut learn, 2048);
+        let de2 = (4096 * a1 / (b1 + 131072)).clamp(-2048, 2048);
+        let g2 = (t1 * 256 / (w1 + (1 << 39))).clamp(0, 192);
+        assert_eq!(learn.work20[0], (0, 1, de2));
+        assert_eq!(p2.final_p, r20_apply(learn.p20, de2 * g2));
+        assert_ne!(p2.final_p, learn.p20);
+    }
+
+    #[test]
+    fn round20_signed_gain_nonnegative_clamp_and_halving() {
+        let cases: [(i64, i64, i64, i64); 9] = [
+            (50_000, 10_000, 0, 1 << 40),
+            (50_000, 10_000, -(1i64 << 45), 1 << 40),
+            (50_000, 10_000, 123_456, 1 << 40),
+            (50_000, 10_000, 1i64 << 46, 0),
+            (-50_000, 10_000, 1i64 << 39, 1 << 40),
+            (1i64 << 25, 0, 1i64 << 39, 1 << 40),
+            (-(1i64 << 25), 0, 1i64 << 39, 1 << 40),
+            (0, 10_000, 1i64 << 39, 1 << 40),
+            (70_000, 1 << 20, 5i64 << 38, 3i64 << 39),
+        ];
+        let mut saw_zero_vote = false;
+        let mut saw_pos = false;
+        let mut saw_neg = false;
+        for &(a, b, t, w) in &cases {
+            let mut m = r19_root_model(5, &[]);
+            m.bit_pos = 32768;
+            m.cell20[0] = (a, b);
+            m.meta20[0] = (t, w);
+            let p = r19_root_predict(&mut m, 2048);
+            let de = (4096 * a / (b + 131072)).clamp(-2048, 2048);
+            let g = (t * 256 / (w + (1 << 39))).clamp(0, 192);
+            assert_eq!(m.work20[0], (0, 1, de), "case {:?}", (a, b, t, w));
+            assert_eq!(p.final_p, r20_apply(m.p20, de * g));
+            let sum = de * g;
+            if sum == 0 {
+                saw_zero_vote = true;
+                assert_eq!(p.final_p, m.p20);
+            } else if sum > 0 {
+                saw_pos = true;
+            } else {
+                saw_neg = true;
+            }
+        }
+        assert!(saw_zero_vote && saw_pos && saw_neg);
+        // Explicit gain clamps.
+        assert_eq!((1i64 << 46) * 256 / (1 << 39), 32768);
+        assert_eq!((-(1i64 << 45)) * 256 / (1 << 39), -16384);
+        // Output remains in bounds for extreme votes and probabilities.
+        for &pbase in &[1i32, 100, 2048, 4000, 4095] {
+            for &(a, t) in &[(1i64 << 25, 1i64 << 46), (-(1i64 << 25), 1i64 << 46)] {
+                let mut m = r19_root_model(5, &[]);
+                m.bit_pos = 32768;
+                m.cell20[0] = (a, 0);
+                m.meta20[0] = (t, 0);
+                let p = r19_root_predict(&mut m, pbase);
+                assert!((1..=4095).contains(&p.final_p));
+            }
+        }
+
+        // Cell halving via |a| >= 1<<27 (positive exact).
+        let mut ma = r19_root_model(5, &[]);
+        ma.bit_pos = 32767;
+        ma.cell20[0] = ((1 << 27) - 1, 1000);
+        let pa = r19_root_predict(&mut ma, 2048);
+        let p20 = i64::from(ma.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a_raw = ((1 << 27) - 1) + (4096 - p20);
+        let b_raw = 1000 + v;
+        assert!(a_raw.abs() >= 1 << 27);
+        ma.update(1, &pa);
+        assert_eq!(ma.cell20[0], (a_raw / 2, b_raw / 2));
+
+        // Cell halving via negative |a| threshold, truncating odd quotient.
+        let mut mn = r19_root_model(5, &[]);
+        mn.bit_pos = 32767;
+        mn.cell20[0] = (-((1 << 27) - 1), 0);
+        let pn = r19_root_predict(&mut mn, 2048);
+        let p20n = i64::from(mn.p20);
+        let vn = (p20n * (4096 - p20n) + 2048) >> 12;
+        let a_rawn = -((1 << 27) - 1) - p20n;
+        let b_rawn = vn;
+        assert!(a_rawn.abs() >= 1 << 27);
+        mn.update(0, &pn);
+        assert_eq!(mn.cell20[0], (a_rawn / 2, b_rawn / 2));
+
+        // Cell halving via b >= 1<<27 while a stays below threshold.
+        let mut mb = r19_root_model(5, &[]);
+        mb.bit_pos = 32767;
+        mb.cell20[0] = (100_000, (1 << 27) - 1);
+        let pbm = r19_root_predict(&mut mb, 2048);
+        let p20b = i64::from(mb.p20);
+        let vb = (p20b * (4096 - p20b) + 2048) >> 12;
+        let a_rawb = 100_000 + (4096 - p20b);
+        let b_rawb = ((1 << 27) - 1) + vb;
+        assert!(a_rawb.abs() < 1 << 27 && b_rawb >= 1 << 27);
+        mb.update(1, &pbm);
+        assert_eq!(mb.cell20[0], (a_rawb / 2, b_rawb / 2));
+
+        // Meta halving via w >= 1<<48 with nonzero d.
+        let mut mw = r19_root_model(5, &[]);
+        mw.bit_pos = 32767;
+        mw.cell20[0] = (100_000, 10_000);
+        mw.meta20[0] = (0, (1 << 48) - 1);
+        let pw = r19_root_predict(&mut mw, 2048);
+        let d = mw.work20[0].2;
+        let p20w = i64::from(mw.p20);
+        let vw = (p20w * (4096 - p20w) + 2048) >> 12;
+        let e15 = 4096 - i64::from(pw.final_p);
+        let t_raw = d * e15 * 4096;
+        let w_raw = ((1 << 48) - 1) + d * d * vw;
+        assert_ne!(d, 0);
+        assert!(w_raw >= 1 << 48 && t_raw.abs() < 1 << 48);
+        mw.update(1, &pw);
+        assert_eq!(mw.meta20[0], (t_raw / 2, w_raw / 2));
+
+        // Meta halving via |t| >= 1<<48, including negative truncation toward zero.
+        let mut mt = r19_root_model(5, &[]);
+        mt.bit_pos = 32767;
+        mt.cell20[0] = (100_000, 10_000);
+        mt.meta20[0] = (1i64 << 48, 5);
+        let pt = r19_root_predict(&mut mt, 2048);
+        let dt = mt.work20[0].2;
+        let p20t = i64::from(mt.p20);
+        let vt = (p20t * (4096 - p20t) + 2048) >> 12;
+        let e15t = 4096 - i64::from(pt.final_p);
+        let t_rawt = (1i64 << 48) + dt * e15t * 4096;
+        let w_rawt = 5 + dt * dt * vt;
+        assert!(t_rawt.abs() >= 1 << 48 && w_rawt < 1 << 48);
+        mt.update(1, &pt);
+        assert_eq!(mt.meta20[0], (t_rawt / 2, w_rawt / 2));
+
+        let mut mtn = r19_root_model(5, &[]);
+        mtn.bit_pos = 32767;
+        mtn.cell20[0] = (100_000, 10_000);
+        mtn.meta20[0] = (-((1i64 << 48) - 1), 5);
+        let ptn = r19_root_predict(&mut mtn, 2048);
+        let dtn = mtn.work20[0].2;
+        let p20tn = i64::from(mtn.p20);
+        let vtn = (p20tn * (4096 - p20tn) + 2048) >> 12;
+        let e15tn = -i64::from(ptn.final_p);
+        let t_rawtn = -((1i64 << 48) - 1) + dtn * e15tn * 4096;
+        let w_rawtn = 5 + dtn * dtn * vtn;
+        assert!(t_rawtn.abs() >= 1 << 48 && w_rawtn < 1 << 48);
+        mtn.update(0, &ptn);
+        assert_eq!(mtn.meta20[0], (t_rawtn / 2, w_rawtn / 2));
+    }
+
+    #[test]
+    fn round20_lifecycle_seed_extension_ordinary_cursor_and_sign_order() {
+        // Seed resets all state using the occupied endpoint.
+        let mut m = Model::new();
+        m.rows20[7] = 9;
+        m.cols20[8] = 9;
+        m.sig20[5] = 7;
+        m.hits20 = 123;
+        m.ext20 = 45;
+        m.scan_end = 5000;
+        m.sym_end(3, 0, 0);
+        assert_eq!(m.rows20.iter().sum::<u32>(), 1);
+        assert_eq!(m.cols20.iter().sum::<u32>(), 1);
+        assert_eq!(m.rows20[31], 1);
+        assert_eq!(m.cols20[31], 1);
+        assert_eq!(m.hits20, 1);
+        assert_eq!(m.ext20, 0);
+        assert_eq!(m.sig20, [0; 1024]);
+        assert!(m.scan_active);
+        assert!(!m.scan_ext);
+
+        // Ordinary event uses old scan_end/scan_i before existing cursor moves.
+        let mut o = Model::new();
+        o.scan_active = true;
+        o.scan_ext = false;
+        o.scan_end = 8;
+        o.scan_i = 0;
+        o.hits20 = 3;
+        o.rows20[1] = 4;
+        o.cols20[2] = 5;
+        o.sig20[17] = -1;
+        let r = scan_r(8, 0);
+        let (ea, eb) = XY[r.saturating_sub(1) as usize];
+        assert_eq!((ea, eb), (1, 2));
+        o.sym_end(4, 2, 0);
+        assert_eq!(o.hits20, (3 << 1) | 1);
+        assert_eq!(o.rows20[ea as usize], 5);
+        assert_eq!(o.cols20[eb as usize], 6);
+        assert_eq!(o.ext20, 0);
+        assert_eq!(o.sig20[17], -1);
+        assert_eq!(o.scan_i, 1);
+
+        // Zero ordinary event shifts a zero into hits and leaves axes alone.
+        let mut z = Model::new();
+        z.scan_active = true;
+        z.scan_ext = false;
+        z.scan_end = 8;
+        z.scan_i = 1;
+        z.hits20 = 5;
+        let rz = scan_r(8, 1);
+        let (za, zb) = XY[rz.saturating_sub(1) as usize];
+        z.sym_end(4, 0, 0);
+        assert_eq!(z.hits20, 5 << 1);
+        assert_eq!(z.rows20[za as usize], 0);
+        assert_eq!(z.cols20[zb as usize], 0);
+
+        // Extension events count nonzero lo only and never touch hits/axes.
+        let mut e = Model::new();
+        e.scan_active = true;
+        e.scan_ext = true;
+        e.scan_end = 8;
+        e.hits20 = 11;
+        e.ext20 = 4;
+        e.rows20[2] = 3;
+        e.cols20[3] = 7;
+        e.sym_end(4, 3, 0);
+        assert_eq!(e.ext20, 5);
+        assert_eq!(e.hits20, 11);
+        assert_eq!(e.rows20[2], 3);
+        assert_eq!(e.cols20[3], 7);
+        assert!(!e.scan_ext);
+
+        let mut e0 = Model::new();
+        e0.scan_active = true;
+        e0.scan_ext = true;
+        e0.scan_end = 8;
+        e0.hits20 = 11;
+        e0.ext20 = 4;
+        e0.sym_end(4, 0, 0);
+        assert_eq!(e0.ext20, 4);
+        assert_eq!(e0.hits20, 11);
+
+        // Saturating arithmetic for hits/rows/cols/ext.
+        let mut sat = Model::new();
+        sat.scan_active = true;
+        sat.scan_ext = false;
+        sat.scan_end = 8;
+        sat.scan_i = 0;
+        sat.hits20 = u32::MAX;
+        sat.rows20[1] = u32::MAX;
+        sat.cols20[2] = u32::MAX;
+        sat.sym_end(4, 1, 0);
+        assert_eq!(sat.hits20, u32::MAX);
+        assert_eq!(sat.rows20[1], u32::MAX);
+        assert_eq!(sat.cols20[2], u32::MAX);
+        let mut esat = Model::new();
+        esat.scan_active = true;
+        esat.scan_ext = true;
+        esat.scan_end = 8;
+        esat.hits20 = 1;
+        esat.ext20 = u32::MAX;
+        esat.sym_end(4, 2, 0);
+        assert_eq!(esat.ext20, u32::MAX);
+        assert_eq!(esat.hits20, 1);
+
+        // Sign writes follow scan_cursor order and precede the cursor move.
+        let mut s = Model::new();
+        s.scan_active = true;
+        s.scan_len = 2;
+        s.scan_cursor = 0;
+        s.prev_kind = 5;
+        let loc0 = 6usize;
+        let loc1 = 9usize;
+        s.scan_list[0] = (((loc0 as u32) << 3) | 1) as u16;
+        s.scan_list[1] = (((loc1 as u32) << 3) | 2) as u16;
+        let p0 = s.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p0.scan_sign_loc, Some(loc0));
+        s.update(1, &p0);
+        let (a0, b0) = XY[loc0];
+        assert_eq!(s.sig20[32 * a0 as usize + b0 as usize], 1);
+        assert_eq!(s.scan_cursor, 1);
+        let p1 = s.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p1.scan_sign_loc, Some(loc1));
+        s.update(0, &p1);
+        let (a1, b1) = XY[loc1];
+        assert_eq!(s.sig20[32 * a1 as usize + b1 as usize], -1);
+        assert_eq!(s.sig20[32 * a0 as usize + b0 as usize], 1);
+        assert_eq!(s.scan_cursor, 2);
+
+        // Previous unary kind suppresses sign writes and cursor advance.
+        let mut x = Model::new();
+        x.scan_len = 1;
+        x.prev_kind = 3;
+        x.scan_list[0] = (((loc0 as u32) << 3) | 1) as u16;
+        let px = x.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(px.scan_sign_loc, None);
+        x.update(1, &px);
+        assert_eq!(x.sig20[32 * a0 as usize + b0 as usize], 0);
+        assert_eq!(x.scan_cursor, 0);
+    }
+
+    #[test]
+    fn round20_guarded_edges_and_r01_key_clamp() {
+        // R01 key uses min(15) axes, including saturation and bank isolation.
+        let mut m = r19_root_model(5, &[]);
+        m.rows20[1] = 100;
+        m.cols20[1] = 100;
+        let p = r19_root_predict(&mut m, 2048);
+        assert!(m.len20 >= 1);
+        assert_eq!(m.work20[0], (255, 1, 0));
+        assert_eq!(p.final_p, m.p20);
+        m.update(1, &p);
+        assert_eq!(m.meta20[0], (0, 0));
+        assert!(m.cell20[255].0 != 0 || m.cell20[255].1 != 0);
+        assert!(m.cell20[..256].iter().filter(|&&v| v != (0, 0)).count() == 1);
+
+        let mut m2 = r19_root_model(5, &[]);
+        m2.rows20[1] = 7;
+        m2.cols20[1] = 5;
+        let _ = r19_root_predict(&mut m2, 2048);
+        assert!(m2.len20 >= 1);
+        assert_eq!(m2.work20[0], (16 * 7 + 5, 1, 0));
+    }
+
+    #[test]
+    fn round20_codec_trace_and_state_parity_through_warmup() {
+        let mut ev = r19_long_events();
+        let ic3 = make_icdf(3);
+        let ic4 = make_icdf(4);
+        // Finish with an extension seed + extension and signs so every
+        // lifecycle field is nonzero at the end of the parity run.
+        ev.push(TestEvent {
+            kind: 4, val: 2, param: 3, site: 4, icdf: ic3, p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 4, val: 1, param: 4, site: 5, icdf: ic4, p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 2, val: 1, param: 1, site: 7, icdf: [0; 16], p12: 2048,
+        });
+        ev.push(TestEvent {
+            kind: 2, val: 0, param: 1, site: 7, icdf: [0; 16], p12: 2048,
+        });
+        let mut es = EncState { enc: BitEncoder::new(), model: Model::new() };
+        for e in &ev {
+            encode_event(&mut es, e);
+        }
+        let etrace = es.model.trace.clone();
+        let bytes = es.enc.finish();
+        let mut ds = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
+        for (idx, e) in ev.iter().enumerate() {
+            let got = decode_event(&mut ds, e);
+            assert_eq!(got, e.val, "event {idx} kind {}", e.kind);
+        }
+        assert_eq!(etrace, ds.model.trace, "long scan prediction traces differ");
+        r20_assert_models_equal(&es.model, &ds.model);
+        assert!(es.model.bit_pos >= 32768);
+        assert!(es.model.cell20.iter().any(|&(a, b)| a != 0 || b != 0));
+        assert!(es.model.meta20.iter().any(|&(t, w)| t != 0 || w != 0));
+        assert!(es.model.rows20.iter().any(|&v| v != 0));
+        assert!(es.model.cols20.iter().any(|&v| v != 0));
+        assert_ne!(es.model.hits20, 0);
+        assert_ne!(es.model.ext20, 0);
+        assert!(es.model.sig20.iter().any(|&v| v != 0));
+        assert_ne!(es.model.p20, 0);
+
+        // Root warmup crossing 32768 with a preset cell/gain stays parity-exact.
+        let entries: Vec<(u32, i32, u32, u32, u32, u32, u32, u32)> = (0..96)
+            .map(|k| {
+                let bit = ((k * 5 + k / 4) & 1) as u32;
+                let pbase = 256 + ((k * 211) % 3300) as i32;
+                (bit, pbase, 7, 4, 4, 0x0001_0004, 0, 0)
+            })
+            .collect();
+        let configure = |m: &mut Model| {
+            *m = r19_root_model(5, &[]);
+            m.bit_pos = 32767;
+            m.cell20[0] = (50_000, 10_000);
+            m.meta20[0] = (1 << 39, 1 << 40);
+        };
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut enc = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let trace = enc.model.trace.clone();
+        let raw = enc.enc.finish();
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut dec = DecState { dec: BitDecoder::new(&raw), model: dm };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in &entries {
+            assert_eq!(dec.code_bit(pbase, site, kind, nsym, node, tag, shape), bit);
+        }
+        assert_eq!(trace, dec.model.trace, "warmup root traces differ");
+        r20_assert_models_equal(&enc.model, &dec.model);
+        assert!(enc.model.bit_pos >= 32768);
+        assert!(enc.model.meta20[0].0 != 0 && enc.model.meta20[0].1 != 0);
+    }
+
+    #[test]
+    fn round20_r02_key_clamp_bank_and_update() {
+        let mut m = r19_root_model(5, &[]);
+        m.rows20[1] = 2;
+        m.cols20[1] = 3;
+        m.hits20 = 0b1011;
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        assert_eq!(m.work20[0], (16 * 2 + 3, 1, 0));
+        assert_eq!(m.work20[1], (512 + 32 * 2 + 3, 1, 0));
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a = 4096 - p20;
+        for (idx, &(ca, cb)) in m.cell20[512..1024].iter().enumerate() {
+            if idx == 67 {
+                assert_eq!((ca, cb), (a, v), "idx={idx}");
+            } else {
+                assert_eq!((ca, cb), (0, 0), "idx={idx}");
+            }
+        }
+        assert_eq!(m.meta20[1], (0, 0));
+
+        // (x+y).min(15)=15, count_ones clamp to 31, max key 511 in bank 1.
+        let (hx, hy) = XY[220];
+        assert_eq!((hx, hy), (10, 10));
+        let mut hi = r19_root_model(221, &[]);
+        hi.hits20 = u32::MAX;
+        let ph = r19_root_predict(&mut hi, 2048);
+        assert_eq!(hi.len20, 10);
+        assert_eq!(hi.work20[1], (512 + 511, 1, 0));
+        hi.update(1, &ph);
+        assert_ne!(hi.cell20[512 + 511], (0, 0));
+        assert!(hi.cell20[512..1024]
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| i == 511 || v == (0, 0)));
+    }
+
+    #[test]
+    fn round20_r03_key_clamp_bank_and_update() {
+        let mut m = r19_root_model(5, &[]);
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        assert_eq!(m.work20[2], (2 * 512 + 137, 1, 0));
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a = 4096 - p20;
+        assert_eq!(m.cell20[2 * 512 + 137], (a, v));
+        assert!(m.cell20[2 * 512..3 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 137 || c == (0, 0)));
+        assert_eq!(m.meta20[2], (0, 0));
+
+        // Coordinate clamps at (4,4): x+y.min(7)=7, x.min(7)=4, y.min(7)=4.
+        let (hx, hy) = XY[40];
+        assert_eq!((hx, hy), (4, 4));
+        let mut hi = r19_root_model(41, &[]);
+        let ph = r19_root_predict(&mut hi, 2048);
+        assert_eq!(hi.len20, 10);
+        assert_eq!(hi.work20[2], (2 * 512 + 484, 1, 0));
+        hi.update(1, &ph);
+        assert_ne!(hi.cell20[2 * 512 + 484], (0, 0));
+        assert!(hi.cell20[2 * 512..3 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 484 || c == (0, 0)));
+    }
+
+    #[test]
+    fn round20_r04_key_clamp_bank_and_update() {
+        let mut m = r19_root_model(5, &[]);
+        m.plane[32 * 2 + 1] = 1;
+        m.ext20 = 10;
+        m.scan_len = 9;
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        assert_eq!(m.work20[3], (3 * 512 + 127, 1, 0));
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a = 4096 - p20;
+        assert_eq!(m.cell20[3 * 512 + 127], (a, v));
+        assert!(m.cell20[3 * 512..4 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 127 || c == (0, 0)));
+        assert_eq!(m.meta20[3], (0, 0));
+
+        // All three fields clamp to 7: 64*7 + 8*7 + 7 = 511.
+        let mut hi = r19_root_model(5, &[]);
+        hi.plane[32 * 2 + 1] = 9;
+        hi.ext20 = 100;
+        hi.scan_len = 100;
+        let ph = r19_root_predict(&mut hi, 2048);
+        assert_eq!(hi.len20, 10);
+        assert_eq!(hi.work20[3], (3 * 512 + 511, 1, 0));
+        hi.update(1, &ph);
+        assert_ne!(hi.cell20[3 * 512 + 511], (0, 0));
+        assert!(hi.cell20[3 * 512..4 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 511 || c == (0, 0)));
+    }
+
+    #[test]
+    fn round20_r05_key_bank_mask_and_update() {
+        let mut m = r19_root_model(5, &[]);
+        m.tc = 5;
+        m.hits20 = 0b101101;
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        assert_eq!(m.work20[4], (4 * 512 + 365, 1, 0));
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a = 4096 - p20;
+        assert_eq!(m.cell20[4 * 512 + 365], (a, v));
+        assert!(m.cell20[4 * 512..5 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 365 || c == (0, 0)));
+        assert_eq!(m.meta20[4], (0, 0));
+
+        // Max key without wrapping: tc=7, low six hit bits all ones.
+        let mut hi = r19_root_model(5, &[]);
+        hi.tc = 7;
+        hi.hits20 = 0b111111;
+        let ph = r19_root_predict(&mut hi, 2048);
+        assert_eq!(hi.work20[4], (4 * 512 + 511, 1, 0));
+        hi.update(1, &ph);
+        assert_ne!(hi.cell20[4 * 512 + 511], (0, 0));
+        assert!(hi.cell20[4 * 512..5 * 512]
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 511 || c == (0, 0)));
+    }
+
+    #[test]
+    fn round20_bank_isolation_and_five_job_bound() {
+        let configure = |m: &mut Model| {
+            *m = r19_root_model(5, &[]);
+            m.plane[32 * 2 + 1] = 2;
+            m.rows20[1] = 3;
+            m.cols20[1] = 4;
+            m.hits20 = 0b1011;
+            m.ext20 = 4;
+            m.scan_len = 5;
+            m.tc = 6;
+        };
+        let keys = [52usize, 67, 137, 165, 409];
+        let idxs: Vec<usize> = (0..5).map(|j| j * 512 + keys[j]).collect();
+        let mut m = Model::new();
+        configure(&mut m);
+        let p = r19_root_predict(&mut m, 2048);
+        assert_eq!(m.len20, 10);
+        for j in 0..5 {
+            assert_eq!(m.work20[j], (idxs[j], 1, 0), "j={j}");
+        }
+        assert!(m.work20[5..10].iter().all(|&(_, s, d)| s == 1 && d == 0));
+        m.update(1, &p);
+        let p20 = i64::from(m.p20);
+        let v = (p20 * (4096 - p20) + 2048) >> 12;
+        let a = 4096 - p20;
+        for j in 0..5 {
+            for (i, &c) in m.cell20[j * 512..(j + 1) * 512].iter().enumerate() {
+                if i == keys[j] {
+                    assert_eq!(c, (a, v), "bank {j} key {}", keys[j]);
+                } else {
+                    assert_eq!(c, (0, 0), "bank {j} idx {i}");
+                }
+            }
+        }
+        for bank in 5..10 {
+            assert!(
+                m.cell20[bank * 512..(bank + 1) * 512]
+                    .iter()
+                    .any(|&c| c != (0, 0)),
+                "bank {bank}"
+            );
+        }
+
+        // Multiple nonzero banks vote independently and train only their bank.
+        let mut base = Model::new();
+        configure(&mut base);
+        base.bit_pos = 32768;
+        let pb = r19_root_predict(&mut base, 2048);
+        let out0 = base.p20;
+        assert_eq!(pb.final_p, out0);
+
+        let mut vm = Model::new();
+        configure(&mut vm);
+        vm.bit_pos = 32768;
+        let mut dvals = [0i64; 5];
+        let mut gvals = [0i64; 5];
+        for j in 0..5 {
+            vm.cell20[idxs[j]] = (50_000 + 1000 * j as i64, 10_000 + 500 * j as i64);
+            vm.meta20[j] = (1i64 << (39 + (j & 1)), 1i64 << 40);
+            let (ca, cb) = vm.cell20[idxs[j]];
+            dvals[j] = (4096 * ca / (cb + 131072)).clamp(-2048, 2048);
+            let (t, w) = vm.meta20[j];
+            gvals[j] = (t * 256 / (w + (1 << 39))).clamp(0, 192);
+        }
+        let pv = r19_root_predict(&mut vm, 2048);
+        assert_eq!(vm.len20, 10);
+        for j in 0..5 {
+            assert_eq!(vm.work20[j], (idxs[j], 1, dvals[j]), "j={j}");
+        }
+        let sum: i64 = (0..5).map(|j| dvals[j] * gvals[j]).sum();
+        assert_eq!(pv.final_p, r20_apply(out0, sum));
+        let before_meta = vm.meta20;
+        vm.update(1, &pv);
+        let vv = (i64::from(out0) * (4096 - i64::from(out0)) + 2048) >> 12;
+        let e15 = 4096 - i64::from(pv.final_p);
+        for j in 0..5 {
+            let (ca, cb) = vm.cell20[idxs[j]];
+            assert_eq!(cb, 10_000 + 500 * j as i64 + vv);
+            assert_eq!(ca, 50_000 + 1000 * j as i64 + 4096 - i64::from(out0));
+            let (t, w) = vm.meta20[j];
+            assert_eq!(t, before_meta[j].0 + dvals[j] * e15 * 4096);
+            assert_eq!(w, before_meta[j].1 + dvals[j] * dvals[j] * vv);
+        }
+        assert!(vm.cell20[10 * 512..].iter().all(|&c| c == (0, 0)));
+        assert_eq!(&vm.meta20[5..], &[(0i64, 0i64); 20]);
     }
 }
