@@ -1521,7 +1521,40 @@ impl Model {
         };
         let share = binary_cdf_share(kind, nsym, share);
         let share = r22_share_floor(flagged, self.z, share);
-        let final_p = hedge_prob(share, pr, base_p);
+        let h = hedge_prob(share, pr, base_p);
+        let mut k = 16_i64;
+        if root && tc == 0 && end >= 128 && inputs[22] >= 1 {
+            k = 28;
+        }
+        if root && tc == 1 && end >= 128 && geo_r < 64 {
+            k = 28;
+        }
+        if root && tc == 2 && end >= 128 && base_p < 384 {
+            k = 10;
+        }
+        if root && tc == 3 && end >= 128 && base_p >= 896 {
+            k = 22;
+        }
+        if root && tc == 4 && end < 128 && pr >= 1024 {
+            k = 12;
+        }
+        if root && tc == 6 && end >= 128 && base_p >= 896 { k = 24; }
+        if root && tc == 7 && inputs[5] < -384 { k = 10; }
+        if inner && node == 0x002 && end >= 128 && pr >= 3712 { k = 11; }
+        if inner && node == 0x104 && base_p >= 512 { k = 12; }
+        if inner && node == 0x204 && end >= 128 && base_p < 384 { k = 48; }
+        if active && self.scan_ext && m >= 3 { k = 22; }
+        if kind == 4 && nsym == 5 && pr >= 256 { k = 12; }
+        if kind == 4 && nsym == 6 && self.scan_len >= 8 && inputs[18] < -256 { k = 14; }
+        if kind == 4 && nsym == 8 && self.scan_len >= 8 && self.prev_pb < 10 { k = 28; }
+        if kind == 4 && nsym == 8 && self.scan_len < 8 && inputs[19] >= 256 { k = 10; }
+        if sign && self.bool_run >= 4 { k = 9; }
+        if kind == 2 && nsym >= 3 && inputs[2] < 1 { k = 14; }
+        let final_p = if k == 16 { h } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        };
         let pred = Prediction {
             pr,
             final_p,
@@ -4164,5 +4197,1627 @@ mod tests {
             &TestEvent { kind: 4, val: 0, param: 6, site: 2, icdf: ic6, p12: 2048 },
         );
         assert_eq!(h.model.bool_run, 0);
+    }
+
+    fn calibrate_prob(h: i32, k: i64) -> i32 {
+        if k == 16 {
+            h
+        } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        }
+    }
+
+    fn root_state(end: u32, scan_i: u32, tc: u32) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = end;
+        m.scan_i = scan_i;
+        m.tc = tc;
+        m
+    }
+
+    fn seed_r09_positive(m: &mut Model, pbase: i32) {
+        let pb = p_bucket(pbase);
+        let key = mix_hash((m.prev_pb << 5) | pb, m.hist);
+        let idx = (key as usize) & m.counts[R09_COUNTER].mask();
+        m.counts[R09_COUNTER].update_premasked(idx, 1);
+    }
+
+    fn root_codec_roundtrip<F: Fn() -> Model>(
+        make: F,
+        pbase: i32,
+        bits: &[u32],
+    ) -> Vec<Prediction> {
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: make() };
+        for &b in bits {
+            enc_state.code_bit(b, pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let bytes = enc_state.enc.finish();
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: make() };
+        for (i, &b) in bits.iter().enumerate() {
+            let got = dec_state.code_bit(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+            assert_eq!(got, b, "root codec bit {i}");
+        }
+        assert_eq!(enc_trace, dec_state.model.trace, "root prediction traces differ");
+        enc_trace
+    }
+
+    #[test]
+    fn round7_output_calibration_rounding_and_bounds() {
+        for h in [1, 1454, 2048, 3099, 4095] {
+            assert_eq!(calibrate_prob(h, 16), h);
+        }
+        for &(h, k, want) in &[
+            (1, 28, 2),
+            (2048, 28, 2607),
+            (4095, 28, 4095),
+            (1, 10, 1),
+            (2048, 10, 1575),
+            (4095, 10, 4094),
+            (1, 22, 1),
+            (2048, 22, 2371),
+            (4095, 22, 4095),
+            (1, 12, 1),
+            (2048, 12, 1755),
+            (4095, 12, 4095),
+        ] {
+            assert_eq!(calibrate_prob(h, k), want, "h={h} k={k}");
+        }
+        // 4096*a/d = 2009.500048...: half-up gives 2010, truncation 2009.
+        let a = 1454i64 * 28;
+        let d = a + 16 * i64::from(4096 - 1454);
+        assert_eq!((4096 * a) / d, 2009);
+        assert_eq!((4096 * a + d / 2) / d, 2010);
+        assert_eq!(calibrate_prob(1454, 28), 2010);
+        assert_eq!(calibrate_prob(1, 1), 1);
+        assert_eq!(calibrate_prob(4095, 4095), 4095);
+    }
+
+    #[test]
+    fn round7_r01_root_tc0_r09_transition_lift() {
+        let pbase = 2048;
+        let mut m = root_state(128, 0, 0);
+        let base = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(base.inputs[22] < 1);
+        assert_eq!(base.share, 57344);
+        assert_eq!(base.final_p, hedge_prob(base.share, base.pr, base.base_p));
+
+        seed_r09_positive(&mut m, pbase);
+        let raw = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(raw.inputs[22] >= 1);
+        assert_eq!(
+            raw.final_p,
+            calibrate_prob(hedge_prob(raw.share, raw.pr, raw.base_p), 28)
+        );
+        assert_ne!(raw.final_p, hedge_prob(raw.share, raw.pr, raw.base_p));
+
+        // Compensate the fixed transition subtraction to compare pr/share.
+        m.bias[raw.sel] = 64 * raw.inputs[22];
+        let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p.pr, base.pr);
+        assert_eq!(p.share, base.share);
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 28)
+        );
+
+        let mut tc1 = root_state(128, 0, 1);
+        seed_r09_positive(&mut tc1, pbase);
+        let p1 = tc1.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(p1.inputs[22] >= 1);
+        assert_eq!(p1.final_p, hedge_prob(p1.share, p1.pr, p1.base_p));
+
+        let mut short = root_state(127, 0, 0);
+        seed_r09_positive(&mut short, pbase);
+        let ps = short.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(ps.inputs[22] >= 1);
+        assert_eq!(ps.final_p, hedge_prob(ps.share, ps.pr, ps.base_p));
+
+        let mut ex = root_state(128, 0, 0);
+        seed_r09_positive(&mut ex, pbase);
+        let pn = ex.predict(pbase, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert!(pn.inputs[22] >= 1);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+        let pk = ex.predict(pbase, 7, 1, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let trace = root_codec_roundtrip(
+            || {
+                let mut m = root_state(128, 0, 0);
+                seed_r09_positive(&mut m, pbase);
+                m
+            },
+            pbase,
+            &[1, 0, 1, 1, 0, 1],
+        );
+        assert_eq!(
+            trace[0].final_p,
+            calibrate_prob(hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p), 28)
+        );
+    }
+
+    #[test]
+    fn round7_r02_root_tc1_long_scan_origin_lift() {
+        let pbase = 2048;
+        let mut m = root_state(129, 66, 1);
+        let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(scan_r(129, 66), 63);
+        assert_eq!(p.share, 57344);
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 28)
+        );
+        assert_ne!(p.final_p, hedge_prob(p.share, p.pr, p.base_p));
+
+        // geo_r == 64 is outside geo_r < 64.
+        let mut edge = root_state(129, 65, 1);
+        let pe = edge.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(scan_r(129, 65), 64);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        // end == 127 is outside end >= 128 even with geo_r < 64.
+        let mut short = root_state(127, 64, 1);
+        let ps = short.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(scan_r(127, 64), 63);
+        assert_eq!(ps.final_p, hedge_prob(ps.share, ps.pr, ps.base_p));
+
+        // tc == 5 shares the root selector parity and has identical pr/share.
+        let mut tc5 = root_state(129, 66, 5);
+        let p5 = tc5.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p5.pr, p.pr);
+        assert_eq!(p5.share, p.share);
+        assert_eq!(p5.final_p, hedge_prob(p5.share, p5.pr, p5.base_p));
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 28)
+        );
+
+        // Excluded node / kind.
+        let mut ex = root_state(129, 66, 1);
+        let pn = ex.predict(pbase, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+        let pk = ex.predict(pbase, 7, 1, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let trace = root_codec_roundtrip(|| root_state(129, 66, 1), pbase, &[0, 1, 1, 0, 1]);
+        assert_eq!(
+            trace[0].final_p,
+            calibrate_prob(hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p), 28)
+        );
+    }
+
+    #[test]
+    fn round7_r03_root_tc2_low_base_tail_lower() {
+        let mut m = root_state(128, 0, 2);
+        let p = m.predict(383, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p.base_p, 383);
+        assert_eq!(p.share, 57344);
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 10)
+        );
+        assert_ne!(p.final_p, hedge_prob(p.share, p.pr, p.base_p));
+
+        // base_p == 384 is outside base_p < 384.
+        let mut edge = root_state(128, 0, 2);
+        let pe = edge.predict(384, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pe.base_p, 384);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        // end == 127 is outside end >= 128.
+        let mut short = root_state(127, 0, 2);
+        let ps = short.predict(383, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(ps.final_p, hedge_prob(ps.share, ps.pr, ps.base_p));
+
+        // tc == 3 shares pr/share and does not fire R03 or R04.
+        let mut tc3 = root_state(128, 0, 3);
+        let p3 = tc3.predict(383, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p3.pr, p.pr);
+        assert_eq!(p3.share, p.share);
+        assert_eq!(p3.final_p, hedge_prob(p3.share, p3.pr, p3.base_p));
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 10)
+        );
+
+        // Excluded node / kind.
+        let mut ex = root_state(128, 0, 2);
+        let pn = ex.predict(383, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+        let pk = ex.predict(383, 7, 1, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let trace = root_codec_roundtrip(|| root_state(128, 0, 2), 383, &[1, 0, 0, 1, 1]);
+        assert_eq!(
+            trace[0].final_p,
+            calibrate_prob(hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p), 10)
+        );
+    }
+
+    #[test]
+    fn round7_r04_root_tc3_high_base_occupancy_lift() {
+        let mut m = root_state(128, 0, 3);
+        let p = m.predict(896, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p.base_p, 896);
+        assert_eq!(p.share, 57344);
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 22)
+        );
+        assert_ne!(p.final_p, hedge_prob(p.share, p.pr, p.base_p));
+
+        // base_p == 895 is outside base_p >= 896.
+        let mut edge = root_state(128, 0, 3);
+        let pe = edge.predict(895, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pe.base_p, 895);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        // end == 127 is outside end >= 128.
+        let mut short = root_state(127, 0, 3);
+        let ps = short.predict(896, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(ps.final_p, hedge_prob(ps.share, ps.pr, ps.base_p));
+
+        // tc == 2 shares pr/share; R03 does not fire at base_p >= 896.
+        let mut tc2 = root_state(128, 0, 2);
+        let p2 = tc2.predict(896, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p2.pr, p.pr);
+        assert_eq!(p2.share, p.share);
+        assert_eq!(p2.final_p, hedge_prob(p2.share, p2.pr, p2.base_p));
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 22)
+        );
+
+        // Excluded node / kind.
+        let mut ex = root_state(128, 0, 3);
+        let pn = ex.predict(896, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+        let pk = ex.predict(896, 7, 1, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let trace = root_codec_roundtrip(|| root_state(128, 0, 3), 896, &[0, 0, 1, 1, 0]);
+        assert_eq!(
+            trace[0].final_p,
+            calibrate_prob(hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p), 22)
+        );
+    }
+
+    #[test]
+    fn round7_r05_root_tc4_short_scan_mixer_temper() {
+        let pbase = 2048;
+        let mut m = root_state(127, 100, 4);
+        let p = m.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(scan_r(127, 100), 27);
+        assert!(p.pr >= 1024);
+        assert_eq!(p.share, 57344);
+        assert_eq!(
+            p.final_p,
+            calibrate_prob(hedge_prob(p.share, p.pr, p.base_p), 12)
+        );
+        assert_ne!(p.final_p, hedge_prob(p.share, p.pr, p.base_p));
+
+        // pr < 1024 side.
+        let mut low = root_state(127, 100, 4);
+        let pl = low.predict(1, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pl.pr < 1024);
+        assert_eq!(pl.final_p, hedge_prob(pl.share, pl.pr, pl.base_p));
+
+        // end == 128 is outside end < 128 even when pr >= 1024.
+        let mut long = root_state(128, 100, 4);
+        let pe = long.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pe.pr >= 1024);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        // With nonzero neighborhood mass, tc == 5 has identical pr/share.
+        let (rx, ry) = XY[26];
+        let (rx, ry) = (usize::from(rx), usize::from(ry));
+        let mut m_mass = root_state(127, 100, 4);
+        m_mass.plane[32 * (rx + 1) + ry] = 1;
+        let pm = m_mass.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert!(pm.pr >= 1024);
+        assert_eq!(
+            pm.final_p,
+            calibrate_prob(hedge_prob(pm.share, pm.pr, pm.base_p), 12)
+        );
+        let mut tc5 = root_state(127, 100, 5);
+        tc5.plane[32 * (rx + 1) + ry] = 1;
+        let p5 = tc5.predict(pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        assert_eq!(p5.pr, pm.pr);
+        assert_eq!(p5.share, pm.share);
+        assert_eq!(p5.final_p, hedge_prob(p5.share, p5.pr, p5.base_p));
+
+        // Excluded node / kind.
+        let mut ex = root_state(127, 100, 4);
+        let pn = ex.predict(pbase, 7, 4, 4, 0x0001_0005, 0, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+        let pk = ex.predict(pbase, 7, 1, 4, 0x0001_0004, 0, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let trace =
+            root_codec_roundtrip(|| root_state(127, 100, 4), pbase, &[1, 1, 0, 1, 0, 1]);
+        assert_eq!(
+            trace[0].final_p,
+            calibrate_prob(hedge_prob(trace[0].share, trace[0].pr, trace[0].base_p), 12)
+        );
+    }
+
+    fn calibrate_output(h: i32, k: i64) -> i32 {
+        if k == 16 {
+            h
+        } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        }
+    }
+
+    fn root_model(tc: u32, end: u32, gap: u8) -> Model {
+        let mut m = Model::new();
+        m.scan_active = true;
+        m.scan_ext = false;
+        m.scan_end = end;
+        m.scan_i = 0;
+        m.tc = tc;
+        m.gap = gap;
+        m
+    }
+
+    fn check_root_calibration(
+        p: &Prediction,
+        k: i64,
+        expect_share: i32,
+        expect_base_p: i32,
+    ) {
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        assert_eq!(p.share, expect_share);
+        assert_eq!(p.base_p, expect_base_p);
+        assert_eq!(p.final_p, calibrate_output(h, k));
+        if k == 16 {
+            assert_eq!(p.final_p, h);
+        } else {
+            assert_ne!(p.final_p, h);
+        }
+    }
+
+    fn run_configured_bits<F: Fn(&mut Model)>(
+        configure: F,
+        entries: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> (Vec<u8>, Vec<u32>, Vec<Prediction>) {
+        let mut enc_model = Model::new();
+        configure(&mut enc_model);
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: enc_model };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in entries {
+            enc_state.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let bytes = enc_state.enc.finish();
+
+        let mut dec_model = Model::new();
+        configure(&mut dec_model);
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(_, pbase, site, kind, nsym, node, tag, shape) in entries {
+            decoded.push(dec_state.code_bit(pbase, site, kind, nsym, node, tag, shape));
+        }
+        assert_eq!(enc_trace, dec_state.model.trace, "prediction traces differ");
+        (bytes, decoded, enc_trace)
+    }
+
+    #[test]
+    fn round7_output_calibration_formula_boundaries_and_rounding() {
+        let boundaries: &[(i64, [i32; 3])] = &[
+            (10, [1, 1575, 4094]),
+            (11, [1, 1669, 4095]),
+            (13, [1, 1836, 4095]),
+            (16, [1, 2048, 4095]),
+            (24, [1, 2458, 4095]),
+            (48, [3, 3072, 4095]),
+        ];
+        for &(k, expected) in boundaries {
+            assert_eq!(calibrate_output(1, k), expected[0]);
+            assert_eq!(calibrate_output(2048, k), expected[1]);
+            assert_eq!(calibrate_output(4095, k), expected[2]);
+            for h in [1i32, 2, 17, 512, 2048, 3000, 4094, 4095] {
+                let out = calibrate_output(h, k);
+                assert!((1..=4095).contains(&out));
+            }
+        }
+        // k=16 is the exact identity over all probabilities.
+        for h in 1..=4095 {
+            assert_eq!(calibrate_output(h, 16), h);
+        }
+        // Half-up rounding: floor would give 1 and 2 here; the +d/2 term rounds up.
+        assert_eq!(4096 * (2 * 13) / (2 * 13 + 16 * 4094), 1);
+        assert_eq!(calibrate_output(2, 13), 2);
+        assert_eq!(4096 * (2 * 24) / (2 * 24 + 16 * 4094), 2);
+        assert_eq!(calibrate_output(2, 24), 3);
+        assert_eq!(calibrate_output(3, 10), 2);
+        assert_eq!(calibrate_output(4, 11), 3);
+    }
+    #[test]
+    fn round7_r07_root_tc6_long_scan_high_base() {
+        let fire = root_model(6, 128, 0).predict(896, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&fire, 24, 57344, 896);
+
+        let long = root_model(6, 256, 0).predict(1400, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&long, 24, 57344, 1400);
+
+        let end127 = root_model(6, 127, 0).predict(896, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&end127, 16, 57344, 896);
+        let base895 = root_model(6, 128, 0).predict(895, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&base895, 16, 57344, 895);
+
+        let tc5 = root_model(5, 128, 0).predict(896, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&tc5, 16, 57344, 896);
+        let tc7 = root_model(7, 128, 0).predict(896, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&tc7, 16, 57344, 896);
+
+        let inner = root_model(6, 128, 0).predict(896, 7, 4, 4, 0x004, 0, 0);
+        check_root_calibration(&inner, 16, 57344, 896);
+        let ext = {
+            let mut m = root_model(6, 128, 0);
+            m.scan_ext = true;
+            m.predict(896, 7, 4, 4, 0x10004, 0, 0)
+        };
+        check_root_calibration(&ext, 16, 57344, 896);
+        let other_kind = root_model(6, 128, 0).predict(896, 7, 1, 4, 0, 0, 0);
+        assert_eq!(
+            other_kind.final_p,
+            hedge_prob(other_kind.share, other_kind.pr, other_kind.base_p)
+        );
+
+        // Repeat prediction: calibration only changes final_p; pr/share/base_p stable.
+        let mut rep = root_model(6, 128, 0);
+        let a = rep.predict(896, 7, 4, 4, 0x10004, 0, 0);
+        let b = rep.predict(896, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(a, b);
+        assert_eq!(a.pr, b.pr);
+        assert_eq!(a.share, b.share);
+        assert_eq!(a.base_p, b.base_p);
+
+        // Encoder/decoder trace and roundtrip with the rule firing and not firing.
+        let entries = [
+            (1u32, 896i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+            (0, 896, 7, 4, 4, 0x10004, 0, 0),
+            (1, 1024, 7, 4, 4, 0x004, 0, 0),
+        ];
+        let run = |end: u32| {
+            run_configured_bits(
+                |m| {
+                    m.scan_active = true;
+                    m.scan_ext = false;
+                    m.scan_end = end;
+                    m.scan_i = 0;
+                    m.tc = 6;
+                },
+                &entries,
+            )
+        };
+        let (_bytes_fire, decoded_fire, trace_fire) = run(128);
+        let (_bytes_edge, decoded_edge, trace_edge) = run(127);
+        assert_eq!(decoded_fire, decoded_edge);
+        assert_eq!(decoded_fire, vec![1, 0, 1]);
+        let h_fire = hedge_prob(
+            trace_fire[0].share,
+            trace_fire[0].pr,
+            trace_fire[0].base_p,
+        );
+        assert_eq!(trace_fire[0].base_p, 896);
+        assert_eq!(trace_fire[0].final_p, calibrate_output(h_fire, 24));
+        assert_ne!(trace_fire[0].final_p, h_fire);
+        let h_edge = hedge_prob(
+            trace_edge[0].share,
+            trace_edge[0].pr,
+            trace_edge[0].base_p,
+        );
+        assert_eq!(trace_edge[0].final_p, h_edge);
+    }
+
+    #[test]
+    fn round7_r08_root_tc7_negative_shape() {
+        let mut fire_m = root_model(7, 25, 0);
+        let p0 = fire_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let idx = p0.idxs[4];
+        fire_m.counts[4].update_premasked(idx, 0);
+        fire_m.counts[4].update_premasked(idx, 0);
+        fire_m.counts[4].update_premasked_target(idx, 10911);
+        let fire = fire_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(fire.inputs[5], -385);
+        check_root_calibration(&fire, 10, 57344, 2048);
+
+        let mut edge_m = root_model(7, 25, 0);
+        let p0 = edge_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let idx = p0.idxs[4];
+        edge_m.counts[4].update_premasked(idx, 0);
+        edge_m.counts[4].update_premasked(idx, 0);
+        edge_m.counts[4].update_premasked_target(idx, 10913);
+        let edge = edge_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(edge.inputs[5], -384);
+        check_root_calibration(&edge, 16, 57344, 2048);
+        assert_eq!(hedge_prob(edge.share, edge.pr, edge.base_p), edge.final_p);
+
+        let mut tc6 = root_model(6, 25, 0);
+        let p0 = tc6.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let idx = p0.idxs[4];
+        tc6.counts[4].update_premasked(idx, 0);
+        tc6.counts[4].update_premasked(idx, 0);
+        tc6.counts[4].update_premasked_target(idx, 10911);
+        let tc6p = tc6.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(tc6p.inputs[5], -385);
+        check_root_calibration(&tc6p, 16, 57344, 2048);
+
+        let mut tc0 = root_model(0, 25, 0);
+        let p0 = tc0.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let idx = p0.idxs[4];
+        tc0.counts[4].update_premasked(idx, 0);
+        tc0.counts[4].update_premasked(idx, 0);
+        tc0.counts[4].update_premasked_target(idx, 10911);
+        let tc0p = tc0.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(tc0p.inputs[5], -385);
+        check_root_calibration(&tc0p, 16, 57344, 2048);
+
+        let mut inner = root_model(7, 25, 0);
+        let p0 = inner.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        let idx = p0.idxs[4];
+        inner.counts[4].update_premasked(idx, 0);
+        inner.counts[4].update_premasked(idx, 0);
+        inner.counts[4].update_premasked_target(idx, 10911);
+        let inner_p = inner.predict(2048, 7, 4, 4, 0x004, 0, 0);
+        assert_eq!(inner_p.inputs[5], -385);
+        check_root_calibration(&inner_p, 16, 57344, 2048);
+
+        let mut ext = root_model(7, 25, 0);
+        let p0 = ext.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let idx = p0.idxs[4];
+        ext.counts[4].update_premasked(idx, 0);
+        ext.counts[4].update_premasked(idx, 0);
+        ext.counts[4].update_premasked_target(idx, 10911);
+        ext.scan_ext = true;
+        let ext_p = ext.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(ext_p.inputs[5], -385);
+        check_root_calibration(&ext_p, 16, 57344, 2048);
+
+        let other_kind = root_model(7, 25, 0).predict(2048, 7, 0, 2, 0, 0, 0);
+        assert_eq!(
+            other_kind.final_p,
+            hedge_prob(other_kind.share, other_kind.pr, other_kind.base_p)
+        );
+
+        // Repeat prediction: calibration only changes final_p; pr/share/base_p stable.
+        let a = fire_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        let b = fire_m.predict(2048, 7, 4, 4, 0x10004, 0, 0);
+        assert_eq!(a, b);
+        assert_eq!(a.pr, b.pr);
+        assert_eq!(a.share, b.share);
+
+        // Encoder/decoder trace and roundtrip with R08 firing and at the edge.
+        let shape_idx = |m: &Model| (mix_hash(0, 0) as usize) & m.counts[4].mask();
+        let entries = [
+            (1u32, 2048i32, 7u32, 4u32, 4u32, 0x10004u32, 0u32, 0u32),
+            (0, 2048, 7, 4, 4, 0x10004, 0, 0),
+            (1, 2048, 7, 4, 4, 0x004, 0, 0),
+        ];
+        let run = |target: i32| {
+            run_configured_bits(
+                move |m| {
+                    m.scan_active = true;
+                    m.scan_ext = false;
+                    m.scan_end = 25;
+                    m.scan_i = 0;
+                    m.tc = 7;
+                    let idx = shape_idx(m);
+                    m.counts[4].update_premasked(idx, 0);
+                    m.counts[4].update_premasked(idx, 0);
+                    if target >= 0 {
+                        m.counts[4].update_premasked_target(idx, target);
+                    }
+                },
+                &entries,
+            )
+        };
+        let (_bytes_fire, decoded_fire, trace_fire) = run(10911);
+        let (_bytes_edge, decoded_edge, trace_edge) = run(10913);
+        assert_eq!(decoded_fire, decoded_edge);
+        assert_eq!(decoded_fire, vec![1, 0, 1]);
+        assert_eq!(trace_fire[0].inputs[5], -385);
+        assert_eq!(trace_edge[0].inputs[5], -384);
+        let h_fire = hedge_prob(
+            trace_fire[0].share,
+            trace_fire[0].pr,
+            trace_fire[0].base_p,
+        );
+        assert_eq!(trace_fire[0].final_p, calibrate_output(h_fire, 10));
+        assert_ne!(trace_fire[0].final_p, h_fire);
+        let h_edge = hedge_prob(
+            trace_edge[0].share,
+            trace_edge[0].pr,
+            trace_edge[0].base_p,
+        );
+        assert_eq!(trace_edge[0].final_p, h_edge);
+    }
+
+    #[test]
+    fn round7_r09_inner_low_pair_saturated_confidence() {
+        let mut probe = root_model(6, 128, 0);
+        let mut lo = 1i32;
+        let mut hi = 4095i32;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let p = probe.predict(mid, 7, 4, 4, 0x002, 0, 0);
+            if p.pr >= 3712 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let fire_base = lo;
+        let edge_base = fire_base - 1;
+        assert!(fire_base > 1);
+        let edge = root_model(6, 128, 0).predict(edge_base, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(edge.base_p, edge_base);
+        assert!(edge.pr < 3712);
+        check_root_calibration(&edge, 16, 57344, edge_base);
+        assert_eq!(hedge_prob(edge.share, edge.pr, edge.base_p), edge.final_p);
+
+        let fire = root_model(6, 128, 0).predict(fire_base, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(fire.base_p, fire_base);
+        assert!(fire.pr >= 3712);
+        check_root_calibration(&fire, 11, 57344, fire_base);
+
+        let high = root_model(6, 4096, 0).predict(4095, 7, 4, 4, 0x002, 0, 0);
+        assert!(high.pr >= 3712);
+        check_root_calibration(&high, 11, 57344, 4095);
+
+        let end127 = root_model(6, 127, 0).predict(4095, 7, 4, 4, 0x002, 0, 0);
+        assert!(end127.pr >= 3712);
+        check_root_calibration(&end127, 16, 57344, 4095);
+
+        let other_inner = root_model(6, 128, 0).predict(4095, 7, 4, 4, 0x004, 0, 0);
+        assert!(other_inner.pr >= 3712);
+        check_root_calibration(&other_inner, 16, 57344, 4095);
+
+        let root = root_model(5, 128, 0).predict(4095, 7, 4, 4, 0x10004, 0, 0);
+        check_root_calibration(&root, 16, 57344, 4095);
+
+        let ext = {
+            let mut m = root_model(6, 128, 0);
+            m.scan_ext = true;
+            m.predict(4095, 7, 4, 4, 0x002, 0, 0)
+        };
+        check_root_calibration(&ext, 16, 57344, 4095);
+
+        let other_kind = root_model(6, 128, 0).predict(4095, 7, 1, 4, 0, 0, 0);
+        assert_eq!(
+            other_kind.final_p,
+            hedge_prob(other_kind.share, other_kind.pr, other_kind.base_p)
+        );
+
+        // Repeat prediction: calibration only changes final_p; pr/share/base_p stable.
+        let mut rep = root_model(6, 128, 0);
+        let a = rep.predict(fire_base, 7, 4, 4, 0x002, 0, 0);
+        let b = rep.predict(fire_base, 7, 4, 4, 0x002, 0, 0);
+        assert_eq!(a, b);
+        assert_eq!(a.pr, b.pr);
+        assert_eq!(a.share, b.share);
+
+        // Encoder/decoder trace and roundtrip at both sides of pr >= 3712.
+        let fire_entries = [
+            (1u32, fire_base, 7u32, 4u32, 4u32, 0x002u32, 0u32, 0u32),
+            (0, fire_base, 7, 4, 4, 0x002, 0, 0),
+            (1, 2048, 7, 4, 4, 0x004, 0, 0),
+        ];
+        let edge_entries = [
+            (1u32, edge_base, 7u32, 4u32, 4u32, 0x002u32, 0u32, 0u32),
+            (0, edge_base, 7, 4, 4, 0x002, 0, 0),
+            (1, 2048, 7, 4, 4, 0x004, 0, 0),
+        ];
+        let configure = |m: &mut Model| {
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 128;
+            m.scan_i = 0;
+            m.tc = 6;
+        };
+        let (_bytes_fire, decoded_fire, trace_fire) =
+            run_configured_bits(configure, &fire_entries);
+        let (_bytes_edge, decoded_edge, trace_edge) =
+            run_configured_bits(configure, &edge_entries);
+        assert_eq!(decoded_fire, decoded_edge);
+        assert_eq!(decoded_fire, vec![1, 0, 1]);
+        assert!(trace_fire[0].pr >= 3712);
+        assert!(trace_edge[0].pr < 3712);
+        let h_fire = hedge_prob(
+            trace_fire[0].share,
+            trace_fire[0].pr,
+            trace_fire[0].base_p,
+        );
+        assert_eq!(trace_fire[0].final_p, calibrate_output(h_fire, 11));
+        assert_ne!(trace_fire[0].final_p, h_fire);
+        let h_edge = hedge_prob(
+            trace_edge[0].share,
+            trace_edge[0].pr,
+            trace_edge[0].base_p,
+        );
+        assert_eq!(trace_edge[0].final_p, h_edge);
+    }
+
+    fn round7_calibration_value(h: i32, k: i64) -> i32 {
+        if k == 16 {
+            h
+        } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        }
+    }
+
+    fn round7_run_model_trace(
+        enc_model: Model,
+        dec_model: Model,
+        steps: &[(u32, i32, u32, u32, u32, u32, u32, u32)],
+    ) -> Vec<Prediction> {
+        let mut enc = EncState { enc: BitEncoder::new(), model: enc_model };
+        for &(bit, pbase, site, kind, nsym, node, tag, shape) in steps {
+            enc.code_bit(bit, pbase, site, kind, nsym, node, tag, shape);
+        }
+        let trace = enc.model.trace.clone();
+        let bytes = enc.enc.finish();
+        let mut dec = DecState { dec: BitDecoder::new(&bytes), model: dec_model };
+        for (idx, &(bit, pbase, site, kind, nsym, node, tag, shape)) in steps.iter().enumerate() {
+            assert_eq!(
+                dec.code_bit(pbase, site, kind, nsym, node, tag, shape),
+                bit,
+                "step {idx}"
+            );
+        }
+        assert_eq!(trace, dec.model.trace, "prediction traces differ");
+        trace
+    }
+
+    #[test]
+    fn round7_calibration_rounding_and_bounds() {
+        for h in [1i32, 2048, 4095] {
+            assert_eq!(round7_calibration_value(h, 16), h);
+        }
+        assert_eq!(round7_calibration_value(1, 12), 1);
+        assert_eq!(round7_calibration_value(2048, 12), 1755);
+        assert_eq!(round7_calibration_value(4095, 12), 4095);
+        assert_eq!(round7_calibration_value(1, 48), 3);
+        assert_eq!(round7_calibration_value(2048, 48), 3072);
+        assert_eq!(round7_calibration_value(4095, 48), 4095);
+        assert_eq!(round7_calibration_value(1, 22), 1);
+        assert_eq!(round7_calibration_value(2048, 22), 2371);
+        assert_eq!(round7_calibration_value(4095, 22), 4095);
+        assert_eq!(round7_calibration_value(1, 28), 2);
+        assert_eq!(round7_calibration_value(2048, 28), 2607);
+        assert_eq!(round7_calibration_value(4095, 28), 4095);
+        assert_eq!(round7_calibration_value(1, 14), 1);
+        assert_eq!(round7_calibration_value(2048, 14), 1911);
+        assert_eq!(round7_calibration_value(4095, 14), 4095);
+    }
+
+    #[test]
+    fn round7_r11_upper_pair_tail_softening() {
+        let setup = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 20;
+            m.scan_i = 2;
+            m
+        };
+        let mut hit = setup();
+        let p = hit.predict(512, 7, 4, 4, 0x104, 55, 0);
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        assert_eq!(p.base_p, 512);
+        assert_eq!(p.pr, 305);
+        assert_eq!(p.share, 57344);
+        assert_eq!(h, 331);
+        assert_eq!(p.final_p, round7_calibration_value(h, 12));
+        assert!(p.final_p < h);
+
+        let mut miss = setup();
+        let pm = miss.predict(511, 7, 4, 4, 0x104, 55, 0);
+        let hm = hedge_prob(pm.share, pm.pr, pm.base_p);
+        assert_eq!(pm.base_p, 511);
+        assert_eq!(pm.pr, 304);
+        assert_eq!(pm.share, 57344);
+        assert_eq!(hm, 330);
+        assert_eq!(pm.final_p, hm);
+
+        let mut node_miss = setup();
+        let pn = node_miss.predict(512, 7, 4, 4, 0x002, 55, 0);
+        assert_eq!(pn.base_p, 512);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+
+        let mut ext = setup();
+        ext.scan_ext = true;
+        let pe = ext.predict(512, 7, 4, 4, 0x104, 55, 0);
+        assert_eq!(pe.final_p, hedge_prob(pe.share, pe.pr, pe.base_p));
+
+        let mut flagged = setup();
+        let pf = flagged.predict(512, 7, 4, 4, 0x0001_0004, 55, 0);
+        assert_eq!(pf.final_p, hedge_prob(pf.share, pf.pr, pf.base_p));
+
+        let mut inactive = Model::new();
+        let pi = inactive.predict(512, 7, 4, 4, 0x104, 55, 0);
+        assert_eq!(pi.final_p, hedge_prob(pi.share, pi.pr, pi.base_p));
+
+        let trace = round7_run_model_trace(
+            setup(),
+            setup(),
+            &[
+                (1, 512, 7, 4, 4, 0x104, 55, 0),
+                (0, 512, 7, 4, 4, 0x104, 55, 0),
+                (1, 511, 7, 4, 4, 0x104, 55, 0),
+            ],
+        );
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, p.pr);
+        assert_eq!(trace[0].share, p.share);
+    }
+
+    #[test]
+    fn round7_r12_upper_pair_rare_tail_rescue() {
+        let setup = || {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = false;
+            m.scan_end = 128;
+            m.scan_i = 2;
+            m
+        };
+        let mut hit = setup();
+        let p = hit.predict(383, 7, 4, 4, 0x204, 55, 0);
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        assert_eq!(p.base_p, 383);
+        assert_eq!(p.pr, 92);
+        assert_eq!(p.share, 57344);
+        assert_eq!(h, 128);
+        assert_eq!(p.final_p, round7_calibration_value(h, 48));
+        assert_eq!(p.final_p, 361);
+        assert!(p.final_p > h);
+        assert_eq!(round7_calibration_value(1, 48), 3);
+        assert_eq!(round7_calibration_value(2048, 48), 3072);
+        assert_eq!(round7_calibration_value(4095, 48), 4095);
+        assert_eq!(round7_calibration_value(2048, 16), 2048);
+
+        let mut miss_base = setup();
+        let pm = miss_base.predict(384, 7, 4, 4, 0x204, 55, 0);
+        let hm = hedge_prob(pm.share, pm.pr, pm.base_p);
+        assert_eq!(pm.base_p, 384);
+        assert_eq!(pm.pr, 92);
+        assert_eq!(pm.share, 57344);
+        assert_eq!(hm, 129);
+        assert_eq!(pm.final_p, hm);
+
+        let mut miss_end = setup();
+        miss_end.scan_end = 127;
+        let pe = miss_end.predict(383, 7, 4, 4, 0x204, 55, 0);
+        let he = hedge_prob(pe.share, pe.pr, pe.base_p);
+        assert_eq!(pe.base_p, 383);
+        assert_eq!(pe.pr, 92);
+        assert_eq!(pe.share, 57344);
+        assert_eq!(he, 128);
+        assert_eq!(pe.final_p, he);
+
+        let mut node_miss = setup();
+        let pn = node_miss.predict(383, 7, 4, 4, 0x104, 55, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+
+        let mut kind_miss = setup();
+        let pk = kind_miss.predict(383, 7, 2, 2, 0x204, 55, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let mut ext = setup();
+        ext.scan_ext = true;
+        let px = ext.predict(383, 7, 4, 4, 0x204, 55, 0);
+        assert_eq!(px.final_p, hedge_prob(px.share, px.pr, px.base_p));
+
+        let mut flagged = setup();
+        let pf = flagged.predict(383, 7, 4, 4, 0x0001_0004, 55, 0);
+        assert_eq!(pf.final_p, hedge_prob(pf.share, pf.pr, pf.base_p));
+
+        let mut inactive = Model::new();
+        let pi = inactive.predict(383, 7, 4, 4, 0x204, 55, 0);
+        assert_eq!(pi.final_p, hedge_prob(pi.share, pi.pr, pi.base_p));
+
+        let trace = round7_run_model_trace(
+            setup(),
+            setup(),
+            &[
+                (1, 383, 7, 4, 4, 0x204, 55, 0),
+                (0, 384, 7, 4, 4, 0x204, 55, 0),
+                (1, 383, 7, 4, 4, 0x204, 55, 0),
+            ],
+        );
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, p.pr);
+        assert_eq!(trace[0].share, p.share);
+    }
+
+    #[test]
+    fn round7_r13_dense_extension_odds_lift() {
+        let setup = |mass: u8| {
+            let mut m = Model::new();
+            m.scan_active = true;
+            m.scan_ext = true;
+            m.scan_end = 20;
+            m.scan_i = 2;
+            let (x, y) = XY[17];
+            let (x, y) = (usize::from(x), usize::from(y));
+            m.plane[32 * (x + 1) + y] = mass;
+            m
+        };
+        let mut hit = setup(3);
+        let p = hit.predict(2048, 7, 4, 4, 0x104, 55, 0);
+        let h = hedge_prob(p.share, p.pr, p.base_p);
+        assert_eq!(p.base_p, 2048);
+        assert_eq!(p.pr, 2048);
+        assert_eq!(p.share, 57344);
+        assert_eq!(h, 2048);
+        assert_eq!(p.final_p, round7_calibration_value(h, 22));
+        assert_eq!(p.final_p, 2371);
+        assert!(p.final_p > h);
+        assert_eq!(round7_calibration_value(1, 22), 1);
+        assert_eq!(round7_calibration_value(2048, 22), 2371);
+        assert_eq!(round7_calibration_value(4095, 22), 4095);
+        assert_eq!(round7_calibration_value(1, 16), 1);
+        assert_eq!(round7_calibration_value(4095, 16), 4095);
+
+        let mut below = setup(2);
+        let pm = below.predict(2048, 7, 4, 4, 0x104, 55, 0);
+        let hm = hedge_prob(pm.share, pm.pr, pm.base_p);
+        assert_eq!(pm.pr, 2048);
+        assert_eq!(pm.share, 57344);
+        assert_eq!(hm, 2048);
+        assert_eq!(pm.final_p, hm);
+
+        let mut no_ext = setup(3);
+        no_ext.scan_ext = false;
+        let pn = no_ext.predict(2048, 7, 4, 4, 0x002, 55, 0);
+        assert_eq!(pn.final_p, hedge_prob(pn.share, pn.pr, pn.base_p));
+
+        let mut kind_miss = setup(3);
+        let pk = kind_miss.predict(2048, 7, 2, 2, 0x104, 55, 0);
+        assert_eq!(pk.final_p, hedge_prob(pk.share, pk.pr, pk.base_p));
+
+        let mut inactive = setup(3);
+        inactive.scan_active = false;
+        let pi = inactive.predict(2048, 7, 4, 4, 0x104, 55, 0);
+        assert_eq!(pi.final_p, hedge_prob(pi.share, pi.pr, pi.base_p));
+
+        let mut nsym_miss = setup(3);
+        let pns = nsym_miss.predict(2048, 7, 4, 6, 0x104, 55, 0);
+        assert_eq!(pns.final_p, hedge_prob(pns.share, pns.pr, pns.base_p));
+
+        let trace = round7_run_model_trace(
+            setup(3),
+            setup(3),
+            &[
+                (1, 2048, 7, 4, 4, 0x104, 55, 0),
+                (0, 2048, 7, 4, 4, 0x104, 55, 0),
+                (1, 2048, 7, 4, 4, 0x104, 55, 0),
+            ],
+        );
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].final_p, p.final_p);
+        assert_eq!(trace[0].pr, p.pr);
+        assert_eq!(trace[0].share, p.share);
+    }
+
+    fn round7_calibrate(h: i32, k: i64) -> i32 {
+        if k == 16 {
+            h
+        } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        }
+    }
+
+    fn run_events_with<F: Fn(&mut Model)>(
+        ev: &[TestEvent],
+        seed: F,
+    ) -> (Vec<u8>, Vec<usize>, Vec<Prediction>) {
+        let mut enc_state = EncState { enc: BitEncoder::new(), model: Model::new() };
+        seed(&mut enc_state.model);
+        for e in ev {
+            encode_event(&mut enc_state, e);
+        }
+        let enc_trace = enc_state.model.trace.clone();
+        let bytes = enc_state.enc.finish();
+
+        let mut dec_state = DecState { dec: BitDecoder::new(&bytes), model: Model::new() };
+        seed(&mut dec_state.model);
+        let mut decoded = Vec::with_capacity(ev.len());
+        for (idx, e) in ev.iter().enumerate() {
+            let got = decode_event(&mut dec_state, e);
+            assert_eq!(got, e.val, "event {idx} kind {}", e.kind);
+            decoded.push(got);
+        }
+        assert_eq!(enc_trace, dec_state.model.trace, "prediction traces differ");
+        (bytes, decoded, enc_trace)
+    }
+
+    #[test]
+    fn round7_r16_non_four_five_way_high_pr() {
+        assert_eq!(round7_calibrate(1, 12), 1);
+        assert_eq!(round7_calibrate(2048, 12), 1755);
+        assert_eq!(round7_calibrate(4095, 12), 4095);
+        assert_eq!(round7_calibrate(1234, 16), 1234);
+        assert_eq!(round7_calibrate(995, 12), 794);
+        assert_eq!(round7_calibrate(3409, 12), 3229);
+        assert_eq!(4096 * 3409 * 12 / (3409 * 12 + 16 * (4096 - 3409)), 3228);
+
+        let mut m = Model::new();
+        let mid = m.predict(2048, 7, 4, 5, 0x0005, 55, 0);
+        assert_eq!(mid.pr, 2048);
+        assert_eq!(mid.share, 57344);
+        let hmid = hedge_prob(mid.share, mid.pr, mid.base_p);
+        assert_eq!(hmid, 2048);
+        assert_eq!(mid.final_p, 1755);
+
+        let mut lo = 1i32;
+        let mut hi = 4095i32;
+        while lo < hi {
+            let p = (lo + hi) / 2;
+            if m.predict(p, 7, 4, 5, 0x0005, 55, 0).pr >= 256 {
+                hi = p;
+            } else {
+                lo = p + 1;
+            }
+        }
+        let above = m.predict(lo, 7, 4, 5, 0x0005, 55, 0);
+        let below = m.predict(lo - 1, 7, 4, 5, 0x0005, 55, 0);
+        assert!(below.pr < 256);
+        assert!(above.pr >= 256);
+        assert_eq!(below.share, 57344);
+        assert_eq!(above.share, 57344);
+        assert_eq!(below.final_p, hedge_prob(below.share, below.pr, below.base_p));
+        let habove = hedge_prob(above.share, above.pr, above.base_p);
+        assert_eq!(above.final_p, round7_calibrate(habove, 12));
+        assert_ne!(above.final_p, habove);
+
+        let wrong_kind = m.predict(2048, 7, 1, 5, 0x0005, 55, 0);
+        let wrong_nsym = m.predict(2048, 7, 4, 4, 0x0005, 55, 0);
+        assert_eq!(
+            wrong_kind.final_p,
+            hedge_prob(wrong_kind.share, wrong_kind.pr, wrong_kind.base_p)
+        );
+        assert_eq!(
+            wrong_nsym.final_p,
+            hedge_prob(wrong_nsym.share, wrong_nsym.pr, wrong_nsym.base_p)
+        );
+
+        let sel = mid.sel;
+        m.shares[4] = 1;
+        m.bias[sel] = 289_000;
+        let h1 = m.predict(1, 7, 4, 5, 0x0005, 55, 0);
+        assert!(h1.pr >= 256 && h1.pr < 32769);
+        assert_eq!(hedge_prob(h1.share, h1.pr, h1.base_p), 1);
+        assert_eq!(h1.final_p, 1);
+
+        m.shares[4] = 57344;
+        m.bias[sel] = 1_000_000;
+        let h4095 = m.predict(4095, 7, 4, 5, 0x0005, 55, 0);
+        assert_eq!(hedge_prob(h4095.share, h4095.pr, h4095.base_p), 4095);
+        assert_eq!(h4095.final_p, 4095);
+
+        let ic5 = make_icdf(5);
+        let ev: Vec<TestEvent> = [0usize, 4, 3, 1]
+            .into_iter()
+            .map(|val| TestEvent {
+                kind: 4,
+                val,
+                param: 5,
+                site: 2,
+                icdf: ic5,
+                p12: 2048,
+            })
+            .collect();
+        let (_, decoded, trace) = run_events_with(&ev, |_| {});
+        assert_eq!(decoded, vec![0, 4, 3, 1]);
+        assert!(trace.iter().any(|p| {
+            p.kind == 4
+                && p.nsym == 5
+                && p.final_p
+                    == round7_calibrate(hedge_prob(p.share, p.pr, p.base_p), 12)
+                && p.final_p != hedge_prob(p.share, p.pr, p.base_p)
+        }));
+    }
+
+    #[test]
+    fn round7_r17_non_four_six_way_long_list_negative_r05() {
+        assert_eq!(round7_calibrate(1, 14), 1);
+        assert_eq!(round7_calibrate(2048, 14), 1911);
+        assert_eq!(round7_calibrate(4095, 14), 4095);
+        assert_eq!(round7_calibrate(1234, 16), 1234);
+        assert_eq!(round7_calibrate(4, 14), 4);
+        assert_eq!(4096 * 4 * 14 / (4 * 14 + 16 * (4096 - 4)), 3);
+        assert_eq!(round7_calibrate(3769, 14), 3726);
+        assert_eq!(4096 * 3769 * 14 / (3769 * 14 + 16 * (4096 - 3769)), 3726);
+
+        let mut m = Model::new();
+        m.scan_len = 8;
+        let idx = (mix_hash(0, 0) as usize) & m.counts[15].mask();
+        m.counts[15].update_premasked(idx, 0);
+        let hit = m.predict(2048, 7, 4, 6, 0x0006, 55, 0);
+        assert!(hit.inputs[18] < -256);
+        assert_eq!(hit.share, 57344);
+        let expect_pr =
+            squash(((32768_i64 * i64::from(hit.inputs[18])) >> 16) as i32).clamp(1, 4095);
+        assert_eq!(hit.pr, expect_pr);
+        let hhit = hedge_prob(hit.share, hit.pr, hit.base_p);
+        assert_eq!(hit.final_p, round7_calibrate(hhit, 14));
+        assert_ne!(hit.final_p, hhit);
+
+        m.scan_len = 7;
+        let short = m.predict(2048, 7, 4, 6, 0x0006, 55, 0);
+        assert_eq!(short.pr, hit.pr);
+        assert_eq!(short.share, hit.share);
+        assert_eq!(short.final_p, hedge_prob(short.share, short.pr, short.base_p));
+        m.scan_len = 8;
+
+        let mut pos = Model::new();
+        pos.scan_len = 8;
+        let pidx = (mix_hash(0, 0) as usize) & pos.counts[15].mask();
+        pos.counts[15].update_premasked(pidx, 1);
+        let positive = pos.predict(2048, 7, 4, 6, 0x0006, 55, 0);
+        assert!(positive.inputs[18] > 0);
+        assert_eq!(positive.share, 57344);
+        assert_eq!(
+            positive.final_p,
+            hedge_prob(positive.share, positive.pr, positive.base_p)
+        );
+
+        let wrong_kind = m.predict(2048, 7, 1, 6, 0x0006, 55, 0);
+        let wrong_nsym = m.predict(2048, 7, 4, 4, 0x0006, 55, 0);
+        assert_eq!(
+            wrong_kind.final_p,
+            hedge_prob(wrong_kind.share, wrong_kind.pr, wrong_kind.base_p)
+        );
+        assert_eq!(
+            wrong_nsym.final_p,
+            hedge_prob(wrong_nsym.share, wrong_nsym.pr, wrong_nsym.base_p)
+        );
+
+        let sel = hit.sel;
+        m.bias[sel] = -1_000_000;
+        let h1 = m.predict(1, 7, 4, 6, 0x0006, 55, 0);
+        assert_eq!(hedge_prob(h1.share, h1.pr, h1.base_p), 1);
+        assert_eq!(h1.final_p, 1);
+        m.bias[sel] = 1_000_000;
+        let h4095 = m.predict(4095, 7, 4, 6, 0x0006, 55, 0);
+        assert_eq!(hedge_prob(h4095.share, h4095.pr, h4095.base_p), 4095);
+        assert_eq!(h4095.final_p, 4095);
+
+        let ic6 = make_icdf(6);
+        let ev: Vec<TestEvent> = [0usize, 5, 2, 4]
+            .into_iter()
+            .map(|val| TestEvent {
+                kind: 4,
+                val,
+                param: 6,
+                site: 2,
+                icdf: ic6,
+                p12: 2048,
+            })
+            .collect();
+        let (_, decoded, trace) = run_events_with(&ev, |model| {
+            model.scan_len = 8;
+            let i = (mix_hash(0, 0) as usize) & model.counts[15].mask();
+            model.counts[15].update_premasked(i, 0);
+        });
+        assert_eq!(decoded, vec![0, 5, 2, 4]);
+        assert!(trace.iter().any(|p| {
+            p.kind == 4
+                && p.nsym == 6
+                && p.final_p
+                    == round7_calibrate(hedge_prob(p.share, p.pr, p.base_p), 14)
+                && p.final_p != hedge_prob(p.share, p.pr, p.base_p)
+        }));
+    }
+
+    #[test]
+    fn round7_r19_non_four_eight_way_long_list_low_prev_pb() {
+        assert_eq!(round7_calibrate(1, 28), 2);
+        assert_eq!(round7_calibrate(2048, 28), 2607);
+        assert_eq!(round7_calibrate(4095, 28), 4095);
+        assert_eq!(round7_calibrate(1234, 16), 1234);
+        assert_eq!(round7_calibrate(1454, 28), 2010);
+        assert_eq!(4096 * 1454 * 28 / (1454 * 28 + 16 * (4096 - 1454)), 2009);
+        assert_eq!(round7_calibrate(359, 28), 589);
+
+        let mut m = Model::new();
+        m.scan_len = 8;
+        m.prev_pb = 9;
+        let hit = m.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(hit.pr, 2048);
+        assert_eq!(hit.share, 57344);
+        let hhit = hedge_prob(hit.share, hit.pr, hit.base_p);
+        assert_eq!(hhit, 2048);
+        assert_eq!(hit.final_p, 2607);
+        assert_eq!(hit.final_p, round7_calibrate(hhit, 28));
+        assert_ne!(hit.final_p, hhit);
+
+        m.prev_pb = 10;
+        let high_pb = m.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(high_pb.pr, hit.pr);
+        assert_eq!(high_pb.share, hit.share);
+        assert_eq!(high_pb.final_p, hhit);
+        m.prev_pb = 9;
+
+        m.scan_len = 7;
+        let short = m.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(short.pr, hit.pr);
+        assert_eq!(short.share, hit.share);
+        assert_eq!(short.final_p, hhit);
+        m.scan_len = 8;
+
+        let wrong_kind = m.predict(2048, 7, 1, 8, 0x0008, 55, 0);
+        let wrong_nsym = m.predict(2048, 7, 4, 7, 0x0008, 55, 0);
+        assert_eq!(
+            wrong_kind.final_p,
+            hedge_prob(wrong_kind.share, wrong_kind.pr, wrong_kind.base_p)
+        );
+        assert_eq!(
+            wrong_nsym.final_p,
+            hedge_prob(wrong_nsym.share, wrong_nsym.pr, wrong_nsym.base_p)
+        );
+
+        let sel = hit.sel;
+        m.bias[sel] = -1_000_000;
+        let h1 = m.predict(1, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(hedge_prob(h1.share, h1.pr, h1.base_p), 1);
+        assert_eq!(h1.final_p, 2);
+        m.bias[sel] = 1_000_000;
+        let h4095 = m.predict(4095, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(hedge_prob(h4095.share, h4095.pr, h4095.base_p), 4095);
+        assert_eq!(h4095.final_p, 4095);
+
+        let ic8 = make_icdf(8);
+        let ev: Vec<TestEvent> = [0usize, 7, 4, 6]
+            .into_iter()
+            .map(|val| TestEvent {
+                kind: 4,
+                val,
+                param: 8,
+                site: 2,
+                icdf: ic8,
+                p12: 2048,
+            })
+            .collect();
+        let (_, decoded, trace) = run_events_with(&ev, |model| {
+            model.scan_len = 8;
+            model.prev_pb = 9;
+        });
+        assert_eq!(decoded, vec![0, 7, 4, 6]);
+        assert!(trace.iter().any(|p| {
+            p.kind == 4
+                && p.nsym == 8
+                && p.final_p
+                    == round7_calibrate(hedge_prob(p.share, p.pr, p.base_p), 28)
+                && p.final_p != hedge_prob(p.share, p.pr, p.base_p)
+        }));
+    }
+
+    #[test]
+    fn round7_r20_non_four_eight_way_short_list_positive_gap() {
+        assert_eq!(round7_calibrate(1, 10), 1);
+        assert_eq!(round7_calibrate(2048, 10), 1575);
+        assert_eq!(round7_calibrate(4095, 10), 4094);
+        assert_eq!(round7_calibrate(1234, 16), 1234);
+        assert_eq!(round7_calibrate(2873, 10), 2437);
+        assert_eq!(4096 * 2873 * 10 / (2873 * 10 + 16 * (4096 - 2873)), 2436);
+        assert_eq!(round7_calibrate(1441, 10), 1037);
+
+        let idx = (mix_hash(0, 0) as usize) & Model::new().counts[16].mask();
+        let mut m = Model::new();
+        m.counts[16].update_premasked(idx, 1);
+        m.scan_len = 7;
+        m.prev_pb = 10;
+        let hit = m.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert!(hit.inputs[19] >= 256);
+        assert_eq!(hit.pr, 2048);
+        assert_eq!(hit.share, 57344);
+        let hhit = hedge_prob(hit.share, hit.pr, hit.base_p);
+        assert_eq!(hhit, 2048);
+        assert_eq!(hit.final_p, 1575);
+        assert_eq!(hit.final_p, round7_calibrate(hhit, 10));
+        assert_ne!(hit.final_p, hhit);
+
+        let mut neg = Model::new();
+        neg.counts[16].update_premasked(idx, 0);
+        neg.scan_len = 7;
+        neg.prev_pb = 10;
+        let below = neg.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert!(below.inputs[19] < 256);
+        assert_eq!(below.pr, hit.pr);
+        assert_eq!(below.share, hit.share);
+        assert_eq!(below.final_p, hhit);
+
+        m.scan_len = 8;
+        let long = m.predict(2048, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(long.pr, hit.pr);
+        assert_eq!(long.share, hit.share);
+        assert_eq!(long.final_p, hhit);
+        m.scan_len = 7;
+
+        let wrong_kind = m.predict(2048, 7, 1, 8, 0x0008, 55, 0);
+        let wrong_nsym = m.predict(2048, 7, 4, 7, 0x0008, 55, 0);
+        assert_eq!(
+            wrong_kind.final_p,
+            hedge_prob(wrong_kind.share, wrong_kind.pr, wrong_kind.base_p)
+        );
+        assert_eq!(
+            wrong_nsym.final_p,
+            hedge_prob(wrong_nsym.share, wrong_nsym.pr, wrong_nsym.base_p)
+        );
+
+        let sel = hit.sel;
+        m.bias[sel] = -1_000_000;
+        let h1 = m.predict(1, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(hedge_prob(h1.share, h1.pr, h1.base_p), 1);
+        assert_eq!(h1.final_p, 1);
+        m.bias[sel] = 1_000_000;
+        let h4095 = m.predict(4095, 7, 4, 8, 0x0008, 55, 0);
+        assert_eq!(hedge_prob(h4095.share, h4095.pr, h4095.base_p), 4095);
+        assert_eq!(h4095.final_p, 4094);
+
+        let ic8 = make_icdf(8);
+        let ev: Vec<TestEvent> = [0usize, 7, 4, 6]
+            .into_iter()
+            .map(|val| TestEvent {
+                kind: 4,
+                val,
+                param: 8,
+                site: 2,
+                icdf: ic8,
+                p12: 2048,
+            })
+            .collect();
+        let (_, decoded, trace) = run_events_with(&ev, |model| {
+            model.scan_len = 7;
+            model.prev_pb = 10;
+            let i = (mix_hash(0, 0) as usize) & model.counts[16].mask();
+            model.counts[16].update_premasked(i, 1);
+        });
+        assert_eq!(decoded, vec![0, 7, 4, 6]);
+        assert!(trace.iter().any(|p| {
+            p.kind == 4
+                && p.nsym == 8
+                && p.inputs[19] >= 256
+                && p.final_p
+                    == round7_calibrate(hedge_prob(p.share, p.pr, p.base_p), 10)
+                && p.final_p != hedge_prob(p.share, p.pr, p.base_p)
+        }));
+    }
+
+    fn round7_calib(h: i32, k: i64) -> i32 {
+        if k == 16 {
+            h
+        } else {
+            let a = i64::from(h) * k;
+            let d = a + 16 * i64::from(4096 - h);
+            ((4096 * a + d / 2) / d).clamp(1, 4095) as i32
+        }
+    }
+
+    fn assert_round7_wrapper(k: i64, mid: i32, high: i32) {
+        for h in [1, 2048, 4095] {
+            assert_eq!(round7_calib(h, 16), h);
+        }
+        assert_eq!(round7_calib(1, k), 1);
+        assert_eq!(round7_calib(2048, k), mid);
+        assert_eq!(round7_calib(4095, k), high);
+        for h in 1..=4095i32 {
+            let expected = if k == 16 {
+                h
+            } else {
+                let a = i64::from(h) * k;
+                let d = a + 16 * i64::from(4096 - h);
+                let num = 4096 * a;
+                let q = num / d;
+                let r = num % d;
+                let rounded = q + i64::from(2 * r >= d);
+                rounded.clamp(1, 4095) as i32
+            };
+            assert_eq!(round7_calib(h, k), expected, "h={h} k={k}");
+        }
+    }
+
+    fn round7_sign_model(bool_run: u32) -> Model {
+        let mut m = Model::new();
+        m.prev_kind = 5;
+        m.scan_len = 1;
+        m.scan_cursor = 0;
+        m.scan_list[0] = (5u16 << 3) | 1;
+        m.bool_run = bool_run;
+        m
+    }
+
+    #[test]
+    fn round7_r23_sign_after_bool_burst() {
+        assert_round7_wrapper(9, 1475, 4094);
+
+        let mut hit = round7_sign_model(4);
+        let p_hit = hit.predict(2048, 7, 2, 1, 0, 0, 0);
+        let h_hit = hedge_prob(p_hit.share, p_hit.pr, p_hit.base_p);
+        assert_eq!(p_hit.pr, 2048);
+        assert_eq!(p_hit.share, 57344);
+        assert_eq!(p_hit.final_p, round7_calib(h_hit, 9));
+        assert_eq!(p_hit.final_p, 1475);
+        assert_ne!(p_hit.final_p, h_hit);
+
+        let mut miss_below = round7_sign_model(3);
+        let p_below = miss_below.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p_below.pr, p_hit.pr);
+        assert_eq!(p_below.share, p_hit.share);
+        assert_eq!(
+            p_below.final_p,
+            hedge_prob(p_below.share, p_below.pr, p_below.base_p)
+        );
+
+        let mut above = round7_sign_model(7);
+        let p_above = above.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(p_above.pr, p_hit.pr);
+        assert_eq!(p_above.share, p_hit.share);
+        assert_eq!(p_above.final_p, round7_calib(h_hit, 9));
+
+        let mut no_cursor = round7_sign_model(4);
+        no_cursor.scan_len = 0;
+        let p_no_cursor = no_cursor.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(
+            p_no_cursor.final_p,
+            hedge_prob(p_no_cursor.share, p_no_cursor.pr, p_no_cursor.base_p)
+        );
+
+        let mut after_unary = round7_sign_model(4);
+        after_unary.prev_kind = 3;
+        let p_unary = after_unary.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(
+            p_unary.final_p,
+            hedge_prob(p_unary.share, p_unary.pr, p_unary.base_p)
+        );
+
+        let mut two_sym = round7_sign_model(4);
+        let p_two = two_sym.predict(2048, 7, 2, 2, 1, 0, 0);
+        assert_eq!(
+            p_two.final_p,
+            hedge_prob(p_two.share, p_two.pr, p_two.base_p)
+        );
+
+        let mut cdf = round7_sign_model(4);
+        let p_cdf = cdf.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(
+            p_cdf.final_p,
+            hedge_prob(p_cdf.share, p_cdf.pr, p_cdf.base_p)
+        );
+
+        let ev = TestEvent {
+            kind: 2,
+            val: 1,
+            param: 1,
+            site: 7,
+            icdf: [0; 16],
+            p12: 2048,
+        };
+        let mut enc_state = EncState {
+            enc: BitEncoder::new(),
+            model: round7_sign_model(4),
+        };
+        encode_event(&mut enc_state, &ev);
+        let bytes = enc_state.enc.finish();
+        let mut dec_state = DecState {
+            dec: BitDecoder::new(&bytes),
+            model: round7_sign_model(4),
+        };
+        assert_eq!(decode_event(&mut dec_state, &ev), 1);
+        assert_eq!(enc_state.model.trace, dec_state.model.trace);
+        let p_trace = &enc_state.model.trace[0];
+        assert_eq!(
+            p_trace.final_p,
+            round7_calib(
+                hedge_prob(p_trace.share, p_trace.pr, p_trace.base_p),
+                9
+            )
+        );
+        assert_eq!(p_trace.final_p, 1475);
+    }
+
+    #[test]
+    fn round7_r25_wide_literal_neutral_prefix() {
+        assert_round7_wrapper(14, 1911, 4095);
+
+        let hist = 0x1234u32;
+        let node = 1u32;
+        let nsym = 3u32;
+        let d = (nsym - 1).saturating_sub(node).min(6);
+        let prefix = hist & ((1u32 << d) - 1);
+        let mut probe = Model::new();
+        probe.hist = hist;
+        let idx2 = (mix_hash(mix_hash(nsym, node), prefix) as usize)
+            & probe.counts[1].mask();
+        assert!(stretch(probe.counts[1].p_premasked(idx2)).clamp(-768, 768) < 1);
+
+        let mut hit = Model::new();
+        hit.hist = hist;
+        let p_hit = hit.predict(2048, 7, 2, nsym, node, 0, 0);
+        assert!(p_hit.inputs[2] < 1);
+        assert_eq!(p_hit.pr, 2048);
+        assert_eq!(p_hit.share, 57344);
+        let h_hit = hedge_prob(p_hit.share, p_hit.pr, p_hit.base_p);
+        assert_eq!(p_hit.final_p, round7_calib(h_hit, 14));
+        assert_eq!(p_hit.final_p, 1911);
+        assert_ne!(p_hit.final_p, h_hit);
+
+        let mut miss = Model::new();
+        miss.hist = hist;
+        let mut n_updates = 0usize;
+        while stretch(miss.counts[1].p_premasked(idx2)).clamp(-768, 768) < 1 {
+            miss.counts[1].update_premasked(idx2, 1);
+            n_updates += 1;
+            assert!(n_updates < 100);
+        }
+        let p_miss = miss.predict(2048, 7, 2, nsym, node, 0, 0);
+        assert!(p_miss.inputs[2] >= 1);
+        assert_eq!(p_miss.share, 57344);
+        assert_eq!(
+            p_miss.final_p,
+            hedge_prob(p_miss.share, p_miss.pr, p_miss.base_p)
+        );
+        assert!(p_miss.pr > p_hit.pr);
+
+        let mut nsym2 = Model::new();
+        nsym2.hist = hist;
+        let p_nsym2 = nsym2.predict(2048, 7, 2, 2, 0, 0, 0);
+        assert!(p_nsym2.inputs[2] < 1);
+        assert_eq!(
+            p_nsym2.final_p,
+            hedge_prob(p_nsym2.share, p_nsym2.pr, p_nsym2.base_p)
+        );
+
+        let mut nsym1 = Model::new();
+        nsym1.hist = hist;
+        let p_nsym1 = nsym1.predict(2048, 7, 2, 1, 0, 0, 0);
+        assert_eq!(
+            p_nsym1.final_p,
+            hedge_prob(p_nsym1.share, p_nsym1.pr, p_nsym1.base_p)
+        );
+
+        let mut cdf = Model::new();
+        let p_cdf = cdf.predict(2048, 7, 4, 4, 4, 0, 0);
+        assert_eq!(
+            p_cdf.final_p,
+            hedge_prob(p_cdf.share, p_cdf.pr, p_cdf.base_p)
+        );
+
+        let ev = TestEvent {
+            kind: 2,
+            val: 5,
+            param: 3,
+            site: 9,
+            icdf: [0; 16],
+            p12: 2048,
+        };
+        let (_, decoded, trace) = run_events(std::slice::from_ref(&ev));
+        assert_eq!(decoded, vec![5]);
+        let p_trace = &trace[0];
+        assert!(p_trace.inputs[2] < 1);
+        assert_eq!(p_trace.final_p, 1911);
+        assert_eq!(
+            p_trace.final_p,
+            round7_calib(
+                hedge_prob(p_trace.share, p_trace.pr, p_trace.base_p),
+                14
+            )
+        );
     }
 }
