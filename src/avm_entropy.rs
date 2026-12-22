@@ -936,6 +936,11 @@ struct Model {
     hits20: u32,
     ext20: u32,
     sig20: [i32; 1024],
+    fit21: [(i64, i64); 25 * 16],
+    jobs21: [(usize, i64); 16],
+    n21: usize,
+    err21: [i16; 1024],
+    pos21: usize,
     #[cfg(test)]
     trace: Vec<Prediction>,
 }
@@ -1125,6 +1130,11 @@ impl Model {
             hits20: 0,
             ext20: 0,
             sig20: [0; 1024],
+            fit21: [(0, 0); 25 * 16],
+            jobs21: [(0, 0); 16],
+            n21: 0,
+            err21: [0; 1024],
+            pos21: 1024,
             #[cfg(test)]
             trace: Vec::new(),
         }
@@ -2648,6 +2658,97 @@ impl Model {
             let d = rounddiv(sum20, 256).clamp(-2048, 2048);
             out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
         }
+        // P21: spatial feature slopes trained against final error.
+        self.n21 = 0;
+        self.pos21 = 1024;
+        let mut total21 = 0i64;
+        let mut add21 = |id: usize, k: u32, f: i32| {
+            if f == 0 {
+                return;
+            }
+            let i = (id - 1) * 16 + k as usize;
+            let f = i64::from(f.clamp(-8, 8));
+            let (a, b) = self.fit21[i];
+            total21 += (4096 * a * f / (b + (1 << 24))).clamp(-1024, 1024);
+            self.jobs21[self.n21] = (i, f);
+            self.n21 += 1;
+        };
+        if root || inner {
+            let t = r.saturating_sub(1) as usize;
+            let l = |i: i32, j: i32| scan_plane_off(&self.plane, x as i32 + i, y as i32 + j) as i32;
+            let back = |d: usize| {
+                let (a, b) = XY[(t + d).min(1023)];
+                if t + d > 1023 {
+                    0
+                } else {
+                    self.plane[32 * a as usize + b as usize] as i32
+                }
+            };
+            let g = 4 * B(x * y == 0) + 2 * B(u + v > 0) + B(base_p >= 2048);
+            let j = 2 * match node {
+                2 => 0,
+                4 => 1,
+                0x104 => 2,
+                0x204 => 3,
+                _ => 4,
+            } + B(x * y == 0);
+            let er = |i: u32, j: u32| {
+                if i < 32 && j < 32 {
+                    i32::from(self.err21[(32 * i + j) as usize]) / 512
+                } else {
+                    0
+                }
+            };
+            if root {
+                self.pos21 = 32 * x as usize + y as usize;
+                add21(1, g, 3 * (l(2, -1) + l(-1, 2)));
+                add21(2, g, 3 * (l(3, 0) + l(0, 3)));
+                add21(3, g, 3 * (l(2, -2) + l(3, -3)));
+                add21(4, g, 2 * (l(1, 2) + l(2, 1) + l(2, 2)));
+                add21(5, g, 2 * (l(2, 0) - l(0, 2)) * S(x > y));
+                if (10..32).contains(&end) {
+                    add21(6, g, 4 * back(4));
+                }
+                if (36..128).contains(&end) {
+                    add21(7, g, 4 * back(8));
+                }
+                if (136..512).contains(&end) {
+                    add21(8, g, 4 * back(16));
+                }
+                add21(21, g, er(x + 1, y) + er(x, y + 1));
+                add21(22, g, if y > 0 { er(x + 1, y - 1) } else { 0 });
+                add21(23, g, er(x + 1, y + 1) + er(x + 2, y) + er(x, y + 2));
+            }
+            if inner {
+                add21(12, j, 2 * (l(3, 0) + l(0, 3) + l(2, 0) + l(0, 2)));
+                add21(14, j, 2 * (l(1, 2) + l(2, 1) + l(2, 2)));
+                add21(15, j, 2 * (back(4) + back(8) + back(16)));
+                add21(24, j, i32::from(self.err21[(32 * x + y) as usize]) / 512);
+            }
+        }
+        if sign {
+            let en = self.scan_list[self.scan_cursor];
+            let (a, b) = XY[usize::from(en >> 3).min(1023)];
+            let g = 4 * B(en & 7 > 1) + 2 * B(a == 0) + B(b == 0);
+            let s = |i: i32, j: i32| {
+                let (i, j) = (i + i32::from(a), j + i32::from(b));
+                if (0..32).contains(&i) && (0..32).contains(&j) {
+                    self.sig20[(32 * i + j) as usize]
+                } else {
+                    0
+                }
+            };
+            add21(16, g, 6 * s(2, 0));
+            add21(17, g, 6 * s(0, 2));
+            add21(19, g, 6 * s(2, -2));
+            add21(20, g, 4 * (s(2, -1) + s(-1, 2)));
+            add21(25, g, 6 * s(1, 0) * s(0, 1) * s(1, 1));
+        }
+        if self.bit_pos >= 32768 {
+            let p = i64::from(out);
+            let d = rounddiv(total21, 2).clamp(-2048, 2048);
+            out = (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095);
+        }
         let final_p = out;
         let pred = Prediction {
             pr,
@@ -2790,6 +2891,19 @@ impl Model {
         if let Some(loc) = pred.scan_sign_loc {
             let (a, b) = XY[loc.min(1023)];
             self.sig20[32 * a as usize + b as usize] = 2 * bit as i32 - 1;
+        }
+        // U21: train spatial feature slopes from bit zero.
+        for &(i, f) in &self.jobs21[..self.n21] {
+            let (a, b) = &mut self.fit21[i];
+            *a += f * e15;
+            *b += f * f * h15;
+            if (*a).abs().max(*b) >= 1 << 32 {
+                *a /= 2;
+                *b /= 2;
+            }
+        }
+        if self.pos21 < 1024 {
+            self.err21[self.pos21] = e15 as i16;
         }
         let i15 = pred.kind as usize;
         let e = e15 as i32;
@@ -3103,6 +3217,7 @@ impl Model {
     #[inline]
     fn sym_end(&mut self, nsyms: usize, lo: usize, shape: u32) {
         if nsyms == 3 {
+            self.err21 = [0; 1024];
             self.rows20 = [0; 32];
             self.cols20 = [0; 32];
             self.sig20 = [0; 1024];
@@ -23117,4 +23232,395 @@ mod tests {
         assert!(vm.cell20[10 * 512..].iter().all(|&c| c == (0, 0)));
         assert_eq!(&vm.meta20[5..], &[(0i64, 0i64); 20]);
     }
+
+    const R21_ACTIVE: [bool; 5] = [true, true, true, true, true];
+
+    fn r21_term(a: i64, b: i64, f: i32) -> i64 {
+        let f = i64::from(f.clamp(-8, 8));
+        (4096 * a * f / (b + (1 << 24))).clamp(-1024, 1024)
+    }
+
+    fn r21_apply(out: i32, total: i64) -> i32 {
+        let p = i64::from(out);
+        let d = rounddiv(total, 2).clamp(-2048, 2048);
+        (out + rounddiv(p * (4096 - p) * d, 1 << 24) as i32).clamp(1, 4095)
+    }
+
+    fn r21_assert_models_equal(a: &Model, b: &Model) {
+        r20_assert_models_equal(a, b);
+        assert_eq!(a.fit21, b.fit21);
+        assert_eq!(a.jobs21, b.jobs21);
+        assert_eq!(a.n21, b.n21);
+        assert_eq!(a.err21, b.err21);
+        assert_eq!(a.pos21, b.pos21);
+    }
+
+    fn r21_ref_feature(m: &Model, id: usize, x: u32, y: u32) -> i32 {
+        let l = |i: i32, j: i32| scan_plane_off(&m.plane, x as i32 + i, y as i32 + j) as i32;
+        match id {
+            1 => 3 * (l(2, -1) + l(-1, 2)),
+            2 => 3 * (l(3, 0) + l(0, 3)),
+            3 => 3 * (l(2, -2) + l(3, -3)),
+            4 => 2 * (l(1, 2) + l(2, 1) + l(2, 2)),
+            5 => 2 * (l(2, 0) - l(0, 2)) * if x > y { 1 } else { -1 },
+            _ => 0,
+        }
+    }
+
+    fn r21_ref_g(m: &Model, x: u32, y: u32, base_p: i32) -> u32 {
+        let u = scan_plane_at(&m.plane, x + 1, y);
+        let v = scan_plane_at(&m.plane, x, y + 1);
+        4 * u32::from(x * y == 0) + 2 * u32::from(u + v > 0) + u32::from(base_p >= 2048)
+    }
+
+    fn r21_expected_jobs(m: &Model, r: u32, base_p: i32) -> Vec<(usize, i64)> {
+        let (x8, y8) = XY[r.saturating_sub(1) as usize];
+        let (x, y) = (u32::from(x8), u32::from(y8));
+        let g = r21_ref_g(m, x, y, base_p);
+        let mut out = Vec::new();
+        for id in 1..=5 {
+            if !R21_ACTIVE[id - 1] {
+                continue;
+            }
+            let f = r21_ref_feature(m, id, x, y).clamp(-8, 8);
+            if f != 0 {
+                out.push(((id - 1) * 16 + g as usize, i64::from(f)));
+            }
+        }
+        out
+    }
+
+    fn r21_assert_jobs(m: &Model, r: u32, base_p: i32) {
+        let want = r21_expected_jobs(m, r, base_p);
+        assert_eq!(m.n21, want.len());
+        assert_eq!(&m.jobs21[..m.n21], &want[..]);
+    }
+
+    fn r21_arm_all(m: &mut Model) {
+        // r=25 -> (3,3); all five features distinct, g=0 at pbase 1000.
+        m.plane[32 * 5 + 2] = 1; // R01
+        m.plane[32 * 6 + 3] = 2; // R02
+        m.plane[32 * 5 + 1] = 3; // R03 -> clamp 8
+        m.plane[32 * 4 + 5] = 1; // R04
+        m.plane[32 * 5 + 4] = 1;
+        m.plane[32 * 5 + 3] = 5; // R05 -> clamp -8 at x==y
+    }
+
+    fn r21_arm_one(m: &mut Model, id: usize) {
+        // r=25 -> (3,3), one in-bounds tap of the selected feature.
+        let idx = match id {
+            1 => 32 * 5 + 2,
+            2 => 32 * 6 + 3,
+            3 => 32 * 5 + 1,
+            4 => 32 * 4 + 5,
+            5 => 32 * 5 + 3,
+            _ => 0,
+        };
+        m.plane[idx] = 1;
+    }
+
+    fn r21_first_active() -> usize {
+        (1..=5).find(|&id| R21_ACTIVE[id - 1]).unwrap()
+    }
+
+    #[test]
+    fn round21_scaffold_zero_init_signed_rounding_and_clamp() {
+        let fresh = Model::new();
+        assert_eq!(fresh.fit21, [(0i64, 0i64); 25 * 16]);
+        assert_eq!(fresh.jobs21, [(0usize, 0i64); 16]);
+        assert_eq!(fresh.n21, 0);
+        assert_eq!(fresh.err21, [0i16; 1024]);
+        assert_eq!(fresh.pos21, 1024);
+        assert_eq!(N_COUNTERS, 32);
+        assert_eq!(NEW_COUNTERS, 3);
+        assert_eq!(R13_N_TABLES, 10);
+        assert_eq!(N_INPUTS, 59);
+        assert_eq!(N_SETS, 573);
+
+        let mut m = r19_root_model(25, &[]);
+        r21_arm_all(&mut m);
+        let p = r19_root_predict(&mut m, 1000);
+        r21_assert_jobs(&m, 25, 1000);
+        assert!(m.n21 <= 16);
+        assert_eq!(m.pos21, 99);
+        assert_eq!(p.final_p, m.p20);
+        for id in 1..=5 {
+            let row = &m.fit21[(id - 1) * 16..id * 16];
+            assert!(row.iter().all(|&v| v == (0, 0)), "id={id}");
+        }
+
+        // Signed slope terms truncate toward zero; rounddiv halves symmetrically.
+        let id = r21_first_active();
+        let idx = (id - 1) * 16;
+        let mut probe = r19_root_model(25, &[]);
+        r21_arm_one(&mut probe, id);
+        let f = r21_ref_feature(&probe, id, 3, 3).clamp(-8, 8);
+        assert_ne!(f, 0);
+        assert!((4096i64 * 12800 * i64::from(f)) % (1 << 24) != 0 || f == 0);
+        let pos_term = r21_term(12800, 0, f);
+        let neg_term = r21_term(-12800, 0, f);
+        assert_eq!(neg_term, -pos_term);
+        for &(a, term) in &[(12800i64, pos_term), (-12800, neg_term)] {
+            let mut s = r19_root_model(25, &[]);
+            r21_arm_one(&mut s, id);
+            s.bit_pos = 32768;
+            s.fit21[idx] = (a, 0);
+            let ps = r19_root_predict(&mut s, 1000);
+            assert_eq!(s.n21, 1);
+            assert_eq!(s.jobs21[0], (idx, i64::from(f)));
+            assert_eq!(ps.final_p, r21_apply(s.p20, term));
+        }
+
+        // Feature and term clamp to +/-8 and +/-1024.
+        for &sign in &[1i64, -1] {
+            let mut big = r19_root_model(25, &[]);
+            r21_arm_one(&mut big, id);
+            big.plane[32 * 5 + 2] = 9; // clamp feature if R01 is the active id
+            big.bit_pos = 32768;
+            big.fit21[idx] = (sign * (1 << 40), 0);
+            let pb = r19_root_predict(&mut big, 1000);
+            let want_f = r21_expected_jobs(&big, 25, 1000)[0].1 as i32;
+            assert!(want_f == 8 || want_f == -8 || want_f == 6 || want_f == 3 || want_f == 2);
+            let want = r21_term(sign * (1 << 40), 0, want_f);
+            assert_eq!(want, if sign * i64::from(want_f) > 0 { 1024 } else { -1024 });
+            assert_eq!(pb.final_p, r21_apply(big.p20, want));
+        }
+
+        // U21 trains from jobs and writes the root residual; halves at 2^32.
+        for &bit in &[1u32, 0] {
+            let mut u = r19_root_model(25, &[]);
+            r21_arm_one(&mut u, id);
+            let a0 = if bit == 1 { (1i64 << 32) - 1 } else { -((1i64 << 32) - 1) };
+            let b0 = 5i64;
+            u.fit21[idx] = (a0, b0);
+            let pu = r19_root_predict(&mut u, 1000);
+            let f = r21_expected_jobs(&u, 25, 1000)[0].1;
+            let e15 = 4096 * i64::from(bit) - i64::from(pu.final_p);
+            let h15 = (i64::from(pu.final_p) * (4096 - i64::from(pu.final_p)) + 2048) >> 12;
+            u.update(bit, &pu);
+            let mut a1 = a0 + f * e15;
+            let mut b1 = b0 + f * f * h15;
+            assert!(a1.abs().max(b1) >= 1 << 32);
+            a1 /= 2;
+            b1 /= 2;
+            assert_eq!(u.fit21[idx], (a1, b1), "bit={bit}");
+            assert_eq!(u.err21[99], e15 as i16);
+        }
+    }
+
+    #[test]
+    fn round21_warm_gate_32767_32768_jobs_and_residual_reset() {
+        let id = r21_first_active();
+        let idx = (id - 1) * 16;
+        let mut probe = r19_root_model(25, &[]);
+        r21_arm_one(&mut probe, id);
+        let f = r21_ref_feature(&probe, id, 3, 3).clamp(-8, 8);
+        let total = r21_term(12800, 0, f);
+        assert_ne!(total, 0);
+
+        // 32767 computes jobs but does not apply P21; 32768 applies.
+        let mut pre = r19_root_model(25, &[]);
+        r21_arm_one(&mut pre, id);
+        pre.bit_pos = 32767;
+        pre.fit21[idx] = (12800, 0);
+        let pp = r19_root_predict(&mut pre, 1000);
+        assert_eq!(pre.n21, 1);
+        assert_eq!(pp.final_p, pre.p20);
+
+        let mut warm = r19_root_model(25, &[]);
+        r21_arm_one(&mut warm, id);
+        warm.bit_pos = 32768;
+        warm.fit21[idx] = (12800, 0);
+        let pw = r19_root_predict(&mut warm, 1000);
+        assert_eq!(warm.n21, 1);
+        assert_eq!(pw.final_p, r21_apply(warm.p20, total));
+
+        // Feature zero clears n21 so stale jobs are never trained.
+        let mut stale = r19_root_model(25, &[]);
+        r21_arm_all(&mut stale);
+        let ps = r19_root_predict(&mut stale, 1000);
+        r21_assert_jobs(&stale, 25, 1000);
+        let stale_slot = stale.jobs21[0];
+        stale.update(1, &ps);
+        let before = stale.fit21;
+        stale.plane = [0; 1024];
+        let pz = r19_root_predict(&mut stale, 1000);
+        assert_eq!(stale.n21, 0);
+        assert_eq!(stale.jobs21[0], stale_slot);
+        stale.update(0, &pz);
+        assert_eq!(stale.fit21, before);
+        assert_eq!(stale.err21[99], (4096 * 0 - i64::from(pz.final_p)) as i16);
+
+        // Non-root / inner / extension / inactive routes emit no jobs and
+        // reset pos21 to the sentinel; update leaves err21 and fit21 untouched.
+        let mut cases = Vec::new();
+        let mut inner = r19_root_model(25, &[]);
+        r21_arm_all(&mut inner);
+        cases.push((inner, 2u32, 4u32, 0x0002u32));
+        let mut ext = r19_root_model(25, &[]);
+        r21_arm_all(&mut ext);
+        ext.scan_ext = true;
+        cases.push((ext, 7u32, 4u32, 0x0001_0004u32));
+        let mut inact = r19_root_model(25, &[]);
+        r21_arm_all(&mut inact);
+        inact.scan_active = false;
+        cases.push((inact, 7u32, 4u32, 0x0001_0004u32));
+        for (mut m, site, kind, node) in cases {
+            m.err21[99] = 77;
+            m.pos21 = 99;
+            let p = m.predict(1000, site, kind, 4, node, 0, 0);
+            assert_eq!(m.pos21, 1024);
+            m.update(1, &p);
+            assert_eq!(m.err21[99], 77);
+            for id in 1..=5 {
+                assert!(m.fit21[(id - 1) * 16..id * 16]
+                    .iter()
+                    .all(|&v| v == (0i64, 0i64)));
+            }
+        }
+
+        // sym_end resets err21 only for the nsyms == 3 symbol-end path.
+        let mut e3 = Model::new();
+        e3.err21[0] = 1;
+        e3.err21[1023] = -2;
+        e3.sym_end(3, 0, 0);
+        assert_eq!(e3.err21, [0i16; 1024]);
+        let mut e4 = Model::new();
+        e4.err21[0] = 1;
+        e4.err21[1023] = -2;
+        e4.sym_end(4, 0, 0);
+        assert_eq!(e4.err21[0], 1);
+        assert_eq!(e4.err21[1023], -2);
+    }
+
+    #[test]
+    fn round21_r01_r05_mapping_guards_and_exclusions() {
+        // Full job set mapping, only enabled rows touched by update.
+        let mut m = r19_root_model(25, &[]);
+        r21_arm_all(&mut m);
+        let p = r19_root_predict(&mut m, 1000);
+        r21_assert_jobs(&m, 25, 1000);
+        assert_eq!(m.n21, R21_ACTIVE.iter().filter(|&&v| v).count());
+        assert!(m.n21 <= 5);
+        for (k, &(i, f)) in m.jobs21[..m.n21].iter().enumerate() {
+            assert!(i < 25 * 16);
+            assert_eq!(i % 16, 0, "g=0 at pbase 1000; job {k}");
+            let id = i / 16 + 1;
+            assert!(R21_ACTIVE[id - 1]);
+            assert_eq!(f, r21_ref_feature(&m, id, 3, 3).clamp(-8, 8) as i64);
+        }
+        m.update(1, &p);
+        for id in 1..=5 {
+            let row = &m.fit21[(id - 1) * 16..id * 16];
+            if R21_ACTIVE[id - 1] {
+                assert!(row.iter().any(|&v| v != (0, 0)), "id={id}");
+            } else {
+                assert!(row.iter().all(|&v| v == (0, 0)), "id={id}");
+            }
+        }
+
+        // g = 4*(x*y==0) + 2*(u+v>0) + (base_p>=2048) mapping.
+        let mut hi = r19_root_model(25, &[]);
+        r21_arm_all(&mut hi);
+        let _ = r19_root_predict(&mut hi, 2048);
+        r21_assert_jobs(&hi, 25, 2048);
+        assert!(r21_ref_g(&hi, 3, 3, 2048) == 1);
+
+        let mut uv = r19_root_model(25, &[]);
+        r21_arm_all(&mut uv);
+        uv.plane[32 * 4 + 3] = 1; // u
+        let _ = r19_root_predict(&mut uv, 1000);
+        assert_eq!(r21_ref_g(&uv, 3, 3, 1000), 2);
+        r21_assert_jobs(&uv, 25, 1000);
+
+        let mut xy0 = r19_root_model(7, &[]); // (0,3), x*y == 0
+        for &idx in &[32 * 2 + 2, 32 * 3 + 3, 32 * 2 + 1, 32 * 5 + 1, 32 * 2 + 3] {
+            xy0.plane[idx] = 1;
+        }
+        let _ = r19_root_predict(&mut xy0, 1000);
+        assert_eq!(r21_ref_g(&xy0, 0, 3, 1000), 4);
+        r21_assert_jobs(&xy0, 7, 1000);
+
+        // Wrong-tap exclusion: R02 taps alone must not emit any enabled other ID.
+        let mut ex = r19_root_model(25, &[]);
+        ex.plane[32 * 6 + 3] = 5; // only R02-tap l(3,0)
+        ex.plane[32 * 3 + 6] = 5; // only R02-tap l(0,3)
+        let _ = r19_root_predict(&mut ex, 1000);
+        r21_assert_jobs(&ex, 25, 1000);
+
+        // R05 orientation: x>y is +, x==y ties toward negative.
+        if R21_ACTIVE[4] {
+            let mut gt = r19_root_model(6, &[]); // (2,0), x>y
+            gt.plane[32 * 4] = 5; // l(2,0)
+            let _ = r19_root_predict(&mut gt, 1000);
+            assert_eq!(gt.jobs21[0].1, 8);
+            let mut eq = r19_root_model(25, &[]); // (3,3), x==y
+            eq.plane[32 * 5 + 3] = 5; // l(2,0)
+            let _ = r19_root_predict(&mut eq, 1000);
+            assert_eq!(eq.jobs21[0].1, -8);
+        }
+
+        // Root flag requires node 0x10004, active, and !scan_ext.
+        for &(node, ext, active) in &[
+            (0x0001_0004u32, false, true),
+            (0x0002u32, false, true),
+            (0x0001_0004u32, true, true),
+            (0x0001_0004u32, false, false),
+        ] {
+            let mut g = r19_root_model(25, &[]);
+            r21_arm_all(&mut g);
+            g.scan_ext = ext;
+            g.scan_active = active;
+            let _ = g.predict(1000, 7, 4, 4, node, 0, 0);
+            if node == 0x0001_0004 && active && !ext {
+                assert!(g.n21 > 0);
+            } else {
+                assert_eq!(g.pos21, 1024);
+                assert!(g.jobs21[..g.n21]
+                    .iter()
+                    .all(|&(i, _)| !((0..5 * 16).contains(&i))));
+            }
+        }
+    }
+
+    #[test]
+    fn round21_codec_parity_through_warmup() {
+        let configure = |m: &mut Model| {
+            *m = r19_root_model(25, &[]);
+            r21_arm_all(m);
+            m.bit_pos = 32767;
+            for id in 1..=5 {
+                if R21_ACTIVE[id - 1] {
+                    m.fit21[(id - 1) * 16] = (12800, 0);
+                }
+            }
+        };
+        let entries: Vec<(u32, i32)> = (0..24)
+            .map(|k| {
+                let bit = ((k * 5 + k / 3) & 1) as u32;
+                let pbase = 512 + ((k * 197) % 3000) as i32;
+                (bit, pbase)
+            })
+            .collect();
+        let mut em = Model::new();
+        configure(&mut em);
+        let mut enc = EncState { enc: BitEncoder::new(), model: em };
+        for &(bit, pbase) in &entries {
+            enc.code_bit(bit, pbase, 7, 4, 4, 0x0001_0004, 0, 0);
+        }
+        let trace = enc.model.trace.clone();
+        let raw = enc.enc.finish();
+        let mut dm = Model::new();
+        configure(&mut dm);
+        let mut dec = DecState { dec: BitDecoder::new(&raw), model: dm };
+        for &(bit, pbase) in &entries {
+            assert_eq!(dec.code_bit(pbase, 7, 4, 4, 0x0001_0004, 0, 0), bit);
+        }
+        assert_eq!(trace, dec.model.trace);
+        r21_assert_models_equal(&enc.model, &dec.model);
+        assert!(enc.model.bit_pos >= 32768);
+        assert!(enc.model.fit21.iter().any(|&(a, b)| a != 0 || b != 0));
+        assert!(enc.model.err21.iter().any(|&e| e != 0));
+    }
+
 }
