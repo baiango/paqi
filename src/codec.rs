@@ -340,11 +340,10 @@ pub(crate) const KIND_FLAT: u8 = 7;
 pub(crate) const KIND_FLAT_V2: u8 = 8;
 pub(crate) const RGB_FLAT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
-pub(crate) const FLAT_RAW_FEATURE: u32 = 1 << 6;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 =
-    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE;
+    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE;
 
 #[inline]
 pub(crate) fn is_flat_kind(kind: u8) -> bool {
@@ -429,8 +428,8 @@ fn validate_v19_header(
                     feature_mask & !FLAT_V2_FEATURES_IMPLEMENTED
                 ));
             }
-            if feature_mask & (FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE) == 0 {
-                return Err("v19 kind 8 requires a flat transform feature".into());
+            if feature_mask & FLAT_JOINT_FEATURE == 0 {
+                return Err("v19 kind 8 requires the joint plateau feature".into());
             }
             if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
                 return Err("v19 flat RGB stream cannot use alpha routes".into());
@@ -1551,9 +1550,7 @@ pub fn encode_with_profile(
                 }
                 ImageProfile::Flat => {
                     if let Some(mask) = select_flat_mask(img) {
-                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
-                            | FLAT_JOINT_FEATURE
-                            | FLAT_RAW_FEATURE;
+                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED) | FLAT_JOINT_FEATURE;
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
                 }
@@ -1674,7 +1671,7 @@ fn encode_flat_v2(
     feature_mask: u32,
 ) -> Result<Vec<u8>, String> {
     if feature_mask & !FLAT_V2_FEATURES_IMPLEMENTED != 0
-        || feature_mask & (FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE) == 0
+        || feature_mask & FLAT_JOINT_FEATURE == 0
     {
         return Err("invalid kind-8 feature mask".into());
     }
@@ -1689,15 +1686,6 @@ fn encode_flat_v2(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    if feature_mask & FLAT_RAW_FEATURE != 0 {
-        let ch = work.channels as usize;
-        for px in work.samples.chunks_exact_mut(ch) {
-            let g = px[1] as i32;
-            for i in [0usize, 2] {
-                px[i] = ((px[i] as i32 + g) & 255) as u16;
-            }
-        }
-    }
     encode_workspace_with_kind(
         img,
         &work,
@@ -2552,8 +2540,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     if total_samples > MAX_SAMPLES {
         return Err("image is too large to decode".into());
     }
-    let flat_v2 = header.kind == KIND_FLAT_V2;
-    let raw_lift = flat_v2 && header.feature_mask & FLAT_RAW_FEATURE != 0;
     let samples: Vec<u16> = if header.tuning.format_version == 19 {
         decode_structural(
             header.width,
@@ -2644,14 +2630,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             color_inverse_aligned(&mut img, dx_r, dx_b);
         }
         color => color_inverse(&mut img, color),
-    }
-    if raw_lift {
-        for px in img.samples.chunks_exact_mut(ch) {
-            let g = px[1] as i32;
-            for i in [0usize, 2] {
-                px[i] = ((px[i] as i32 - g).rem_euclid(256)) as u16;
-            }
-        }
     }
     let got = crc32_image(&img);
     if got != header.crc {
@@ -3789,18 +3767,12 @@ mod tests {
         assert_eq!(flat[5], 19);
         let fh = read_header(&flat).unwrap();
         assert_eq!(fh.kind, KIND_FLAT_V2);
-        assert_eq!(
-            fh.feature_mask,
-            FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 0x1e
-        );
+        assert_eq!(fh.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
         assert_eq!(fh.tuning.format_version, 18);
         let (back, h2) = decode(&flat).unwrap();
         assert_eq!(back, img);
         assert_eq!(h2.kind, KIND_FLAT_V2);
-        assert_eq!(
-            h2.feature_mask,
-            FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 0x1e
-        );
+        assert_eq!(h2.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
 
         let opaque = v19_route_image(24, 16, true);
         let fro = encode_with_profile(
@@ -3813,7 +3785,7 @@ mod tests {
         .unwrap();
         let oh = read_header(&fro).unwrap();
         assert_eq!(oh.kind, KIND_FLAT_V2);
-        assert_eq!(oh.feature_mask, FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 1);
+        assert_eq!(oh.feature_mask, FLAT_JOINT_FEATURE | 1);
         assert_eq!(decode(&fro).unwrap().0, opaque);
 
         let rgb: ImageData = {
@@ -3845,7 +3817,7 @@ mod tests {
         .unwrap();
         let rh = read_header(&frgb).unwrap();
         assert_eq!(rh.kind, KIND_FLAT_V2);
-        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE);
+        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE);
         assert_eq!(decode(&frgb).unwrap().0, rgb);
 
         // Default encode_with remains the default profile.
