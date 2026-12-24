@@ -695,7 +695,7 @@ pub(crate) fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
     }
 }
 
-const FLAT_VARIANT_MASK: u32 = 0x1f;
+const FLAT_VARIANT_MASK: u32 = 0x501f;
 
 #[inline]
 fn flat_b(v: i32) -> i32 {
@@ -755,6 +755,12 @@ struct FlatCtxEntry {
     byte: u8,
     conf: u8,
     valid: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FlatK08Entry {
+    tag: u64,
+    counts: [u16; 6],
 }
 
 struct PredExpert {
@@ -2265,6 +2271,31 @@ pub struct Model<
     flat_j05_vals: [u8; 80],
     flat_j05_vw: [u32; 80],
     flat_j05_n: u8,
+    flat_g08_ok: bool,
+    flat_k08: Vec<FlatK08Entry>,
+    flat_k08_valid: bool,
+    flat_k08_lane: u8,
+    flat_k08_index: usize,
+    flat_k08_tag: u64,
+    flat_k08_distinct: u8,
+    flat_k08_reps: [u8; 5],
+    flat_k08_active: bool,
+    flat_k08_vals: [u8; 5],
+    flat_k08_vw: [u32; 5],
+    flat_k08_n: u8,
+    flat_k10_taps: [i32; 13],
+    flat_k10_valid: bool,
+    flat_k10_m: u8,
+    flat_k10_exit: bool,
+    flat_k10_l: u8,
+    flat_k10_bucket: u8,
+    flat_k10_w: Vec<i32>,
+    flat_k10_n: [u16; 6],
+    flat_k10_upd_active: bool,
+    flat_k10_upd_bucket: u8,
+    flat_k10_upd_f: [i32; 28],
+    flat_k10_upd_q: i32,
+    flat_k10_upd_sq: i32,
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2995,6 +3026,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_j05_vals: [0; 80],
             flat_j05_vw: [0; 80],
             flat_j05_n: 0,
+            flat_g08_ok: false,
+            flat_k08: if config.kind == crate::codec::KIND_FLAT {
+                vec![FlatK08Entry::default(); 3 * 16384]
+            } else {
+                Vec::new()
+            },
+            flat_k08_valid: false,
+            flat_k08_lane: 0,
+            flat_k08_index: 0,
+            flat_k08_tag: 0,
+            flat_k08_distinct: 0,
+            flat_k08_reps: [0; 5],
+            flat_k08_active: false,
+            flat_k08_vals: [0; 5],
+            flat_k08_vw: [0; 5],
+            flat_k08_n: 0,
+            flat_k10_taps: [0; 13],
+            flat_k10_valid: false,
+            flat_k10_m: 0,
+            flat_k10_exit: false,
+            flat_k10_l: 0,
+            flat_k10_bucket: 0,
+            flat_k10_w: if config.kind == crate::codec::KIND_FLAT {
+                vec![0i32; 6 * 28]
+            } else {
+                Vec::new()
+            },
+            flat_k10_n: [0; 6],
+            flat_k10_upd_active: false,
+            flat_k10_upd_bucket: 0,
+            flat_k10_upd_f: [0; 28],
+            flat_k10_upd_q: 2048,
+            flat_k10_upd_sq: 0,
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -6215,6 +6279,86 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_j04_key = usize::MAX;
             self.flat_j05_active = false;
             self.flat_j05_n = 0;
+            self.flat_g08_ok = false;
+            self.flat_k08_valid = false;
+            self.flat_k08_active = false;
+            self.flat_k08_n = 0;
+            self.flat_k10_valid = false;
+            self.flat_k10_upd_active = false;
+            if c < 3
+                && !self.channel_planar
+                && self.layout_channels >= 3
+                && x >= 3
+                && y >= 3
+                && x + 2 < img.width as usize
+                && FLAT_VARIANT_MASK & 0x1000 != 0
+            {
+                let f = Frame::new(img);
+                let xi = x as isize;
+                let yi = y as isize;
+                let offs: [(isize, isize); 12] = [
+                    (-1, 0),
+                    (0, -1),
+                    (-1, -1),
+                    (1, -1),
+                    (-2, 0),
+                    (0, -2),
+                    (-2, -1),
+                    (-1, -2),
+                    (1, -2),
+                    (2, -1),
+                    (-3, 0),
+                    (0, -3),
+                ];
+                let mut uniq = [0u32; 5];
+                let mut nu = 0usize;
+                let mut lab = [0u8; 12];
+                let mut freq = [0u8; 5];
+                let mut ok = true;
+                for k in 0..12 {
+                    let v = f.get(xi + offs[k].0, yi + offs[k].1, c);
+                    let mut found = None;
+                    for u in 0..nu {
+                        if uniq[u] == v {
+                            found = Some(u);
+                            break;
+                        }
+                    }
+                    let l = match found {
+                        Some(u) => u,
+                        None => {
+                            if nu < 5 {
+                                uniq[nu] = v;
+                                nu += 1;
+                                nu - 1
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    };
+                    lab[k] = l as u8;
+                    freq[l] += 1;
+                }
+                let pairs = freq[..nu].iter().filter(|&&v| v >= 2).count();
+                if ok && (3..=5).contains(&nu) && pairs >= 3 {
+                    let mut tag = 0u64;
+                    for k in 0..12 {
+                        tag |= (lab[k] as u64) << (3 * k);
+                    }
+                    let lane = c.min(2);
+                    let idx = lane * 16384
+                        + ((tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize);
+                    self.flat_k08_valid = true;
+                    self.flat_k08_lane = lane as u8;
+                    self.flat_k08_index = idx;
+                    self.flat_k08_tag = tag;
+                    self.flat_k08_distinct = nu as u8;
+                    for k in 0..nu {
+                        self.flat_k08_reps[k] = uniq[k] as u8;
+                    }
+                }
+            }
             if c == 0 && !self.channel_planar && self.layout_channels >= 3 {
                 self.flat_h02_key = [usize::MAX; 3];
                 self.flat_j02_occ_n = 0;
@@ -9595,6 +9739,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_g08_key = key;
                 let e = self.flat_g08[idx];
                 if e.valid && e.tag == key && e.conf >= 2 {
+                    self.flat_g08_ok = true;
                     e.byte as u32
                 } else {
                     old26
@@ -10325,6 +10470,79 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            // K08: palette-permutation pattern dictionary on slot 26.
+            if FLAT_VARIANT_MASK & 0x1000 != 0
+                && self.flat_k08_valid
+                && !self.flat_g08_ok
+            {
+                let e = self.flat_k08[self.flat_k08_index];
+                let mut total = 0u32;
+                for k in 0..6 {
+                    total += e.counts[k] as u32;
+                }
+                if e.tag == self.flat_k08_tag
+                    && total >= 8
+                    && (e.counts[5] as u32) * 4 <= total
+                {
+                    let mut vals = [0u8; 5];
+                    let mut vw = [0u32; 5];
+                    let mut nv = 0usize;
+                    for k in 0..self.flat_k08_distinct as usize {
+                        let w = e.counts[k] as u32;
+                        if w == 0 {
+                            continue;
+                        }
+                        let rep = self.flat_k08_reps[k];
+                        if exit && rep as i32 == l32 {
+                            continue;
+                        }
+                        vals[nv] = rep;
+                        vw[nv] = w;
+                        nv += 1;
+                    }
+                    if nv > 0 {
+                        self.flat_k08_vals = vals;
+                        self.flat_k08_vw = vw;
+                        self.flat_k08_n = nv as u8;
+                        self.flat_k08_active = true;
+                    }
+                }
+            }
+            // K10: online nonlinear spatial interaction energy on slot 7.
+            if FLAT_VARIANT_MASK & 0x4000 != 0
+                && c < 3
+                && x >= 3
+                && y >= 3
+                && x + 2 < img.width as usize
+            {
+                let dspan = |a: u32, b: u32| -> i32 {
+                    let v = if chroma { flat_s(a as i32 - b as i32) } else { a as i32 - b as i32 };
+                    v.abs()
+                };
+                let a_val = dspan(u, l).max(dspan(ul, l));
+                if a_val <= 6 {
+                    self.flat_k10_valid = true;
+                    self.flat_k10_taps = [
+                        l as i32,
+                        u as i32,
+                        ul as i32,
+                        ur as i32,
+                        ll as i32,
+                        uu as i32,
+                        lul as i32,
+                        uul as i32,
+                        f.get(xi + 1, yi - 2, c) as i32,
+                        f.get(xi + 2, yi - 1, c) as i32,
+                        f.get(xi - 2, yi - 2, c) as i32,
+                        f.get(xi - 3, yi, c) as i32,
+                        f.get(xi, yi - 3, c) as i32,
+                    ];
+                    self.flat_k10_m = out(flat_m(l32, unwrap(u), unwrap(ul))) as u8;
+                    self.flat_k10_exit = exit;
+                    self.flat_k10_l = l as u8;
+                    self.flat_k10_bucket = (c * 2 + (a_val <= 1) as usize) as u8;
+                }
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -10536,6 +10754,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pf = self.prefix ^ (1u32 << bitpos);
             self.flat_j01_upd_key = usize::MAX;
             self.flat_j04_key = usize::MAX;
+            self.flat_k10_upd_active = false;
             let fmask = FLAT_VARIANT_MASK;
             if self.flat_h01_key != usize::MAX {
                 let h = &self.flat_h01[self.flat_h01_key];
@@ -10744,6 +10963,95 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.inputs[self.pred_base + 24] =
                         self.stretch_p(p).clamp(-1280, 1280);
                     self.preds[24].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 0x1000 != 0 && self.flat_k08_active {
+                let mut a = [0u32, 0u32];
+                for i in 0..self.flat_k08_n as usize {
+                    let wt = self.flat_k08_vw[i];
+                    if wt == 0 {
+                        continue;
+                    }
+                    let v = self.flat_k08_vals[i] as u32;
+                    if (v >> (s + 1)) == pf {
+                        a[((v >> s) & 1) as usize] += wt;
+                    }
+                }
+                let z = a[0] + a[1];
+                if z > 0 {
+                    let prior = 1 + z / 128;
+                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                        / (z as u64 + 2 * prior as u64))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 26] =
+                        self.stretch_p(p).clamp(-1280, 1280);
+                    self.preds[26].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 0x4000 != 0 && self.flat_k10_valid && s == 0 {
+                let p = pf;
+                let v0 = (2 * p) as i32;
+                let v1 = v0 + 1;
+                let m = self.flat_k10_m as i32;
+                let dist = |v: i32| -> i32 {
+                    if self.cur_c == 1 {
+                        (v - m).abs()
+                    } else {
+                        flat_s(v - m).abs()
+                    }
+                };
+                let lv = self.flat_k10_l as i32;
+                if dist(v0) <= 3
+                    && dist(v1) <= 3
+                    && !(self.flat_k10_exit && (v0 == lv || v1 == lv))
+                {
+                    const RINGS: [usize; 13] = [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 4, 5, 5];
+                    let taps = self.flat_k10_taps;
+                    let feat = |v: i32| -> [i32; 28] {
+                        let mut fv = [0i32; 28];
+                        for k in 0..13usize {
+                            let d = if self.cur_c == 1 {
+                                (taps[k] - v).abs()
+                            } else {
+                                flat_s(taps[k] - v).abs()
+                            };
+                            let cl = d.min(3) as usize;
+                            fv[RINGS[k] * 4 + cl] += 1;
+                        }
+                        let e0 = fv[0];
+                        fv[24] = e0 * fv[4];
+                        fv[25] = e0 * fv[8];
+                        fv[26] = e0 * fv[12];
+                        fv[27] = e0 * fv[20];
+                        fv
+                    };
+                    let f0 = feat(v0);
+                    let f1 = feat(v1);
+                    let mut f = [0i32; 28];
+                    for i in 0..28 {
+                        f[i] = f1[i] - f0[i];
+                    }
+                    let b = self.flat_k10_bucket as usize;
+                    let mut dot = 0i64;
+                    for i in 0..28 {
+                        dot += self.flat_k10_w[b * 28 + i] as i64 * f[i] as i64;
+                    }
+                    let t = dot.clamp(-4096, 4096) as i32;
+                    let q = (2048 + flat_r(2047 * t, 512 + t.abs())).clamp(1, 4095);
+                    if self.flat_k10_n[b] >= 128 && t.abs() >= 64 {
+                        self.inputs[self.pred_base + 7] =
+                            self.stretch_p(q).clamp(-1280, 1280);
+                        self.preds[7].desc = DESC_SKIP;
+                    }
+                    let mut sq = 0i64;
+                    for i in 0..28 {
+                        sq += f[i] as i64 * f[i] as i64;
+                    }
+                    self.flat_k10_upd_active = true;
+                    self.flat_k10_upd_bucket = b as u8;
+                    self.flat_k10_upd_f = f;
+                    self.flat_k10_upd_q = q;
+                    self.flat_k10_upd_sq = sq.min(i32::MAX as i64) as i32;
                 }
             }
         }
@@ -11430,6 +11738,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 e[0] = (e[0] - decay + 4096 * bit as i32 - p).clamp(-65536, 65536);
                 e[1] = (e[1] + 1).min(65535);
             }
+            if fmask & 0x4000 != 0 && self.flat_k10_upd_active {
+                let b = self.flat_k10_upd_bucket as usize;
+                let q = self.flat_k10_upd_q;
+                let f = self.flat_k10_upd_f;
+                let den = 4096 * (4 + self.flat_k10_upd_sq);
+                let err = 4096 * bit as i32 - q;
+                for i in 0..28 {
+                    let num = 16 * err * f[i];
+                    let delta = flat_r(num, den);
+                    let idx = b * 28 + i;
+                    self.flat_k10_w[idx] =
+                        (self.flat_k10_w[idx] + delta).clamp(-512, 512);
+                }
+                self.flat_k10_n[b] = self.flat_k10_n[b].saturating_add(1);
+            }
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
@@ -11585,6 +11908,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     h[class] = h[class].saturating_add(1);
                 }
+            }
+            if FLAT_VARIANT_MASK & 0x1000 != 0 && self.flat_k08_valid {
+                let mut label = 5usize;
+                for k in 0..self.flat_k08_distinct as usize {
+                    if self.flat_k08_reps[k] == byte {
+                        label = k;
+                        break;
+                    }
+                }
+                let e = &mut self.flat_k08[self.flat_k08_index];
+                if e.tag != self.flat_k08_tag {
+                    e.tag = self.flat_k08_tag;
+                    e.counts = [0; 6];
+                }
+                e.counts[label] = e.counts[label].saturating_add(1);
             }
         }
         if self.tuning.format_version >= 18 && self.r21_w > 0 {
