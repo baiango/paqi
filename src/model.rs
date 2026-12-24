@@ -2271,6 +2271,8 @@ pub struct Model<
     flat_j05_vals: [u8; 80],
     flat_j05_vw: [u32; 80],
     flat_j05_n: u8,
+    flat_l02_exit: bool,
+    flat_l02_l: u8,
     flat_g08_ok: bool,
     flat_k08: Vec<FlatK08Entry>,
     flat_k08_valid: bool,
@@ -3026,6 +3028,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_j05_vals: [0; 80],
             flat_j05_vw: [0; 80],
             flat_j05_n: 0,
+            flat_l02_exit: false,
+            flat_l02_l: 0,
             flat_g08_ok: false,
             flat_k08: if config.kind == crate::codec::KIND_FLAT {
                 vec![FlatK08Entry::default(); 3 * 16384]
@@ -10543,6 +10547,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_k10_bucket = (c * 2 + (a_val <= 1) as usize) as u8;
                 }
             }
+            if c < 3 {
+                self.flat_l02_exit = exit;
+                self.flat_l02_l = l as u8;
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -11052,6 +11060,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_k10_upd_f = f;
                     self.flat_k10_upd_q = q;
                     self.flat_k10_upd_sq = sq.min(i32::MAX as i64) as i32;
+                }
+            }
+            if s == 0 {
+                let lv = self.flat_l02_l as u32;
+                if self.flat_l02_exit && pf == (lv >> 1) {
+                    let forced = 1 - (self.flat_l02_l & 1);
+                    self.inputs[self.pred_base + 2] =
+                        if forced == 1 { 2047 } else { -2047 };
+                    self.preds[2].desc = DESC_SKIP;
                 }
             }
         }
