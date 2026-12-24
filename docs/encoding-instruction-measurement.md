@@ -167,24 +167,31 @@ general benchmark image byte-identical in size.
 
 ## Recorded results
 
-For the v19 gate on baseline `117d479` versus the accepted R01–R10 build:
+For the v19 gate on baseline `117d479` versus the accepted R01–R10 build,
+measured back-to-back on a quiet machine with the same harness:
 
 - Corpus bytes: `5,741,353 -> 5,701,243` (`-40,110 B`)
-- Encoding instructions: `680,970,448,849 -> 198,340,431,961`
-  (`-482,630,016,888`, `-70.9%`)
-- A repeat candidate run measured `198,964,826,610` instructions; small
-  run-to-run differences are system/kernel accounting noise, well below the
-  baseline gap.
+- Encoding instructions: `243,846,035,482 -> 167,253,345,028`
+  (`-76,592,690,454`, `-31.4%`)
+- Encode-loop wall time: `61.400 s -> 42.286 s` (`-19.114 s`, `-31.1%`,
+  about `1.45x` faster)
+- Per-file instruction and time details are reproducible with the harness
+  above; the structural shortcut files drop from seconds to a few
+  milliseconds each, and RGBA alpha shortcuts reduce the background-image
+  work as well.
 - General benchmark total: `2,272,635 B` unchanged (`0 B` delta).
 
 ## Notes on reliability
 
 - Run the harness as a single process with preloaded inputs; do not include
   decode or file output inside the measured interval.
+- Measure the control and candidate builds **back-to-back on a quiet machine**.
+  On this setup, heavy concurrent CPU load inflated the observed
+  `ri_instructions` and wall-time numbers; the figures in `README.md` and
+  `docs/lowcontrast_manifest.json` are from a clean control/candidate pair.
 - Keep the control and candidate builds on the same source base, toolchain,
   release profile, and harness source.
 - Use a fresh process per measured build to avoid allocator/cache warmup
   differences between runs.
-- Instructions are retired-count measurements, not wall-clock timing; wall
-  time can vary substantially with machine load even when the instruction
-  count is unchanged.
+- Report both instructions and elapsed time; instructions show work reduction,
+  while wall time shows the practical speedup.

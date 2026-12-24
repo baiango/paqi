@@ -162,12 +162,13 @@ image; manifest in `docs/lowcontrast_manifest.json`):
 | **total** | **5,741,353** | **5,701,243** | **−40,110** |
 
 Encoding the corpus with the preloaded-sample harness executed
-**680,970,448,849** retired instructions on the baseline and
-**198,340,431,961** on v19 (Δ −482,630,016,888, −70.9%). All eight files decode
-bit-exactly, and the ten general-benchmark images above are unchanged
-(2,272,635 bytes total, Δ 0). Version 19 adds a self-describing kind/mask header
-for verified structural payloads (R01–R05) and the RGBA alpha shortcut routes
-(R06–R10); declined inputs fall back to the unchanged v18 path.
+**243,846,035,482** retired instructions on the baseline and
+**167,253,345,028** on v19 (Δ −76,592,690,454, −31.4%). The encode loop took
+**61.4 s** baseline vs **42.3 s** v19 (Δ −31.1%, about **1.45× faster**). All
+eight files decode bit-exactly, and the ten general-benchmark images above are
+unchanged (2,272,635 bytes total, Δ 0). Version 19 adds a self-describing
+kind/mask header for verified structural payloads (R01–R05) and the RGBA alpha
+shortcut routes (R06–R10); declined inputs fall back to the unchanged v18 path.
 
 ## How it works
 

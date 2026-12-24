@@ -75,10 +75,13 @@
   "baseline_total_bytes": 5741353,
   "v19_total_bytes": 5701243,
   "delta_bytes": -40110,
-  "baseline_encode_instructions": 680970448849,
-  "v19_encode_instructions": 198340431961,
-  "delta_instructions": -482630016888,
+  "baseline_encode_instructions": 243846035482,
+  "v19_encode_instructions": 167253345028,
+  "delta_instructions": -76592690454,
   "general_bench_total_bytes": 2272635,
   "general_bench_delta_bytes": 0,
-  "notes": "Bytes are whole .paq files for the fixed level-2 Auto 8-bit CLI path. Instructions are proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions differences around the encode_with loop on preloaded samples; single process; exact bit-exact decode verified for all eight files."
+  "notes": "Bytes are whole .paq files for the fixed level-2 Auto 8-bit CLI path. Instructions are proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions differences around the encode_with loop on preloaded samples; single process; exact bit-exact decode verified for all eight files. Instruction and elapsed-time numbers are from a back-to-back control/candidate pair on a quiet machine.",
+  "baseline_encode_seconds": 61.4,
+  "v19_encode_seconds": 42.286,
+  "delta_seconds": -19.114
 }
