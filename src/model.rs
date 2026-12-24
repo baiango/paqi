@@ -363,6 +363,87 @@ unsafe fn mismatch_count_ptr(ap: *const u8, bp: *const u8, n: usize) -> u32 {
     }
 }
 
+/// Same as [`mismatch_count_ptr`] but may stop early and return
+/// `limit + 1` as soon as the running count exceeds `limit`. Used only for
+/// candidate rejection where any value above the limit is equivalent.
+#[inline]
+unsafe fn mismatch_count_ptr_limit(
+    ap: *const u8,
+    bp: *const u8,
+    n: usize,
+    limit: u32,
+) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let one = vdupq_n_u8(1);
+        let mut pa = ap;
+        let mut pb = bp;
+        let mut rem = n;
+        let mut total = 0u32;
+        while rem >= 256 {
+            let mut acc0 = vdupq_n_u16(0);
+            let mut acc1 = vdupq_n_u16(0);
+            let mut acc2 = vdupq_n_u16(0);
+            let mut acc3 = vdupq_n_u16(0);
+            let mut k = 0usize;
+            while k < 256 {
+                let a0 = vld1q_u8(pa.add(k));
+                let b0 = vld1q_u8(pb.add(k));
+                let a1 = vld1q_u8(pa.add(k + 16));
+                let b1 = vld1q_u8(pb.add(k + 16));
+                let a2 = vld1q_u8(pa.add(k + 32));
+                let b2 = vld1q_u8(pb.add(k + 32));
+                let a3 = vld1q_u8(pa.add(k + 48));
+                let b3 = vld1q_u8(pb.add(k + 48));
+                acc0 = vpadalq_u8(acc0, vbicq_u8(one, vceqq_u8(a0, b0)));
+                acc1 = vpadalq_u8(acc1, vbicq_u8(one, vceqq_u8(a1, b1)));
+                acc2 = vpadalq_u8(acc2, vbicq_u8(one, vceqq_u8(a2, b2)));
+                acc3 = vpadalq_u8(acc3, vbicq_u8(one, vceqq_u8(a3, b3)));
+                k += 64;
+            }
+            let acc = vaddq_u16(vaddq_u16(acc0, acc1), vaddq_u16(acc2, acc3));
+            total += vaddlvq_u16(acc) as u32;
+            if total > limit {
+                return limit.saturating_add(1);
+            }
+            pa = pa.add(256);
+            pb = pb.add(256);
+            rem -= 256;
+        }
+        let mut acc0 = vdupq_n_u16(0);
+        while rem >= 16 {
+            let va = vld1q_u8(pa);
+            let vb = vld1q_u8(pb);
+            acc0 = vpadalq_u8(acc0, vbicq_u8(one, vceqq_u8(va, vb)));
+            pa = pa.add(16);
+            pb = pb.add(16);
+            rem -= 16;
+        }
+        total += vaddlvq_u16(acc0) as u32;
+        while rem > 0 {
+            total += (*pa != *pb) as u32;
+            pa = pa.add(1);
+            pb = pb.add(1);
+            rem -= 1;
+        }
+        total
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0u32;
+        let mut i = 0usize;
+        while i < n {
+            sum += (*ap.add(i) != *bp.add(i)) as u32;
+            if sum > limit {
+                return limit.saturating_add(1);
+            }
+            i += 1;
+        }
+        sum
+    }
+}
+
 /// Build circular horizontal modular first differences of one completed row.
 #[inline(always)]
 unsafe fn build_diff_row(
@@ -575,6 +656,53 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Fast interior read of a lifted RGB triplet (`G+R`, `G`, `G+B`) for
+    /// 8-bit, three-or-more-channel images with all bounds already checked.
+    #[inline(always)]
+    fn rgb_raw_fast(&self, x: isize, y: isize) -> [i32; 3] {
+        let ch = self.ch;
+        let idx = (y as usize * self.w as usize + x as usize) * ch;
+        let ptr = self.img.samples.as_ptr();
+        // SAFETY: callers guarantee the pixel is in bounds, `ch >= 3`, and
+        // 8-bit samples (`shift == 0`).
+        let r = unsafe { *ptr.add(idx) } as i32;
+        let g = unsafe { *ptr.add(idx + 1) } as i32;
+        let b = unsafe { *ptr.add(idx + 2) } as i32;
+        [flat_b(g + r), g, flat_b(g + b)]
+    }
+
+    /// Fast interior read of the J03 raw sample: lane 1 is stored G, lane 2
+    /// is reconstructed raw B (`B-G + G`). Bounds and 8-bit data are assumed.
+    #[inline(always)]
+    fn j03_raw_fast(&self, x: isize, y: isize, c: usize) -> i32 {
+        let ch = self.ch;
+        let idx = (y as usize * self.w as usize + x as usize) * ch;
+        let ptr = self.img.samples.as_ptr();
+        // SAFETY: callers guarantee the pixel is in bounds, `ch >= 3`, and
+        // 8-bit samples (`shift == 0`).
+        let g = unsafe { *ptr.add(idx + 1) } as i32;
+        if c == 1 {
+            g
+        } else {
+            let b = unsafe { *ptr.add(idx + 2) } as i32;
+            flat_b(b + g)
+        }
+    }
+
+    /// Fast interior read of one lifted raw channel pair (`R+G` for c==1,
+    /// `B+G` for c==2) with all bounds already checked.
+    #[inline(always)]
+    fn pair_raw_fast(&self, x: isize, y: isize, c: usize) -> i32 {
+        let ch = self.ch;
+        let idx = (y as usize * self.w as usize + x as usize) * ch;
+        let ptr = self.img.samples.as_ptr();
+        // SAFETY: callers guarantee the pixel is in bounds, `ch >= 3`, and
+        // 8-bit samples (`shift == 0`).
+        let a = unsafe { *ptr.add(idx + if c == 1 { 0 } else { 2 }) } as i32;
+        let g = unsafe { *ptr.add(idx + 1) } as i32;
+        flat_b(g + a)
+    }
+
     /// Reconstructed source-domain sample of a decoded pixel, using direct
     /// interior reads when the fast window is active.
     #[inline(always)]
@@ -639,7 +767,7 @@ impl<'a> Frame<'a> {
     /// Neighbourhood of an interior sample: every read is inside the image, so
     /// the four rows are sliced once and indexed directly. The compiler can
     /// then drop the per-read bounds branches of [`Frame::get`].
-    #[inline]
+    #[inline(always)]
     fn neighbours_interior(&self, x: usize, y: usize, c: usize) -> Neighbours {
         let stride = self.w as usize * self.ch;
         let row = |yy: usize| &self.img.samples[yy * stride..(yy + 1) * stride];
@@ -695,6 +823,77 @@ pub(crate) fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
     }
 }
 
+/// J03 clamped-absolute loss over `t` in `-32..=32` for 17 offsets. The
+/// AArch64 path evaluates four candidate values per NEON vector.
+#[inline]
+fn j03_loss_table(aa: &[i32; 17]) -> [i32; 65] {
+    let mut losses = [0i32; 65];
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let zero = vdupq_n_s32(0);
+        let eight = vdupq_n_s32(8);
+        let sixteen = vdupq_n_s32(16);
+        let mut out = 0usize;
+        let mut t0 = -32i32;
+        while t0 <= 28 {
+            let ts = [t0, t0 + 1, t0 + 2, t0 + 3];
+            let tv = vld1q_s32(ts.as_ptr());
+            let mut acc = zero;
+            for k in 0..17usize {
+                let av = vdupq_n_s32(*aa.get_unchecked(k));
+                let d = vabdq_s32(tv, av);
+                let e = vminq_s32(vmaxq_s32(vsubq_s32(d, eight), zero), sixteen);
+                acc = vaddq_s32(acc, e);
+            }
+            vst1q_s32(losses.as_mut_ptr().add(out), acc);
+            out += 4;
+            t0 += 4;
+        }
+        let mut loss = 0i32;
+        for &a in aa {
+            let d = (32 - a).abs();
+            loss += (d - 8).max(0).min(16);
+        }
+        losses[64] = loss;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for t in -32..=32i32 {
+            let mut loss = 0i32;
+            for &a in aa {
+                let d = (t - a).abs();
+                loss += (d - 8).max(0).min(16);
+            }
+            losses[(t + 32) as usize] = loss;
+        }
+    }
+    losses
+}
+
+/// Branchless weighted bit-mass for a flat-profile value table: returns
+/// `(mass0, mass1)` of entries whose upper prefix matches `pf` at shift `s`.
+#[inline(always)]
+fn flat_mass(vals: &[u8], vw: &[u32], n: usize, s: u32, pf: u32) -> (u32, u32) {
+    let vp = vals.as_ptr();
+    let wp = vw.as_ptr();
+    let mut a0 = 0u32;
+    let mut a1 = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: callers pass n <= both fixed array lengths.
+        let v = unsafe { *vp.add(i) } as u32;
+        let wt = unsafe { *wp.add(i) };
+        let hit = (((v >> (s + 1)) == pf) as u32).wrapping_neg();
+        let w = wt & hit;
+        let m = (v >> s) & 1;
+        a0 = a0.wrapping_add(w & m.wrapping_sub(1));
+        a1 = a1.wrapping_add(w & m.wrapping_neg());
+        i += 1;
+    }
+    (a0, a1)
+}
+
 const FLAT_VARIANT_MASK: u32 = 0x501f;
 
 #[inline]
@@ -712,7 +911,7 @@ fn flat_c(v: i32) -> i32 {
     v.clamp(0, 255)
 }
 
-#[inline]
+#[inline(always)]
 fn flat_r(v: i32, d: i32) -> i32 {
     if v < 0 {
         -(((-v) + d / 2) / d)
@@ -763,6 +962,106 @@ struct FlatK08Entry {
     counts: [u16; 6],
 }
 
+const fn build_pred_update_row(limit: u32) -> [u32; 256] {
+    let lim = if limit < 4 {
+        4
+    } else if limit > 255 {
+        255
+    } else {
+        limit
+    };
+    let mut row = [0u32; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let carry = ((n as u32) < lim) as u32;
+        let mut v = n as u32 + 1;
+        let mut bits = 0u32;
+        while v > 1 {
+            v >>= 1;
+            bits += 1;
+        }
+        let shift = if 1 + bits > 7 { 7 } else { 1 + bits };
+        row[n] = shift | (carry << 16);
+        n += 1;
+    }
+    row
+}
+
+static PRED_CONF_UPDATE_ROW: [u32; 256] = build_pred_update_row(PRED_CONF_LIMIT);
+static PRED_RESCUE_UPDATE_ROW: [u32; 256] = build_pred_update_row(31);
+
+/// Fixed-size expert counter table. Keeping the boxed fixed array as a thin
+/// pointer (and the update row in static storage) shrinks each expert to one
+/// 64-byte cache line, so prediction and update touch one line per expert.
+struct ExpertTable<const N: usize, const LIMIT: u32> {
+    slots: Box<[u32; N]>,
+}
+
+impl<const N: usize, const LIMIT: u32> ExpertTable<N, LIMIT> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: Box::new([0x8000u32; N]),
+        }
+    }
+
+    #[inline]
+    fn mask(&self) -> usize {
+        N - 1
+    }
+
+    #[inline]
+    fn p(&self, idx: usize) -> i32 {
+        self.p_premasked(idx & (N - 1))
+    }
+
+    #[inline(always)]
+    fn p_premasked(&self, idx: usize) -> i32 {
+        debug_assert!(idx < N);
+        // SAFETY: callers mask or bound `idx`.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p16 = (s & 0xffff) as i32;
+        let p = (p16 + 8) >> 4;
+        if (p.wrapping_sub(1) as u32) < 4095 {
+            p
+        } else if p == 0 {
+            1
+        } else {
+            4095
+        }
+    }
+
+    #[inline(always)]
+    fn update_premasked_target(&mut self, idx: usize, target: i32) {
+        debug_assert!(idx < N);
+        // SAFETY: callers mask or bound `idx`.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p = (s & 0xffff) as i32;
+        let n = s >> 16;
+        debug_assert!(n < 256);
+        let row: &'static [u32; 256] = if LIMIT == PRED_CONF_LIMIT {
+            &PRED_CONF_UPDATE_ROW
+        } else {
+            &PRED_RESCUE_UPDATE_ROW
+        };
+        let word = unsafe { *row.get_unchecked(n as usize) };
+        let shift = (word & 0xff) as i32;
+        let d = (target - p) >> shift;
+        let carry = word & 0x0001_0000;
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) =
+                s.wrapping_add(d as u32).wrapping_add(carry);
+        }
+    }
+
+    #[inline(always)]
+    fn update_premasked(&mut self, idx: usize, bit: u32) {
+        let target = (bit as i32) * 65535;
+        self.update_premasked_target(idx, target);
+    }
+}
+
+#[repr(align(64))]
 struct PredExpert {
     pred: u8,
     /// Confidence-table low index byte. Normally equals `pred`; slot 26 pools
@@ -771,13 +1070,13 @@ struct PredExpert {
     /// R44: cached `pred * 9 * 0x9E37_79B1` term of the rescue hash.
     pred_mul9: u32,
     valid: bool,
-    conf: CounterTable,
+    conf: ExpertTable<2048, PRED_CONF_LIMIT>,
     idx: usize,
     pbit: u8,
     /// 0 = no active update, 1 = confidence table, 2 = rescue table.
     mode: u8,
     /// Sparse table used after the known prefix stops matching the proposal.
-    rescue: CounterTable,
+    rescue: ExpertTable<4096, 31>,
     rescue_idx: usize,
     /// R47: live-path update descriptor (index in bits 0..11, confidence bit
     /// 12, inverted bit 13, skip bit 14).
@@ -791,11 +1090,11 @@ impl PredExpert {
             conf_lo: 0,
             pred_mul9: 0,
             valid: false,
-            conf: CounterTable::with_limit(PRED_CONF_BITS, PRED_CONF_LIMIT),
+            conf: ExpertTable::new(),
             idx: 0,
             pbit: 0,
             mode: 0,
-            rescue: CounterTable::with_limit(12, 31),
+            rescue: ExpertTable::new(),
             rescue_idx: 0,
             desc: DESC_SKIP,
         }
@@ -919,17 +1218,21 @@ impl PredExpert {
 
     /// R47: update using the packed live-path descriptor.
     #[inline(always)]
-    fn update_desc(&mut self, bit: u32) {
+    fn update_desc(&mut self, bit: u32, target: i32) {
         let d = self.desc;
         if d & DESC_SKIP != 0 {
             return;
         }
         let idx = (d & 0x0fff) as usize;
         if d & DESC_CONF != 0 {
-            let b = bit ^ ((d >> 13) & 1) as u32;
-            self.conf.update_premasked(idx, b);
+            let t = if d & DESC_INVERT != 0 {
+                65535 - target
+            } else {
+                target
+            };
+            self.conf.update_premasked_target(idx, t);
         } else {
-            self.rescue.update_premasked(idx, bit);
+            self.rescue.update_premasked_target(idx, target);
         }
     }
 }
@@ -1143,24 +1446,17 @@ impl ReferenceDc {
 
     #[cold]
     fn rebuild(&mut self) {
+        // Only values present in the current ring can have a nonzero count.
+        // Visiting those (at most eight) entries is equivalent to scanning all
+        // 256 bins: maximum count, smallest value on ties, then latest wins.
         let mut best = 0u8;
         let mut best_n = 0u16;
-        if self.gen_mode {
-            for v in 0..256usize {
-                if self.gen_hist[v] == self.gen {
-                    let n = self.hist[v];
-                    if n > best_n {
-                        best_n = n;
-                        best = v as u8;
-                    }
-                }
-            }
-        } else {
-            for (v, &n) in self.hist.iter().enumerate() {
-                if n > best_n {
-                    best_n = n;
-                    best = v as u8;
-                }
+        for a in 0..self.filled {
+            let v = self.ring[a];
+            let n = self.bin(v);
+            if n > best_n || (n == best_n && v < best) {
+                best_n = n;
+                best = v;
             }
         }
         // Ties go to the newest delta.
@@ -1671,6 +1967,7 @@ pub struct Model<
     const NI: usize = N_INPUTS,
 > {
     counters: Vec<CounterTable>,
+    counter_row: &'static [u32; 256],
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
@@ -2018,9 +2315,10 @@ pub struct Model<
     r19_upd: u8,
     raw_low_upd: u8,
     /// v17 R16 per-lane 256-bin ring histogram of last 32 signed V.
+    /// Each bin packs `(count << 32) | last_tick`, so count/last comparisons
+    /// are one unsigned 64-bit compare and zero-count bins never win a max.
     r16_ring: Vec<u8>,
-    r16_cnt: Box<[[u16; 256]; 4]>,
-    r16_last: Box<[[u32; 256]; 4]>,
+    r16_stat: Box<[[u64; 256]; 4]>,
     r16_pos: [u8; 4],
     r16_n: [u8; 4],
     r16_tick: u32,
@@ -2478,8 +2776,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pred_base = indirect_pos + indirect_on as usize;
         let bias_pos = pred_base + n_preds;
         let mix_n = bias_pos + 1;
+        let counter_row = CounterTable::row_for_limit(tuning.limit);
         Self {
             counters,
+            counter_row,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
@@ -2768,8 +3068,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             r19_upd: 0x20,
             raw_low_upd: 0x20,
             r16_ring: Vec::new(),
-            r16_cnt: Box::new([[0u16; 256]; 4]),
-            r16_last: Box::new([[0u32; 256]; 4]),
+            r16_stat: Box::new([[0u64; 256]; 4]),
             r16_pos: [0; 4],
             r16_n: [0; 4],
             r16_tick: 0,
@@ -4192,11 +4491,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let prev_base = (y - 1) * stride + c;
             unsafe {
                 let row = ptr.add(prev_base);
+                let out = self.shift_prev.as_mut_ptr();
                 let mut last = (*row.add((w - 1) * channels) & 0xff) as u8;
+                let mut p = row;
                 for x in 0..w {
-                    let cur = (*row.add(x * channels) & 0xff) as u8;
-                    self.shift_prev[x] = cur.wrapping_sub(last);
+                    let cur = (*p & 0xff) as u8;
+                    *out.add(x) = cur.wrapping_sub(last);
                     last = cur;
+                    p = p.add(channels);
                 }
             }
             let mut best_cost = u32::MAX;
@@ -4216,21 +4518,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let ref_base = (y - 1 - q as usize) * stride + c;
                 unsafe {
                     let row = ptr.add(ref_base);
+                    let out = self.shift_ref.as_mut_ptr();
                     let mut last = (*row.add((w - 1) * channels) & 0xff) as u8;
+                    let mut p = row;
                     for x in 0..w {
-                        let cur = (*row.add(x * channels) & 0xff) as u8;
+                        let cur = (*p & 0xff) as u8;
                         let d = cur.wrapping_sub(last);
-                        self.shift_ref[x] = d;
-                        self.shift_ref[x + w] = d;
+                        *out.add(x) = d;
+                        *out.add(x + w) = d;
                         last = cur;
+                        p = p.add(channels);
                     }
                 }
                 let aptr = self.shift_prev.as_ptr();
                 let bptr = self.shift_ref.as_ptr();
                 for (idx, &start) in starts.iter().enumerate() {
                     let s = idx as i32 - 16;
-                    let cost = unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
-                    if q == inc_q && s == inc_s {
+                    let is_inc = q == inc_q && s == inc_s;
+                    let limit = if is_inc {
+                        if best_cost == u32::MAX {
+                            u32::MAX
+                        } else {
+                            ((best_cost as u64 * 16) / 15) as u32
+                        }
+                    } else {
+                        best_cost
+                    };
+                    let cost = if limit != u32::MAX && limit * 2 < w as u32 {
+                        unsafe { mismatch_count_ptr_limit(aptr, bptr.add(start), w, limit) }
+                    } else {
+                        unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) }
+                    };
+                    if is_inc {
                         inc_cost = cost;
                     }
                     let abs_s = s.abs();
@@ -4289,10 +4608,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // Vertical residual row y-1: P(y-1,x) - P(y-2,x).
                 let row_a = unsafe { ptr.add((y - 1) * stride + c) };
                 let row_b = unsafe { ptr.add((y - 2) * stride + c) };
-                for x in 0..w {
-                    let cur = unsafe { (*row_a.add(x * channels) & 0xff) as u8 };
-                    let up = unsafe { (*row_b.add(x * channels) & 0xff) as u8 };
-                    self.vert_prev[x] = cur.wrapping_sub(up);
+                let out = self.vert_prev.as_mut_ptr();
+                unsafe {
+                    let mut pa = row_a;
+                    let mut pb = row_b;
+                    for x in 0..w {
+                        let cur = (*pa & 0xff) as u8;
+                        let up = (*pb & 0xff) as u8;
+                        *out.add(x) = cur.wrapping_sub(up);
+                        pa = pa.add(channels);
+                        pb = pb.add(channels);
+                    }
                 }
                 let inc_q = self.v30_inc_q[c];
                 let inc_dx = self.v30_inc_dx[c];
@@ -4308,16 +4634,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let rr = y - 1 - q as usize;
                     let ra = unsafe { ptr.add(rr * stride + c) };
                     let rb = unsafe { ptr.add((rr - 1) * stride + c) };
-                    for x in 0..w {
-                        let cur = unsafe { (*ra.add(x * channels) & 0xff) as u8 };
-                        let up = unsafe { (*rb.add(x * channels) & 0xff) as u8 };
-                        let d = cur.wrapping_sub(up);
-                        self.vert_ref[x] = d;
-                        self.vert_ref[x + w] = d;
-                    }
-                    if w >= 16 {
-                        for x in 0..16 {
-                            self.vert_ref[2 * w + x] = self.vert_ref[x % w];
+                    unsafe {
+                        let out = self.vert_ref.as_mut_ptr();
+                        let mut pa = ra;
+                        let mut pb = rb;
+                        for x in 0..w {
+                            let cur = (*pa & 0xff) as u8;
+                            let up = (*pb & 0xff) as u8;
+                            let d = cur.wrapping_sub(up);
+                            *out.add(x) = d;
+                            *out.add(x + w) = d;
+                            pa = pa.add(channels);
+                            pb = pb.add(channels);
+                        }
+                        if w >= 16 {
+                            for x in 0..16 {
+                                let src = if x < w { x } else { x % w };
+                                *out.add(2 * w + x) = *out.add(src);
+                            }
                         }
                     }
                     let aptr = self.vert_prev.as_ptr();
@@ -4331,8 +4665,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 continue;
                             }
                         }
-                        let cost =
-                            unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) };
+                        let limit = if is_inc {
+                            if best_cost == u32::MAX {
+                                u32::MAX
+                            } else {
+                                ((best_cost as u64 * 16) / 15) as u32
+                            }
+                        } else {
+                            best_cost
+                        };
+                        let cost = if limit != u32::MAX && limit * 2 < w as u32 {
+                            unsafe {
+                                mismatch_count_ptr_limit(aptr, bptr.add(start), w, limit)
+                            }
+                        } else {
+                            unsafe { mismatch_count_ptr(aptr, bptr.add(start), w) }
+                        };
                         if is_inc {
                             inc_cost = cost;
                         }
@@ -4397,16 +4745,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let rr = y - 1 - q as usize;
                     let ra = unsafe { ptr.add(rr * stride + c) };
                     let rb = unsafe { ptr.add((rr - 1) * stride + c) };
-                    for x in 0..w {
-                        let cur = unsafe { (*ra.add(x * channels) & 0xff) as u8 };
-                        let up = unsafe { (*rb.add(x * channels) & 0xff) as u8 };
-                        let d = cur.wrapping_sub(up);
-                        self.vert_ref[x] = d;
-                        self.vert_ref[x + w] = d;
-                    }
-                    if w >= 16 {
-                        for x in 0..16 {
-                            self.vert_ref[2 * w + x] = self.vert_ref[x % w];
+                    unsafe {
+                        let out = self.vert_ref.as_mut_ptr();
+                        let mut pa = ra;
+                        let mut pb = rb;
+                        for x in 0..w {
+                            let cur = (*pa & 0xff) as u8;
+                            let up = (*pb & 0xff) as u8;
+                            let d = cur.wrapping_sub(up);
+                            *out.add(x) = d;
+                            *out.add(x + w) = d;
+                            pa = pa.add(channels);
+                            pb = pb.add(channels);
+                        }
+                        if w >= 16 {
+                            for x in 0..16 {
+                                let src = if x < w { x } else { x % w };
+                                *out.add(2 * w + x) = *out.add(src);
+                            }
                         }
                     }
                     let aptr = self.vert_prev.as_ptr();
@@ -6260,6 +6616,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
+        let flat_kind = crate::codec::is_flat_kind(self.config.kind);
         if self.tuning.format_version >= 12 {
             self.observe_pending(img);
             self.cur_x = x as u32;
@@ -6314,32 +6671,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (-3, 0),
                     (0, -3),
                 ];
-                let mut uniq = [0u32; 5];
+                let mut uniq = [u32::MAX; 5];
                 let mut nu = 0usize;
                 let mut lab = [0u8; 12];
                 let mut freq = [0u8; 5];
                 let mut ok = true;
+                let k08_fast = f.shift == 0 && f.ch >= 3;
+                let k08_ptr = img.samples.as_ptr();
+                let k08_w = img.width as usize;
+                let k08_ch = f.ch;
                 for k in 0..12 {
-                    let v = f.get(xi + offs[k].0, yi + offs[k].1, c);
-                    let mut found = None;
-                    for u in 0..nu {
-                        if uniq[u] == v {
-                            found = Some(u);
-                            break;
-                        }
-                    }
-                    let l = match found {
-                        Some(u) => u,
-                        None => {
-                            if nu < 5 {
-                                uniq[nu] = v;
-                                nu += 1;
-                                nu - 1
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
+                    let v = if k08_fast {
+                        let px = (x as isize + offs[k].0) as usize;
+                        let py = (y as isize + offs[k].1) as usize;
+                        // SAFETY: x>=3, y>=3 and x+2<w keep all 12 taps in
+                        // bounds; 8-bit samples and >=3 channels are checked.
+                        unsafe { *k08_ptr.add((py * k08_w + px) * k08_ch + c) as u32 }
+                    } else {
+                        f.get(xi + offs[k].0, yi + offs[k].1, c)
+                    };
+                    let eq = ((uniq[0] == v) as u8)
+                        | (((uniq[1] == v) as u8) << 1)
+                        | (((uniq[2] == v) as u8) << 2)
+                        | (((uniq[3] == v) as u8) << 3)
+                        | (((uniq[4] == v) as u8) << 4);
+                    let l = if eq != 0 {
+                        eq.trailing_zeros() as usize
+                    } else if nu < 5 {
+                        uniq[nu] = v;
+                        let idx = nu;
+                        nu += 1;
+                        idx
+                    } else {
+                        ok = false;
+                        break;
                     };
                     lab[k] = l as u8;
                     freq[l] += 1;
@@ -6370,7 +6735,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let f = Frame::new(img);
                     let xi = x as isize;
                     let yi = y as isize;
-                    let rgb_at = |dx: isize, dy: isize| -> [i32; 3] {
+                    let fast_rgb = f.shift == 0
+                        && f.ch >= 3
+                        && x + 5 < img.width as usize;
+                    let rgb_slow = |dx: isize, dy: isize| -> [i32; 3] {
                         let g = f.get(xi + dx, yi + dy, 1) as i32;
                         [
                             flat_b(g + f.get(xi + dx, yi + dy, 0) as i32),
@@ -6378,9 +6746,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             flat_b(g + f.get(xi + dx, yi + dy, 2) as i32),
                         ]
                     };
-                    let la = rgb_at(-1, 0);
-                    let ua = rgb_at(0, -1);
-                    let ula = rgb_at(-1, -1);
+                    let la = if fast_rgb { f.rgb_raw_fast(xi - 1, yi) } else { rgb_slow(-1, 0) };
+                    let ua = if fast_rgb { f.rgb_raw_fast(xi, yi - 1) } else { rgb_slow(0, -1) };
+                    let ula = if fast_rgb { f.rgb_raw_fast(xi - 1, yi - 1) } else { rgb_slow(-1, -1) };
                     let mut q = [0i32; 3];
                     let mut near_ok = true;
                     for j in 0..3 {
@@ -6396,67 +6764,118 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     if near_ok {
                         let mut cube = [0u16; 343];
+                        let mut occupied = [0u64; 6];
                         let mut accepted = 0i32;
                         let mut distinct = 0i32;
-                        let mut add = |i: isize, j: isize| {
-                            let t = rgb_at(i, j);
-                            if (0..3).all(|k| (t[k] - q[k]).abs() <= 3) {
-                                accepted += 1;
-                                let idx = (((t[0] - q[0] + 3) * 7 + (t[1] - q[1] + 3)) * 7
-                                    + (t[2] - q[2] + 3)) as usize;
-                                if cube[idx] == 0 {
-                                    distinct += 1;
+                        macro_rules! add_sample {
+                            ($t:expr, $inc:expr) => {{
+                                let t = $t;
+                                let d0 = t[0] - q[0];
+                                let d1 = t[1] - q[1];
+                                let d2 = t[2] - q[2];
+                                let ok = ((d0 as u32).wrapping_add(3) <= 6)
+                                    & ((d1 as u32).wrapping_add(3) <= 6)
+                                    & ((d2 as u32).wrapping_add(3) <= 6);
+                                if ok {
+                                    accepted += 1;
+                                    let idx = (((d0 + 3) * 7 + (d1 + 3)) * 7 + (d2 + 3)) as usize;
+                                    // SAFETY: each delta lies in 0..=6, so idx < 343.
+                                    let cval = unsafe { cube.get_unchecked_mut(idx) };
+                                    if *cval == 0 {
+                                        distinct += 1;
+                                        occupied[idx >> 6] |= 1u64 << (idx & 63);
+                                    }
+                                    *cval = cval.saturating_add($inc);
                                 }
-                                let inc = if i.abs() + j.abs() <= 3 { 2 } else { 1 };
-                                cube[idx] = cube[idx].saturating_add(inc);
-                            }
-                        };
-                        for j in -4isize..=-1 {
-                            for i in -5isize..=5 {
-                                add(i, j);
-                            }
+                            }};
                         }
-                        for i in -5isize..=-1 {
-                            add(i, 0);
+                        if fast_rgb {
+                            let ch = f.ch;
+                            let w = img.width as usize;
+                            let stride = w * ch;
+                            let ptr = img.samples.as_ptr();
+                            for jj in 0..4usize {
+                                let j = jj as isize - 4;
+                                let row_inc = jj as isize - 1;
+                                let row = unsafe {
+                                    ptr.add((y as usize + j as usize) * stride + (x - 5) * ch)
+                                };
+                                for ii in 0..11usize {
+                                    let o = ii * ch;
+                                    let r = unsafe { *row.add(o) } as i32;
+                                    let g = unsafe { *row.add(o + 1) } as i32;
+                                    let b = unsafe { *row.add(o + 2) } as i32;
+                                    let di = (ii as isize - 5).abs();
+                                    let inc: u16 = if di <= row_inc { 2 } else { 1 };
+                                    add_sample!([flat_b(g + r), g, flat_b(g + b)], inc);
+                                }
+                            }
+                            let row = unsafe {
+                                ptr.add(y as usize * stride + (x - 5) * ch)
+                            };
+                            for ii in 0..5usize {
+                                let o = ii * ch;
+                                let r = unsafe { *row.add(o) } as i32;
+                                let g = unsafe { *row.add(o + 1) } as i32;
+                                let b = unsafe { *row.add(o + 2) } as i32;
+                                let di = (ii as isize - 5).abs();
+                                let inc: u16 = if di <= 3 { 2 } else { 1 };
+                                add_sample!([flat_b(g + r), g, flat_b(g + b)], inc);
+                            }
+                        } else {
+                            for j in -4isize..=-1 {
+                                for i in -5isize..=5 {
+                                    let inc: u16 = if i.abs() + j.abs() <= 3 { 2 } else { 1 };
+                                    add_sample!(rgb_slow(i, j), inc);
+                                }
+                            }
+                            for i in -5isize..=-1 {
+                                let inc: u16 = if i.abs() <= 3 { 2 } else { 1 };
+                                add_sample!(rgb_slow(i, 0), inc);
+                            }
                         }
                         if accepted >= 16 && distinct >= 3 {
                             let mut nb = 0usize;
-                            for r in 0..7isize {
-                                for g in 0..7isize {
-                                    for b in 0..7isize {
-                                        let idx = ((r * 7 + g) * 7 + b) as usize;
-                                        let n = cube[idx] as u32;
-                                        if n == 0 {
-                                            continue;
-                                        }
-                                        let mut wr = 4 * n;
-                                        for (dr, dg, db) in [
-                                            (-1, 0, 0),
-                                            (1, 0, 0),
-                                            (0, -1, 0),
-                                            (0, 1, 0),
-                                            (0, 0, -1),
-                                            (0, 0, 1),
-                                        ] {
-                                            let rr = r + dr;
-                                            let gg = g + dg;
-                                            let bb = b + db;
-                                            if (0..7).contains(&rr)
-                                                && (0..7).contains(&gg)
-                                                && (0..7).contains(&bb)
-                                            {
-                                                wr += cube[((rr * 7 + gg) * 7 + bb) as usize]
-                                                    as u32;
-                                            }
-                                        }
-                                        self.flat_j02_raw[nb] = [
-                                            (q[0] + r as i32 - 3) as u8,
-                                            (q[1] + g as i32 - 3) as u8,
-                                            (q[2] + b as i32 - 3) as u8,
-                                        ];
-                                        self.flat_j02_occ_w[nb] = wr;
-                                        nb += 1;
+                            for w in 0..6usize {
+                                let mut bits = occupied[w];
+                                while bits != 0 {
+                                    let bit = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = w * 64 + bit;
+                                    if idx >= 343 {
+                                        break;
                                     }
+                                    let r = idx / 49;
+                                    let rem = idx % 49;
+                                    let g = rem / 7;
+                                    let b = rem % 7;
+                                    let n = cube[idx] as u32;
+                                    let mut wr = 4 * n;
+                                    if r > 0 {
+                                        wr += cube[idx - 49] as u32;
+                                    }
+                                    if r < 6 {
+                                        wr += cube[idx + 49] as u32;
+                                    }
+                                    if g > 0 {
+                                        wr += cube[idx - 7] as u32;
+                                    }
+                                    if g < 6 {
+                                        wr += cube[idx + 7] as u32;
+                                    }
+                                    if b > 0 {
+                                        wr += cube[idx - 1] as u32;
+                                    }
+                                    if b < 6 {
+                                        wr += cube[idx + 1] as u32;
+                                    }
+                                    self.flat_j02_raw[nb] = [
+                                        (q[0] + r as i32 - 3) as u8,
+                                        (q[1] + g as i32 - 3) as u8,
+                                        (q[2] + b as i32 - 3) as u8,
+                                    ];
+                                    self.flat_j02_occ_w[nb] = wr;
+                                    nb += 1;
                                 }
                             }
                             self.flat_j02_occ_n = nb as u8;
@@ -6467,6 +6886,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let f = Frame::new(img);
                     let xi = x as isize;
                     let yi = y as isize;
+                    let fast_rgb = f.shift == 0 && f.ch >= 3;
                     let rgb = |dx: isize, dy: isize| -> [i32; 3] {
                         let g = f.get(xi + dx, yi + dy, 1) as i32;
                         [
@@ -6475,11 +6895,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             flat_b(g + f.get(xi + dx, yi + dy, 2) as i32),
                         ]
                     };
-                    let a = rgb(-1, 0);
-                    let b = rgb(0, -1);
-                    let k = rgb(-1, -1);
-                    let p = rgb(-2, 0);
-                    let t = rgb(1, -1);
+                    let (a, b, k, p, t) = if fast_rgb {
+                        (
+                            f.rgb_raw_fast(xi - 1, yi),
+                            f.rgb_raw_fast(xi, yi - 1),
+                            f.rgb_raw_fast(xi - 1, yi - 1),
+                            f.rgb_raw_fast(xi - 2, yi),
+                            f.rgb_raw_fast(xi + 1, yi - 1),
+                        )
+                    } else {
+                        (rgb(-1, 0), rgb(0, -1), rgb(-1, -1), rgb(-2, 0), rgb(1, -1))
+                    };
                     for j in 0..3 {
                         let d = b[j] - a[j];
                         let e = k[j] - a[j];
@@ -6743,8 +7169,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for v in self.r16_ring.iter_mut() {
                     *v = 0;
                 }
-                *self.r16_cnt = [[0u16; 256]; 4];
-                *self.r16_last = [[0u32; 256]; 4];
+                *self.r16_stat = [[0u64; 256]; 4];
                 self.r16_pos = [0; 4];
                 self.r16_n = [0; 4];
                 self.r16_tick = 0;
@@ -8104,9 +8529,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
         // Spatial predictors, cheapest first: MED, average, planar, GAP.
-        self.preds[0].set(med);
-        self.preds[1].set((l + u) >> 1);
-        self.preds[2].set((l + u).saturating_sub(ul).min(255));
+        if !flat_kind {
+            self.preds[0].set(med);
+            self.preds[1].set((l + u) >> 1);
+            self.preds[2].set((l + u).saturating_sub(ul).min(255));
+        }
         let dh = (l as i32 - ll as i32).abs()
             + (u as i32 - ul as i32).abs()
             + (ur as i32 - u as i32).abs();
@@ -8120,43 +8547,45 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             ((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4).clamp(0, 255) as u32
         };
-        self.preds[3].set(gap);
-        // Raw neighbours: the 2D neighbourhood, diagonals and two-back samples.
-        self.preds[4].set(l);
-        self.preds[5].set(u);
-        self.preds[6].set(ll);
-        self.preds[7].set(uu);
-        self.preds[8].set(ul);
-        self.preds[9].set(ur);
-        self.preds[12].set(lll);
-        self.preds[13].set(uuu);
-        // Linear continuation along the row/column (2L-LL, 2U-UU).
-        self.preds[10].set((2 * l as i32 - ll as i32).clamp(0, 255) as u32);
-        self.preds[11].set((2 * u as i32 - uu as i32).clamp(0, 255) as u32);
-        // The co-located/left values of the previous channel predict chroma.
-        // R39: for RGBA alpha use reconstructed raw B instead of B-G.
-        if !self.channel_planar && c > 0 {
-            if self.tuning.format_version >= 13 && img.channels >= 4 && c == 3 {
-                self.r39_preds(&f, xi, yi);
-            } else if c <= 2 {
-                self.preds[14].set(pc_cur);
-                self.preds[15].set(pc_left);
+        if !flat_kind {
+            self.preds[3].set(gap);
+            // Raw neighbours: the 2D neighbourhood, diagonals and two-back samples.
+            self.preds[4].set(l);
+            self.preds[5].set(u);
+            self.preds[6].set(ll);
+            self.preds[7].set(uu);
+            self.preds[8].set(ul);
+            self.preds[9].set(ur);
+            self.preds[12].set(lll);
+            self.preds[13].set(uuu);
+            // Linear continuation along the row/column (2L-LL, 2U-UU).
+            self.preds[10].set((2 * l as i32 - ll as i32).clamp(0, 255) as u32);
+            self.preds[11].set((2 * u as i32 - uu as i32).clamp(0, 255) as u32);
+            // The co-located/left values of the previous channel predict chroma.
+            // R39: for RGBA alpha use reconstructed raw B instead of B-G.
+            if !self.channel_planar && c > 0 {
+                if self.tuning.format_version >= 13 && img.channels >= 4 && c == 3 {
+                    self.r39_preds(&f, xi, yi);
+                } else if c <= 2 {
+                    self.preds[14].set(pc_cur);
+                    self.preds[15].set(pc_left);
+                } else {
+                    self.preds[14].set(f.get(xi, yi, c - 1));
+                    self.preds[15].set(f.get(xi - 1, yi, c - 1));
+                }
             } else {
-                self.preds[14].set(f.get(xi, yi, c - 1));
-                self.preds[15].set(f.get(xi - 1, yi, c - 1));
+                self.preds[14].reset();
+                self.preds[15].reset();
             }
-        } else {
-            self.preds[14].reset();
-            self.preds[15].reset();
+            // Mean of the two diagonal continuations.
+            let dl = 2 * ul as i32 - uul as i32;
+            let dr = 2 * ur as i32 - uur as i32;
+            self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
         }
-        // Mean of the two diagonal continuations.
-        let dl = 2 * ul as i32 - uul as i32;
-        let dr = 2 * ur as i32 - uur as i32;
-        self.preds[16].set(((dl + dr) / 2).clamp(0, 255) as u32);
 
         // R21/R29: per-column diagonal H and vertical Up-V candidates for
         // slot 28, ranked by hits with ties H-, H+, V-, V+.
-        if self.tuning.format_version >= 15 {
+        if !flat_kind && self.tuning.format_version >= 15 {
             self.preds[28].reset();
             self.r21_valid = false;
             self.r29_valid = 0;
@@ -8258,7 +8687,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // of the current 8-column strip; issue S_L + H - pc_cur when the
         // rolling candidate/med certificates are strong.
         self.r31_obs = false;
-        if self.tuning.format_version >= 17 && NP >= N_PRED_EXPERTS_V14 && x >= 2 && y >= 2 {
+        if !flat_kind && self.tuning.format_version >= 17 && NP >= N_PRED_EXPERTS_V14 && x >= 2 && y >= 2 {
             let lane_opt = if self.config.lifted_rgb {
                 match c {
                     1 => Some((0usize, 0u32)),
@@ -8578,7 +9007,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
-        if self.tuning.format_version >= 14 {
+        if !flat_kind && self.tuning.format_version >= 14 {
             let vpred = (2 * u as i32 - uu as i32) & 255;
             self.cert_pred = vpred as u8;
             self.cert_med = med as u8;
@@ -8629,7 +9058,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     {
                         self.preds[32].set(pred);
                     }
-                    if y >= 3 * q + 1 {
+                    if !flat_kind && y >= 3 * q + 1 {
                         let s3 = (img.samples[base - 2 * q * stride] & 0xff) as u32;
                         let s4 =
                             (img.samples[base - (2 * q + 1) * stride] & 0xff) as u32;
@@ -8667,7 +9096,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                     }
-                    if !self.r16_ring.is_empty() && self.r16_n[c.min(3)] >= 32 {
+                    if !flat_kind && !self.r16_ring.is_empty() && self.r16_n[c.min(3)] >= 32 {
                         let lane = c.min(3);
                         let m = self.r16_mode[lane];
                         let mut good = 0u32;
@@ -8957,6 +9386,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // A_now predicts G; at c=2 stored is B-G and pc_cur is G, so raw
             // B_U minus G_now predicts B-G. Both channels certify against MED
             // independently.
+            if !flat_kind {
             self.preds[26].reset();
             self.src_cur_ok = false;
             if !self.channel_planar && img.channels >= 3 && y > 0 && (c == 1 || c == 2) {
@@ -9069,6 +9499,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+            }
             // R18: raw R/B vertical cancellation into slot 26 for lifted
             // colour. The raw channels stay smooth across G-only marks while
             // subtracting the already decoded current A or G recovers the
@@ -9106,22 +9537,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.r18_cur_raw = raw_pred as u8;
                     self.r18_cur_pc = pc_cur as u8;
                     self.r18_cur_stored = pred as u8;
-                    let lane = if c == 1 { 0usize } else { 1usize };
-                    let idx = x * 2 + lane;
-                    let raw_hits = self
-                        .r18_raw_mask
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(0)
-                        .count_ones();
-                    let wins = self
-                        .r18_win_mask
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(0)
-                        .count_ones();
-                    if raw_hits >= 15 && wins >= 3 && !self.preds[26].valid {
-                        self.preds[26].set_pooled(pred, c as u32);
+                    if !flat_kind {
+                        let lane = if c == 1 { 0usize } else { 1usize };
+                        let idx = x * 2 + lane;
+                        let raw_hits = self
+                            .r18_raw_mask
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(0)
+                            .count_ones();
+                        let wins = self
+                            .r18_win_mask
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(0)
+                            .count_ones();
+                        if raw_hits >= 15 && wins >= 3 && !self.preds[26].valid {
+                            self.preds[26].set_pooled(pred, c as u32);
+                        }
                     }
                 }
             }
@@ -9129,6 +9562,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // horizontal slopes from x>=3 extrapolate the raw source, then
             // subtract the lifted previous channel once to get the stored
             // byte.
+            if !flat_kind {
             self.preds[27].reset();
             self.slope_cur_ok = false;
             self.smooth_cur_ok = false;
@@ -9189,6 +9623,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else if self.slope_cur_ok && self.slope_cert[c].armed {
                     self.preds[27].set(pred);
                 }
+            }
             }
             // R21 (v17): raw horizontal gradients repeat from the row above.
             // T = S_L + S_U - S_UL for raw R/B through SourceCache, issued as
@@ -9345,7 +9780,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             // R24 (v17): two-row raw gradient T=S_L+S(x,y-2)-S(x-1,y-2)
             // offered to slot 26 after a 24-trial lane record.
-            if self.tuning.format_version >= 17
+            if !flat_kind
+                && self.tuning.format_version >= 17
                 && self.config.lifted_rgb
                 && !self.channel_planar
                 && img.channels >= 3
@@ -9884,15 +10320,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let mut gvals = [0i32; 8];
                 let mut reds = [0i32; 8];
                 let mut blues = [0i32; 8];
+                let fast_rgb = f.shift == 0 && f.ch >= 3;
                 for k in 0..8 {
                     let dx = coords[k].0;
                     let dy = coords[k].1;
-                    let g = f.get(xi + dx, yi + dy, 1) as i32;
-                    let d = f.get(xi + dx, yi + dy, 0) as i32;
-                    let e = f.get(xi + dx, yi + dy, 2) as i32;
-                    gvals[k] = g;
-                    reds[k] = flat_b(d + g);
-                    blues[k] = flat_b(e + g);
+                    if fast_rgb {
+                        let rgb = f.rgb_raw_fast(xi + dx, yi + dy);
+                        reds[k] = rgb[0];
+                        gvals[k] = rgb[1];
+                        blues[k] = rgb[2];
+                    } else {
+                        let g = f.get(xi + dx, yi + dy, 1) as i32;
+                        let d = f.get(xi + dx, yi + dy, 0) as i32;
+                        let e = f.get(xi + dx, yi + dy, 2) as i32;
+                        gvals[k] = g;
+                        reds[k] = flat_b(d + g);
+                        blues[k] = flat_b(e + g);
+                    }
                 }
                 let mut a = 0usize;
                 let mut b = 0usize;
@@ -10082,8 +10526,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if fmask & 1 != 0 && (c == 1 || c == 2) && x >= 2 && y >= 2
                 && x + 1 < img.width as usize
             {
+                let fast_pair = f.shift == 0 && f.ch >= 3;
                 let raw_q = |dx: isize, dy: isize| -> i32 {
-                    if c == 1 {
+                    if fast_pair {
+                        f.pair_raw_fast(xi + dx, yi + dy, c)
+                    } else if c == 1 {
                         flat_b(
                             f.get(xi + dx, yi + dy, 0) as i32
                                 + f.get(xi + dx, yi + dy, 1) as i32,
@@ -10136,6 +10583,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // J02: local RGB occupancy mass on slot 17.
             if fmask & 2 != 0 && c < 3 && self.flat_j02_occ_n != 0 {
                 let mut seen = [false; 256];
+                let mut slot = [u8::MAX; 256];
                 let mut distinct = 0i32;
                 let mut vals = [0u8; 49];
                 let mut vw = [0u32; 49];
@@ -10160,9 +10608,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         continue;
                     }
                     let w = self.flat_j02_occ_w[idx];
-                    if let Some(pos) = vals[..nv].iter().position(|&x| x == target) {
-                        vw[pos] += w;
+                    let sp = slot[target as usize];
+                    if sp != u8::MAX {
+                        vw[sp as usize] += w;
                     } else if nv < 49 {
+                        slot[target as usize] = nv as u8;
                         vals[nv] = target;
                         vw[nv] = w;
                         nv += 1;
@@ -10184,8 +10634,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && y >= 3
                 && x + 2 < img.width as usize
             {
+                let fast_raw = f.shift == 0 && f.ch >= 3;
                 let raw_at = |dx: isize, dy: isize| -> i32 {
-                    if c == 1 {
+                    if fast_raw {
+                        f.j03_raw_fast(xi + dx, yi + dy, c)
+                    } else if c == 1 {
                         f.get(xi + dx, yi + dy, 1) as i32
                     } else {
                         flat_b(
@@ -10244,23 +10697,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     aa[15] = 16 * (tv[15] - q) + gx_med;
                     aa[16] = 16 * (tv[16] - q) + 2 * gx_med;
+                    let losses = j03_loss_table(&aa);
                     let mut minloss = i32::MAX;
-                    for t in -32..=32i32 {
-                        let mut loss = 0i32;
-                        for &a in &aa {
-                            let d = (t - a).abs();
-                            loss += (d - 8).max(0).min(16);
-                        }
+                    for &loss in &losses {
                         minloss = minloss.min(loss);
                     }
                     if minloss <= 64 {
                         let mut offw = [0u32; 5];
                         for t in -32..=32i32 {
-                            let mut loss = 0i32;
-                            for &a in &aa {
-                                let d = (t - a).abs();
-                                loss += (d - 8).max(0).min(16);
-                            }
+                            let loss = losses[(t + 32) as usize];
                             let wt = 17 - loss + minloss;
                             if wt > 0 {
                                 let q8 = t + 8;
@@ -10375,6 +10820,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if total >= 24 {
                             let mut vals = [0u8; 80];
                             let mut vw = [0u32; 80];
+                            let mut slot = [u8::MAX; 256];
                             let mut nv = 0usize;
                             let mut addw = |val: i32, w: u32| {
                                 if w == 0 {
@@ -10393,11 +10839,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     if exit && t as i32 == l32 {
                                         return;
                                     }
-                                    if let Some(pos) =
-                                        vals[..nv].iter().position(|&x| x == t)
-                                    {
-                                        vw[pos] += w;
+                                    let sp = slot[t as usize];
+                                    if sp != u8::MAX {
+                                        vw[sp as usize] += w;
                                     } else if nv < 80 {
+                                        slot[t as usize] = nv as u8;
                                         vals[nv] = t;
                                         vw[nv] = w;
                                         nv += 1;
@@ -10557,7 +11003,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // byte; inactive experts stay at a zero mixer input without paying a
         // per-bit scan over every reserved slot. Permanent spatial slots are
         // always live, so only invalid conditional slots need clearing.
-        if self.tuning.pred_experts {
+        if flat_kind && self.tuning.pred_experts && self.n_preds == 34 {
+            // The flat expert section above sets every slot valid, so the
+            // live list is the fixed 0..34 order.
+            for e in 0..self.n_preds {
+                self.live_preds[e] = e as u8;
+            }
+            self.n_live_preds = self.n_preds;
+        } else if self.tuning.pred_experts {
             self.n_live_preds = 0;
             for e in 0..self.n_preds {
                 if self.preds[e].valid {
@@ -10645,24 +11098,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // SAFETY: `active_ctx` maps dense ordinals to original slots in
         // ascending order; `counters`, `idx`, `dense_hashes` and `inputs` are
         // indexed by the dense ordinal.
-        for a in 0..self.n_direct_ctx {
-            let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
-            let counter = unsafe { self.counters.get_unchecked(a) };
-            let idx = if direct {
-                let raw = if i == 0 {
-                    (ch << 8) | prefix_byte
-                } else {
-                    (ch << 16) | (prefix_byte << 8) | left_byte
-                };
-                raw as usize & counter.mask()
-            } else {
-                (unsafe { *self.dense_hashes.get_unchecked(a) } ^ ps) as usize
-                    & counter.mask()
-            };
-            let p = counter.p_premasked(idx);
+        if direct && self.n_direct_ctx == 2 {
             unsafe {
-                *self.idx.get_unchecked_mut(a) = idx;
-                *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
+                let c0 = self.counters.get_unchecked(0);
+                let idx0 = (((ch << 8) | prefix_byte) as usize) & c0.mask();
+                let p0 = c0.p_premasked(idx0);
+                *self.idx.get_unchecked_mut(0) = idx0;
+                *self.inputs.get_unchecked_mut(0) = *tbl.get_unchecked(p0 as usize) as i32;
+                let c1 = self.counters.get_unchecked(1);
+                let idx1 =
+                    (((ch << 16) | (prefix_byte << 8) | left_byte) as usize) & c1.mask();
+                let p1 = c1.p_premasked(idx1);
+                *self.idx.get_unchecked_mut(1) = idx1;
+                *self.inputs.get_unchecked_mut(1) = *tbl.get_unchecked(p1 as usize) as i32;
+            }
+        } else {
+            for a in 0..self.n_direct_ctx {
+                let i = unsafe { *self.active_ctx.get_unchecked(a) } as usize;
+                let counter = unsafe { self.counters.get_unchecked(a) };
+                let idx = if direct {
+                    let raw = if i == 0 {
+                        (ch << 8) | prefix_byte
+                    } else {
+                        (ch << 16) | (prefix_byte << 8) | left_byte
+                    };
+                    raw as usize & counter.mask()
+                } else {
+                    (unsafe { *self.dense_hashes.get_unchecked(a) } ^ ps) as usize
+                        & counter.mask()
+                };
+                let p = counter.p_premasked(idx);
+                unsafe {
+                    *self.idx.get_unchecked_mut(a) = idx;
+                    *self.inputs.get_unchecked_mut(a) = *tbl.get_unchecked(p as usize) as i32;
+                }
             }
         }
         for a in self.n_direct_ctx..self.n_active_ctx {
@@ -10790,21 +11259,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if self.flat_h02_active {
-                let mut a = [0u32, 0u32];
+                let mut a0 = 0u32;
+                let mut a1 = 0u32;
                 for i in 0..9usize {
                     let wt = self.flat_h02_w[i];
-                    if wt == 0 {
-                        continue;
-                    }
                     let v = flat_b(self.flat_h02_base + i as i32) as u32;
-                    if (v >> (s + 1)) == pf {
-                        a[((v >> s) & 1) as usize] += wt;
-                    }
+                    let hit = (((v >> (s + 1)) == pf) as u32).wrapping_neg();
+                    let w = wt & hit;
+                    let m = (v >> s) & 1;
+                    a0 = a0.wrapping_add(w & m.wrapping_sub(1));
+                    a1 = a1.wrapping_add(w & m.wrapping_neg());
                 }
-                let z = a[0] + a[1];
+                let z = a0 + a1;
                 if z > 0 {
                     let prior = 1 + z / 128;
-                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                    let p = ((4096u64 * (a1 as u64 + prior as u64))
                         / (z as u64 + 2 * prior as u64))
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 30] =
@@ -10884,21 +11353,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if fmask & 2 != 0 && self.flat_j02_active {
-                let mut a = [0u32, 0u32];
-                for i in 0..self.flat_j02_n as usize {
-                    let wt = self.flat_j02_vw[i];
-                    if wt == 0 {
-                        continue;
-                    }
-                    let v = self.flat_j02_vals[i] as u32;
-                    if (v >> (s + 1)) == pf {
-                        a[((v >> s) & 1) as usize] += wt;
-                    }
-                }
-                let z = a[0] + a[1];
+                let (a0, a1) = flat_mass(
+                    &self.flat_j02_vals,
+                    &self.flat_j02_vw,
+                    self.flat_j02_n as usize,
+                    s,
+                    pf,
+                );
+                let z = a0 + a1;
                 if z > 0 {
                     let prior = 1 + z / 128;
-                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                    let p = ((4096u64 * (a1 as u64 + prior as u64))
                         / (z as u64 + 2 * prior as u64))
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 17] =
@@ -10907,21 +11372,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if fmask & 4 != 0 && self.flat_j03_active {
-                let mut a = [0u32, 0u32];
-                for i in 0..self.flat_j03_n as usize {
-                    let wt = self.flat_j03_vw[i];
-                    if wt == 0 {
-                        continue;
-                    }
-                    let v = self.flat_j03_vals[i] as u32;
-                    if (v >> (s + 1)) == pf {
-                        a[((v >> s) & 1) as usize] += wt;
-                    }
-                }
-                let z = a[0] + a[1];
+                let (a0, a1) = flat_mass(
+                    &self.flat_j03_vals,
+                    &self.flat_j03_vw,
+                    self.flat_j03_n as usize,
+                    s,
+                    pf,
+                );
+                let z = a0 + a1;
                 if z > 0 {
                     let prior = 1 + z / 128;
-                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                    let p = ((4096u64 * (a1 as u64 + prior as u64))
                         / (z as u64 + 2 * prior as u64))
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 20] =
@@ -10951,21 +11412,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if fmask & 16 != 0 && self.flat_j05_n > 0 {
-                let mut a = [0u32, 0u32];
-                for i in 0..self.flat_j05_n as usize {
-                    let wt = self.flat_j05_vw[i];
-                    if wt == 0 {
-                        continue;
-                    }
-                    let v = self.flat_j05_vals[i] as u32;
-                    if (v >> (s + 1)) == pf {
-                        a[((v >> s) & 1) as usize] += wt;
-                    }
-                }
-                let z = a[0] + a[1];
+                let (a0, a1) = flat_mass(
+                    &self.flat_j05_vals,
+                    &self.flat_j05_vw,
+                    self.flat_j05_n as usize,
+                    s,
+                    pf,
+                );
+                let z = a0 + a1;
                 if z > 0 {
                     let prior = 1 + z / 128;
-                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                    let p = ((4096u64 * (a1 as u64 + prior as u64))
                         / (z as u64 + 2 * prior as u64))
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 24] =
@@ -10974,21 +11431,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if fmask & 0x1000 != 0 && self.flat_k08_active {
-                let mut a = [0u32, 0u32];
-                for i in 0..self.flat_k08_n as usize {
-                    let wt = self.flat_k08_vw[i];
-                    if wt == 0 {
-                        continue;
-                    }
-                    let v = self.flat_k08_vals[i] as u32;
-                    if (v >> (s + 1)) == pf {
-                        a[((v >> s) & 1) as usize] += wt;
-                    }
-                }
-                let z = a[0] + a[1];
+                let (a0, a1) = flat_mass(
+                    &self.flat_k08_vals,
+                    &self.flat_k08_vw,
+                    self.flat_k08_n as usize,
+                    s,
+                    pf,
+                );
+                let z = a0 + a1;
                 if z > 0 {
                     let prior = 1 + z / 128;
-                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                    let p = ((4096u64 * (a1 as u64 + prior as u64))
                         / (z as u64 + 2 * prior as u64))
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 26] =
@@ -11041,8 +11494,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let b = self.flat_k10_bucket as usize;
                     let mut dot = 0i64;
+                    let mut sq = 0i64;
                     for i in 0..28 {
-                        dot += self.flat_k10_w[b * 28 + i] as i64 * f[i] as i64;
+                        let fi = f[i] as i64;
+                        dot += self.flat_k10_w[b * 28 + i] as i64 * fi;
+                        sq += fi * fi;
                     }
                     let t = dot.clamp(-4096, 4096) as i32;
                     let q = (2048 + flat_r(2047 * t, 512 + t.abs())).clamp(1, 4095);
@@ -11050,10 +11506,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.inputs[self.pred_base + 7] =
                             self.stretch_p(q).clamp(-1280, 1280);
                         self.preds[7].desc = DESC_SKIP;
-                    }
-                    let mut sq = 0i64;
-                    for i in 0..28 {
-                        sq += f[i] as i64 * f[i] as i64;
                     }
                     self.flat_k10_upd_active = true;
                     self.flat_k10_upd_bucket = b as u8;
@@ -11666,20 +12118,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn update(&mut self, bit: u32) {
         let target = (bit as i32) * 65535;
         {
-            let counters = &mut self.counters;
-            let idxs = &self.idx[..self.n_active_ctx];
-            let mut cc = counters.chunks_exact_mut(4);
-            let mut ic = idxs.chunks_exact(4);
-            for (cs, ix) in (&mut cc).zip(&mut ic) {
-                if let ([c0, c1, c2, c3], &[i0, i1, i2, i3]) = (cs, ix) {
-                    c0.update_premasked_target(i0, target);
-                    c1.update_premasked_target(i1, target);
-                    c2.update_premasked_target(i2, target);
-                    c3.update_premasked_target(i3, target);
+            let n = self.n_active_ctx;
+            let row = self.counter_row;
+            let counters = self.counters.as_mut_ptr();
+            let idxs = self.idx.as_ptr();
+            let mut a = 0usize;
+            while a + 4 <= n {
+                // SAFETY: a..a+4 is within n_active_ctx <= counters.len()/idx len.
+                unsafe {
+                    (*counters.add(a)).update_premasked_target_row(*idxs.add(a), target, row);
+                    (*counters.add(a + 1))
+                        .update_premasked_target_row(*idxs.add(a + 1), target, row);
+                    (*counters.add(a + 2))
+                        .update_premasked_target_row(*idxs.add(a + 2), target, row);
+                    (*counters.add(a + 3))
+                        .update_premasked_target_row(*idxs.add(a + 3), target, row);
                 }
+                a += 4;
             }
-            for (counter, &idx) in cc.into_remainder().iter_mut().zip(ic.remainder().iter()) {
-                counter.update_premasked_target(idx, target);
+            while a < n {
+                unsafe {
+                    (*counters.add(a)).update_premasked_target_row(*idxs.add(a), target, row);
+                }
+                a += 1;
             }
         }
         self.matchm.update_bit(bit);
@@ -11703,15 +12164,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e2 = chunk[2] as usize;
                 let e3 = chunk[3] as usize;
                 unsafe {
-                    preds.get_unchecked_mut(e0).update_desc(bit);
-                    preds.get_unchecked_mut(e1).update_desc(bit);
-                    preds.get_unchecked_mut(e2).update_desc(bit);
-                    preds.get_unchecked_mut(e3).update_desc(bit);
+                    preds.get_unchecked_mut(e0).update_desc(bit, target);
+                    preds.get_unchecked_mut(e1).update_desc(bit, target);
+                    preds.get_unchecked_mut(e2).update_desc(bit, target);
+                    preds.get_unchecked_mut(e3).update_desc(bit, target);
                 }
             }
             for &e in chunks.remainder() {
                 let e = e as usize;
-                unsafe { preds.get_unchecked_mut(e) }.update_desc(bit);
+                unsafe { preds.get_unchecked_mut(e) }.update_desc(bit, target);
             }
         }
         let raw_upd = self.raw_low_upd;
@@ -11762,6 +12223,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let den = 4096 * (4 + self.flat_k10_upd_sq);
                 let err = 4096 * bit as i32 - q;
                 for i in 0..28 {
+                    if f[i] == 0 {
+                        continue;
+                    }
                     let num = 16 * err * f[i];
                     let delta = flat_r(num, den);
                     let idx = b * 28 + i;
@@ -12094,7 +12558,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r11v_trial = false;
         }
         if self.tuning.format_version >= 17 {
-            if !self.r16_ring.is_empty() && (self.cur_c as usize) < 4 {
+            if !crate::codec::is_flat_kind(self.config.kind)
+                && !self.r16_ring.is_empty()
+                && (self.cur_c as usize) < 4
+            {
                 let lane = self.cur_c as usize;
                 let v = byte.wrapping_sub(self.r16_cur_u);
                 self.r16_tick = self.r16_tick.wrapping_add(1);
@@ -12103,44 +12570,34 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let n = self.r16_n[lane];
                 let old = self.r16_ring[lane * 32 + pos];
                 let removed = n >= 32;
+                let stat = &mut self.r16_stat[lane];
                 if removed {
-                    self.r16_cnt[lane][old as usize] =
-                        self.r16_cnt[lane][old as usize].saturating_sub(1);
+                    let e = &mut stat[old as usize];
+                    let cnt = ((*e >> 32) as u16).saturating_sub(1) as u64;
+                    *e = (cnt << 32) | (*e & 0xffff_ffff);
                 }
-                self.r16_cnt[lane][v as usize] =
-                    self.r16_cnt[lane][v as usize].saturating_add(1);
+                let e = &mut stat[v as usize];
+                let cnt = ((*e >> 32) as u16).saturating_add(1) as u64;
+                *e = (cnt << 32) | tick as u64;
                 self.r16_ring[lane * 32 + pos] = v;
                 self.r16_pos[lane] = ((pos + 1) & 31) as u8;
                 if n < 32 {
                     self.r16_n[lane] = n + 1;
                 }
-                self.r16_last[lane][v as usize] = tick;
                 let mode = self.r16_mode[lane];
                 let recompute = n == 0 || (removed && old == mode && old != v);
                 if recompute {
-                    let mut best = 0u16;
-                    let mut best_pos = 0u32;
+                    let mut best = 0u64;
                     let mut bestv = mode;
-                    for bin in 0..256usize {
-                        let cnt = self.r16_cnt[lane][bin];
-                        if cnt != 0 {
-                            let lp = self.r16_last[lane][bin];
-                            if cnt > best || (cnt == best && lp > best_pos) {
-                                best = cnt;
-                                best_pos = lp;
-                                bestv = bin as u8;
-                            }
+                    for (bin, &x) in stat.iter().enumerate() {
+                        if x > best {
+                            best = x;
+                            bestv = bin as u8;
                         }
                     }
                     self.r16_mode[lane] = bestv;
                 } else if v != mode {
-                    let vc = self.r16_cnt[lane][v as usize];
-                    let mc = self.r16_cnt[lane][mode as usize];
-                    if vc > mc
-                        || (vc == mc
-                            && self.r16_last[lane][v as usize]
-                                > self.r16_last[lane][mode as usize])
-                    {
+                    if stat[v as usize] > stat[mode as usize] {
                         self.r16_mode[lane] = v;
                     }
                 }
@@ -12660,7 +13117,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pending_y = self.cur_y;
             self.pending_c = self.cur_c;
             self.has_pending = true;
-            if self.tuning.format_version >= 14 {
+            if self.tuning.format_version >= 14
+                && !crate::codec::is_flat_kind(self.config.kind)
+            {
                 let c = self.ch;
                 self.cert[c].push(byte == self.cert_pred, byte == self.cert_med);
             }

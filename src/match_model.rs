@@ -459,7 +459,7 @@ impl MatchModel {
     }
 
     /// Prepare to code the next byte at position `buf.len()`.
-    #[inline(always)]
+    #[inline(never)]
     pub fn begin_byte(&mut self) {
         let pos = self.buf.len();
         if self.v14 && self.row_bytes != 0 {
@@ -492,8 +492,22 @@ impl MatchModel {
             if self.hlen == 0 && cand > 0 && cand < pos {
                 let max_back = cand.min(64);
                 let mut k = 0usize;
-                while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
-                    k += 1;
+                let bp = self.buf.as_ptr();
+                unsafe {
+                    while k + 8 <= max_back {
+                        let a = (bp.add(pos - 8 - k) as *const u64).read_unaligned();
+                        let b = (bp.add(cand - 8 - k) as *const u64).read_unaligned();
+                        let diff = u64::from_le(a) ^ u64::from_le(b);
+                        if diff == 0 {
+                            k += 8;
+                        } else {
+                            k += (diff.leading_zeros() >> 3) as usize;
+                            break;
+                        }
+                    }
+                    while k < max_back && *bp.add(cand - 1 - k) == *bp.add(pos - 1 - k) {
+                        k += 1;
+                    }
                 }
                 if k >= self.min_match {
                     self.hlen = k as u32;
@@ -518,8 +532,22 @@ impl MatchModel {
             if self.plen == 0 {
                 let max_back = cand.min(64);
                 let mut k = 0usize;
-                while k < max_back && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
-                    k += 1;
+                let bp = self.buf.as_ptr();
+                unsafe {
+                    while k + 8 <= max_back {
+                        let a = (bp.add(pos - 8 - k) as *const u64).read_unaligned();
+                        let b = (bp.add(cand - 8 - k) as *const u64).read_unaligned();
+                        let diff = u64::from_le(a) ^ u64::from_le(b);
+                        if diff == 0 {
+                            k += 8;
+                        } else {
+                            k += (diff.leading_zeros() >> 3) as usize;
+                            break;
+                        }
+                    }
+                    while k < max_back && *bp.add(cand - 1 - k) == *bp.add(pos - 1 - k) {
+                        k += 1;
+                    }
                 }
                 if k >= self.min_match {
                     self.plen = (k as u32).min(255);
@@ -990,17 +1018,17 @@ impl MatchModel {
                     if y > yp {
                         let q = y - yp;
                         if q <= 96 && y >= q + 5 {
-                            let mut ok = true;
-                            for k in 1..=4usize {
-                                let a = unsafe { *vp.add(pos - k * rb) };
-                                let b = unsafe { *vp.add(pos - (q + k) * rb) };
-                                if a != b {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                            let ok = unsafe {
+                                *vp.add(pos - rb) == *vp.add(pos - (q + 1) * rb)
+                                    && *vp.add(pos - 2 * rb)
+                                        == *vp.add(pos - (q + 2) * rb)
+                                    && *vp.add(pos - 3 * rb)
+                                        == *vp.add(pos - (q + 3) * rb)
+                                    && *vp.add(pos - 4 * rb)
+                                        == *vp.add(pos - (q + 4) * rb)
+                            };
                             if ok {
-                                let st = &mut self.rec_state[off];
+                                let st = unsafe { self.rec_state.get_unchecked_mut(off) };
                                 if st.q != q as u8 {
                                     st.q = q as u8;
                                     st.hist = 0;
@@ -1014,20 +1042,18 @@ impl MatchModel {
                 self.rec_tag[slot] = tag;
                 self.rec_y[slot] = y as u32;
             }
-            let st = &mut self.rec_state[off];
-            let q = st.q as usize;
+            let q = self.rec_state[off].q as usize;
             if q > 0 && y >= q + 5 {
-                let mut ok = true;
-                for k in 1..=4usize {
-                    let a = unsafe { *self.vbuf.get_unchecked(pos - k * rb) };
-                    let b = unsafe { *self.vbuf.get_unchecked(pos - (q + k) * rb) };
-                    if a != b {
-                        ok = false;
-                        break;
-                    }
-                }
+                let vp = self.vbuf.as_ptr();
+                let ok = unsafe {
+                    *vp.add(pos - rb) == *vp.add(pos - (q + 1) * rb)
+                        && *vp.add(pos - 2 * rb) == *vp.add(pos - (q + 2) * rb)
+                        && *vp.add(pos - 3 * rb) == *vp.add(pos - (q + 3) * rb)
+                        && *vp.add(pos - 4 * rb) == *vp.add(pos - (q + 4) * rb)
+                };
                 if ok {
-                    let vsrc = unsafe { *self.vbuf.get_unchecked(pos - q * rb) };
+                    let st = unsafe { self.rec_state.get_unchecked_mut(off) };
+                    let vsrc = unsafe { *vp.add(pos - q * rb) };
                     let above = unsafe { *self.buf.get_unchecked(pos - rb) };
                     let pred = above.wrapping_add(vsrc);
                     st.pred = pred;

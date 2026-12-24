@@ -68,20 +68,34 @@ impl CounterTable {
         self.mask
     }
 
-    /// 12 bit probability for slot `idx`.
+    /// Shared update row for all tables created with `limit`.
     #[inline]
+    pub fn row_for_limit(limit: u32) -> &'static [u32; 256] {
+        let rows = std::sync::LazyLock::force(&UPDATE_ROWS);
+        &rows[limit.clamp(4, 255) as usize]
+    }
+
+    /// 12 bit probability for slot `idx`.
+    #[inline(always)]
     pub fn p(&self, idx: usize) -> i32 {
         self.p_premasked(idx & self.mask)
     }
 
     /// 12 bit probability for an `idx` already masked to table size.
-    #[inline]
+    #[inline(always)]
     pub fn p_premasked(&self, idx: usize) -> i32 {
         debug_assert!(idx < self.slots.len());
         // SAFETY: `mask == slots.len() - 1` and callers mask the index.
         let s = unsafe { *self.slots.get_unchecked(idx) };
         let p16 = (s & 0xffff) as i32;
-        ((p16 + 8) >> 4).clamp(1, 4095)
+        let p = (p16 + 8) >> 4;
+        if (p.wrapping_sub(1) as u32) < 4095 {
+            p
+        } else if p == 0 {
+            1
+        } else {
+            4095
+        }
     }
 
     #[inline]
@@ -113,6 +127,18 @@ impl CounterTable {
     /// R46: precomputed `target = 65535 * bit` variant for batched updates.
     #[inline(always)]
     pub fn update_premasked_target(&mut self, idx: usize, target: i32) {
+        let row = self.update_row;
+        self.update_premasked_target_row(idx, target, row);
+    }
+
+    /// Batched update with the update-row pointer hoisted by the caller.
+    #[inline(always)]
+    pub fn update_premasked_target_row(
+        &mut self,
+        idx: usize,
+        target: i32,
+        update_row: &[u32; 256],
+    ) {
         debug_assert!(idx < self.slots.len());
         // SAFETY: see `p_premasked`.
         let s = unsafe { *self.slots.get_unchecked(idx) };
@@ -121,7 +147,7 @@ impl CounterTable {
         debug_assert!(n < 256);
         // SAFETY: `n` starts at zero and is capped at the row's limit, so `n`
         // is always in 0..=255.
-        let word = unsafe { *self.update_row.get_unchecked(n as usize) };
+        let word = unsafe { *update_row.get_unchecked(n as usize) };
         let shift = (word & 0xff) as i32;
         let d = (target - p) >> shift;
         let carry = word & 0x0001_0000;
