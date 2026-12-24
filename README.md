@@ -145,6 +145,30 @@ tune, so every run has the same cost and the same output. The fixed path uses
 100–120 MB for a 768×512 photo, and the context tables scale with the image
 size.
 
+Low-contrast benchmark (fixed eight-file corpus: four 1600×900 RGBA
+visual-novel backgrounds plus synthetic low-contrast gradients and a uniform
+image; manifest in `docs/lowcontrast_manifest.json`):
+
+| file | baseline bytes | v19 bytes | delta |
+| --- | ---: | ---: | ---: |
+| BG (1).png | 1,722,071 | 1,712,351 | −9,720 |
+| BG (10).png | 1,600,266 | 1,589,392 | −10,874 |
+| BG (265).png | 1,356,423 | 1,349,710 | −6,713 |
+| BG (88).png | 1,058,115 | 1,049,539 | −8,576 |
+| grad_gray_8.png | 610 | 49 | −561 |
+| grad_gray_16.png | 641 | 49 | −592 |
+| grad_rgb_low.png | 2,660 | 105 | −2,555 |
+| solid_gray.png | 567 | 48 | −519 |
+| **total** | **5,741,353** | **5,701,243** | **−40,110** |
+
+Encoding the corpus with the preloaded-sample harness executed
+**680,970,448,849** retired instructions on the baseline and
+**198,340,431,961** on v19 (Δ −482,630,016,888, −70.9%). All eight files decode
+bit-exactly, and the ten general-benchmark images above are unchanged
+(2,272,635 bytes total, Δ 0). Version 19 adds a self-describing kind/mask header
+for verified structural payloads (R01–R05) and the RGBA alpha shortcut routes
+(R06–R10); declined inputs fall back to the unchanged v18 path.
+
 ## How it works
 
 ### Coding

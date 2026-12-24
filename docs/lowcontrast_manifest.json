@@ -1,0 +1,84 @@
+{
+  "description": "Fixed low-contrast image corpus: four 1600x900 RGBA visual-novel backgrounds plus four 1600x900 synthetic low-contrast images.",
+  "synthetic_notes": {
+    "grad_gray_8.png": "1600x900 8-bit gray, 8-step horizontal ramp, identical rows",
+    "grad_gray_16.png": "1600x900 8-bit gray, 16-step horizontal ramp, identical rows",
+    "grad_rgb_low.png": "1600x900 RGB low-contrast gradient with per-channel rounding differences",
+    "solid_gray.png": "1600x900 uniform gray 128"
+  },
+  "files": [
+    {
+      "name": "BG (1).png",
+      "sha256": "53fa53a4f2e59e638798971756de923476770a9970fd8dae4b870e766e066f0b",
+      "png_bytes": 2699868,
+      "baseline_paq_bytes": 1722071,
+      "v19_paq_bytes": 1712351,
+      "delta_bytes": -9720
+    },
+    {
+      "name": "BG (10).png",
+      "sha256": "7d0524fff5c587171b2b6a42417037d27b993b0e0161f93e94e40c87ca128d20",
+      "png_bytes": 2608994,
+      "baseline_paq_bytes": 1600266,
+      "v19_paq_bytes": 1589392,
+      "delta_bytes": -10874
+    },
+    {
+      "name": "BG (265).png",
+      "sha256": "8d47e52f341d73ea8be17a97da6659b4b5df2b520f4780a3fc91d60f514cf972",
+      "png_bytes": 2208653,
+      "baseline_paq_bytes": 1356423,
+      "v19_paq_bytes": 1349710,
+      "delta_bytes": -6713
+    },
+    {
+      "name": "BG (88).png",
+      "sha256": "0fc73ab6dc6b70a9ef73294a2e16f0d006527984c6de2ed49cdb215045f3cadc",
+      "png_bytes": 1899408,
+      "baseline_paq_bytes": 1058115,
+      "v19_paq_bytes": 1049539,
+      "delta_bytes": -8576
+    },
+    {
+      "name": "grad_gray_8.png",
+      "sha256": "f657b7bf1d1b99d14a48b2128121fe188b196d618b36cebda5109acb3ae5b8cf",
+      "png_bytes": 3256,
+      "baseline_paq_bytes": 610,
+      "v19_paq_bytes": 49,
+      "delta_bytes": -561
+    },
+    {
+      "name": "grad_gray_16.png",
+      "sha256": "2a83b13052b50df6d491d6c8212cd5739757519a06b94647d12d7183089b00c8",
+      "png_bytes": 3256,
+      "baseline_paq_bytes": 641,
+      "v19_paq_bytes": 49,
+      "delta_bytes": -592
+    },
+    {
+      "name": "grad_rgb_low.png",
+      "sha256": "3d06db8750f670b867c27b4a55feb76447351461d4fd9066774a61733304611c",
+      "png_bytes": 13801,
+      "baseline_paq_bytes": 2660,
+      "v19_paq_bytes": 105,
+      "delta_bytes": -2555
+    },
+    {
+      "name": "solid_gray.png",
+      "sha256": "d34aed6e276cffdd5ad3b915595f01852f01fbcdc811950eb7ec181677c44c58",
+      "png_bytes": 3236,
+      "baseline_paq_bytes": 567,
+      "v19_paq_bytes": 48,
+      "delta_bytes": -519
+    }
+  ],
+  "baseline_total_bytes": 5741353,
+  "v19_total_bytes": 5701243,
+  "delta_bytes": -40110,
+  "baseline_encode_instructions": 680970448849,
+  "v19_encode_instructions": 198340431961,
+  "delta_instructions": -482630016888,
+  "general_bench_total_bytes": 2272635,
+  "general_bench_delta_bytes": 0,
+  "notes": "Bytes are whole .paq files for the fixed level-2 Auto 8-bit CLI path. Instructions are proc_pid_rusage(RUSAGE_INFO_V6).ri_instructions differences around the encode_with loop on preloaded samples; single process; exact bit-exact decode verified for all eight files."
+}
