@@ -695,6 +695,47 @@ pub(crate) fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
     }
 }
 
+#[inline]
+fn flat_b(v: i32) -> i32 {
+    v & 255
+}
+
+#[inline]
+fn flat_s(v: i32) -> i32 {
+    (v.wrapping_add(128) & 255) - 128
+}
+
+#[inline]
+fn flat_c(v: i32) -> i32 {
+    v.clamp(0, 255)
+}
+
+#[inline]
+fn flat_r(v: i32, d: i32) -> i32 {
+    if v < 0 {
+        -(((-v) + d / 2) / d)
+    } else {
+        (v + d / 2) / d
+    }
+}
+
+#[inline]
+fn flat_m(a: i32, b: i32, k: i32) -> i32 {
+    (a + b - k).clamp(a.min(b), a.max(b))
+}
+
+#[inline]
+fn flat_mid3(a: i32, b: i32, c: i32) -> i32 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if c < lo {
+        lo
+    } else if c > hi {
+        hi
+    } else {
+        c
+    }
+}
+
 fn build_prefix_salts() -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut x = 0x1234_5678u32;
@@ -8862,14 +8903,74 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // 34-predictor meanings because this branch is gated on kind == 7.
         if self.config.kind == crate::codec::KIND_FLAT {
             let c8 = |v: i32| v.clamp(0, 255) as u32;
-            let ph = c8(3 * l as i32 - 3 * ll as i32 + lll as i32);
-            let pv = c8(3 * u as i32 - 3 * uu as i32 + uuu as i32);
-            let qh = c8(4 * l as i32 - 6 * ll as i32 + 4 * lll as i32 - llll as i32);
-            let plane = c8(l as i32 + u as i32 - ul as i32);
+            let l32 = l as i32;
+            let u32 = u as i32;
+            let ul32 = ul as i32;
+            let ur32 = ur as i32;
+            let ll32 = ll as i32;
+            let uu32 = uu as i32;
+            let lll32 = lll as i32;
+            let llll32 = llll as i32;
+            let uuu32 = uuu as i32;
+            let chroma = c == 0 || c == 2;
+            let out = |v: i32| -> u32 {
+                if chroma {
+                    flat_b(v) as u32
+                } else {
+                    flat_c(v) as u32
+                }
+            };
+            let unwrap = |raw: u32| -> i32 {
+                if chroma {
+                    l32 + flat_s(raw as i32 - l32)
+                } else {
+                    raw as i32
+                }
+            };
+            let ph = c8(3 * l32 - 3 * ll32 + lll32);
+            let pv = c8(3 * u32 - 3 * uu32 + uuu32);
+            let qh = c8(4 * l32 - 6 * ll32 + 4 * lll32 - llll32);
+            let plane = c8(l32 + u32 - ul32);
             let avg = (l + u) >> 1;
             self.preds[0].set(if l == u && u == ul { l } else { med });
-            self.preds[1].set(if l == u && u == uu { u } else { med });
-            self.preds[2].set(if ul == u && u == ur { u } else { med });
+            // F01: circular LOCO-I on D/E; old plateau-up elsewhere.
+            let p1 = if chroma {
+                out(flat_m(l32, unwrap(u), unwrap(ul)))
+            } else if l == u && u == uu {
+                u
+            } else {
+                med
+            };
+            self.preds[1].set(p1);
+            // F03: plateau escape by one level on exits; old plateau-diag otherwise.
+            let exit = x > 0 && y > 0 && l == u && u == ul;
+            let p2 = if c < 3 && exit {
+                let lu = unwrap(l);
+                let llu = unwrap(ll);
+                let uu_w = unwrap(u);
+                let uuu_w = unwrap(uu);
+                let uru = unwrap(ur);
+                let t = (lu - llu) + (uu_w - uuu_w) + (uru - uu_w);
+                let delta = if t > 0 {
+                    1
+                } else if t < 0 {
+                    -1
+                } else if c == 1 && lu >= 224 {
+                    -1
+                } else {
+                    1
+                };
+                let mut pred = lu + delta;
+                if out(pred) == l {
+                    pred = lu - if lu >= 128 { 1 } else { -1 };
+                }
+                out(pred)
+            } else if ul == u && u == ur {
+                u
+            } else {
+                med
+            };
+            self.preds[2].set(p2);
             self.preds[3].set(if l == ll { l } else { med });
             self.preds[4].set(if u == uu { u } else { med });
             self.preds[5].set(l);
@@ -8877,15 +8978,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[7].set(avg);
             self.preds[8].set(plane);
             self.preds[9].set(gap);
-            self.preds[10].set(c8(2 * l as i32 - ll as i32));
-            self.preds[11].set(c8(2 * u as i32 - uu as i32));
+            self.preds[10].set(c8(2 * l32 - ll32));
+            self.preds[11].set(c8(2 * u32 - uu32));
             self.preds[12].set(ph);
             self.preds[13].set(pv);
             self.preds[14].set(qh);
-            let pp = l as i32 + u as i32 - ul as i32;
-            let pa = (pp - l as i32).abs();
-            let pb = (pp - u as i32).abs();
-            let pc = (pp - ul as i32).abs();
+            let pp = l32 + u32 - ul32;
+            let pa = (pp - l32).abs();
+            let pb = (pp - u32).abs();
+            let pc = (pp - ul32).abs();
             let paeth = if pa <= pb && pa <= pc {
                 l
             } else if pb <= pc {
@@ -8894,80 +8995,205 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ul
             };
             self.preds[15].set(paeth);
-            let dh = (l as i32 - ll as i32).abs()
-                + (u as i32 - ul as i32).abs()
-                + (ur as i32 - u as i32).abs();
-            let dv = (l as i32 - ul as i32).abs()
-                + (u as i32 - uu as i32).abs()
-                + (ur as i32 - nne as i32).abs();
-            let edge_pred = if dv - dh > 12 {
+            // F11: four-direction edge copy; old edge-directed fallback.
+            let dh = (l32 - ll32).abs() + (u32 - ul32).abs() + (ur32 - u32).abs();
+            let dv = (l32 - ul32).abs() + (u32 - uu32).abs() + (ur32 - nne as i32).abs();
+            let old_edge = if dv - dh > 12 {
                 l
             } else if dh - dv > 12 {
                 u
             } else {
-                c8((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4)
+                c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
             };
-            self.preds[16].set(edge_pred);
+            let p16 = if c < 3 && x >= 2 && y >= 2 {
+                let lu = unwrap(l);
+                let uu_w = unwrap(u);
+                let ul_w = unwrap(ul);
+                let ur_w = unwrap(ur);
+                let ll_w = unwrap(ll);
+                let uuu_w2 = unwrap(uu);
+                let lul_w = unwrap(lul);
+                let uul_w = unwrap(uul);
+                let nne_w = unwrap(nne);
+                let uur_w = unwrap(uur);
+                let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
+                let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
+                let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
+                let cul = 2
+                    * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
+                let cur = 2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
+                let mut best = lu;
+                let mut best_cost = cl;
+                if cu < best_cost {
+                    best_cost = cu;
+                    best = uu_w;
+                }
+                if cul < best_cost {
+                    best_cost = cul;
+                    best = ul_w;
+                }
+                if cur < best_cost {
+                    best = ur_w;
+                }
+                out(best)
+            } else {
+                old_edge
+            };
+            self.preds[16].set(p16);
             self.preds[17].set(c8((ph as i32 + pv as i32) / 2));
-            let hcurv = (l as i32 - ll as i32) - (ul as i32 - lul as i32);
-            let vcurv = (u as i32 - uu as i32) - (ul as i32 - uul as i32);
-            let mixed = l as i32 - ul as i32 - ll as i32 + lul as i32;
-            self.preds[18].set(c8(plane as i32 + (mixed + hcurv - vcurv) / 4));
+            let hcurv = (l32 - ll32) - (ul32 - lul as i32);
+            let vcurv = (u32 - uu32) - (ul32 - uul as i32);
+            let mixed = l32 - ul32 - ll32 + lul as i32;
+            let old18 = c8(plane as i32 + (mixed + hcurv - vcurv) / 4);
+            // F02: circular plane on D/E.
+            let p18 = if c < 3 && chroma {
+                out(l32 + u32 - ul32)
+            } else {
+                old18
+            };
+            self.preds[18].set(p18);
             let uuuu = f.get(xi, yi - 4, c) as i32;
-            self.preds[19].set(c8(4 * u as i32 - 6 * uu as i32 + 4 * uuu as i32 - uuuu));
-            self.preds[20].set(c8(l as i32 + (u as i32 - ul as i32) / 2));
+            self.preds[19].set(c8(4 * u32 - 6 * uu32 + 4 * uuu32 - uuuu));
+            self.preds[20].set(c8(l32 + (u32 - ul32) / 2));
             let cc_horiz = if !self.channel_planar && c > 0 {
                 l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
             } else {
-                c8(l as i32 + (l as i32 - ll as i32) / 2)
+                c8(l32 + (l32 - ll32) / 2)
             };
             self.preds[21].set(cc_horiz);
-            self.preds[22].set(c8(l as i32 + 3 * (u as i32 - ul as i32) / 4));
-            self.preds[23].set(c8(u as i32 + 3 * (l as i32 - ul as i32) / 4));
+            self.preds[22].set(c8(l32 + 3 * (u32 - ul32) / 4));
+            let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
+            // F22: green-guided chroma edge copy on lane 2.
+            let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
+                let g_l = f.get(xi - 1, yi, 1) as i32;
+                let g_u = f.get(xi, yi - 1, 1) as i32;
+                let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
+                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                let d0 = pc2_cur as i32;
+                let eps = [l, u, f.get(xi + 1, yi - 1, 2), ul];
+                let gs = [g_l, g_u, g_ur, g_ul];
+                let ds = [
+                    f.get(xi - 1, yi, 0) as i32,
+                    f.get(xi, yi - 1, 0) as i32,
+                    f.get(xi + 1, yi - 1, 0) as i32,
+                    f.get(xi - 1, yi - 1, 0) as i32,
+                ];
+                let g0 = pc_cur as i32;
+                let mut best = eps[0];
+                let mut best_cost =
+                    2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
+                for k in 1..4 {
+                    let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best = eps[k];
+                    }
+                }
+                best
+            } else {
+                old23
+            };
+            self.preds[23].set(p23);
             let mut mp = [med as i32, plane as i32, ph as i32, pv as i32];
             mp.sort_unstable();
             self.preds[24].set(c8((mp[1] + mp[2]) / 2));
             let tile_total = self.flat_block_total[c.min(3)] as i32;
             let tile_mode_cnt = self.flat_block_mode_cnt[c.min(3)] as i32;
-            let dl = (l as i32 - ll as i32).abs();
-            let du = (u as i32 - uu as i32).abs();
+            let dl = (l32 - ll32).abs();
+            let du = (u32 - uu32).abs();
             let tile_pred = if tile_total >= 4 && tile_mode_cnt * 2 >= tile_total {
                 self.flat_block_mode[c.min(3)] as u32
             } else if dl < du {
-                c8(2 * l as i32 - ll as i32)
+                c8(2 * l32 - ll32)
             } else if du < dl {
-                c8(2 * u as i32 - uu as i32)
-            } else if (l as i32 - u as i32).abs() < (u as i32 - ul as i32).abs() {
+                c8(2 * u32 - uu32)
+            } else if (l32 - uu32).abs() < (u32 - ul32).abs() {
                 l
             } else {
                 plane
             };
             self.preds[25].set(tile_pred);
-            self.preds[26].set(c8(
-                l as i32 + ((u as i32 - ul as i32) + (l as i32 - ll as i32)) / 2,
-            ));
+            self.preds[26].set(c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2));
             self.preds[27].set(c8(plane as i32 + (hcurv + vcurv) / 4));
-            let diag = ((2 * ul as i32 - uul as i32) + (2 * ur as i32 - uur as i32)) / 2;
-            self.preds[28].set(c8(diag));
+            let old28 = {
+                let diag = ((2 * ul32 - uul as i32) + (2 * ur32 - uur as i32)) / 2;
+                c8(diag)
+            };
+            // F07: centered vertical extrapolation.
+            let p28 = if c < 3 && x >= 2 && y >= 2 {
+                let ul_w = unwrap(ul);
+                let uul_w = unwrap(uul);
+                let u_w = unwrap(u);
+                let uu_w = unwrap(uu);
+                let ur_w = unwrap(ur);
+                let nne_w = unwrap(nne);
+                let vv = 2 * u_w - uu_w;
+                out(flat_r((2 * ul_w - uul_w) + 2 * vv + (2 * ur_w - nne_w), 4))
+            } else {
+                old28
+            };
+            self.preds[28].set(p28);
             self.preds[29].set(if tile_total > 0 {
                 self.flat_block_mode[c.min(3)] as u32
             } else {
                 med
             });
-            self.preds[30].set(c8((2 * l as i32 + ll as i32) / 3));
-            self.preds[31].set(pc_cur & 255);
-            self.preds[32].set(pc_left & 255);
+            self.preds[30].set(c8((2 * l32 + ll32) / 3));
+            let old31 = pc_cur & 255;
+            // F18: saturated red infers green on lane 1.
+            let p31 = if c == 1 && x > 0 && y > 0 {
+                let d0 = pc_cur as i32;
+                let rl = flat_b(l32 + f.get(xi - 1, yi, 0) as i32);
+                let ru = flat_b(u32 + f.get(xi, yi - 1, 0) as i32);
+                let rul = flat_b(ul32 + f.get(xi - 1, yi - 1, 0) as i32);
+                let n255 = (rl == 255) as i32 + (ru == 255) as i32 + (rul == 255) as i32;
+                let pred = if n255 >= 2 {
+                    255 - d0
+                } else {
+                    flat_m(rl, ru, rul) - d0
+                };
+                flat_b(pred) as u32
+            } else {
+                old31
+            };
+            self.preds[31].set(p31);
+            let old32 = pc_left & 255;
+            // F19: blue plane minus known green on lane 2.
+            let p32 = if c == 2 && x > 0 && y > 0 {
+                let bl = flat_b(l32 + f.get(xi - 1, yi, 1) as i32);
+                let bu = flat_b(u32 + f.get(xi, yi - 1, 1) as i32);
+                let bul = flat_b(
+                    f.get(xi - 1, yi - 1, 2) as i32 + f.get(xi - 1, yi - 1, 1) as i32,
+                );
+                let green = pc_cur as i32;
+                let pred = flat_c(bl + bu - bul) - green;
+                flat_b(pred) as u32
+            } else {
+                old32
+            };
+            self.preds[32].set(p32);
             let pc_up = if !self.channel_planar && c > 0 && y > 0 {
                 f.get(xi, yi - 1, c - 1)
             } else {
                 pc_cur
             };
-            let cc_vert = if !self.channel_planar && c > 0 {
+            let old33 = if !self.channel_planar && c > 0 {
                 u.wrapping_add(pc_cur).wrapping_sub(pc_up) & 255
             } else {
-                c8(u as i32 + (u as i32 - uu as i32) / 2)
+                c8(u32 + (u32 - uu32) / 2)
             };
-            self.preds[33].set(cc_vert);
+            // F21: chroma residual against chroma plane on lane 2.
+            let p33 = if c == 2 && x > 0 && y > 0 {
+                let d0 = pc2_cur as i32;
+                let dl = f.get(xi - 1, yi, 0) as i32;
+                let du = f.get(xi, yi - 1, 0) as i32;
+                let dul = f.get(xi - 1, yi - 1, 0) as i32;
+                let e = flat_s(d0 - dl - du + dul).clamp(-8, 8);
+                flat_b(l32 + u32 - ul32 + e) as u32
+            } else {
+                old33
+            };
+            self.preds[33].set(p33);
             self.v33_suffix_ready = false;
         }
 
