@@ -8882,17 +8882,51 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[12].set(ph);
             self.preds[13].set(pv);
             self.preds[14].set(qh);
-            self.preds[15].set(c8((3 * l as i32 - ll as i32) / 2));
-            self.preds[16].set(c8((3 * u as i32 - uu as i32) / 2));
+            let pp = l as i32 + u as i32 - ul as i32;
+            let pa = (pp - l as i32).abs();
+            let pb = (pp - u as i32).abs();
+            let pc = (pp - ul as i32).abs();
+            let paeth = if pa <= pb && pa <= pc {
+                l
+            } else if pb <= pc {
+                u
+            } else {
+                ul
+            };
+            self.preds[15].set(paeth);
+            let dh = (l as i32 - ll as i32).abs()
+                + (u as i32 - ul as i32).abs()
+                + (ur as i32 - u as i32).abs();
+            let dv = (l as i32 - ul as i32).abs()
+                + (u as i32 - uu as i32).abs()
+                + (ur as i32 - nne as i32).abs();
+            let edge_pred = if dv - dh > 12 {
+                l
+            } else if dh - dv > 12 {
+                u
+            } else {
+                c8((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4)
+            };
+            self.preds[16].set(edge_pred);
             self.preds[17].set(c8((ph as i32 + pv as i32) / 2));
-            self.preds[18].set(c8(l as i32 + (u as i32 - ul as i32) / 4));
-            self.preds[19].set(c8(u as i32 + (l as i32 - ul as i32) / 4));
+            let hcurv = (l as i32 - ll as i32) - (ul as i32 - lul as i32);
+            let vcurv = (u as i32 - uu as i32) - (ul as i32 - uul as i32);
+            let mixed = l as i32 - ul as i32 - ll as i32 + lul as i32;
+            self.preds[18].set(c8(plane as i32 + (mixed + hcurv - vcurv) / 4));
+            let uuuu = f.get(xi, yi - 4, c) as i32;
+            self.preds[19].set(c8(4 * u as i32 - 6 * uu as i32 + 4 * uuu as i32 - uuuu));
             self.preds[20].set(c8(l as i32 + (u as i32 - ul as i32) / 2));
-            self.preds[21].set(c8(u as i32 + (l as i32 - ul as i32) / 2));
+            let cc_horiz = if !self.channel_planar && c > 0 {
+                l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
+            } else {
+                c8(l as i32 + (l as i32 - ll as i32) / 2)
+            };
+            self.preds[21].set(cc_horiz);
             self.preds[22].set(c8(l as i32 + 3 * (u as i32 - ul as i32) / 4));
             self.preds[23].set(c8(u as i32 + 3 * (l as i32 - ul as i32) / 4));
-            let slope_xy = (l as i32 - ll as i32) + (u as i32 - uu as i32);
-            self.preds[24].set(c8(avg as i32 + slope_xy / 4));
+            let mut mp = [med as i32, plane as i32, ph as i32, pv as i32];
+            mp.sort_unstable();
+            self.preds[24].set(c8((mp[1] + mp[2]) / 2));
             let tile_total = self.flat_block_total[c.min(3)] as i32;
             let tile_mode_cnt = self.flat_block_mode_cnt[c.min(3)] as i32;
             let dl = (l as i32 - ll as i32).abs();
@@ -8912,8 +8946,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[26].set(c8(
                 l as i32 + ((u as i32 - ul as i32) + (l as i32 - ll as i32)) / 2,
             ));
-            let hcurv = (l as i32 - ll as i32) - (ul as i32 - lul as i32);
-            let vcurv = (u as i32 - uu as i32) - (ul as i32 - uul as i32);
             self.preds[27].set(c8(plane as i32 + (hcurv + vcurv) / 4));
             let diag = ((2 * ul as i32 - uul as i32) + (2 * ur as i32 - uur as i32)) / 2;
             self.preds[28].set(c8(diag));
