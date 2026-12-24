@@ -2138,6 +2138,10 @@ pub struct Model<
     cur_x: u32,
     cur_y: u32,
     cur_c: u8,
+    flat_block_hist: [[u16; 256]; 4],
+    flat_block_total: [u16; 4],
+    flat_block_mode: [u8; 4],
+    flat_block_mode_cnt: [u16; 4],
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2764,6 +2768,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             cur_x: 0,
             cur_y: 0,
             cur_c: 0,
+            flat_block_hist: [[0; 256]; 4],
+            flat_block_total: [0; 4],
+            flat_block_mode: [0; 4],
+            flat_block_mode_cnt: [0; 4],
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -5967,6 +5975,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_y = y as u32;
             self.cur_c = c as u8;
         }
+        if self.config.kind == crate::codec::KIND_FLAT && x & 7 == 0 && y & 7 == 0 {
+            let lane = c.min(3);
+            self.flat_block_hist[lane] = [0; 256];
+            self.flat_block_total[lane] = 0;
+            self.flat_block_mode[lane] = 0;
+            self.flat_block_mode_cnt[lane] = 0;
+        }
         if self.tuning.format_version >= 18 {
             self.r21_cand_valid = false;
             self.r21_vote = false;
@@ -8878,20 +8893,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[23].set(c8(u as i32 + 3 * (l as i32 - ul as i32) / 4));
             let slope_xy = (l as i32 - ll as i32) + (u as i32 - uu as i32);
             self.preds[24].set(c8(avg as i32 + slope_xy / 4));
-            self.preds[25].set(c8(avg as i32 - slope_xy / 4));
+            let tile_total = self.flat_block_total[c.min(3)] as i32;
+            let tile_mode_cnt = self.flat_block_mode_cnt[c.min(3)] as i32;
+            let dl = (l as i32 - ll as i32).abs();
+            let du = (u as i32 - uu as i32).abs();
+            let tile_pred = if tile_total >= 4 && tile_mode_cnt * 2 >= tile_total {
+                self.flat_block_mode[c.min(3)] as u32
+            } else if dl < du {
+                c8(2 * l as i32 - ll as i32)
+            } else if du < dl {
+                c8(2 * u as i32 - uu as i32)
+            } else if (l as i32 - u as i32).abs() < (u as i32 - ul as i32).abs() {
+                l
+            } else {
+                plane
+            };
+            self.preds[25].set(tile_pred);
             self.preds[26].set(c8(
                 l as i32 + ((u as i32 - ul as i32) + (l as i32 - ll as i32)) / 2,
             ));
-            self.preds[27].set(c8(
-                u as i32 + ((l as i32 - ul as i32) + (u as i32 - uu as i32)) / 2,
-            ));
+            let hcurv = (l as i32 - ll as i32) - (ul as i32 - lul as i32);
+            let vcurv = (u as i32 - uu as i32) - (ul as i32 - uul as i32);
+            self.preds[27].set(c8(plane as i32 + (hcurv + vcurv) / 4));
             let diag = ((2 * ul as i32 - uul as i32) + (2 * ur as i32 - uur as i32)) / 2;
             self.preds[28].set(c8(diag));
-            self.preds[29].set(c8((2 * u as i32 + uu as i32) / 3));
+            self.preds[29].set(if tile_total > 0 {
+                self.flat_block_mode[c.min(3)] as u32
+            } else {
+                med
+            });
             self.preds[30].set(c8((2 * l as i32 + ll as i32) / 3));
             self.preds[31].set(pc_cur & 255);
             self.preds[32].set(pc_left & 255);
-            self.preds[33].reset();
+            let pc_up = if !self.channel_planar && c > 0 && y > 0 {
+                f.get(xi, yi - 1, c - 1)
+            } else {
+                pc_cur
+            };
+            let cc_vert = if !self.channel_planar && c > 0 {
+                u.wrapping_add(pc_cur).wrapping_sub(pc_up) & 255
+            } else {
+                c8(u as i32 + (u as i32 - uu as i32) / 2)
+            };
+            self.preds[33].set(cc_vert);
             self.v33_suffix_ready = false;
         }
 
@@ -9776,6 +9820,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.config.kind == crate::codec::KIND_FLAT {
+            let lane = self.cur_c.min(3) as usize;
+            let b = byte as usize;
+            let cnt = self.flat_block_hist[lane][b].saturating_add(1);
+            self.flat_block_hist[lane][b] = cnt;
+            self.flat_block_total[lane] = self.flat_block_total[lane].saturating_add(1);
+            if cnt > self.flat_block_mode_cnt[lane] {
+                self.flat_block_mode_cnt[lane] = cnt;
+                self.flat_block_mode[lane] = byte;
+            }
+        }
         if self.tuning.format_version >= 18 && self.r21_w > 0 {
             let lane = self.cur_c as usize;
             let x = self.cur_x as usize;
