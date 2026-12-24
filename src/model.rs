@@ -695,6 +695,8 @@ pub(crate) fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
     }
 }
 
+const FLAT_VARIANT_MASK: u32 = 0x1f;
+
 #[inline]
 fn flat_b(v: i32) -> i32 {
     v & 255
@@ -2222,6 +2224,47 @@ pub struct Model<
     flat_h03_n: u8,
     flat_h03_key: usize,
     flat_h03_j: u8,
+    flat_g15_ok: bool,
+    flat_j01: Vec<[u16; 2]>,
+    flat_j01_active: bool,
+    flat_j01_v: u8,
+    flat_j01_lane: u8,
+    flat_j01_h: u8,
+    flat_j01_ndiff: u8,
+    flat_j01_slope: u8,
+    flat_j01_upd_key: usize,
+    flat_j01_upd_vbit: u8,
+    flat_j02_occ_n: u8,
+    flat_j02_raw: [[u8; 3]; 49],
+    flat_j02_occ_w: [u32; 49],
+    flat_j02_active: bool,
+    flat_j02_vals: [u8; 49],
+    flat_j02_vw: [u32; 49],
+    flat_j02_n: u8,
+    flat_j03_active: bool,
+    flat_j03_vals: [u8; 8],
+    flat_j03_vw: [u32; 8],
+    flat_j03_n: u8,
+    flat_j04: Vec<[i32; 2]>,
+    flat_j04_active: bool,
+    flat_j04_lane: u8,
+    flat_j04_a: u8,
+    flat_j04_sgn: u8,
+    flat_j04_exit: bool,
+    flat_j04_m: u8,
+    flat_j04_key: usize,
+    flat_j04_p: i32,
+    flat_j05: Vec<[u16; 13]>,
+    flat_j05_active: bool,
+    flat_j05_key: usize,
+    flat_j05_levels: [i32; 6],
+    flat_j05_m: u8,
+    flat_j05_l32: i32,
+    flat_j05_lraw: u8,
+    flat_j05_exit: bool,
+    flat_j05_vals: [u8; 80],
+    flat_j05_vw: [u32; 80],
+    flat_j05_n: u8,
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2899,6 +2942,59 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_h03_n: 0,
             flat_h03_key: 0,
             flat_h03_j: 0,
+            flat_g15_ok: false,
+            flat_j01: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0u16; 2]; 2 * 2 * 8 * 4 * 4]
+            } else {
+                Vec::new()
+            },
+            flat_j01_active: false,
+            flat_j01_v: 0,
+            flat_j01_lane: 0,
+            flat_j01_h: 0,
+            flat_j01_ndiff: 0,
+            flat_j01_slope: 0,
+            flat_j01_upd_key: usize::MAX,
+            flat_j01_upd_vbit: 0,
+            flat_j02_occ_n: 0,
+            flat_j02_raw: [[0; 3]; 49],
+            flat_j02_occ_w: [0; 49],
+            flat_j02_active: false,
+            flat_j02_vals: [0; 49],
+            flat_j02_vw: [0; 49],
+            flat_j02_n: 0,
+            flat_j03_active: false,
+            flat_j03_vals: [0; 8],
+            flat_j03_vw: [0; 8],
+            flat_j03_n: 0,
+            flat_j04: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0i32; 2]; 3 * 5 * 2 * 5 * 3 * 2 * 2]
+            } else {
+                Vec::new()
+            },
+            flat_j04_active: false,
+            flat_j04_lane: 0,
+            flat_j04_a: 0,
+            flat_j04_sgn: 0,
+            flat_j04_exit: false,
+            flat_j04_m: 0,
+            flat_j04_key: usize::MAX,
+            flat_j04_p: 2048,
+            flat_j05: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0u16; 13]; 3 * 4 * 6 * 6 * 6 * 4]
+            } else {
+                Vec::new()
+            },
+            flat_j05_active: false,
+            flat_j05_key: 0,
+            flat_j05_levels: [0; 6],
+            flat_j05_m: 0,
+            flat_j05_l32: 0,
+            flat_j05_lraw: 0,
+            flat_j05_exit: false,
+            flat_j05_vals: [0; 80],
+            flat_j05_vw: [0; 80],
+            flat_j05_n: 0,
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -6109,8 +6205,116 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_h01_key = usize::MAX;
             self.flat_h02_active = false;
             self.flat_h03_active = false;
+            self.flat_g15_ok = false;
+            self.flat_j01_active = false;
+            self.flat_j01_upd_key = usize::MAX;
+            self.flat_j02_active = false;
+            self.flat_j03_active = false;
+            self.flat_j03_n = 0;
+            self.flat_j04_active = false;
+            self.flat_j04_key = usize::MAX;
+            self.flat_j05_active = false;
+            self.flat_j05_n = 0;
             if c == 0 && !self.channel_planar && self.layout_channels >= 3 {
                 self.flat_h02_key = [usize::MAX; 3];
+                self.flat_j02_occ_n = 0;
+                if FLAT_VARIANT_MASK & 2 != 0 && x >= 5 && y >= 4 {
+                    let f = Frame::new(img);
+                    let xi = x as isize;
+                    let yi = y as isize;
+                    let rgb_at = |dx: isize, dy: isize| -> [i32; 3] {
+                        let g = f.get(xi + dx, yi + dy, 1) as i32;
+                        [
+                            flat_b(g + f.get(xi + dx, yi + dy, 0) as i32),
+                            g,
+                            flat_b(g + f.get(xi + dx, yi + dy, 2) as i32),
+                        ]
+                    };
+                    let la = rgb_at(-1, 0);
+                    let ua = rgb_at(0, -1);
+                    let ula = rgb_at(-1, -1);
+                    let mut q = [0i32; 3];
+                    let mut near_ok = true;
+                    for j in 0..3 {
+                        let mn = la[j].min(ua[j]).min(ula[j]);
+                        let mx = la[j].max(ua[j]).max(ula[j]);
+                        let med = la[j] + ua[j] + ula[j] - mn - mx;
+                        q[j] = med;
+                        for &v in &[la[j], ua[j], ula[j]] {
+                            if (v - med).abs() > 4 {
+                                near_ok = false;
+                            }
+                        }
+                    }
+                    if near_ok {
+                        let mut cube = [0u16; 343];
+                        let mut accepted = 0i32;
+                        let mut distinct = 0i32;
+                        let mut add = |i: isize, j: isize| {
+                            let t = rgb_at(i, j);
+                            if (0..3).all(|k| (t[k] - q[k]).abs() <= 3) {
+                                accepted += 1;
+                                let idx = (((t[0] - q[0] + 3) * 7 + (t[1] - q[1] + 3)) * 7
+                                    + (t[2] - q[2] + 3)) as usize;
+                                if cube[idx] == 0 {
+                                    distinct += 1;
+                                }
+                                let inc = if i.abs() + j.abs() <= 3 { 2 } else { 1 };
+                                cube[idx] = cube[idx].saturating_add(inc);
+                            }
+                        };
+                        for j in -4isize..=-1 {
+                            for i in -5isize..=5 {
+                                add(i, j);
+                            }
+                        }
+                        for i in -5isize..=-1 {
+                            add(i, 0);
+                        }
+                        if accepted >= 16 && distinct >= 3 {
+                            let mut nb = 0usize;
+                            for r in 0..7isize {
+                                for g in 0..7isize {
+                                    for b in 0..7isize {
+                                        let idx = ((r * 7 + g) * 7 + b) as usize;
+                                        let n = cube[idx] as u32;
+                                        if n == 0 {
+                                            continue;
+                                        }
+                                        let mut wr = 4 * n;
+                                        for (dr, dg, db) in [
+                                            (-1, 0, 0),
+                                            (1, 0, 0),
+                                            (0, -1, 0),
+                                            (0, 1, 0),
+                                            (0, 0, -1),
+                                            (0, 0, 1),
+                                        ] {
+                                            let rr = r + dr;
+                                            let gg = g + dg;
+                                            let bb = b + db;
+                                            if (0..7).contains(&rr)
+                                                && (0..7).contains(&gg)
+                                                && (0..7).contains(&bb)
+                                            {
+                                                wr += cube[((rr * 7 + gg) * 7 + bb) as usize]
+                                                    as u32;
+                                            }
+                                        }
+                                        self.flat_j02_raw[nb] = [
+                                            (q[0] + r as i32 - 3) as u8,
+                                            (q[1] + g as i32 - 3) as u8,
+                                            (q[2] + b as i32 - 3) as u8,
+                                        ];
+                                        self.flat_j02_occ_w[nb] = wr;
+                                        nb += 1;
+                                    }
+                                }
+                            }
+                            self.flat_j02_occ_n = nb as u8;
+                        }
+                    }
+                }
                 if x >= 2 && y > 0 && x + 1 < img.width as usize {
                     let f = Frame::new(img);
                     let xi = x as isize;
@@ -9570,6 +9774,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         if ok {
                             pred31 = flat_b(interp(&blues, g0) - g0) as u32;
+                            self.flat_g15_ok = true;
                         }
                     }
                 }
@@ -9721,6 +9926,403 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     self.flat_h02_w = w;
                     self.flat_h02_active = true;
+                }
+            }
+            let fmask = FLAT_VARIANT_MASK;
+            // J01: departure from a clamped raw channel on G / E fallback.
+            if fmask & 1 != 0 && (c == 1 || c == 2) && x >= 2 && y >= 2
+                && x + 1 < img.width as usize
+            {
+                let raw_q = |dx: isize, dy: isize| -> i32 {
+                    if c == 1 {
+                        flat_b(
+                            f.get(xi + dx, yi + dy, 0) as i32
+                                + f.get(xi + dx, yi + dy, 1) as i32,
+                        )
+                    } else {
+                        flat_b(
+                            f.get(xi + dx, yi + dy, 2) as i32
+                                + f.get(xi + dx, yi + dy, 1) as i32,
+                        )
+                    }
+                };
+                let h0 = raw_q(-1, 0);
+                if (h0 == 0 || h0 == 255)
+                    && raw_q(0, -1) == h0
+                    && raw_q(-1, -1) == h0
+                {
+                    let offs: [(isize, isize); 8] = [
+                        (-1, 0),
+                        (0, -1),
+                        (-1, -1),
+                        (1, -1),
+                        (-2, 0),
+                        (0, -2),
+                        (-2, -1),
+                        (-1, -2),
+                    ];
+                    let mut ndiff = 0usize;
+                    for &(dx, dy) in &offs {
+                        if raw_q(dx, dy) != h0 {
+                            ndiff += 1;
+                        }
+                    }
+                    let diff = if c == 1 {
+                        flat_s(pc_cur as i32 - pc_left as i32).abs()
+                    } else {
+                        (pc_cur as i32 - pc_left as i32).abs()
+                    };
+                    let slope = ((32 - (diff as u32).leading_zeros()) as usize).min(3);
+                    let v = flat_b(h0 - pc_cur as i32) as u8;
+                    if !(c == 2 && self.flat_g15_ok) && !(exit && v as i32 == l32) {
+                        self.flat_j01_active = true;
+                        self.flat_j01_v = v;
+                        self.flat_j01_lane = (c - 1) as u8;
+                        self.flat_j01_h = (h0 == 255) as u8;
+                        self.flat_j01_ndiff = ndiff.min(3) as u8;
+                        self.flat_j01_slope = slope as u8;
+                    }
+                }
+            }
+            // J02: local RGB occupancy mass on slot 17.
+            if fmask & 2 != 0 && c < 3 && self.flat_j02_occ_n != 0 {
+                let mut seen = [false; 256];
+                let mut distinct = 0i32;
+                let mut vals = [0u8; 49];
+                let mut vw = [0u32; 49];
+                let mut nv = 0usize;
+                let on = self.flat_j02_occ_n as usize;
+                for idx in 0..on {
+                    let [r, g, b] = self.flat_j02_raw[idx];
+                    let d = flat_b(r as i32 - g as i32) as u8;
+                    let e = flat_b(b as i32 - g as i32) as u8;
+                    if c == 1 && d as u32 != pc_cur {
+                        continue;
+                    }
+                    if c == 2 && (d as u32 != pc2_cur || g as u32 != pc_cur) {
+                        continue;
+                    }
+                    let target = if c == 0 { d } else if c == 1 { g } else { e };
+                    if !seen[target as usize] {
+                        seen[target as usize] = true;
+                        distinct += 1;
+                    }
+                    if exit && target as i32 == l32 {
+                        continue;
+                    }
+                    let w = self.flat_j02_occ_w[idx];
+                    if let Some(pos) = vals[..nv].iter().position(|&x| x == target) {
+                        vw[pos] += w;
+                    } else if nv < 49 {
+                        vals[nv] = target;
+                        vw[nv] = w;
+                        nv += 1;
+                    }
+                }
+                if distinct >= 2 && nv > 0 {
+                    self.flat_j02_vals = vals;
+                    self.flat_j02_vw = vw;
+                    self.flat_j02_n = nv as u8;
+                    self.flat_j02_active = true;
+                }
+            }
+            // J03: latent quantization interval mass on slot 20.
+            if fmask & 4 != 0
+                && (c == 1 || c == 2)
+                && !self.channel_planar
+                && self.layout_channels >= 3
+                && x >= 2
+                && y >= 3
+                && x + 2 < img.width as usize
+            {
+                let raw_at = |dx: isize, dy: isize| -> i32 {
+                    if c == 1 {
+                        f.get(xi + dx, yi + dy, 1) as i32
+                    } else {
+                        flat_b(
+                            f.get(xi + dx, yi + dy, 2) as i32
+                                + f.get(xi + dx, yi + dy, 1) as i32,
+                        )
+                    }
+                };
+                let mut tv = [0i32; 17];
+                for row in 0..3isize {
+                    for col in 0..5isize {
+                        tv[(row * 5 + col) as usize] = raw_at(col - 2, row - 3);
+                    }
+                }
+                tv[15] = raw_at(-1, 0);
+                tv[16] = raw_at(-2, 0);
+                let mut mn = i32::MAX;
+                let mut mx = i32::MIN;
+                for &v in &tv {
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+                let span = mx - mn;
+                if (1..=5).contains(&span) {
+                    let lv = raw_at(-1, 0);
+                    let uv = raw_at(0, -1);
+                    let ulv = raw_at(-1, -1);
+                    let lmn = lv.min(uv).min(ulv);
+                    let lmx = lv.max(uv).max(ulv);
+                    let q = lv + uv + ulv - lmn - lmx;
+                    let mut gx = [0i32; 6];
+                    let mut gn = 0usize;
+                    for row in 0..3isize {
+                        for col in 0..2isize {
+                            let a = tv[(row * 5 + col) as usize];
+                            let b0 = tv[(row * 5 + col + 3) as usize];
+                            gx[gn] = flat_r(16 * (b0 - a), 3);
+                            gn += 1;
+                        }
+                    }
+                    gx[..6].sort_unstable();
+                    let gx_med = gx[2];
+                    let mut gy = [
+                        flat_r(16 * (tv[16] - tv[0]), 3),
+                        flat_r(16 * (tv[15] - tv[1]), 3),
+                    ];
+                    gy.sort_unstable();
+                    let gy_med = gy[0];
+                    let mut aa = [0i32; 17];
+                    for idx in 0..15usize {
+                        let row = (idx / 5) as i32;
+                        let col = (idx % 5) as i32;
+                        let dx = col - 2;
+                        let dy = row - 3;
+                        aa[idx] = 16 * (tv[idx] - q) - gx_med * dx - gy_med * dy;
+                    }
+                    aa[15] = 16 * (tv[15] - q) + gx_med;
+                    aa[16] = 16 * (tv[16] - q) + 2 * gx_med;
+                    let mut minloss = i32::MAX;
+                    for t in -32..=32i32 {
+                        let mut loss = 0i32;
+                        for &a in &aa {
+                            let d = (t - a).abs();
+                            loss += (d - 8).max(0).min(16);
+                        }
+                        minloss = minloss.min(loss);
+                    }
+                    if minloss <= 64 {
+                        let mut offw = [0u32; 5];
+                        for t in -32..=32i32 {
+                            let mut loss = 0i32;
+                            for &a in &aa {
+                                let d = (t - a).abs();
+                                loss += (d - 8).max(0).min(16);
+                            }
+                            let wt = 17 - loss + minloss;
+                            if wt > 0 {
+                                let q8 = t + 8;
+                                let off = if q8 >= 0 {
+                                    q8 / 16
+                                } else {
+                                    -((-q8 + 15) / 16)
+                                };
+                                offw[(off + 2) as usize] += wt as u32;
+                            }
+                        }
+                        let mut vals = [0u8; 8];
+                        let mut vw = [0u32; 8];
+                        let mut nv = 0usize;
+                        for oi in 0..5usize {
+                            let w = offw[oi];
+                            if w == 0 {
+                                continue;
+                            }
+                            let raw = q + oi as i32 - 2;
+                            if !(0..=255).contains(&raw) {
+                                continue;
+                            }
+                            let target = if c == 1 {
+                                raw as u8
+                            } else {
+                                flat_b(raw - pc_cur as i32) as u8
+                            };
+                            if exit && target as i32 == l32 {
+                                continue;
+                            }
+                            if let Some(pos) = vals[..nv].iter().position(|&x| x == target) {
+                                vw[pos] += w;
+                            } else if nv < 8 {
+                                vals[nv] = target;
+                                vw[nv] = w;
+                                nv += 1;
+                            }
+                        }
+                        if nv > 0 {
+                            self.flat_j03_vals = vals;
+                            self.flat_j03_vw = vw;
+                            self.flat_j03_n = nv as u8;
+                            self.flat_j03_active = true;
+                        }
+                    }
+                }
+            }
+            // J04: prepare the signed probability-error feedback state.
+            if fmask & 8 != 0 && c < 3 && x >= 1 && y >= 1 {
+                let dspan = |a: i32, b: i32| -> i32 {
+                    let v = if chroma { flat_s(a - b) } else { a - b };
+                    v.abs()
+                };
+                let a_val = dspan(u32, l32).max(dspan(ul32, l32));
+                let a_bucket = ((32 - (a_val as u32).leading_zeros()) as usize).min(4);
+                let du = if chroma { flat_s(u32 - l32) } else { u32 - l32 };
+                let m = out(flat_m(l32, unwrap(u), unwrap(ul))) as u8;
+                self.flat_j04_active = true;
+                self.flat_j04_lane = c as u8;
+                self.flat_j04_a = a_bucket as u8;
+                self.flat_j04_sgn = (du.signum() + 1) as u8;
+                self.flat_j04_exit = exit;
+                self.flat_j04_m = m;
+            }
+            // J05: order-statistic class mass on slot 24.
+            if fmask & 16 != 0 && c < 3 && x >= 2 && y >= 2
+                && x + 1 < img.width as usize
+            {
+                let lv = [
+                    unwrap(l),
+                    unwrap(u),
+                    unwrap(ul),
+                    unwrap(ur),
+                    unwrap(ll),
+                    unwrap(uu),
+                ];
+                let mut sorted = lv;
+                sorted.sort_unstable();
+                let mut levels = [0i32; 6];
+                let mut m = 0usize;
+                for &v in &sorted {
+                    if m == 0 || levels[m - 1] != v {
+                        levels[m] = v;
+                        m += 1;
+                    }
+                }
+                if (3..=6).contains(&m) {
+                    let span = levels[m - 1] - levels[0];
+                    if (2..=48).contains(&span) {
+                        let rank_of = |v: i32| -> usize {
+                            levels[..m].iter().position(|&x| x == v).unwrap()
+                        };
+                        let rl = rank_of(lv[0]);
+                        let ru = rank_of(lv[1]);
+                        let rul = rank_of(lv[2]);
+                        let sb = ((32 - (span as u32).leading_zeros()) as usize).min(3);
+                        let key = (((((c * 4 + (m - 3)) * 6 + rl) * 6 + ru) * 6 + rul) * 4
+                            + sb);
+                        self.flat_j05_active = true;
+                        self.flat_j05_key = key;
+                        self.flat_j05_levels = levels;
+                        self.flat_j05_m = m as u8;
+                        self.flat_j05_l32 = l32;
+                        self.flat_j05_lraw = l as u8;
+                        self.flat_j05_exit = exit;
+                        let h = self.flat_j05[key];
+                        let mut total = 0u32;
+                        for k in 0..=2 * m {
+                            total += h[k] as u32;
+                        }
+                        if total >= 24 {
+                            let mut vals = [0u8; 80];
+                            let mut vw = [0u32; 80];
+                            let mut nv = 0usize;
+                            let mut addw = |val: i32, w: u32| {
+                                if w == 0 {
+                                    return;
+                                }
+                                let target = if c == 1 {
+                                    if (0..=255).contains(&val) {
+                                        Some(val as u8)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(flat_b(val) as u8)
+                                };
+                                if let Some(t) = target {
+                                    if exit && t as i32 == l32 {
+                                        return;
+                                    }
+                                    if let Some(pos) =
+                                        vals[..nv].iter().position(|&x| x == t)
+                                    {
+                                        vw[pos] += w;
+                                    } else if nv < 80 {
+                                        vals[nv] = t;
+                                        vw[nv] = w;
+                                        nv += 1;
+                                    }
+                                }
+                            };
+                            if h[0] > 0 {
+                                let cw = 4096u32 * (h[0] as u32 + 1);
+                                let mut lvs = [(0i32, 0u32); 8];
+                                let mut cnt = 0usize;
+                                for off in 1..=8i32 {
+                                    let val = levels[0] - off;
+                                    if c == 1 && !(0..=255).contains(&val) {
+                                        continue;
+                                    }
+                                    lvs[cnt] = (val, (8 - cnt) as u32);
+                                    cnt += 1;
+                                }
+                                if cnt > 0 {
+                                    let tot: u32 = lvs[..cnt].iter().map(|x| x.1).sum();
+                                    for &(val, tap) in &lvs[..cnt] {
+                                        let w = flat_r((cw * tap) as i32, tot as i32) as u32;
+                                        addw(val, w);
+                                    }
+                                }
+                            }
+                            for k in 0..m {
+                                let cnt = h[1 + 2 * k] as u32;
+                                if cnt > 0 {
+                                    addw(levels[k], 4096u32 * (cnt + 1));
+                                }
+                            }
+                            for k in 0..m - 1 {
+                                let cnt = h[2 + 2 * k] as u32;
+                                if cnt > 0 {
+                                    let width = levels[k + 1] - levels[k] - 1;
+                                    if width > 0 {
+                                        let w = flat_r(
+                                            (4096u32 * (cnt + 1)) as i32,
+                                            width,
+                                        ) as u32;
+                                        for val in levels[k] + 1..levels[k + 1] {
+                                            addw(val, w);
+                                        }
+                                    }
+                                }
+                            }
+                            if h[2 * m] > 0 {
+                                let cw = 4096u32 * (h[2 * m] as u32 + 1);
+                                let mut lvs = [(0i32, 0u32); 8];
+                                let mut cnt = 0usize;
+                                for off in 1..=8i32 {
+                                    let val = levels[m - 1] + off;
+                                    if c == 1 && !(0..=255).contains(&val) {
+                                        continue;
+                                    }
+                                    lvs[cnt] = (val, (8 - cnt) as u32);
+                                    cnt += 1;
+                                }
+                                if cnt > 0 {
+                                    let tot: u32 = lvs[..cnt].iter().map(|x| x.1).sum();
+                                    for &(val, tap) in &lvs[..cnt] {
+                                        let w = flat_r((cw * tap) as i32, tot as i32) as u32;
+                                        addw(val, w);
+                                    }
+                                }
+                            }
+                            if nv > 0 {
+                                self.flat_j05_vals = vals;
+                                self.flat_j05_vw = vw;
+                                self.flat_j05_n = nv as u8;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9932,6 +10534,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bitpos = self.bitpos;
             let s = 7 - bitpos;
             let pf = self.prefix ^ (1u32 << bitpos);
+            self.flat_j01_upd_key = usize::MAX;
+            self.flat_j04_key = usize::MAX;
+            let fmask = FLAT_VARIANT_MASK;
             if self.flat_h01_key != usize::MAX {
                 let h = &self.flat_h01[self.flat_h01_key];
                 if h[7] >= 8 {
@@ -10018,6 +10623,127 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         .clamp(1, 4095) as i32;
                     self.inputs[self.pred_base + 22] = self.stretch_p(p);
                     self.preds[22].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 1 != 0 && self.flat_j01_active {
+                let v = self.flat_j01_v as u32;
+                if (v >> (s + 1)) == pf {
+                    let vbit = ((v >> s) & 1) as u8;
+                    let key = ((((self.flat_j01_lane as usize * 2 + self.flat_j01_h as usize)
+                        * 8
+                        + s as usize)
+                        * 4
+                        + self.flat_j01_ndiff as usize)
+                        * 4
+                        + self.flat_j01_slope as usize);
+                    let h = self.flat_j01[key];
+                    self.flat_j01_upd_key = key;
+                    self.flat_j01_upd_vbit = vbit;
+                    let total = h[0] as u32 + h[1] as u32;
+                    if total >= 24 {
+                        let stay = h[0] as u32;
+                        let dep = h[1] as u32;
+                        let (w0, w1) = if vbit == 0 { (stay, dep) } else { (dep, stay) };
+                        let z = w0 + w1;
+                        let prior = 1 + z / 128;
+                        let p = ((4096u64 * (w1 as u64 + prior as u64))
+                            / (z as u64 + 2 * prior as u64))
+                            .clamp(1, 4095) as i32;
+                        let slot = if self.cur_c == 1 { 32 } else { 31 };
+                        self.inputs[self.pred_base + slot] =
+                            self.stretch_p(p).clamp(-1280, 1280);
+                        self.preds[slot].desc = DESC_SKIP;
+                    }
+                }
+            }
+            if fmask & 2 != 0 && self.flat_j02_active {
+                let mut a = [0u32, 0u32];
+                for i in 0..self.flat_j02_n as usize {
+                    let wt = self.flat_j02_vw[i];
+                    if wt == 0 {
+                        continue;
+                    }
+                    let v = self.flat_j02_vals[i] as u32;
+                    if (v >> (s + 1)) == pf {
+                        a[((v >> s) & 1) as usize] += wt;
+                    }
+                }
+                let z = a[0] + a[1];
+                if z > 0 {
+                    let prior = 1 + z / 128;
+                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                        / (z as u64 + 2 * prior as u64))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 17] =
+                        self.stretch_p(p).clamp(-1280, 1280);
+                    self.preds[17].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 4 != 0 && self.flat_j03_active {
+                let mut a = [0u32, 0u32];
+                for i in 0..self.flat_j03_n as usize {
+                    let wt = self.flat_j03_vw[i];
+                    if wt == 0 {
+                        continue;
+                    }
+                    let v = self.flat_j03_vals[i] as u32;
+                    if (v >> (s + 1)) == pf {
+                        a[((v >> s) & 1) as usize] += wt;
+                    }
+                }
+                let z = a[0] + a[1];
+                if z > 0 {
+                    let prior = 1 + z / 128;
+                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                        / (z as u64 + 2 * prior as u64))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 20] =
+                        self.stretch_p(p).clamp(-1280, 1280);
+                    self.preds[20].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 8 != 0 && self.flat_j04_active && s <= 4 {
+                let m = self.flat_j04_m as u32;
+                let contains = ((m >> (s + 1)) == pf) as usize;
+                let mbit = ((m >> s) & 1) as usize;
+                let key = (((((((self.flat_j04_lane as usize * 5 + s as usize) * 2
+                    + self.flat_j04_exit as usize)
+                    * 5
+                    + self.flat_j04_a as usize)
+                    * 3
+                    + self.flat_j04_sgn as usize)
+                    * 2
+                    + contains)
+                    * 2)
+                    + mbit);
+                let e = self.flat_j04[key];
+                self.flat_j04_key = key;
+                if e[1] >= 32 && e[0].abs() >= 2048 {
+                    self.inputs[self.pred_base + 19] = flat_r(e[0], 64).clamp(-768, 768);
+                    self.preds[19].desc = DESC_SKIP;
+                }
+            }
+            if fmask & 16 != 0 && self.flat_j05_n > 0 {
+                let mut a = [0u32, 0u32];
+                for i in 0..self.flat_j05_n as usize {
+                    let wt = self.flat_j05_vw[i];
+                    if wt == 0 {
+                        continue;
+                    }
+                    let v = self.flat_j05_vals[i] as u32;
+                    if (v >> (s + 1)) == pf {
+                        a[((v >> s) & 1) as usize] += wt;
+                    }
+                }
+                let z = a[0] + a[1];
+                if z > 0 {
+                    let prior = 1 + z / 128;
+                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                        / (z as u64 + 2 * prior as u64))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 24] =
+                        self.stretch_p(p).clamp(-1280, 1280);
+                    self.preds[24].desc = DESC_SKIP;
                 }
             }
         }
@@ -10598,8 +11324,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     + (q as u32) * num
                     + den / 2)
                     / den;
-                return (out as i32).clamp(1, 4095);
+                let ret = (out as i32).clamp(1, 4095);
+                if self.config.kind == crate::codec::KIND_FLAT {
+                    self.flat_j04_p = ret;
+                }
+                return ret;
             }
+        }
+        if self.config.kind == crate::codec::KIND_FLAT {
+            self.flat_j04_p = q;
         }
         q
     }
@@ -10678,6 +11411,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let idx = ((bit as u8) ^ self.flat_h03_j) as usize;
             h[idx] += 1;
+        }
+        if self.config.kind == crate::codec::KIND_FLAT {
+            let fmask = FLAT_VARIANT_MASK;
+            if fmask & 1 != 0 && self.flat_j01_upd_key != usize::MAX {
+                let h = &mut self.flat_j01[self.flat_j01_upd_key];
+                if h[0] as u32 + h[1] as u32 >= 1024 {
+                    h[0] >>= 1;
+                    h[1] >>= 1;
+                }
+                let idx = ((bit as u8) ^ self.flat_j01_upd_vbit) as usize;
+                h[idx] = h[idx].saturating_add(1);
+            }
+            if fmask & 8 != 0 && self.flat_j04_key != usize::MAX {
+                let p = self.flat_j04_p;
+                let e = &mut self.flat_j04[self.flat_j04_key];
+                let decay = flat_r(e[0], 64);
+                e[0] = (e[0] - decay + 4096 * bit as i32 - p).clamp(-65536, 65536);
+                e[1] = (e[1] + 1).min(65535);
+            }
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
@@ -10789,6 +11541,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         h[(e + 2) as usize] += 1;
                         h[5] += 1;
                     }
+                }
+            }
+            if FLAT_VARIANT_MASK & 16 != 0 && self.flat_j05_active {
+                if !(self.flat_j05_exit && byte == self.flat_j05_lraw) {
+                    let m = self.flat_j05_m as usize;
+                    let target_lift = if lane == 1 {
+                        byte as i32
+                    } else {
+                        self.flat_j05_l32 + flat_s(byte as i32 - self.flat_j05_l32)
+                    };
+                    let levels = &self.flat_j05_levels;
+                    let class = if target_lift < levels[0] {
+                        0usize
+                    } else if target_lift > levels[m - 1] {
+                        2 * m
+                    } else {
+                        let mut found = 0usize;
+                        for k in 0..m {
+                            if target_lift == levels[k] {
+                                found = 2 * k + 1;
+                                break;
+                            }
+                            if k + 1 < m
+                                && target_lift > levels[k]
+                                && target_lift < levels[k + 1]
+                            {
+                                found = 2 * k + 2;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let h = &mut self.flat_j05[self.flat_j05_key];
+                    let mut total = 0u32;
+                    for k in 0..13 {
+                        total += h[k] as u32;
+                    }
+                    if total >= 256 {
+                        for k in 0..13 {
+                            h[k] >>= 1;
+                        }
+                    }
+                    h[class] = h[class].saturating_add(1);
                 }
             }
         }
