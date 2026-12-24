@@ -340,10 +340,12 @@ pub(crate) const KIND_FLAT: u8 = 7;
 pub(crate) const KIND_FLAT_V2: u8 = 8;
 pub(crate) const RGB_FLAT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
+pub(crate) const FLAT_REV_SHIFT: u32 = 6;
+pub(crate) const FLAT_REV_MASK: u32 = 7 << FLAT_REV_SHIFT;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 =
-    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE;
+    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_REV_MASK;
 
 #[inline]
 pub(crate) fn is_flat_kind(kind: u8) -> bool {
@@ -430,6 +432,10 @@ fn validate_v19_header(
             }
             if feature_mask & FLAT_JOINT_FEATURE == 0 {
                 return Err("v19 kind 8 requires the joint plateau feature".into());
+            }
+            let rev = feature_mask >> FLAT_REV_SHIFT;
+            if rev != 0 && rev != 4 {
+                return Err("v19 kind 8 unsupported revision".into());
             }
             if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
                 return Err("v19 flat RGB stream cannot use alpha routes".into());
@@ -1550,7 +1556,9 @@ pub fn encode_with_profile(
                 }
                 ImageProfile::Flat => {
                     if let Some(mask) = select_flat_mask(img) {
-                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED) | FLAT_JOINT_FEATURE;
+                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
+                            | FLAT_JOINT_FEATURE
+                            | (4 << FLAT_REV_SHIFT);
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
                 }
@@ -1674,6 +1682,10 @@ fn encode_flat_v2(
         || feature_mask & FLAT_JOINT_FEATURE == 0
     {
         return Err("invalid kind-8 feature mask".into());
+    }
+    let rev = feature_mask >> FLAT_REV_SHIFT;
+    if rev != 0 && rev != 4 {
+        return Err("unsupported kind-8 revision".into());
     }
     if img.channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
         return Err("RGB flat stream cannot use alpha routes".into());
@@ -2011,6 +2023,13 @@ struct RgbFlatState {
 }
 
 impl RgbFlatState {
+    fn explicit_departure(&self, c: usize) -> bool {
+        self.joint
+            && c < 3
+            && (self.m & (1 << c)) != 0
+            && (self.copies & (1 << c)) == 0
+    }
+
     fn new(joint: bool) -> Self {
         Self {
             plateau: [BinCounter::new(); 6],
@@ -2454,6 +2473,8 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     } else {
         None
     };
+    let omit_forced = config.kind == KIND_FLAT_V2
+        && (config.feature_mask >> FLAT_REV_SHIFT) == 4;
     if config.channel_planar {
         // One continuous stream, one channel plane after another.
         for c in 0..ch {
@@ -2499,11 +2520,34 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         }
                         model.bypass_byte(rec);
                     } else {
+                        let dep = omit_forced
+                            && c < 3
+                            && rgb_flat
+                                .as_ref()
+                                .is_some_and(|st| st.explicit_departure(c));
+                        let left_byte = if dep && x > 0 {
+                            img.samples[(y * w + x - 1) * ch + c] as u32
+                        } else {
+                            0
+                        };
+                        let mut pfx = 0u32;
                         for k in 0..8 {
                             let bit = ((byte >> (7 - k)) & 1) as u32;
-                            let p = model.predict() as u32;
-                            enc.encode(bit, p);
-                            model.update(bit);
+                            if k == 7 && dep && pfx == (left_byte >> 1) {
+                                let implied = 1 - (left_byte & 1);
+                                if bit != implied {
+                                    return Err(
+                                        "internal error: forced terminal bit mismatch".into(),
+                                    );
+                                }
+                                let _ = model.predict();
+                                model.update(bit);
+                            } else {
+                                let p = model.predict() as u32;
+                                enc.encode(bit, p);
+                                model.update(bit);
+                            }
+                            pfx = (pfx << 1) | bit;
                         }
                     }
                     model.end_byte(byte);
@@ -2717,6 +2761,8 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
     } else {
         None
     };
+    let omit_forced = config.kind == KIND_FLAT_V2
+        && (config.feature_mask >> FLAT_REV_SHIFT) == 4;
     if config.channel_planar {
         for c in 0..ch {
             idx = c;
@@ -2759,11 +2805,31 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         model.bypass_byte(rec);
                         rec
                     } else {
+                        let dep = omit_forced
+                            && c < 3
+                            && rgb_flat
+                                .as_ref()
+                                .is_some_and(|st| st.explicit_departure(c));
+                        let left_byte = if dep && x > 0 {
+                            img.samples[(y * w + x - 1) * ch + c] as u32
+                        } else {
+                            0
+                        };
+                        let mut pfx = 0u32;
                         let mut byte = 0u8;
-                        for _ in 0..8 {
-                            let p = model.predict() as u32;
-                            let bit = dec.decode(p);
-                            model.update(bit);
+                        for k in 0..8 {
+                            let bit = if k == 7 && dep && pfx == (left_byte >> 1) {
+                                let _ = model.predict();
+                                let b = 1 - (left_byte & 1);
+                                model.update(b);
+                                b
+                            } else {
+                                let p = model.predict() as u32;
+                                let b = dec.decode(p);
+                                model.update(b);
+                                b
+                            };
+                            pfx = (pfx << 1) | bit;
                             byte = (byte << 1) | bit as u8;
                         }
                         byte
@@ -3767,12 +3833,18 @@ mod tests {
         assert_eq!(flat[5], 19);
         let fh = read_header(&flat).unwrap();
         assert_eq!(fh.kind, KIND_FLAT_V2);
-        assert_eq!(fh.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
+        assert_eq!(
+            fh.feature_mask,
+            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 0x1e
+        );
         assert_eq!(fh.tuning.format_version, 18);
         let (back, h2) = decode(&flat).unwrap();
         assert_eq!(back, img);
         assert_eq!(h2.kind, KIND_FLAT_V2);
-        assert_eq!(h2.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
+        assert_eq!(
+            h2.feature_mask,
+            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 0x1e
+        );
 
         let opaque = v19_route_image(24, 16, true);
         let fro = encode_with_profile(
@@ -3785,7 +3857,10 @@ mod tests {
         .unwrap();
         let oh = read_header(&fro).unwrap();
         assert_eq!(oh.kind, KIND_FLAT_V2);
-        assert_eq!(oh.feature_mask, FLAT_JOINT_FEATURE | 1);
+        assert_eq!(
+            oh.feature_mask,
+            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 1
+        );
         assert_eq!(decode(&fro).unwrap().0, opaque);
 
         let rgb: ImageData = {
@@ -3817,7 +3892,10 @@ mod tests {
         .unwrap();
         let rh = read_header(&frgb).unwrap();
         assert_eq!(rh.kind, KIND_FLAT_V2);
-        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE);
+        assert_eq!(
+            rh.feature_mask,
+            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT)
+        );
         assert_eq!(decode(&frgb).unwrap().0, rgb);
 
         // Default encode_with remains the default profile.
