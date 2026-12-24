@@ -747,6 +747,14 @@ fn build_prefix_salts() -> [u32; 256] {
     t
 }
 
+#[derive(Clone, Copy, Default)]
+struct FlatCtxEntry {
+    tag: u64,
+    byte: u8,
+    conf: u8,
+    valid: bool,
+}
+
 struct PredExpert {
     pred: u8,
     /// Confidence-table low index byte. Normally equals `pred`; slot 26 pools
@@ -2183,6 +2191,19 @@ pub struct Model<
     flat_block_total: [u16; 4],
     flat_block_mode: [u8; 4],
     flat_block_mode_cnt: [u16; 4],
+    flat_g08: Vec<FlatCtxEntry>,
+    flat_g08_active: bool,
+    flat_g08_idx: usize,
+    flat_g08_key: u64,
+    flat_g21_loss: [[u32; 6]; 32],
+    flat_g21_count: [u8; 32],
+    flat_g21_active: bool,
+    flat_g21_bucket: u8,
+    flat_g21_cands: [u8; 6],
+    flat_g22: [i32; 81],
+    flat_g22_active: bool,
+    flat_g22_key: u8,
+    flat_g22_m: i32,
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2813,6 +2834,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_block_total: [0; 4],
             flat_block_mode: [0; 4],
             flat_block_mode_cnt: [0; 4],
+            flat_g08: if config.kind == crate::codec::KIND_FLAT {
+                vec![FlatCtxEntry::default(); 4 * 16384]
+            } else {
+                Vec::new()
+            },
+            flat_g08_active: false,
+            flat_g08_idx: 0,
+            flat_g08_key: 0,
+            flat_g21_loss: [[0; 6]; 32],
+            flat_g21_count: [0; 32],
+            flat_g21_active: false,
+            flat_g21_bucket: 0,
+            flat_g21_cands: [0; 6],
+            flat_g22: [0; 81],
+            flat_g22_active: false,
+            flat_g22_key: 0,
+            flat_g22_m: 0,
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -6016,12 +6054,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_y = y as u32;
             self.cur_c = c as u8;
         }
-        if self.config.kind == crate::codec::KIND_FLAT && x & 7 == 0 && y & 7 == 0 {
-            let lane = c.min(3);
-            self.flat_block_hist[lane] = [0; 256];
-            self.flat_block_total[lane] = 0;
-            self.flat_block_mode[lane] = 0;
-            self.flat_block_mode_cnt[lane] = 0;
+        if self.config.kind == crate::codec::KIND_FLAT {
+            self.flat_g08_active = false;
+            self.flat_g21_active = false;
+            self.flat_g22_active = false;
+            if x & 7 == 0 && y & 7 == 0 {
+                let lane = c.min(3);
+                self.flat_block_hist[lane] = [0; 256];
+                self.flat_block_total[lane] = 0;
+                self.flat_block_mode[lane] = 0;
+                self.flat_block_mode_cnt[lane] = 0;
+            }
         }
         if self.tuning.format_version >= 18 {
             self.r21_cand_valid = false;
@@ -8933,13 +8976,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let plane = c8(l32 + u32 - ul32);
             let avg = (l + u) >> 1;
             self.preds[0].set(if l == u && u == ul { l } else { med });
-            // F01: circular LOCO-I on D/E; old plateau-up elsewhere.
+            // F01: circular LOCO-I on D/E; G uses G22 adaptive MED bias or
+            // plateau-up; alpha retains plateau-up.
+            let old_p1 = if l == u && u == uu { u } else { med };
             let p1 = if chroma {
                 out(flat_m(l32, unwrap(u), unwrap(ul)))
-            } else if l == u && u == uu {
-                u
+            } else if c == 1 && x > 0 && y > 0 && x + 1 < img.width as usize {
+                let sgn = |v: i32| -> usize {
+                    if v > 0 {
+                        2
+                    } else if v < 0 {
+                        0
+                    } else {
+                        1
+                    }
+                };
+                let key = sgn(l32 - ul32)
+                    + 3 * (sgn(u32 - ul32)
+                        + 3 * (sgn(ur32 - u32) + 3 * sgn(l32 - ll32)));
+                let s = self.flat_g22[key];
+                let m = med as i32;
+                self.flat_g22_active = true;
+                self.flat_g22_key = key as u8;
+                self.flat_g22_m = m;
+                out(m + flat_r(s, 32).clamp(-3, 3))
             } else {
-                med
+                old_p1
             };
             self.preds[1].set(p1);
             // F03: plateau escape by one level on exits; old plateau-diag otherwise.
@@ -8971,7 +9033,84 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 med
             };
             self.preds[2].set(p2);
-            self.preds[3].set(if l == ll { l } else { med });
+            let old3 = if l == ll { l } else { med };
+            let p3 = if c < 3 && x >= 8 {
+                let mut a = [0i32; 8];
+                for i in 0..8 {
+                    let raw = f.get(xi - 8 + i as isize, yi, c);
+                    a[i] = unwrap(raw);
+                }
+                let dir = if a[7] > a[0] {
+                    1
+                } else if a[7] < a[0] {
+                    -1
+                } else {
+                    0
+                };
+                let mut valid = dir != 0;
+                if valid {
+                    for i in 1..8 {
+                        let d = (a[i] - a[i - 1]) * dir;
+                        if d != 0 && d != 1 {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                let mut chosen: Option<u32> = None;
+                if valid {
+                    let a0 = a[0];
+                    for q in 2..=8i32 {
+                        let mut keys = [0i32; 256];
+                        let mut counts = [0i32; 256];
+                        let mut n = 0usize;
+                        let mut total = 0i32;
+                        for p in 1..q {
+                            let mut lo = 0i32;
+                            let mut hi = q - 1;
+                            for i in 0..8i32 {
+                                let d = dir * (a[i as usize] - a0);
+                                let lb = q * d - i * p;
+                                let hb = q * (d + 1) - 1 - i * p;
+                                lo = lo.max(lb);
+                                hi = hi.min(hb);
+                                if lo > hi {
+                                    break;
+                                }
+                            }
+                            if lo <= hi {
+                                for ph in lo..=hi {
+                                    let pred = a0 + dir * ((8 * p + ph) / q);
+                                    if let Some(pos) = keys[..n].iter().position(|&v| v == pred) {
+                                        counts[pos] += 1;
+                                    } else if n < 256 {
+                                        keys[n] = pred;
+                                        counts[n] = 1;
+                                        n += 1;
+                                    }
+                                    total += 1;
+                                }
+                            }
+                        }
+                        if total > 0 {
+                            let mut best = 0usize;
+                            for j in 1..n {
+                                if counts[j] > counts[best] {
+                                    best = j;
+                                }
+                            }
+                            if counts[best] * 2 > total {
+                                chosen = Some(out(keys[best]));
+                            }
+                            break;
+                        }
+                    }
+                }
+                chosen.unwrap_or(old3)
+            } else {
+                old3
+            };
+            self.preds[3].set(p3);
             self.preds[4].set(if u == uu { u } else { med });
             self.preds[5].set(l);
             self.preds[6].set(u);
@@ -9152,8 +9291,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 plane
             };
-            self.preds[25].set(tile_pred);
-            self.preds[26].set(c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2));
+            let old26 = c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2);
+            // G08: last occurrence of an exact spatial context.
+            let p26 = if c < 3 && x >= 2 && y >= 1 && x + 1 < img.width as usize {
+                let key = (l as u64)
+                    | ((ll as u64) << 8)
+                    | ((u as u64) << 16)
+                    | ((ul as u64) << 24)
+                    | ((ur as u64) << 32);
+                let lane = c.min(3);
+                let idx = lane * 16384
+                    + ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize);
+                self.flat_g08_active = true;
+                self.flat_g08_idx = idx;
+                self.flat_g08_key = key;
+                let e = self.flat_g08[idx];
+                if e.valid && e.tag == key && e.conf >= 2 {
+                    e.byte as u32
+                } else {
+                    old26
+                }
+            } else {
+                old26
+            };
+            self.preds[26].set(p26);
             let old27 = c8(plane as i32 + (hcurv + vcurv) / 4);
             // F05: symmetric mixed-derivative surface.
             let p27 = if c < 3 && x >= 2 && y >= 2 {
@@ -9195,6 +9356,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 old28
             };
             self.preds[28].set(p28);
+            // G21: recent coding loss chooses an expert in the current bucket.
+            let p25 = if c < 3 && x >= 2 && y >= 2 && x + 1 < img.width as usize {
+                let cands = [
+                    med as u8,
+                    l as u8,
+                    u as u8,
+                    p16 as u8,
+                    p18 as u8,
+                    p28 as u8,
+                ];
+                let lane = c.min(3);
+                let b0 = ((l32 - u32).abs() > 8) as usize;
+                let b1 = (l == ll) as usize;
+                let b2 = (u == uu) as usize;
+                let bucket = lane * 8 + b0 * 4 + b1 * 2 + b2;
+                self.flat_g21_active = true;
+                self.flat_g21_bucket = bucket as u8;
+                self.flat_g21_cands = cands;
+                if self.flat_g21_count[bucket] >= 8 {
+                    let mut best = 0usize;
+                    for k in 1..6 {
+                        if self.flat_g21_loss[bucket][k] < self.flat_g21_loss[bucket][best] {
+                            best = k;
+                        }
+                    }
+                    cands[best] as u32
+                } else {
+                    tile_pred
+                }
+            } else {
+                tile_pred
+            };
+            self.preds[25].set(p25);
             self.preds[29].set(if tile_total > 0 {
                 self.flat_block_mode[c.min(3)] as u32
             } else {
@@ -9202,8 +9396,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             });
             self.preds[30].set(c8((2 * l32 + ll32) / 3));
             let old31 = pc_cur & 255;
-            // F18: saturated red infers green on lane 1.
-            let p31 = if c == 1 && x > 0 && y > 0 {
+            let p31 = if c == 0 && x > 0 && y > 0 {
+                // G20: achromatic material hypothesis on D.
+                let ds = [l32, u32, ul32];
+                let es = [
+                    f.get(xi - 1, yi, 2) as i32,
+                    f.get(xi, yi - 1, 2) as i32,
+                    f.get(xi - 1, yi - 1, 2) as i32,
+                ];
+                let mut neutral = 0;
+                let mut zero_pair = false;
+                for k in 0..3 {
+                    if flat_s(ds[k]).abs() <= 2 && flat_s(es[k]).abs() <= 2 {
+                        neutral += 1;
+                    }
+                    if ds[k] == 0 && es[k] == 0 {
+                        zero_pair = true;
+                    }
+                }
+                if neutral >= 2 && zero_pair {
+                    0
+                } else {
+                    old31
+                }
+            } else if c == 1 && x > 0 && y > 0 {
+                // F18: saturated red infers green on lane 1.
                 let d0 = pc_cur as i32;
                 let rl = flat_b(l32 + f.get(xi - 1, yi, 0) as i32);
                 let ru = flat_b(u32 + f.get(xi, yi - 1, 0) as i32);
@@ -9215,6 +9432,64 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     flat_m(rl, ru, rul) - d0
                 };
                 flat_b(pred) as u32
+            } else if c == 2 && x >= 2 && y >= 2 && x + 1 < img.width as usize {
+                // G15: interpolate on a local color segment.
+                let coords: [(isize, isize); 8] = [
+                    (-1, 0),
+                    (0, -1),
+                    (-1, -1),
+                    (1, -1),
+                    (-2, 0),
+                    (0, -2),
+                    (-2, -1),
+                    (-1, -2),
+                ];
+                let mut gvals = [0i32; 8];
+                let mut reds = [0i32; 8];
+                let mut blues = [0i32; 8];
+                for k in 0..8 {
+                    let dx = coords[k].0;
+                    let dy = coords[k].1;
+                    let g = f.get(xi + dx, yi + dy, 1) as i32;
+                    let d = f.get(xi + dx, yi + dy, 0) as i32;
+                    let e = f.get(xi + dx, yi + dy, 2) as i32;
+                    gvals[k] = g;
+                    reds[k] = flat_b(d + g);
+                    blues[k] = flat_b(e + g);
+                }
+                let mut a = 0usize;
+                let mut b = 0usize;
+                for k in 1..8 {
+                    if gvals[k] < gvals[a] {
+                        a = k;
+                    }
+                    if gvals[k] > gvals[b] {
+                        b = k;
+                    }
+                }
+                let spread = gvals[b] - gvals[a];
+                let g0 = pc_cur as i32;
+                let d0 = pc2_cur as i32;
+                let r0 = flat_b(g0 + d0);
+                let mut pred31 = old31;
+                if spread >= 12 && gvals[a] <= g0 && g0 <= gvals[b] {
+                    let interp = |vals: &[i32; 8], g: i32| -> i32 {
+                        vals[a] + flat_r((g - gvals[a]) * (vals[b] - vals[a]), spread)
+                    };
+                    if (interp(&reds, g0) - r0).abs() <= 2 {
+                        let mut ok = true;
+                        for k in 0..3 {
+                            if (interp(&blues, gvals[k]) - blues[k]).abs() > 3 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            pred31 = flat_b(interp(&blues, g0) - g0) as u32;
+                        }
+                    }
+                }
+                pred31
             } else {
                 old31
             };
@@ -10149,6 +10424,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if cnt > self.flat_block_mode_cnt[lane] {
                 self.flat_block_mode_cnt[lane] = cnt;
                 self.flat_block_mode[lane] = byte;
+            }
+            if self.flat_g22_active {
+                let k = self.flat_g22_key as usize;
+                let s = self.flat_g22[k];
+                let delta = (byte as i32 - self.flat_g22_m).clamp(-4, 4);
+                self.flat_g22[k] = s + delta - flat_r(s, 32);
+            }
+            if self.flat_g08_active {
+                let idx = self.flat_g08_idx;
+                let key = self.flat_g08_key;
+                let e = &mut self.flat_g08[idx];
+                if e.valid && e.tag == key && e.byte == byte {
+                    e.conf = e.conf.saturating_add(1).min(3);
+                } else {
+                    *e = FlatCtxEntry {
+                        tag: key,
+                        byte,
+                        conf: 1,
+                        valid: true,
+                    };
+                }
+            }
+            if self.flat_g21_active {
+                let b = self.flat_g21_bucket as usize;
+                let cands = self.flat_g21_cands;
+                for k in 0..6 {
+                    let bits = 8 - ((cands[k] ^ byte).leading_zeros() as u32);
+                    let l = self.flat_g21_loss[b][k];
+                    self.flat_g21_loss[b][k] = l + 32 * bits - l / 16;
+                }
+                self.flat_g21_count[b] = self.flat_g21_count[b].saturating_add(1).min(8);
             }
         }
         if self.tuning.format_version >= 18 && self.r21_w > 0 {
