@@ -8983,6 +8983,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.preds[12].set(ph);
             self.preds[13].set(pv);
             self.preds[14].set(qh);
+            let old14 = qh;
+            // F10: quantized long-baseline horizontal slope.
+            let p14 = if c < 3 && x >= 3 && y >= 1 {
+                let lu = unwrap(l);
+                let llu = unwrap(ll);
+                let lllu = unwrap(lll);
+                let llllu = unwrap(llll);
+                let s = flat_r(lu - llllu, 3);
+                let err = ((lu - llu - s).abs())
+                    .max((llu - lllu - s).abs())
+                    .max((lllu - llllu - s).abs());
+                if err <= 1 {
+                    out(lu + s)
+                } else {
+                    out(flat_m(lu, unwrap(u), unwrap(ul)))
+                }
+            } else {
+                old14
+            };
+            self.preds[14].set(p14);
             let pp = l32 + u32 - ul32;
             let pa = (pp - l32).abs();
             let pb = (pp - u32).abs();
@@ -9060,7 +9080,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 c8(l32 + (l32 - ll32) / 2)
             };
-            self.preds[21].set(cc_horiz);
+            let old21 = cc_horiz;
+            // F20: red residual transferred into blue on lane 2.
+            let p21 = if c == 2 && x > 0 && y > 0 {
+                let g0 = pc_cur as i32;
+                let d0 = pc2_cur as i32;
+                let g_l = f.get(xi - 1, yi, 1) as i32;
+                let g_u = f.get(xi, yi - 1, 1) as i32;
+                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
+                let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
+                let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
+                let bl = flat_b(l32 + g_l);
+                let bu = flat_b(u32 + g_u);
+                let bul = flat_b(ul32 + g_ul);
+                let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
+                let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
+                flat_b(blue - g0) as u32
+            } else {
+                old21
+            };
+            self.preds[21].set(p21);
             self.preds[22].set(c8(l32 + 3 * (u32 - ul32) / 4));
             let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
             // F22: green-guided chroma edge copy on lane 2.
@@ -9114,7 +9154,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.preds[25].set(tile_pred);
             self.preds[26].set(c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2));
-            self.preds[27].set(c8(plane as i32 + (hcurv + vcurv) / 4));
+            let old27 = c8(plane as i32 + (hcurv + vcurv) / 4);
+            // F05: symmetric mixed-derivative surface.
+            let p27 = if c < 3 && x >= 2 && y >= 2 {
+                let lu = unwrap(l);
+                let llu = unwrap(ll);
+                let ulu = unwrap(ul);
+                let lulu = unwrap(lul);
+                let uu_w = unwrap(u);
+                let uuu_w = unwrap(uu);
+                let uulu = unwrap(uul);
+                let p_plane = lu + uu_w - ulu;
+                let aa = lu - llu - ulu + lulu;
+                let tt = uu_w - uuu_w - ulu + uulu;
+                let k = if (aa - tt).abs() <= 2 {
+                    flat_r(aa + tt, 2)
+                } else {
+                    flat_mid3(0, aa, tt)
+                };
+                out(p_plane + k.clamp(-4, 4))
+            } else {
+                old27
+            };
+            self.preds[27].set(p27);
             let old28 = {
                 let diag = ((2 * ul32 - uul as i32) + (2 * ur32 - uur as i32)) / 2;
                 c8(diag)
