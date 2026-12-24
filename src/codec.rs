@@ -341,11 +341,10 @@ pub(crate) const KIND_FLAT_V2: u8 = 8;
 pub(crate) const RGB_FLAT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_RAW_FEATURE: u32 = 1 << 6;
-pub(crate) const FLAT_TRANSPOSE_FEATURE: u32 = 1 << 7;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 =
-    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | FLAT_TRANSPOSE_FEATURE;
+    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE;
 
 #[inline]
 pub(crate) fn is_flat_kind(kind: u8) -> bool {
@@ -430,7 +429,7 @@ fn validate_v19_header(
                     feature_mask & !FLAT_V2_FEATURES_IMPLEMENTED
                 ));
             }
-            if feature_mask & 0xe0 == 0 {
+            if feature_mask & (FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE) == 0 {
                 return Err("v19 kind 8 requires a flat transform feature".into());
             }
             if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
@@ -1552,7 +1551,9 @@ pub fn encode_with_profile(
                 }
                 ImageProfile::Flat => {
                     if let Some(mask) = select_flat_mask(img) {
-                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED) | FLAT_JOINT_FEATURE;
+                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
+                            | FLAT_JOINT_FEATURE
+                            | FLAT_RAW_FEATURE;
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
                 }
@@ -1666,39 +1667,6 @@ fn select_flat_mask(img: &ImageData) -> Option<u32> {
     Some(mask)
 }
 
-fn transpose_image(img: &ImageData) -> ImageData {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let ch = img.channels as usize;
-    let mut samples = vec![0u16; img.samples.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                samples[(x * h + y) * ch + c] = img.samples[(y * w + x) * ch + c];
-            }
-        }
-    }
-    ImageData {
-        width: img.height,
-        height: img.width,
-        channels: img.channels,
-        bits: img.bits,
-        samples,
-    }
-}
-
-fn transpose_samples(samples: &[u16], w: usize, h: usize, ch: usize) -> Vec<u16> {
-    let mut out = vec![0u16; samples.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..ch {
-                out[(x * h + y) * ch + c] = samples[(y * w + x) * ch + c];
-            }
-        }
-    }
-    out
-}
-
 fn encode_flat_v2(
     img: &ImageData,
     suggest_ext: &str,
@@ -1706,7 +1674,7 @@ fn encode_flat_v2(
     feature_mask: u32,
 ) -> Result<Vec<u8>, String> {
     if feature_mask & !FLAT_V2_FEATURES_IMPLEMENTED != 0
-        || feature_mask & 0xe0 == 0
+        || feature_mask & (FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE) == 0
     {
         return Err("invalid kind-8 feature mask".into());
     }
@@ -1729,9 +1697,6 @@ fn encode_flat_v2(
                 px[i] = ((px[i] as i32 + g) & 255) as u16;
             }
         }
-    }
-    if feature_mask & FLAT_TRANSPOSE_FEATURE != 0 {
-        work = transpose_image(&work);
     }
     encode_workspace_with_kind(
         img,
@@ -2588,14 +2553,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         return Err("image is too large to decode".into());
     }
     let flat_v2 = header.kind == KIND_FLAT_V2;
-    let transposed = flat_v2 && header.feature_mask & FLAT_TRANSPOSE_FEATURE != 0;
     let raw_lift = flat_v2 && header.feature_mask & FLAT_RAW_FEATURE != 0;
-    let (dw, dh) = if transposed {
-        (header.height, header.width)
-    } else {
-        (header.width, header.height)
-    };
-    let decoded_samples: Vec<u16> = if header.tuning.format_version == 19 {
+    let samples: Vec<u16> = if header.tuning.format_version == 19 {
         decode_structural(
             header.width,
             header.height,
@@ -2646,8 +2605,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             && header.channels >= 3
             && !header.channel_planar;
         decode_payload(
-            dw,
-            dh,
+            header.width,
+            header.height,
             header.channels,
             header.tuning,
             payload,
@@ -2657,11 +2616,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.kind,
             header.feature_mask,
         )?
-    };
-    let samples = if transposed {
-        transpose_samples(&decoded_samples, dw as usize, dh as usize, ch)
-    } else {
-        decoded_samples
     };
     let mut img = ImageData {
         width: header.width,
@@ -3835,12 +3789,18 @@ mod tests {
         assert_eq!(flat[5], 19);
         let fh = read_header(&flat).unwrap();
         assert_eq!(fh.kind, KIND_FLAT_V2);
-        assert_eq!(fh.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
+        assert_eq!(
+            fh.feature_mask,
+            FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 0x1e
+        );
         assert_eq!(fh.tuning.format_version, 18);
         let (back, h2) = decode(&flat).unwrap();
         assert_eq!(back, img);
         assert_eq!(h2.kind, KIND_FLAT_V2);
-        assert_eq!(h2.feature_mask, FLAT_JOINT_FEATURE | 0x1e);
+        assert_eq!(
+            h2.feature_mask,
+            FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 0x1e
+        );
 
         let opaque = v19_route_image(24, 16, true);
         let fro = encode_with_profile(
@@ -3853,7 +3813,7 @@ mod tests {
         .unwrap();
         let oh = read_header(&fro).unwrap();
         assert_eq!(oh.kind, KIND_FLAT_V2);
-        assert_eq!(oh.feature_mask, FLAT_JOINT_FEATURE | 1);
+        assert_eq!(oh.feature_mask, FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE | 1);
         assert_eq!(decode(&fro).unwrap().0, opaque);
 
         let rgb: ImageData = {
@@ -3885,7 +3845,7 @@ mod tests {
         .unwrap();
         let rh = read_header(&frgb).unwrap();
         assert_eq!(rh.kind, KIND_FLAT_V2);
-        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE);
+        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE | FLAT_RAW_FEATURE);
         assert_eq!(decode(&frgb).unwrap().0, rgb);
 
         // Default encode_with remains the default profile.
