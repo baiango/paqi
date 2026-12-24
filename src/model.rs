@@ -2204,6 +2204,17 @@ pub struct Model<
     flat_g22_active: bool,
     flat_g22_key: u8,
     flat_g22_m: i32,
+    flat_h01: Vec<[u16; 8]>,
+    flat_h01_key: usize,
+    flat_h01_center: i32,
+    flat_h01_exit: bool,
+    flat_h02_hist: Vec<[u16; 6]>,
+    flat_h02_key: [usize; 3],
+    flat_h02_m: [i32; 3],
+    flat_h02_base: i32,
+    flat_h02_w: [u32; 9],
+    flat_h02_dg: [u8; 2],
+    flat_h02_active: bool,
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2851,6 +2862,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_g22_active: false,
             flat_g22_key: 0,
             flat_g22_m: 0,
+            flat_h01: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0u16; 8]; 3 * 49 * 3 * 3 * 5]
+            } else {
+                Vec::new()
+            },
+            flat_h01_key: usize::MAX,
+            flat_h01_center: 0,
+            flat_h01_exit: false,
+            flat_h02_hist: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0u16; 6]; 3 * 49 * 9]
+            } else {
+                Vec::new()
+            },
+            flat_h02_key: [usize::MAX; 3],
+            flat_h02_m: [0; 3],
+            flat_h02_base: 0,
+            flat_h02_w: [0; 9],
+            flat_h02_dg: [0; 2],
+            flat_h02_active: false,
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -6058,6 +6088,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_g08_active = false;
             self.flat_g21_active = false;
             self.flat_g22_active = false;
+            self.flat_h01_key = usize::MAX;
+            self.flat_h02_active = false;
+            if c == 0 && !self.channel_planar && self.layout_channels >= 3 {
+                self.flat_h02_key = [usize::MAX; 3];
+                if x >= 2 && y > 0 && x + 1 < img.width as usize {
+                    let f = Frame::new(img);
+                    let xi = x as isize;
+                    let yi = y as isize;
+                    let rgb = |dx: isize, dy: isize| -> [i32; 3] {
+                        let g = f.get(xi + dx, yi + dy, 1) as i32;
+                        [
+                            flat_b(g + f.get(xi + dx, yi + dy, 0) as i32),
+                            g,
+                            flat_b(g + f.get(xi + dx, yi + dy, 2) as i32),
+                        ]
+                    };
+                    let a = rgb(-1, 0);
+                    let b = rgb(0, -1);
+                    let k = rgb(-1, -1);
+                    let p = rgb(-2, 0);
+                    let t = rgb(1, -1);
+                    for j in 0..3 {
+                        let d = b[j] - a[j];
+                        let e = k[j] - a[j];
+                        if d.abs() <= 3 && e.abs() <= 3 {
+                            self.flat_h02_m[j] = flat_m(a[j], b[j], k[j]);
+                            let i = (j * 7 + (d + 3) as usize) * 7 + (e + 3) as usize;
+                            self.flat_h02_key[j] = (i * 3
+                                + ((p[j] - a[j]).signum() + 1) as usize)
+                                * 3
+                                + ((t[j] - b[j]).signum() + 1) as usize;
+                        }
+                    }
+                }
+            }
             if x & 7 == 0 && y & 7 == 0 {
                 let lane = c.min(3);
                 self.flat_block_hist[lane] = [0; 256];
@@ -9532,6 +9597,78 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.preds[33].set(p33);
             self.v33_suffix_ready = false;
+            // H01: prepare the conditional seven-value error law key.
+            if c < 3 && x >= 2 && y > 0 && x + 1 < img.width as usize {
+                let a = unwrap(u) - l32;
+                let b = unwrap(ul) - l32;
+                if a.abs() <= 3 && b.abs() <= 3 {
+                    let q = (unwrap(ll) - l32).signum() + 1;
+                    let t = (unwrap(ur) - unwrap(u)).signum() + 1;
+                    let p = if c == 0 {
+                        0
+                    } else {
+                        flat_s(pc_cur as i32 - pc_left as i32).clamp(-2, 2)
+                    };
+                    let i = (c * 7 + (a + 3) as usize) * 7 + (b + 3) as usize;
+                    self.flat_h01_key =
+                        ((i * 3 + q as usize) * 3 + t as usize) * 5 + (p + 2) as usize;
+                    self.flat_h01_center = flat_m(l32, l32 + a, l32 + b);
+                    self.flat_h01_exit = exit;
+                }
+            }
+            // H02: marginalize unknown raw colors through the Diff transform.
+            if c < 3 && !self.channel_planar && self.layout_channels >= 3 {
+                let ok = |j: usize| {
+                    self.flat_h02_key[j] != usize::MAX
+                        && self.flat_h02_hist[self.flat_h02_key[j]][5] >= 8
+                };
+                if (c < 2 && ok(0) && ok(1)) || (c == 2 && ok(2)) {
+                    let m = self.flat_h02_m;
+                    self.flat_h02_base = match c {
+                        0 => m[0] - m[1] - 4,
+                        1 => m[1] - 4,
+                        _ => m[2] - pc_cur as i32 - 4,
+                    };
+                    let mut w = [0u32; 9];
+                    if c < 2 {
+                        for i in 0..5usize {
+                            let r = m[0] + i as i32 - 2;
+                            if !(0..=255).contains(&r) {
+                                continue;
+                            }
+                            for j in 0..5usize {
+                                let g = m[1] + j as i32 - 2;
+                                if !(0..=255).contains(&g)
+                                    || (c == 1 && flat_b(r - g) != pc_cur as i32)
+                                {
+                                    continue;
+                                }
+                                let idx = if c == 0 { 4 + i - j } else { j + 2 };
+                                w[idx] += (self.flat_h02_hist[self.flat_h02_key[0]][i]
+                                    as u32
+                                    + 1)
+                                    * (self.flat_h02_hist[self.flat_h02_key[1]][j] as u32 + 1);
+                            }
+                        }
+                    } else {
+                        for i in 0..5usize {
+                            let b = m[2] + i as i32 - 2;
+                            if (0..=255).contains(&b) {
+                                w[i + 2] =
+                                    self.flat_h02_hist[self.flat_h02_key[2]][i] as u32 + 1;
+                            }
+                        }
+                    }
+                    if exit {
+                        let id = flat_b(l32 - self.flat_h02_base) as usize;
+                        if id < 9 {
+                            w[id] = 0;
+                        }
+                    }
+                    self.flat_h02_w = w;
+                    self.flat_h02_active = true;
+                }
+            }
         }
 
         // Maintain the list of predictor experts that are valid for this
@@ -9735,6 +9872,59 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let e = self.live_preds[a] as usize;
                 let p = self.preds[e].predict(self.bitpos, self.prefix, false);
                 self.inputs[pred_base + e] = p.map_or(0, |v| self.stretch_p(v));
+            }
+        }
+        if self.config.kind == crate::codec::KIND_FLAT && NP >= N_PRED_EXPERTS_V14 {
+            let bitpos = self.bitpos;
+            let s = 7 - bitpos;
+            let pf = self.prefix ^ (1u32 << bitpos);
+            if self.flat_h01_key != usize::MAX {
+                let h = &self.flat_h01[self.flat_h01_key];
+                if h[7] >= 8 {
+                    let mut a = [1u32, 1u32];
+                    for i in 0..7usize {
+                        let v = self.flat_h01_center + i as i32 - 3;
+                        if (self.flat_h01_exit && i == 3)
+                            || (self.cur_c == 1 && !(0..=255).contains(&v))
+                        {
+                            continue;
+                        }
+                        let vv = (v & 255) as u32;
+                        if (vv >> (s + 1)) == pf {
+                            a[((vv >> s) & 1) as usize] += h[i] as u32;
+                        }
+                    }
+                    if a[0] + a[1] > 2 {
+                        let p = ((4096u64 * a[1] as u64) / (a[0] + a[1]) as u64)
+                            .clamp(1, 4095) as i32;
+                        self.inputs[self.pred_base + 4] =
+                            self.stretch_p(p).clamp(-1536, 1536);
+                        self.preds[4].desc = DESC_SKIP;
+                    }
+                }
+            }
+            if self.flat_h02_active {
+                let mut a = [0u32, 0u32];
+                for i in 0..9usize {
+                    let wt = self.flat_h02_w[i];
+                    if wt == 0 {
+                        continue;
+                    }
+                    let v = flat_b(self.flat_h02_base + i as i32) as u32;
+                    if (v >> (s + 1)) == pf {
+                        a[((v >> s) & 1) as usize] += wt;
+                    }
+                }
+                let z = a[0] + a[1];
+                if z > 0 {
+                    let prior = 1 + z / 128;
+                    let p = ((4096u64 * (a[1] as u64 + prior as u64))
+                        / (z as u64 + 2 * prior as u64))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 30] =
+                        self.stretch_p(p).clamp(-1280, 1280);
+                    self.preds[30].desc = DESC_SKIP;
+                }
             }
         }
         if self.v33_suffix_ready
@@ -10455,6 +10645,48 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_g21_loss[b][k] = l + 32 * bits - l / 16;
                 }
                 self.flat_g21_count[b] = self.flat_g21_count[b].saturating_add(1).min(8);
+            }
+            if self.flat_h01_key != usize::MAX {
+                let e = byte as i32 - self.flat_h01_center;
+                let e = if lane == 1 { e } else { flat_s(e) };
+                if e.abs() <= 3 && !(self.flat_h01_exit && e == 0) {
+                    let h = &mut self.flat_h01[self.flat_h01_key];
+                    if h[7] >= 128 {
+                        h[7] = 0;
+                        for j in 0..7 {
+                            h[j] >>= 1;
+                            h[7] += h[j];
+                        }
+                    }
+                    h[(e + 3) as usize] += 1;
+                    h[7] += 1;
+                }
+            }
+            if lane < 2 {
+                self.flat_h02_dg[lane] = byte;
+            }
+            if lane == 2 && !self.channel_planar && self.layout_channels >= 3 {
+                let g = self.flat_h02_dg[1] as i32;
+                let col = [
+                    flat_b(g + self.flat_h02_dg[0] as i32),
+                    g,
+                    flat_b(byte as i32 + g),
+                ];
+                for j in 0..3 {
+                    let e = col[j] - self.flat_h02_m[j];
+                    if self.flat_h02_key[j] != usize::MAX && e.abs() <= 2 {
+                        let h = &mut self.flat_h02_hist[self.flat_h02_key[j]];
+                        if h[5] >= 128 {
+                            h[5] = 0;
+                            for k in 0..5 {
+                                h[k] >>= 1;
+                                h[5] += h[k];
+                            }
+                        }
+                        h[(e + 2) as usize] += 1;
+                        h[5] += 1;
+                    }
+                }
             }
         }
         if self.tuning.format_version >= 18 && self.r21_w > 0 {
