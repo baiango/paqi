@@ -493,7 +493,7 @@ fn malformed_layout_flags_are_rejected() {
 #[test]
 fn unknown_container_version_is_rejected() {
     let img = make_image(8, 8, 1, 8, |x, y, _| (x * 3 + y) as u16);
-    for v in [7u8, 19] {
+    for v in [7u8, 20] {
         let mut coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
         coded[5] = v;
         let err = codec::decode(&coded).unwrap_err();
@@ -628,3 +628,187 @@ fn frozen_v16_fixture_decodes_on_legacy_path() {
     assert_eq!(coded, bytes, "frozen v16 re-encode");
 }
 
+
+fn structural_roundtrip(img: &ImageData, expected_kind: u8) -> Vec<u8> {
+    let tuning = Tuning::level(2);
+    let coded = codec::encode_with(img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(coded[5], 19, "expected v19 structural container");
+    let hdr = codec::read_header(&coded).unwrap();
+    assert_eq!(hdr.tuning.format_version, 19);
+    assert_eq!(hdr.kind, expected_kind);
+    assert_eq!(hdr.feature_mask, 0);
+    assert!(hdr.v10.is_zero());
+    assert_eq!(hdr.color, ColorMode::None);
+    assert!(!hdr.planar && !hdr.channel_planar && hdr.align.is_none());
+    let (back, _) = codec::decode(&coded).unwrap();
+    assert_eq!(&back, img, "structural decode mismatch");
+    let again = codec::encode_with(img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(again, coded, "structural encode must be deterministic");
+    coded
+}
+
+#[test]
+fn v19_structural_constant_kind1() {
+    for &(w, h, ch) in &[(64u32, 64u32, 1u8), (1, 4096, 1), (4096, 1, 1), (64, 64, 3), (1, 4096, 3)] {
+        let tuple: Vec<u16> = (0..ch).map(|c| (17 + c * 73) as u16).collect();
+        let img = make_image(w, h, ch, 8, |_, _, c| tuple[c as usize]);
+        let coded = structural_roundtrip(&img, 1);
+        assert_eq!(coded.len(), 47 + ch as usize);
+    }
+}
+
+#[test]
+fn v19_structural_row_runs_kind2() {
+    // Non-monotonic runs so neither ramp nor integer plane can fit.
+    let blocks = [(3usize, 10u16), (5, 200), (12, 50), (40, 250), (20, 0), (40, 123), (16, 77), (60, 31), (60, 222)];
+    for ch in [1u8, 3] {
+        let (w, h) = (256u32, 80u32);
+        let row: Vec<Vec<u16>> = {
+            let mut v = Vec::with_capacity(w as usize);
+            for &(len, base) in &blocks {
+                for _ in 0..len {
+                    v.push((0..ch as u16).map(|c| base.wrapping_add(c * 37) & 0xff).collect());
+                }
+            }
+            assert_eq!(v.len(), w as usize);
+            v
+        };
+        let img = make_image(w, h, ch, 8, |x, _, c| row[x][c as usize]);
+        structural_roundtrip(&img, 2);
+    }
+}
+
+#[test]
+fn v19_structural_truncated_and_nearest_ramps_kinds3_4() {
+    for ch in [1u8, 3] {
+        let (w, h) = (1600u32, 3u32);
+        let (first, last): (Vec<i64>, Vec<i64>) = if ch == 1 {
+            (vec![10], vec![200])
+        } else {
+            (vec![10, 20, 30], vec![200, 50, 220])
+        };
+        let floor = make_image(w, h, ch, 8, |x, _, c| {
+            let f = first[c as usize];
+            let l = last[c as usize];
+            (f + ((l - f) * x as i64).div_euclid(w as i64 - 1)) as u16
+        });
+        let floor_coded = structural_roundtrip(&floor, 3);
+        let nearest = make_image(w, h, ch, 8, |x, _, c| {
+            let f = first[c as usize];
+            let l = last[c as usize];
+            (f + ((l - f) * x as i64 + (w as i64 - 1) / 2).div_euclid(w as i64 - 1)) as u16
+        });
+        let nearest_coded = structural_roundtrip(&nearest, 4);
+        assert_eq!(floor_coded.len(), 47 + 2 * ch as usize);
+        assert_eq!(nearest_coded.len(), 47 + 2 * ch as usize);
+    }
+    // Width two: both ramp roundings coincide; ties select the lower kind.
+    let tie = make_image(2, 2048, 1, 8, |x, _, _| if x == 0 { 10 } else { 20 });
+    structural_roundtrip(&tie, 3);
+}
+
+#[test]
+fn v19_structural_plane_sparse_corrections_kind5() {
+    for ch in [1u8, 3] {
+        let (w, h) = (256u32, 64u32);
+        let a: Vec<i64> = (0..ch as usize).map(|c| 20 + c as i64 * 10).collect();
+        let b: Vec<i64> = (0..ch as usize).map(|c| 100 + c as i64 * 30).collect();
+        let cc: Vec<i64> = (0..ch as usize).map(|c| 60 + c as i64 * 20).collect();
+        let dw = w as i64 - 1;
+        let dh = h as i64 - 1;
+        let d = dw * dh;
+        let exceptions = [(17u32, 21u32, 0usize, -1i64), (100, 5, 1.min(ch as usize - 1), 1), (64, 63, ch as usize - 1, -1)];
+        let img = make_image(w, h, ch, 8, |x, y, c| {
+            let ci = c as usize;
+            let n = (b[ci] - a[ci]) * x as i64 * dh + (cc[ci] - a[ci]) * y as i64 * dw;
+            let mut p = a[ci] + (n + d / 2).div_euclid(d);
+            for &(ex, ey, ec, err) in &exceptions {
+                if x == ex as usize && y == ey as usize && ci == ec {
+                    p += err;
+                }
+            }
+            assert!((0..=255).contains(&p));
+            p as u16
+        });
+        structural_roundtrip(&img, 5);
+    }
+}
+
+#[test]
+fn v19_declines_nonstructural_and_keeps_v18_fallback() {
+    // Random 8-bit level-2 requests decline to the unchanged v18 path.
+    let mut seed = 0x1234_5678u64;
+    let img = make_image(64, 64, 1, 8, |_, _, _| (pseudo(&mut seed) & 0xff) as u16);
+    let tuning = Tuning::level(2);
+    let coded = codec::encode_with(&img, EncodeOptions::default(), "png", tuning).unwrap();
+    assert_eq!(coded[5], 18, "non-structural image must fall back to v18");
+    let hdr = codec::read_header(&coded).unwrap();
+    assert_eq!(hdr.kind, 0);
+    assert_eq!(hdr.feature_mask, 0);
+    assert_eq!(codec::decode(&coded).unwrap().0, img);
+
+    // Only the level-2 preset selects v19; a default-tuning constant image
+    // remains a historical v18 stream.
+    let solid = make_image(64, 64, 1, 8, |_, _, _| 128);
+    let dflt = codec::encode_with(&solid, EncodeOptions::default(), "png", Tuning::default()).unwrap();
+    assert_eq!(dflt[5], 18);
+    assert_eq!(codec::decode(&dflt).unwrap().0, solid);
+
+    // An explicit historical format stays historical even for a solid image.
+    let mut historical = Tuning::level(2);
+    historical.format_version = 18;
+    let old = codec::encode_with(&solid, EncodeOptions::default(), "png", historical).unwrap();
+    assert_eq!(old[5], 18);
+    assert_eq!(codec::decode(&old).unwrap().0, solid);
+}
+
+#[test]
+fn v19_malformed_headers_and_payloads_are_rejected() {
+    let img = make_image(64, 64, 3, 8, |_, _, c| (40 + c * 20) as u16);
+    let coded = codec::encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+    assert_eq!(coded[5], 19);
+    assert_eq!(coded[30], 1);
+    let checks: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+        ("kind0", Box::new(|c| c[30] = 0)),
+        ("kind6", Box::new(|c| c[30] = 6)),
+        ("kind7", Box::new(|c| c[30] = 7)),
+        ("feature bit", Box::new(|c| c[31] = 1)),
+        ("reserved feature bit", Box::new(|c| c[34] = 0x10)),
+        ("reserved byte35", Box::new(|c| c[35] = 1)),
+        ("reserved byte45", Box::new(|c| c[45] = 1)),
+        ("tuning reserved byte", Box::new(|c| c[23] = 1)),
+        ("tuning limit", Box::new(|c| c[21] = 14)),
+        ("planar flag", Box::new(|c| c[6] |= 0x80)),
+        ("channel planar flag", Box::new(|c| c[6] |= 0x40)),
+        ("wrong colour", Box::new(|c| c[6] = (c[6] & !0x3f) | ColorMode::Diff.to_u8())),
+        ("bad ext", Box::new(|c| c[46] = 9)),
+    ];
+    for (name, mutate) in checks {
+        let mut bad = coded.clone();
+        mutate(&mut bad);
+        let err = codec::decode(&bad).unwrap_err();
+        assert!(!err.is_empty(), "{name}");
+        assert!(codec::read_header(&bad).is_err(), "{name}");
+    }
+    // Truncated header and truncated/trailing payload.
+    for cut in [30usize, 40, 46, 47] {
+        assert!(codec::decode(&coded[..cut]).is_err(), "cut {cut}");
+    }
+    let mut trailing = coded.clone();
+    trailing.push(0);
+    assert!(codec::decode(&trailing).is_err());
+    let mut short = coded.clone();
+    short.pop();
+    assert!(codec::decode(&short).is_err());
+    // Corruption of the stored CRC is detected after expansion.
+    let mut crc = coded.clone();
+    crc[17] ^= 1;
+    assert!(codec::decode(&crc).unwrap_err().contains("checksum"));
+
+    // Kind 3 requires width > 1 at the header level.
+    let ramp = make_image(1600, 3, 1, 8, |x, _, _| (10 + (190 * x as i64) / 1599) as u16);
+    let mut ramp_coded = codec::encode_with(&ramp, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+    assert_eq!(ramp_coded[30], 3);
+    ramp_coded[9..13].copy_from_slice(&1u32.to_le_bytes());
+    assert!(codec::decode(&ramp_coded).is_err());
+}

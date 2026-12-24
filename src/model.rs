@@ -52,11 +52,9 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// the round-5 match domains. Version 15 keeps the same header and geometry
 /// with causal local-shift predictors. Version 16 adds fixed-lift raw low-bit
 /// colour evidence. Version 17 adds round-8 causal raw evidence. Version 18
-/// adds round-9 aligned-tile gradient and seam evidence. v8..v17 decode
-/// behaviour stays frozen.
-/// adds round-9 bounded raw step distributions. v8..v17 decode behaviour
-/// stays frozen.
-pub const CURRENT_FORMAT_VERSION: u8 = 18;
+/// adds round-9 aligned-tile gradient and seam evidence. Version 19 reserves
+/// the structural-shortcut header and v8..v18 decode behaviour stays frozen.
+pub const CURRENT_FORMAT_VERSION: u8 = 19;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
 #[derive(Clone, Copy, Debug)]

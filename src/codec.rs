@@ -24,13 +24,25 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 15 keeps the fixed v14 geometry with causal local-shift predictors.
 /// version 16 adds fixed-lift raw low-bit colour evidence behind the same
 /// all-zero feature header. Version 17 adds round-8 causal raw evidence.
-/// Version 18 adds round-9 aligned-tile gradient and seam evidence.
-pub(crate) const VERSION: u8 = 18;
+/// Version 18 adds round-9 aligned-tile gradient and seam evidence. Version 19
+/// reserves the structural-shortcut header: the old 16-byte feature area is
+/// replaced by a kind byte, a LE feature mask, and zero reserved bytes.
+pub(crate) const VERSION: u8 = 19;
+/// Maximum container version this build can parse.
+const MAX_READABLE_VERSION: u8 = 19;
+/// Version used when a current request declines the v19 structural path.
+const V18_FALLBACK: u8 = 18;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
 const HEADER_FIXED: usize = 31;
-/// Bytes inserted after the tuning block by version 10 and later.
+/// Bytes inserted after the tuning block by version 10 and later (and
+/// replaced by the v19 kind/mask area).
 const V10_HEADER_LEN: usize = 16;
+/// Feature bits defined by the low-contrast recommendations (R06..R25).
+const V19_FEATURE_MASK_ALL: u32 = (1 << 20) - 1;
+/// Feature bits implemented by this build. Worker A implements kinds 1..5
+/// only, so no kind-6 feature is supported yet.
+const V19_IMPLEMENTED_FEATURES: u32 = 0;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
 const MAX_SAMPLES: usize = 1 << 29;
@@ -53,8 +65,12 @@ pub struct Header {
     pub align: Option<(i8, i8)>,
     /// Length of the high-byte plane payload (planar containers only).
     pub split_len: u32,
-    /// Version-10 feature fields (zero for v8/v9 containers).
+    /// Version-10 feature fields (zero for v8/v9 and v19 containers).
     pub v10: V10Header,
+    /// Version-19 structural payload kind (0 for older containers).
+    pub kind: u8,
+    /// Version-19 feature mask (0 for older containers).
+    pub feature_mask: u32,
 }
 
 /// Self-describing feature header shared by version 10 and version 11. The
@@ -383,6 +399,643 @@ fn validate(img: &ImageData) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonical unsigned LEB128 helpers used by v19 structural payloads.
+fn push_varint(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= data.len() {
+            return Err("truncated v19 varint".into());
+        }
+        let b = data[*pos];
+        *pos += 1;
+        let low = (b & 0x7f) as u32;
+        if shift == 28 && low > 0x0f {
+            return Err("v19 varint overflows u32".into());
+        }
+        if shift > 28 {
+            return Err("v19 varint overflows u32".into());
+        }
+        result |= low << shift;
+        if b & 0x80 == 0 {
+            if shift != 0 && b == 0 {
+                return Err("non-minimal v19 varint".into());
+            }
+            return Ok(result);
+        }
+        if shift >= 28 {
+            return Err("v19 varint overflows u32".into());
+        }
+        shift += 7;
+    }
+}
+
+fn structural_budget(w: usize, h: usize, ch: usize) -> usize {
+    let samples = w.saturating_mul(h).saturating_mul(ch);
+    (samples / 1024).min(4096)
+}
+
+#[inline]
+fn sample_byte(img: &ImageData, x: usize, y: usize, c: usize, ch: usize, w: usize) -> u8 {
+    img.samples[(y * w + x) * ch + c] as u8
+}
+
+fn structural_constant(img: &ImageData, w: usize, h: usize, ch: usize) -> Option<Vec<u8>> {
+    let mut tuple = Vec::with_capacity(ch);
+    for c in 0..ch {
+        tuple.push(sample_byte(img, 0, 0, c, ch, w));
+    }
+    // Cheap rejection using corners and the centre before the full scan.
+    let probes = [(w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)];
+    for &(x, y) in &probes {
+        for c in 0..ch {
+            if sample_byte(img, x, y, c, ch, w) != tuple[c] {
+                return None;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                if sample_byte(img, x, y, c, ch, w) != tuple[c] {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(tuple)
+}
+
+fn rows_match_row0(img: &ImageData, w: usize, h: usize, ch: usize) -> bool {
+    if h <= 1 {
+        return true;
+    }
+    // Sample corners/centre of the bottom half before comparing every row.
+    let probe_x = [0usize, w / 2, w - 1];
+    let probe_y = [h / 4, h / 2, h - 1];
+    for &y in &probe_y {
+        let row_base = y * w * ch;
+        for &x in &probe_x {
+            let base = x * ch;
+            for c in 0..ch {
+                if img.samples[row_base + base + c] != img.samples[base + c] {
+                    return false;
+                }
+            }
+        }
+    }
+    let row_len = w * ch;
+    for y in 1..h {
+        let row_base = y * row_len;
+        for i in 0..row_len {
+            if img.samples[row_base + i] != img.samples[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn structural_runs(
+    img: &ImageData,
+    w: usize,
+    h: usize,
+    ch: usize,
+    budget: usize,
+) -> Option<Vec<u8>> {
+    let _ = h;
+    let mut out = Vec::new();
+    let mut x = 0usize;
+    while x < w {
+        let base = x * ch;
+        let mut xe = x + 1;
+        while xe < w {
+            let b = xe * ch;
+            let mut same = true;
+            for c in 0..ch {
+                if img.samples[b + c] != img.samples[base + c] {
+                    same = false;
+                    break;
+                }
+            }
+            if !same {
+                break;
+            }
+            xe += 1;
+        }
+        let run_minus_one = (xe - x - 1) as u32;
+        push_varint(&mut out, run_minus_one);
+        for c in 0..ch {
+            out.push(img.samples[base + c] as u8);
+        }
+        if out.len() > budget {
+            return None;
+        }
+        x = xe;
+    }
+    Some(out)
+}
+
+fn structural_ramps(
+    img: &ImageData,
+    w: usize,
+    h: usize,
+    ch: usize,
+    budget: usize,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let _ = h;
+    if w <= 1 || 2 * ch > budget {
+        return (None, None);
+    }
+    let mut first = [0u8; 3];
+    let mut last = [0u8; 3];
+    for c in 0..ch {
+        first[c] = sample_byte(img, 0, 0, c, ch, w);
+        last[c] = sample_byte(img, w - 1, 0, c, ch, w);
+    }
+    let d = (w - 1) as i64;
+    let half = d / 2;
+    let mut ok3 = true;
+    let mut ok4 = true;
+    // Check centre/interior samples first so a mismatching row aborts early.
+    let probes = [w / 2, w / 3, (2 * w) / 3];
+    for &x in &probes {
+        let xv = x as i64;
+        for c in 0..ch {
+            let delta = last[c] as i64 - first[c] as i64;
+            let v = delta * xv;
+            let q = v.div_euclid(d);
+            let r = v.rem_euclid(d);
+            let p3 = first[c] as i64 + q;
+            let p4 = p3 + i64::from(r + half >= d);
+            let actual = sample_byte(img, x, 0, c, ch, w) as i64;
+            if actual != p3 {
+                ok3 = false;
+            }
+            if actual != p4 {
+                ok4 = false;
+            }
+        }
+    }
+    if ok3 || ok4 {
+        for x in 0..w {
+            if !ok3 && !ok4 {
+                break;
+            }
+            let xv = x as i64;
+            for c in 0..ch {
+                if !ok3 && !ok4 {
+                    break;
+                }
+                let delta = last[c] as i64 - first[c] as i64;
+                let v = delta * xv;
+                let q = v.div_euclid(d);
+                let r = v.rem_euclid(d);
+                let actual = sample_byte(img, x, 0, c, ch, w) as i64;
+                if ok3 {
+                    let p3 = first[c] as i64 + q;
+                    if actual != p3 {
+                        ok3 = false;
+                    }
+                }
+                if ok4 {
+                    let p4 = first[c] as i64 + q + i64::from(r + half >= d);
+                    if actual != p4 {
+                        ok4 = false;
+                    }
+                }
+            }
+        }
+    }
+    let build = |ok: bool| -> Option<Vec<u8>> {
+        if !ok {
+            return None;
+        }
+        let mut v = Vec::with_capacity(2 * ch);
+        for c in 0..ch {
+            v.push(first[c]);
+            v.push(last[c]);
+        }
+        Some(v)
+    };
+    (build(ok3), build(ok4))
+}
+
+fn structural_plane(
+    img: &ImageData,
+    w: usize,
+    h: usize,
+    ch: usize,
+    budget: usize,
+) -> Option<Vec<u8>> {
+    if w <= 1 || h <= 1 {
+        return None;
+    }
+    let fixed = 3 * ch;
+    if fixed + 1 > budget {
+        return None;
+    }
+    let mut a = [0i64; 3];
+    let mut b = [0i64; 3];
+    let mut c0 = [0i64; 3];
+    let mut dx = [0i64; 3];
+    let mut dy = [0i64; 3];
+    for c in 0..ch {
+        a[c] = sample_byte(img, 0, 0, c, ch, w) as i64;
+        b[c] = sample_byte(img, w - 1, 0, c, ch, w) as i64;
+        c0[c] = sample_byte(img, 0, h - 1, c, ch, w) as i64;
+        dy[c] = b[c] - a[c];
+        dx[c] = c0[c] - a[c];
+    }
+    let dw = (w - 1) as i64;
+    let dh = (h - 1) as i64;
+    let d = dw * dh;
+    let half = d / 2;
+    // Verify extrapolated bottom-right and a centre sample before the scan.
+    for &(x, y) in &[(w - 1, h - 1), (w / 2, h / 2)] {
+        let xv = x as i64;
+        let yv = y as i64;
+        let base = (y * w + x) * ch;
+        for c in 0..ch {
+            let n = dy[c] * xv * dh + dx[c] * yv * dw;
+            let p = a[c] + (n + half).div_euclid(d);
+            if !(0..=255).contains(&p) {
+                return None;
+            }
+            let err = img.samples[base + c] as i64 - p;
+            if !(-1..=1).contains(&err) {
+                return None;
+            }
+        }
+    }
+    let mut corrections = Vec::new();
+    let mut count = 0u32;
+    let mut prev = -1i64;
+    let mut n = [0i64; 3];
+    for y in 0..h {
+        for c in 0..ch {
+            n[c] = dx[c] * (y as i64) * dw;
+        }
+        for x in 0..w {
+            let base = (y * w + x) * ch;
+            for c in 0..ch {
+                let p = a[c] + (n[c] + half).div_euclid(d);
+                if !(0..=255).contains(&p) {
+                    return None;
+                }
+                let actual = img.samples[base + c] as i64;
+                let err = actual - p;
+                if !(-1..=1).contains(&err) {
+                    return None;
+                }
+                if err != 0 {
+                    let j = (base + c) as i64;
+                    let gap = (j - prev - 1) as u64;
+                    let code64 = 2 * gap + u64::from(err < 0);
+                    if code64 > u32::MAX as u64 {
+                        return None;
+                    }
+                    push_varint(&mut corrections, code64 as u32);
+                    prev = j;
+                    count += 1;
+                    if fixed + 1 + corrections.len() > budget {
+                        return None;
+                    }
+                }
+                n[c] += dy[c] * dh;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(fixed + 5 + corrections.len());
+    for c in 0..ch {
+        out.push(a[c] as u8);
+        out.push(b[c] as u8);
+        out.push(c0[c] as u8);
+    }
+    push_varint(&mut out, count);
+    out.extend_from_slice(&corrections);
+    if out.len() > budget {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_shorter(best: &Option<(u8, Vec<u8>)>, len: usize) -> bool {
+    match best {
+        None => true,
+        Some((_, p)) => len < p.len(),
+    }
+}
+
+/// Try the verified v19 structural payloads (kinds 1..5) for the current
+/// Auto level-2 8-bit request. Returns the shortest accepted payload, ties
+/// going to the lower kind. All candidates verify every sample before use.
+fn select_structural(img: &ImageData, tuning: Tuning) -> Option<(u8, Vec<u8>)> {
+    if tuning.to_bytes() != Tuning::level(2).to_bytes() {
+        return None;
+    }
+    if img.bits != 8 {
+        return None;
+    }
+    let ch = img.channels as usize;
+    if ch != 1 && ch != 3 {
+        return None;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pixels = w.checked_mul(h)?;
+    if pixels < 4096 {
+        return None;
+    }
+    if img.samples.len() != pixels.checked_mul(ch)? {
+        return None;
+    }
+    let budget = structural_budget(w, h, ch);
+    if budget == 0 {
+        return None;
+    }
+    // Kind 1 is strictly shorter than every other kind when it applies.
+    if let Some(p) = structural_constant(img, w, h, ch) {
+        if p.len() <= budget {
+            return Some((1, p));
+        }
+    }
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    if rows_match_row0(img, w, h, ch) {
+        if let Some(p) = structural_runs(img, w, h, ch, budget) {
+            if p.len() <= budget && is_shorter(&best, p.len()) {
+                best = Some((2, p));
+            }
+        }
+        let min_ramp = 2 * ch;
+        if w > 1
+            && min_ramp <= budget
+            && match &best {
+                None => true,
+                Some((_, p)) => min_ramp < p.len(),
+            }
+        {
+            let (p3, p4) = structural_ramps(img, w, h, ch, budget);
+            if let Some(p) = p3 {
+                if is_shorter(&best, p.len()) {
+                    best = Some((3, p));
+                }
+            } else if let Some(p) = p4 {
+                if is_shorter(&best, p.len()) {
+                    best = Some((4, p));
+                }
+            }
+        }
+    }
+    let min_plane = 3 * ch + 1;
+    if min_plane <= budget
+        && match &best {
+            None => true,
+            Some((_, p)) => min_plane < p.len(),
+        }
+    {
+        if let Some(p) = structural_plane(img, w, h, ch, budget) {
+            if p.len() <= budget && is_shorter(&best, p.len()) {
+                best = Some((5, p));
+            }
+        }
+    }
+    best
+}
+
+fn encode_structural(
+    img: &ImageData,
+    kind: u8,
+    payload: Vec<u8>,
+    suggest_ext: &str,
+    mut tuning: Tuning,
+) -> Result<Vec<u8>, String> {
+    tuning.format_version = VERSION;
+    let header = Header {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        bits: img.bits,
+        color: ColorMode::None,
+        crc: crc32_image(img),
+        suggest_ext: suggest_ext.to_string(),
+        tuning,
+        planar: false,
+        channel_planar: false,
+        align: None,
+        split_len: 0,
+        v10: V10Header::default(),
+        kind,
+        feature_mask: 0,
+    };
+    let mut out = write_header(&header);
+    // 30 fixed bytes + 16-byte v19 kind/mask area + one extension byte.
+    if out.len() != 47 {
+        return Err("internal error: unexpected v19 header length".into());
+    }
+    if out[30] != kind || out[31..46].iter().any(|&b| b != 0) {
+        return Err("internal error: invalid v19 header".into());
+    }
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn decode_structural(
+    width: u32,
+    height: u32,
+    channels: u8,
+    kind: u8,
+    feature_mask: u32,
+    payload: &[u8],
+) -> Result<Vec<u16>, String> {
+    if feature_mask != 0 {
+        return Err("structural v19 kind requires a zero feature mask".into());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let ch = channels as usize;
+    let total = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(ch))
+        .ok_or("image dimensions overflow")?;
+    if total > MAX_SAMPLES {
+        return Err("image is too large to decode".into());
+    }
+    match kind {
+        1 => {
+            if payload.len() != ch {
+                return Err("kind 1 payload must be exactly one pixel tuple".into());
+            }
+            let mut out = Vec::with_capacity(total);
+            for _ in 0..w * h {
+                for &b in payload {
+                    out.push(b as u16);
+                }
+            }
+            Ok(out)
+        }
+        2 => {
+            if ch != 1 && ch != 3 {
+                return Err("kind 2 requires one or three channels".into());
+            }
+            let mut row = Vec::with_capacity(w * ch);
+            let mut pos = 0usize;
+            let mut x = 0usize;
+            while x < w {
+                let len_minus_one = read_varint(payload, &mut pos)?;
+                let run = (len_minus_one as usize)
+                    .checked_add(1)
+                    .ok_or("kind 2 run length overflow")?;
+                if run > w - x {
+                    return Err("kind 2 run exceeds remaining row width".into());
+                }
+                if payload.len() - pos < ch {
+                    return Err("truncated kind 2 row tuple".into());
+                }
+                let tuple = &payload[pos..pos + ch];
+                pos += ch;
+                for _ in 0..run {
+                    row.extend_from_slice(tuple);
+                }
+                x += run;
+            }
+            if pos != payload.len() {
+                return Err("trailing bytes in kind 2 payload".into());
+            }
+            if row.len() != w * ch {
+                return Err("kind 2 row width mismatch".into());
+            }
+            let mut out = Vec::with_capacity(total);
+            for _ in 0..h {
+                for &b in &row {
+                    out.push(b as u16);
+                }
+            }
+            Ok(out)
+        }
+        3 | 4 => {
+            if w <= 1 {
+                return Err("horizontal ramp kind requires width > 1".into());
+            }
+            if payload.len() != 2 * ch {
+                return Err("horizontal ramp payload must contain first/last per channel".into());
+            }
+            let mut first = [0u8; 3];
+            let mut last = [0u8; 3];
+            for c in 0..ch {
+                first[c] = payload[2 * c];
+                last[c] = payload[2 * c + 1];
+            }
+            let d = (w - 1) as i64;
+            let half = d / 2;
+            let mut row = Vec::with_capacity(w * ch);
+            for x in 0..w {
+                let xv = x as i64;
+                for c in 0..ch {
+                    let delta = last[c] as i64 - first[c] as i64;
+                    let p = if kind == 3 {
+                        first[c] as i64 + (delta * xv).div_euclid(d)
+                    } else {
+                        first[c] as i64 + (delta * xv + half).div_euclid(d)
+                    };
+                    if !(0..=255).contains(&p) {
+                        return Err("horizontal ramp sample out of range".into());
+                    }
+                    row.push(p as u8);
+                }
+            }
+            let mut out = Vec::with_capacity(total);
+            for _ in 0..h {
+                for &b in &row {
+                    out.push(b as u16);
+                }
+            }
+            Ok(out)
+        }
+        5 => {
+            if w <= 1 || h <= 1 {
+                return Err("kind 5 requires width and height > 1".into());
+            }
+            if payload.len() < 3 * ch + 1 {
+                return Err("truncated kind 5 payload".into());
+            }
+            let mut a = [0i64; 3];
+            let mut b = [0i64; 3];
+            let mut c0 = [0i64; 3];
+            let mut dy = [0i64; 3];
+            let mut dx = [0i64; 3];
+            for c in 0..ch {
+                let some = 3 * c;
+                a[c] = payload[some] as i64;
+                b[c] = payload[some + 1] as i64;
+                c0[c] = payload[some + 2] as i64;
+                dy[c] = b[c] - a[c];
+                dx[c] = c0[c] - a[c];
+            }
+            let dw = (w - 1) as i64;
+            let dh = (h - 1) as i64;
+            let d = dw * dh;
+            let half = d / 2;
+            let mut out = vec![0u16; total];
+            let mut n = [0i64; 3];
+            for y in 0..h {
+                for c in 0..ch {
+                    n[c] = dx[c] * (y as i64) * dw;
+                }
+                for x in 0..w {
+                    let base = (y * w + x) * ch;
+                    for c in 0..ch {
+                        let p = a[c] + (n[c] + half).div_euclid(d);
+                        if !(0..=255).contains(&p) {
+                            return Err("kind 5 plane sample out of range".into());
+                        }
+                        out[base + c] = p as u16;
+                        n[c] += dy[c] * dh;
+                    }
+                }
+            }
+            let mut pos = 3 * ch;
+            let count = read_varint(payload, &mut pos)? as usize;
+            if count > total {
+                return Err("kind 5 correction count exceeds sample count".into());
+            }
+            let mut prev = -1i64;
+            for _ in 0..count {
+                let code = read_varint(payload, &mut pos)?;
+                let gap = (code >> 1) as u64;
+                let sign = code & 1 != 0;
+                let j = (prev as i128) + 1 + gap as i128;
+                if j < 0 || j >= total as i128 {
+                    return Err("kind 5 correction index out of range".into());
+                }
+                let idx = j as usize;
+                let v = out[idx] as i32 + if sign { -1 } else { 1 };
+                if !(0..=255).contains(&v) {
+                    return Err("kind 5 correction sample out of range".into());
+                }
+                out[idx] = v as u16;
+                prev = j as i64;
+            }
+            if pos != payload.len() {
+                return Err("trailing bytes in kind 5 payload".into());
+            }
+            Ok(out)
+        }
+        _ => Err(format!("unsupported v19 kind {kind}")),
+    }
+}
+
 /// Version-9 output-extension codes. `0` means no suggested extension.
 fn ext_code(ext: &str) -> u8 {
     match ext.to_ascii_lowercase().as_str() {
@@ -412,7 +1065,9 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
 }
 
 fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 18 && v10.is_zero() && !v10.needs_v11() {
+    if tuning.format_version >= 19 && v10.is_zero() && !v10.needs_v11() {
+        19
+    } else if tuning.format_version >= 18 && v10.is_zero() && !v10.needs_v11() {
         18
     } else if tuning.format_version >= 17 && v10.is_zero() && !v10.needs_v11() {
         17
@@ -462,7 +1117,11 @@ fn write_header(h: &Header) -> Vec<u8> {
     out.extend_from_slice(&h.height.to_le_bytes());
     out.extend_from_slice(&h.crc.to_le_bytes());
     out.extend_from_slice(&h.tuning.to_bytes());
-    if version >= 10 {
+    if version >= 19 {
+        out.push(h.kind);
+        out.extend_from_slice(&h.feature_mask.to_le_bytes());
+        out.extend_from_slice(&[0u8; 11]);
+    } else if version >= 10 {
         out.extend_from_slice(&h.v10.to_bytes());
     }
     if let Some((dx_r, dx_b)) = h.align {
@@ -482,6 +1141,77 @@ fn write_header(h: &Header) -> Vec<u8> {
     out
 }
 
+fn validate_v19(
+    tuning_raw: &[u8; 9],
+    kind: u8,
+    feature_mask: u32,
+    color: ColorMode,
+    channels: u8,
+    bits: u8,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if *tuning_raw != Tuning::level(2).to_bytes() {
+        return Err("v19 requires ordinary level-2 tuning bytes".into());
+    }
+    if !(1..=6).contains(&kind) {
+        return Err(format!("unsupported v19 kind {kind}"));
+    }
+    if feature_mask & !V19_FEATURE_MASK_ALL != 0 {
+        return Err(format!(
+            "reserved v19 feature bits 0x{:08x}",
+            feature_mask & !V19_FEATURE_MASK_ALL
+        ));
+    }
+    let unsupported = feature_mask & !V19_IMPLEMENTED_FEATURES;
+    if unsupported != 0 {
+        return Err(format!(
+            "v19 feature bits not implemented by this build (0x{unsupported:08x})"
+        ));
+    }
+    if bits != 8 {
+        return Err("v19 stream requires 8-bit samples".into());
+    }
+    if width == 0 || height == 0 {
+        return Err("invalid image dimensions in v19 header".into());
+    }
+    let total = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(channels as usize))
+        .ok_or("image dimensions overflow")?;
+    if total > MAX_SAMPLES {
+        return Err("image is too large to decode".into());
+    }
+    if kind <= 5 {
+        if feature_mask != 0 {
+            return Err("structural kinds require a zero feature mask".into());
+        }
+        if color != ColorMode::None {
+            return Err("structural kinds require raw colour mode".into());
+        }
+        if channels != 1 && channels != 3 {
+            return Err("structural kinds require one or three channels".into());
+        }
+        if (kind == 3 || kind == 4) && width < 2 {
+            return Err("horizontal ramp kinds require width > 1".into());
+        }
+        if kind == 5 && (width < 2 || height < 2) {
+            return Err("integer plane kind requires width and height > 1".into());
+        }
+    } else {
+        if feature_mask == 0 {
+            return Err("kind 6 requires a nonzero feature mask".into());
+        }
+        if color != ColorMode::Diff {
+            return Err("kind 6 requires the Diff colour mode".into());
+        }
+        if channels != 4 {
+            return Err("kind 6 requires four channels".into());
+        }
+    }
+    Ok(())
+}
+
 fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() < HEADER_FIXED {
         return Err("file too short to be a PAQ2D image".into());
@@ -490,10 +1220,9 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         return Err("not a PAQ2D file (bad magic)".into());
     }
     let version = data[5];
-    if !(VERSION_MIN..=VERSION).contains(&version) {
+    if !(VERSION_MIN..=MAX_READABLE_VERSION).contains(&version) {
         return Err(format!("unsupported format version {version}"));
     }
-    let version = data[5];
     let flags = data[6];
     let planar = flags & 0x80 != 0;
     let (color_bits, channel_planar) = if version >= 9 {
@@ -508,6 +1237,14 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if version < 9 && color == ColorMode::AlignedYCoCg {
         return Err("aligned YCoCg is a version 9 feature".into());
     }
+    if version == 19 {
+        if planar || channel_planar {
+            return Err("v19 stream cannot use planar or channel-planar flags".into());
+        }
+        if color == ColorMode::AlignedYCoCg {
+            return Err("v19 stream cannot carry alignment shifts".into());
+        }
+    }
     let channels = data[7];
     let bits = data[8];
     if channel_planar && (bits != 8 || color != ColorMode::None) {
@@ -516,21 +1253,33 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let width = u32::from_le_bytes(data[9..13].try_into().unwrap());
     let height = u32::from_le_bytes(data[13..17].try_into().unwrap());
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
-    let tuning: [u8; 9] = data[21..30].try_into().unwrap();
-    let mut tuning = Tuning::from_bytes(&tuning)?;
+    let tuning_raw: [u8; 9] = data[21..30].try_into().unwrap();
+    let mut tuning = Tuning::from_bytes(&tuning_raw)?;
     // The container version selects legacy (8/9) or v10 model semantics. It
     // is derived from the header, never serialized in `Tuning`.
     tuning.format_version = version;
     let mut pos = 30usize;
-    let v10 = if version >= 10 {
+    let (v10, kind, feature_mask) = if version == 19 {
+        if data.len() < pos + V10_HEADER_LEN {
+            return Err("truncated v19 header".into());
+        }
+        let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
+        pos += V10_HEADER_LEN;
+        let kind = bytes[0];
+        let feature_mask = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        if bytes[5..].iter().any(|&v| v != 0) {
+            return Err("nonzero reserved bytes in v19 header".into());
+        }
+        (V10Header::default(), kind, feature_mask)
+    } else if version >= 10 {
         if data.len() < pos + V10_HEADER_LEN {
             return Err("truncated v10 header".into());
         }
         let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
         pos += V10_HEADER_LEN;
-        V10Header::from_bytes(&bytes, version)?
+        (V10Header::from_bytes(&bytes, version)?, 0, 0)
     } else {
-        V10Header::default()
+        (V10Header::default(), 0, 0)
     };
     let align = if color == ColorMode::AlignedYCoCg {
         if data.len() < pos + 2 {
@@ -556,7 +1305,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() <= pos {
         return Err("truncated PAQ2D header".into());
     }
-    if version >= 12 {
+    if version >= 12 && version < 19 {
         if channel_planar {
             return Err("version 12 stream cannot use channel-planar layout".into());
         }
@@ -586,7 +1335,20 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         }
         (String::from_utf8_lossy(&data[pos..end]).to_string(), end)
     };
-    v10.validate_layout(version, color, bits, planar, channel_planar)?;
+    if version == 19 {
+        validate_v19(
+            &tuning_raw,
+            kind,
+            feature_mask,
+            color,
+            channels,
+            bits,
+            width,
+            height,
+        )?;
+    } else {
+        v10.validate_layout(version, color, bits, planar, channel_planar)?;
+    }
     Ok((
         Header {
             width,
@@ -602,6 +1364,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             align,
             split_len,
             v10,
+            kind,
+            feature_mask,
         },
         end,
     ))
@@ -641,6 +1405,16 @@ pub fn encode_with(
     mut tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
+    if tuning.format_version >= VERSION && opts.color == ColorMode::Auto && img.bits == 8 {
+        if let Some((kind, payload)) = select_structural(img, tuning) {
+            return encode_structural(img, kind, payload, suggest_ext, tuning);
+        }
+    }
+    // Only current Auto level-2 8-bit requests above may select v19. Every
+    // declined current request falls back explicitly to the v18 container.
+    if tuning.format_version >= VERSION {
+        tuning.format_version = V18_FALLBACK;
+    }
     if opts.color == ColorMode::Auto && tuning.format_version >= 12 {
         let color = if img.bits == 8 && img.channels >= 3 {
             ColorMode::Diff
@@ -711,6 +1485,9 @@ fn encode_workspace(
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
     let emitted_version = header_version(tuning, &v10);
+    if emitted_version == 19 {
+        return Err("internal error: v19 containers require a structural payload".into());
+    }
     if !v10.is_zero() && emitted_version < 10 {
         return Err("v10 features require a version-10 container".into());
     }
@@ -761,6 +1538,8 @@ fn encode_workspace(
         align,
         split_len,
         v10,
+        kind: 0,
+        feature_mask: 0,
     };
     let mut out = write_header(&header);
     out.extend_from_slice(&payload);
@@ -904,7 +1683,16 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     if total_samples > MAX_SAMPLES {
         return Err("image is too large to decode".into());
     }
-    let samples: Vec<u16> = if header.planar {
+    let samples: Vec<u16> = if header.tuning.format_version == 19 {
+        decode_structural(
+            header.width,
+            header.height,
+            header.channels,
+            header.kind,
+            header.feature_mask,
+            payload,
+        )?
+    } else if header.planar {
         if header.bits != 16 {
             return Err("planar container must be 16-bit".into());
         }
@@ -1574,6 +2362,82 @@ mod tests {
         nodc[44] = 0;
         assert!(parse_header(&nodc).is_err());
     }
+    #[test]
+    fn v19_varint_is_canonical_and_bounded() {
+        let mut buf = Vec::new();
+        for v in [0u32, 1, 127, 128, 255, 16_383, 16_384, 0xffff_ffff] {
+            buf.clear();
+            push_varint(&mut buf, v);
+            let mut pos = 0usize;
+            assert_eq!(read_varint(&buf, &mut pos).unwrap(), v);
+            assert_eq!(pos, buf.len());
+        }
+        let bad: [&[u8]; 4] = [
+            &[0x80, 0x00],
+            &[0x80, 0x80, 0x80, 0x80, 0x10],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f],
+        ];
+        for bytes in bad {
+            let mut pos = 0usize;
+            assert!(read_varint(bytes, &mut pos).is_err());
+        }
+        let mut pos = 0usize;
+        assert!(read_varint(&[], &mut pos).is_err());
+        assert!(read_varint(&[0x80], &mut pos).is_err());
+    }
+
+    #[test]
+    fn v19_structural_decoders_reject_malformed_payloads() {
+        // Kind 2 run bounds, canonical lengths, and exhaustion.
+        assert_eq!(
+            decode_structural(3, 1, 1, 2, 0, &[2, 7]).unwrap(),
+            vec![7, 7, 7]
+        );
+        assert!(decode_structural(3, 1, 1, 2, 0, &[0x80, 0x00, 7]).is_err());
+        assert!(decode_structural(2, 1, 1, 2, 0, &[2, 7]).is_err());
+        assert!(decode_structural(2, 1, 1, 2, 0, &[1, 7, 0]).is_err());
+        assert!(decode_structural(2, 1, 1, 2, 0, &[1]).is_err());
+        // Kind 3/4 descending ramps and nearest-half tie semantics.
+        assert_eq!(
+            decode_structural(5, 2, 1, 3, 0, &[10, 7]).unwrap(),
+            vec![10, 9, 8, 7, 7, 10, 9, 8, 7, 7]
+        );
+        assert_eq!(
+            decode_structural(5, 2, 1, 4, 0, &[10, 7]).unwrap(),
+            vec![10, 9, 9, 8, 7, 10, 9, 9, 8, 7]
+        );
+        assert!(decode_structural(1, 2, 1, 3, 0, &[10, 7]).is_err());
+        assert!(decode_structural(5, 2, 1, 4, 0, &[10]).is_err());
+        // Kind 5 plane, corrections, index/sign and range checks.
+        assert_eq!(
+            decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 0]).unwrap(),
+            vec![10, 15, 20, 30, 35, 40]
+        );
+        assert_eq!(
+            decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 1, 0]).unwrap(),
+            vec![11, 15, 20, 30, 35, 40]
+        );
+        assert_eq!(
+            decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 1, 11]).unwrap(),
+            vec![10, 15, 20, 30, 35, 39]
+        );
+        // Index out of range (j = 6).
+        assert!(decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 1, 12]).is_err());
+        // Truncated and trailing correction data.
+        assert!(decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 2, 0]).is_err());
+        assert!(decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 0, 0]).is_err());
+        // Non-minimal count varint.
+        assert!(decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 0x80, 0x00]).is_err());
+        // Count larger than the image.
+        assert!(decode_structural(3, 2, 1, 5, 0, &[10, 20, 30, 7, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        // Correction below zero (negative sign bit set at index 0).
+        assert!(decode_structural(3, 2, 1, 5, 0, &[0, 1, 1, 1, 1]).is_err());
+        // Plane sample out of range: extrapolated bottom-right > 255.
+        assert!(decode_structural(2, 2, 1, 5, 0, &[0, 255, 255, 0]).is_err());
+        assert!(decode_structural(1, 2, 1, 5, 0, &[0, 1, 0, 0]).is_err());
+    }
+
     fn fixture_rgb(w: u32, h: u32) -> ImageData {
         let mut samples = Vec::with_capacity((w * h * 3) as usize);
         let mut seed = 0x51f1_2026u32;
