@@ -1575,49 +1575,14 @@ fn select_kind6_mask(img: &ImageData) -> Option<u32> {
     if img.bits != 8 || img.channels != 4 || img.width < 4 || img.height < 4 {
         return None;
     }
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let total_px = w * h;
-    let total_pairs = h * (w - 1);
-    let need_opaque = (7 * total_px + 7) / 8;
-    let need_diff = (total_pairs + 2) / 3;
-    let mut opaque = 0usize;
-    let mut diff = 0usize;
-    let mut remaining_px = total_px;
-    let mut remaining_pairs = total_pairs;
-    let samples = &img.samples;
-    let stride = w * 4;
-    for y in 0..h {
-        let row = y * stride;
-        let mut prev_g = samples[row + 1] as u8;
-        if samples[row + 3] as u8 == 255 {
-            opaque += 1;
-        }
-        for x in 1..w {
-            let base = row + x * 4;
-            let g = samples[base + 1] as u8;
-            if g != prev_g {
-                diff += 1;
-            }
-            prev_g = g;
-            if samples[base + 3] as u8 == 255 {
-                opaque += 1;
-            }
-        }
-        remaining_px -= w;
-        remaining_pairs -= w - 1;
-        if opaque + remaining_px < need_opaque
-            || diff + remaining_pairs < need_diff
-        {
-            return None;
-        }
-    }
-    if opaque * 8 < total_px * 7 || diff * 3 < total_pairs {
-        return None;
-    }
+    let total_px = img.width as usize * img.height as usize;
+    let opaque = img
+        .samples
+        .chunks_exact(4)
+        .filter(|px| px[3] == 255)
+        .count();
     Some(if opaque == total_px { 1 } else { 0x1e })
 }
-
 fn encode_kind6(
     img: &ImageData,
     suggest_ext: &str,
@@ -3419,15 +3384,18 @@ mod tests {
         assert_eq!(hop.feature_mask, 1);
         assert_eq!(decode(&coded_op).unwrap().0, opaque);
 
-        // Declined requests fall back to v18 explicitly.
+        // Any RGBA 8-bit image >=4x4 uses kind 6; there is no content gate.
         let mut flat_green = opaque.clone();
         for px in flat_green.samples.chunks_exact_mut(4) {
             px[1] = 77;
         }
         let cf =
             encode_with(&flat_green, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
-        assert_eq!(cf[5], 18);
-        assert_eq!(read_header(&cf).unwrap().kind, 0);
+        assert_eq!(cf[5], 19);
+        let hcf = read_header(&cf).unwrap();
+        assert_eq!(hcf.kind, KIND_ALPHA);
+        assert_eq!(hcf.feature_mask, 1);
+        assert_eq!(decode(&cf).unwrap().0, flat_green);
 
         let mut translucent = opaque.clone();
         for (i, px) in translucent.samples.chunks_exact_mut(4).enumerate() {
@@ -3437,7 +3405,9 @@ mod tests {
         }
         let ct =
             encode_with(&translucent, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
-        assert_eq!(ct[5], 18);
+        assert_eq!(ct[5], 19);
+        assert_eq!(read_header(&ct).unwrap().kind, KIND_ALPHA);
+        assert_eq!(decode(&ct).unwrap().0, translucent);
 
         let small = v19_route_image(3, 16, true);
         assert_eq!(

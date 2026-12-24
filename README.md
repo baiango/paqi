@@ -92,13 +92,13 @@ Options:
 | `--dav2d-libdir <path>` | directory containing `libdav2d` (AV2 profile) |
 | `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
-The default image CLI path is fixed: 8-bit colour uses the `G / R-G / B-G`
-transform, with the balanced model and automatic v19 shortcuts. `--config flat`
-opts into the separate kind-7 flat profile with its own flat predictor experts
-and RGB flat-region plateau route for flat/3D-rendered content; `.paq` headers
-are self-describing, so decompression needs no profile option. Explicit colour
-modes and legacy models remain available only through the library API for
-tests.
+The default image CLI path uses 8-bit `G / R-G / B-G`, the balanced model,
+exact verified structural shortcuts, and layout-gated RGBA alpha shortcuts
+without a content heuristic. `--config flat` opts into the separate kind-7 flat
+profile with its own flat predictor experts and RGB flat-region plateau route
+for flat/3D-rendered content; `.paq` headers are self-describing, so
+decompression needs no profile option. Explicit colour modes and legacy models
+remain available only through the library API for tests.
 
 The compressor is also a library:
 
@@ -170,12 +170,12 @@ image; manifest in `docs/lowcontrast_manifest.json`):
 
 Encoding the corpus with the preloaded-sample harness executed
 **243,846,035,482** retired instructions on the baseline and
-**167,253,345,028** on v19 (Δ −76,592,690,454, −31.4%). The encode loop took
-**61.4 s** baseline vs **42.3 s** v19 (Δ −31.1%, about **1.45× faster**). All
-eight files decode bit-exactly, and the ten general-benchmark images above are
-unchanged (2,272,635 bytes total, Δ 0). Version 19 adds a self-describing
-kind/mask header for verified structural payloads (R01–R05) and the RGBA alpha
-shortcut routes (R06–R10); declined inputs fall back to the unchanged v18 path.
+**164,599,546,694** on v19 (Δ −79,246,488,788, −32.5%). The encode loop took
+**61.4 s** baseline vs **41.4 s** v19 (Δ −32.6%, about **1.48× faster**). All
+eight files decode bit-exactly, and the ten general-benchmark images total
+2,270,552 bytes (Δ −2,083). Version 19 adds a self-describing kind/mask header
+for verified structural payloads (R01–R05) and layout-gated RGBA alpha shortcut
+routes (R06–R10); declined inputs fall back to the unchanged v18 path.
 
 ## How it works
 

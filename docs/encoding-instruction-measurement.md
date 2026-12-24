@@ -171,15 +171,16 @@ For the v19 gate on baseline `117d479` versus the accepted R01–R10 build,
 measured back-to-back on a quiet machine with the same harness:
 
 - Corpus bytes: `5,741,353 -> 5,701,243` (`-40,110 B`)
-- Encoding instructions: `243,846,035,482 -> 167,253,345,028`
-  (`-76,592,690,454`, `-31.4%`)
-- Encode-loop wall time: `61.400 s -> 42.286 s` (`-19.114 s`, `-31.1%`,
-  about `1.45x` faster)
+- Encoding instructions: `243,846,035,482 -> 164,599,546,694`
+  (`-79,246,488,788`, `-32.5%`)
+- Encode-loop wall time: `61.400 s -> 41.361 s` (`-20.039 s`, `-32.6%`,
+  about `1.48x` faster)
 - Per-file instruction and time details are reproducible with the harness
   above; the structural shortcut files drop from seconds to a few
   milliseconds each, and RGBA alpha shortcuts reduce the background-image
   work as well.
-- General benchmark total: `2,272,635 B` unchanged (`0 B` delta).
+- General benchmark total: `2,270,552 B` (baseline `2,272,635 B`, delta
+  `-2,083 B`; RGBA screens improve too).
 
 ## Notes on reliability
 
