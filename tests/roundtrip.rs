@@ -770,7 +770,7 @@ fn v19_malformed_headers_and_payloads_are_rejected() {
     assert_eq!(coded[30], 1);
     let checks: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
         ("kind0", Box::new(|c| c[30] = 0)),
-        ("kind6", Box::new(|c| c[30] = 6)),
+        ("kind6 zero mask", Box::new(|c| c[30] = 6)),
         ("kind7", Box::new(|c| c[30] = 7)),
         ("feature bit", Box::new(|c| c[31] = 1)),
         ("reserved feature bit", Box::new(|c| c[34] = 0x10)),

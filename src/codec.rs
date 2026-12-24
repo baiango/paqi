@@ -8,9 +8,9 @@ use crate::image::{
     ColorMode, ImageData,
 };
 use crate::model::{
-    Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_INPUTS_V14, N_MODELS,
-    N_MODELS_V10, N_MODELS_V11, N_PRED_EXPERTS, N_PRED_EXPERTS_V10, N_PRED_EXPERTS_V11,
-    N_PRED_EXPERTS_V14,
+    med_predict, Model, ModelConfig, Tuning, N_INPUTS, N_INPUTS_V10, N_INPUTS_V11, N_INPUTS_V14,
+    N_MODELS, N_MODELS_V10, N_MODELS_V11, N_PRED_EXPERTS, N_PRED_EXPERTS_V10,
+    N_PRED_EXPERTS_V11, N_PRED_EXPERTS_V14,
 };
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
@@ -25,12 +25,13 @@ const MAGIC: &[u8; 5] = b"PAQ2D";
 /// version 16 adds fixed-lift raw low-bit colour evidence behind the same
 /// all-zero feature header. Version 17 adds round-8 causal raw evidence.
 /// Version 18 adds round-9 aligned-tile gradient and seam evidence. Version 19
-/// reserves the structural-shortcut header: the old 16-byte feature area is
-/// replaced by a kind byte, a LE feature mask, and zero reserved bytes.
+/// replaces the old 16-byte feature area with a kind byte, a LE feature mask
+/// and zero reserved bytes: kinds 1..5 are verified structural payloads and
+/// kind 6 is the RGBA alpha-shortcut stream with v18 model semantics.
 pub(crate) const VERSION: u8 = 19;
 /// Maximum container version this build can parse.
 const MAX_READABLE_VERSION: u8 = 19;
-/// Version used when a current request declines the v19 structural path.
+/// Version used when a current request declines the v19 shortcut paths.
 const V18_FALLBACK: u8 = 18;
 /// Oldest container this build still decodes.
 const VERSION_MIN: u8 = 8;
@@ -40,9 +41,8 @@ const HEADER_FIXED: usize = 31;
 const V10_HEADER_LEN: usize = 16;
 /// Feature bits defined by the low-contrast recommendations (R06..R25).
 const V19_FEATURE_MASK_ALL: u32 = (1 << 20) - 1;
-/// Feature bits implemented by this build. Worker A implements kinds 1..5
-/// only, so no kind-6 feature is supported yet.
-const V19_IMPLEMENTED_FEATURES: u32 = 0;
+/// Feature bits implemented by this build (R06..R10 alpha routes).
+const V19_IMPLEMENTED_FEATURES: u32 = 0x1f;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
 const MAX_SAMPLES: usize = 1 << 29;
@@ -65,11 +65,11 @@ pub struct Header {
     pub align: Option<(i8, i8)>,
     /// Length of the high-byte plane payload (planar containers only).
     pub split_len: u32,
-    /// Version-10 feature fields (zero for v8/v9 and v19 containers).
+    /// Version-10 feature fields (zero for v8/v9/v19 containers).
     pub v10: V10Header,
-    /// Version-19 structural payload kind (0 for older containers).
+    /// Version-19 shortcut kind (zero for v8..v18 containers).
     pub kind: u8,
-    /// Version-19 feature mask (0 for older containers).
+    /// Version-19 recommendation feature mask (zero for v8..v18 containers).
     pub feature_mask: u32,
 }
 
@@ -330,6 +330,64 @@ impl V10Header {
     pub fn has(&self, bit: u32) -> bool {
         self.features & (1 << bit) != 0
     }
+}
+
+/// Version-19 feature bits for recommendations 6..25 are `1 << (i - 6)`.
+/// This build implements the Worker B alpha shortcuts R06..R10 (bits 0..4).
+pub(crate) const KIND_ALPHA: u8 = 6;
+pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
+
+fn validate_v19_header(
+    kind: u8,
+    feature_mask: u32,
+    color: ColorMode,
+    channels: u8,
+    bits: u8,
+    planar: bool,
+    channel_planar: bool,
+    tuning_bytes: &[u8; 9],
+) -> Result<(), String> {
+    if planar || channel_planar {
+        return Err("v19 container cannot use a planar layout".into());
+    }
+    if bits != 8 {
+        return Err("v19 container requires 8-bit samples".into());
+    }
+    if tuning_bytes != &Tuning::level(2).to_bytes() {
+        return Err("v19 container requires ordinary level-2 tuning".into());
+    }
+    match kind {
+        1..=5 => {
+            if color != ColorMode::None {
+                return Err("v19 structural kind requires raw colour".into());
+            }
+            if feature_mask != 0 {
+                return Err("v19 structural kind requires a zero feature mask".into());
+            }
+            if channels != 1 && channels != 3 {
+                return Err("v19 structural kind requires one or three channels".into());
+            }
+        }
+        KIND_ALPHA => {
+            if color != ColorMode::Diff || channels != 4 {
+                return Err("v19 kind 6 requires RGBA Diff".into());
+            }
+            if feature_mask == 0 {
+                return Err("v19 kind 6 requires a nonzero feature mask".into());
+            }
+            if feature_mask & !ALPHA_FEATURES_IMPLEMENTED != 0 {
+                return Err(format!(
+                    "v19 unsupported feature bits 0x{:08x}",
+                    feature_mask & !ALPHA_FEATURES_IMPLEMENTED
+                ));
+            }
+            if feature_mask & 1 != 0 && feature_mask & 0x1e != 0 {
+                return Err("v19 implicit opaque alpha excludes other alpha routes".into());
+            }
+        }
+        other => return Err(format!("unsupported v19 kind {other}")),
+    }
+    Ok(())
 }
 
 impl Header {
@@ -1064,8 +1122,15 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
     })
 }
 
-fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
-    if tuning.format_version >= 19 && v10.is_zero() && !v10.needs_v11() {
+fn header_version(tuning: Tuning, v10: &V10Header, kind: u8, feature_mask: u32) -> u8 {
+    let v19_ok = if kind == 0 {
+        false
+    } else if kind <= 5 {
+        feature_mask == 0 && tuning.format_version >= 19
+    } else {
+        kind == KIND_ALPHA && feature_mask != 0 && tuning.format_version >= 18
+    };
+    if v19_ok && v10.is_zero() && !v10.needs_v11() {
         19
     } else if tuning.format_version >= 18 && v10.is_zero() && !v10.needs_v11() {
         18
@@ -1099,7 +1164,7 @@ fn header_version(tuning: Tuning, v10: &V10Header) -> u8 {
 }
 
 fn write_header(h: &Header) -> Vec<u8> {
-    let version = header_version(h.tuning, &h.v10);
+    let version = header_version(h.tuning, &h.v10, h.kind, h.feature_mask);
     let mut out = Vec::with_capacity(HEADER_FIXED + V10_HEADER_LEN + 4 + h.suggest_ext.len());
     out.extend_from_slice(MAGIC);
     out.push(version);
@@ -1150,28 +1215,25 @@ fn validate_v19(
     bits: u8,
     width: u32,
     height: u32,
+    planar: bool,
+    channel_planar: bool,
 ) -> Result<(), String> {
-    if *tuning_raw != Tuning::level(2).to_bytes() {
-        return Err("v19 requires ordinary level-2 tuning bytes".into());
-    }
-    if !(1..=6).contains(&kind) {
-        return Err(format!("unsupported v19 kind {kind}"));
-    }
     if feature_mask & !V19_FEATURE_MASK_ALL != 0 {
         return Err(format!(
             "reserved v19 feature bits 0x{:08x}",
             feature_mask & !V19_FEATURE_MASK_ALL
         ));
     }
-    let unsupported = feature_mask & !V19_IMPLEMENTED_FEATURES;
-    if unsupported != 0 {
-        return Err(format!(
-            "v19 feature bits not implemented by this build (0x{unsupported:08x})"
-        ));
-    }
-    if bits != 8 {
-        return Err("v19 stream requires 8-bit samples".into());
-    }
+    validate_v19_header(
+        kind,
+        feature_mask,
+        color,
+        channels,
+        bits,
+        planar,
+        channel_planar,
+        tuning_raw,
+    )?;
     if width == 0 || height == 0 {
         return Err("invalid image dimensions in v19 header".into());
     }
@@ -1182,32 +1244,14 @@ fn validate_v19(
     if total > MAX_SAMPLES {
         return Err("image is too large to decode".into());
     }
-    if kind <= 5 {
-        if feature_mask != 0 {
-            return Err("structural kinds require a zero feature mask".into());
-        }
-        if color != ColorMode::None {
-            return Err("structural kinds require raw colour mode".into());
-        }
-        if channels != 1 && channels != 3 {
-            return Err("structural kinds require one or three channels".into());
-        }
-        if (kind == 3 || kind == 4) && width < 2 {
-            return Err("horizontal ramp kinds require width > 1".into());
-        }
-        if kind == 5 && (width < 2 || height < 2) {
-            return Err("integer plane kind requires width and height > 1".into());
-        }
-    } else {
-        if feature_mask == 0 {
-            return Err("kind 6 requires a nonzero feature mask".into());
-        }
-        if color != ColorMode::Diff {
-            return Err("kind 6 requires the Diff colour mode".into());
-        }
-        if channels != 4 {
-            return Err("kind 6 requires four channels".into());
-        }
+    if (kind == 3 || kind == 4) && width < 2 {
+        return Err("horizontal ramp kinds require width > 1".into());
+    }
+    if kind == 5 && (width < 2 || height < 2) {
+        return Err("integer plane kind requires width and height > 1".into());
+    }
+    if kind == KIND_ALPHA && (width < 4 || height < 4) {
+        return Err("kind 6 requires width and height >= 4".into());
     }
     Ok(())
 }
@@ -1223,6 +1267,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if !(VERSION_MIN..=MAX_READABLE_VERSION).contains(&version) {
         return Err(format!("unsupported format version {version}"));
     }
+    let is_v19 = version == 19;
     let flags = data[6];
     let planar = flags & 0x80 != 0;
     let (color_bits, channel_planar) = if version >= 9 {
@@ -1237,7 +1282,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if version < 9 && color == ColorMode::AlignedYCoCg {
         return Err("aligned YCoCg is a version 9 feature".into());
     }
-    if version == 19 {
+    if is_v19 {
         if planar || channel_planar {
             return Err("v19 stream cannot use planar or channel-planar flags".into());
         }
@@ -1255,19 +1300,20 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning_raw: [u8; 9] = data[21..30].try_into().unwrap();
     let mut tuning = Tuning::from_bytes(&tuning_raw)?;
-    // The container version selects legacy (8/9) or v10 model semantics. It
-    // is derived from the header, never serialized in `Tuning`.
-    tuning.format_version = version;
+    // The container version selects legacy (8/9) or v10+ model semantics. It
+    // is derived from the header, never serialized in `Tuning`. Version 19
+    // kind 6 keeps v18 model semantics; the shortcut mask travels separately.
+    tuning.format_version = if is_v19 { 18 } else { version };
     let mut pos = 30usize;
-    let (v10, kind, feature_mask) = if version == 19 {
+    let (v10, kind, feature_mask) = if is_v19 {
         if data.len() < pos + V10_HEADER_LEN {
             return Err("truncated v19 header".into());
         }
-        let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
+        let area: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
         pos += V10_HEADER_LEN;
-        let kind = bytes[0];
-        let feature_mask = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
-        if bytes[5..].iter().any(|&v| v != 0) {
+        let kind = area[0];
+        let feature_mask = u32::from_le_bytes(area[1..5].try_into().unwrap());
+        if area[5..].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         (V10Header::default(), kind, feature_mask)
@@ -1281,7 +1327,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     } else {
         (V10Header::default(), 0, 0)
     };
-    let align = if color == ColorMode::AlignedYCoCg {
+    let align = if !is_v19 && color == ColorMode::AlignedYCoCg {
         if data.len() < pos + 2 {
             return Err("truncated aligned-colour header".into());
         }
@@ -1305,7 +1351,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() <= pos {
         return Err("truncated PAQ2D header".into());
     }
-    if version >= 12 && version < 19 {
+    if version >= 12 && !is_v19 {
         if channel_planar {
             return Err("version 12 stream cannot use channel-planar layout".into());
         }
@@ -1335,7 +1381,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         }
         (String::from_utf8_lossy(&data[pos..end]).to_string(), end)
     };
-    if version == 19 {
+    if is_v19 {
         validate_v19(
             &tuning_raw,
             kind,
@@ -1345,7 +1391,10 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             bits,
             width,
             height,
+            planar,
+            channel_planar,
         )?;
+        tuning.format_version = if kind == KIND_ALPHA { 18 } else { 19 };
     } else {
         v10.validate_layout(version, color, bits, planar, channel_planar)?;
     }
@@ -1405,25 +1454,28 @@ pub fn encode_with(
     mut tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
-    if tuning.format_version >= VERSION && opts.color == ColorMode::Auto && img.bits == 8 {
-        if let Some((kind, payload)) = select_structural(img, tuning) {
-            return encode_structural(img, kind, payload, suggest_ext, tuning);
-        }
-    }
-    // Only current Auto level-2 8-bit requests above may select v19. Every
-    // declined current request falls back explicitly to the v18 container.
     if tuning.format_version >= VERSION {
+        if opts.color == ColorMode::Auto && img.bits == 8 && tuning_is_level2(&tuning) {
+            if let Some((kind, payload)) = select_structural(img, tuning) {
+                return encode_structural(img, kind, payload, suggest_ext, tuning);
+            }
+            if let Some(mask) = select_kind6_mask(img) {
+                return encode_kind6(img, suggest_ext, tuning, mask);
+            }
+        }
+        // Only current Auto level-2 8-bit requests above may select v19. Every
+        // declined current request falls back explicitly to the v18 container.
         tuning.format_version = V18_FALLBACK;
     }
-    if opts.color == ColorMode::Auto && tuning.format_version >= 12 {
-        let color = if img.bits == 8 && img.channels >= 3 {
-            ColorMode::Diff
-        } else {
-            ColorMode::None
-        };
-        return encode_one(img, color, suggest_ext, tuning);
-    }
     if opts.color == ColorMode::Auto {
+        if tuning.format_version >= 12 {
+            let color = if img.bits == 8 && img.channels >= 3 {
+                ColorMode::Diff
+            } else {
+                ColorMode::None
+            };
+            return encode_one(img, color, suggest_ext, tuning);
+        }
         let color = opts.color.resolved(img.channels, img.bits);
         return encode_one(img, color, suggest_ext, tuning);
     }
@@ -1439,6 +1491,100 @@ pub fn encode_with(
     }
     let color = opts.color.resolved(img.channels, img.bits);
     encode_one(img, color, suggest_ext, tuning)
+}
+
+fn tuning_is_level2(tuning: &Tuning) -> bool {
+    let preset = Tuning::level(2);
+    tuning.limit == preset.limit
+        && tuning.lr_shift == preset.lr_shift
+        && tuning.table_delta == preset.table_delta
+        && tuning.use_match == preset.use_match
+        && tuning.use_indirect == preset.use_indirect
+        && tuning.mix_med == preset.mix_med
+        && tuning.model_mask == preset.model_mask
+        && tuning.pred_experts == preset.pred_experts
+}
+
+/// Shared v19 kind-6 dispatch: C=4, w,h>=4, at least 7/8 opaque alpha and at
+/// least 1/3 horizontal green pairs different. One integer pass with early
+/// rejection when either threshold can no longer be reached.
+fn select_kind6_mask(img: &ImageData) -> Option<u32> {
+    if img.bits != 8 || img.channels != 4 || img.width < 4 || img.height < 4 {
+        return None;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let total_px = w * h;
+    let total_pairs = h * (w - 1);
+    let need_opaque = (7 * total_px + 7) / 8;
+    let need_diff = (total_pairs + 2) / 3;
+    let mut opaque = 0usize;
+    let mut diff = 0usize;
+    let mut remaining_px = total_px;
+    let mut remaining_pairs = total_pairs;
+    let samples = &img.samples;
+    let stride = w * 4;
+    for y in 0..h {
+        let row = y * stride;
+        let mut prev_g = samples[row + 1] as u8;
+        if samples[row + 3] as u8 == 255 {
+            opaque += 1;
+        }
+        for x in 1..w {
+            let base = row + x * 4;
+            let g = samples[base + 1] as u8;
+            if g != prev_g {
+                diff += 1;
+            }
+            prev_g = g;
+            if samples[base + 3] as u8 == 255 {
+                opaque += 1;
+            }
+        }
+        remaining_px -= w;
+        remaining_pairs -= w - 1;
+        if opaque + remaining_px < need_opaque
+            || diff + remaining_pairs < need_diff
+        {
+            return None;
+        }
+    }
+    if opaque * 8 < total_px * 7 || diff * 3 < total_pairs {
+        return None;
+    }
+    Some(if opaque == total_px { 1 } else { 0x1e })
+}
+
+fn encode_kind6(
+    img: &ImageData,
+    suggest_ext: &str,
+    tuning: Tuning,
+    feature_mask: u32,
+) -> Result<Vec<u8>, String> {
+    if feature_mask == 0 || feature_mask & !ALPHA_FEATURES_IMPLEMENTED != 0 {
+        return Err("invalid kind-6 feature mask".into());
+    }
+    if feature_mask & 1 != 0
+        && img
+            .samples
+            .chunks_exact(4)
+            .any(|px| px[3] != 255)
+    {
+        return Err("implicit opaque alpha requires all-255 alpha".into());
+    }
+    let mut work = img.clone();
+    color_forward(&mut work, ColorMode::Diff);
+    encode_workspace_with_kind(
+        img,
+        &work,
+        ColorMode::Diff,
+        None,
+        suggest_ext,
+        tuning,
+        V10Header::default(),
+        KIND_ALPHA,
+        feature_mask,
+    )
 }
 
 fn encode_one(
@@ -1483,11 +1629,24 @@ fn encode_workspace(
     tuning: Tuning,
     v10: V10Header,
 ) -> Result<Vec<u8>, String> {
+    encode_workspace_with_kind(
+        img, work, color, align, suggest_ext, tuning, v10, 0, 0,
+    )
+}
+
+fn encode_workspace_with_kind(
+    img: &ImageData,
+    work: &ImageData,
+    color: ColorMode,
+    align: Option<(i8, i8)>,
+    suggest_ext: &str,
+    tuning: Tuning,
+    v10: V10Header,
+    kind: u8,
+    feature_mask: u32,
+) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let emitted_version = header_version(tuning, &v10);
-    if emitted_version == 19 {
-        return Err("internal error: v19 containers require a structural payload".into());
-    }
+    let emitted_version = header_version(tuning, &v10, kind, feature_mask);
     if !v10.is_zero() && emitted_version < 10 {
         return Err("v10 features require a version-10 container".into());
     }
@@ -1495,7 +1654,13 @@ fn encode_workspace(
         return Err("v11 features require a version-11 container".into());
     }
     let mut eff_tuning = tuning;
-    eff_tuning.format_version = emitted_version;
+    // Version-19 shortcuts keep v18 model semantics; the kind/mask is passed
+    // separately to the stream and model configuration.
+    eff_tuning.format_version = if emitted_version == 19 {
+        18
+    } else {
+        emitted_version
+    };
     // Channel-planar raw layout and the aligned transform are version 9
     // features; a legacy container must stay on the version 8 layout. The v10
     // interleaved variant bit selects raster order even for raw streams.
@@ -1509,15 +1674,25 @@ fn encode_workspace(
         (
             false,
             0u32,
-            encode_payload(work, eff_tuning, channel_planar, lifted_rgb, &v10)?,
+            encode_payload(
+                work,
+                eff_tuning,
+                channel_planar,
+                lifted_rgb,
+                &v10,
+                kind,
+                feature_mask,
+            )?,
         )
     } else {
         // Static 16-bit layout: code the high-byte and low-byte planes as two
         // ordinary 8-bit images. No adaptive cross-plane modelling.
         let hi = byte_plane(work, 8);
         let lo = byte_plane(work, 0);
-        let hi_payload = encode_payload(&hi, eff_tuning, false, false, &V10Header::default())?;
-        let lo_payload = encode_payload(&lo, eff_tuning, false, false, &V10Header::default())?;
+        let hi_payload =
+            encode_payload(&hi, eff_tuning, false, false, &V10Header::default(), 0, 0)?;
+        let lo_payload =
+            encode_payload(&lo, eff_tuning, false, false, &V10Header::default(), 0, 0)?;
         let split = hi_payload.len() as u32;
         let mut payload = hi_payload;
         payload.extend_from_slice(&lo_payload);
@@ -1538,8 +1713,8 @@ fn encode_workspace(
         align,
         split_len,
         v10,
-        kind: 0,
-        feature_mask: 0,
+        kind,
+        feature_mask,
     };
     let mut out = write_header(&header);
     out.extend_from_slice(&payload);
@@ -1556,7 +1731,13 @@ fn byte_plane(img: &ImageData, shift: u32) -> ImageData {
     }
 }
 
-fn model_config(v10: &V10Header, channel_planar: bool, lifted_rgb: bool) -> ModelConfig {
+fn model_config(
+    v10: &V10Header,
+    channel_planar: bool,
+    lifted_rgb: bool,
+    kind: u8,
+    feature_mask: u32,
+) -> ModelConfig {
     ModelConfig {
         features: v10.features,
         spatial: v10.spatial,
@@ -1572,6 +1753,8 @@ fn model_config(v10: &V10Header, channel_planar: bool, lifted_rgb: bool) -> Mode
         dc_mode: v10.dc_mode,
         ref_mode: v10.ref_mode,
         lifted_rgb,
+        kind,
+        feature_mask,
     }
 }
 
@@ -1581,11 +1764,13 @@ fn encode_payload(
     channel_planar: bool,
     lifted_rgb: bool,
     v10: &V10Header,
+    kind: u8,
+    feature_mask: u32,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let config = model_config(v10, channel_planar, lifted_rgb);
+    let config = model_config(v10, channel_planar, lifted_rgb, kind, feature_mask);
     if tuning.format_version >= 14 {
         encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(img, tuning, config)
     } else if tuning.format_version >= 11 {
@@ -1595,6 +1780,302 @@ fn encode_payload(
     } else {
         encode_stream::<N_MODELS, N_PRED_EXPERTS, N_INPUTS>(img, tuning, config)
     }
+}
+
+/// Adaptive binary counter for the Worker B route tests. Starts at (1,1),
+/// predicts success (bit 1) with floor(4096*yes/(yes+no)) clamped to 1..4095,
+/// and halves both counts rounded up whenever their sum reaches 4096.
+#[derive(Clone, Copy, Debug)]
+struct BinCounter {
+    yes: u32,
+    no: u32,
+}
+
+impl BinCounter {
+    const fn new() -> Self {
+        Self { yes: 1, no: 1 }
+    }
+
+    #[inline]
+    fn p(&self) -> u32 {
+        let p = (4096u64 * self.yes as u64 / (self.yes as u64 + self.no as u64)) as u32;
+        p.clamp(1, 4095)
+    }
+
+    #[inline]
+    fn observe(&mut self, bit: u32) {
+        if bit != 0 {
+            self.yes += 1;
+        } else {
+            self.no += 1;
+        }
+        if self.yes + self.no >= 4096 {
+            self.yes = (self.yes + 1) / 2;
+            self.no = (self.no + 1) / 2;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResidualCounters {
+    sign: [BinCounter; 2],
+    mag1: [BinCounter; 2],
+    mag2: [BinCounter; 2],
+}
+
+impl ResidualCounters {
+    const fn new() -> Self {
+        Self {
+            sign: [BinCounter::new(); 2],
+            mag1: [BinCounter::new(); 2],
+            mag2: [BinCounter::new(); 2],
+        }
+    }
+}
+
+struct AlphaRouteState {
+    mask: u32,
+    r07: [BinCounter; 2],
+    r08: [BinCounter; 16],
+    r09: [BinCounter; 4],
+    r10_eq: [BinCounter; 2],
+    residual: ResidualCounters,
+}
+
+impl AlphaRouteState {
+    fn new(mask: u32) -> Self {
+        Self {
+            mask,
+            r07: [BinCounter::new(); 2],
+            r08: [BinCounter::new(); 16],
+            r09: [BinCounter::new(); 4],
+            r10_eq: [BinCounter::new(); 2],
+            residual: ResidualCounters::new(),
+        }
+    }
+}
+
+trait BitIo {
+    fn bit(&mut self, p: u32, bit: u32) -> u32;
+}
+
+struct EncIo<'a> {
+    enc: &'a mut Encoder,
+}
+
+impl BitIo for EncIo<'_> {
+    #[inline]
+    fn bit(&mut self, p: u32, bit: u32) -> u32 {
+        self.enc.encode(bit, p);
+        bit
+    }
+}
+
+struct DecIo<'a, 'b> {
+    dec: &'a mut Decoder<'b>,
+}
+
+impl BitIo for DecIo<'_, '_> {
+    #[inline]
+    fn bit(&mut self, p: u32, _bit: u32) -> u32 {
+        self.dec.decode(p)
+    }
+}
+
+#[inline]
+fn code_bin<IO: BitIo>(io: &mut IO, counter: &mut BinCounter, actual: Option<bool>) -> bool {
+    let p = counter.p();
+    let bit = match actual {
+        Some(hit) => io.bit(p, hit as u32),
+        None => io.bit(p, 0),
+    };
+    counter.observe(bit);
+    bit != 0
+}
+
+#[inline]
+fn alpha_d(a: u8, b: u8) -> i32 {
+    ((a.wrapping_sub(b).wrapping_add(128)) as i32) - 128
+}
+
+fn code_alpha_residual<IO: BitIo>(
+    io: &mut IO,
+    counters: &mut ResidualCounters,
+    t: u8,
+    actual: Option<u8>,
+) -> Result<u8, String> {
+    let key = (t == 255) as usize;
+    let r = match actual {
+        Some(a) => {
+            let r = alpha_d(a, t);
+            if r == 0 {
+                return Err("internal error: zero alpha residual".into());
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    let positive = code_bin(io, &mut counters.sign[key], r.map(|v| v > 0));
+    let mag_actual = r.map(|v| v.unsigned_abs());
+    let is_one = code_bin(io, &mut counters.mag1[key], mag_actual.map(|m| m == 1));
+    let mag = if is_one {
+        1u32
+    } else {
+        let is_two = code_bin(io, &mut counters.mag2[key], mag_actual.map(|m| m == 2));
+        if is_two {
+            2u32
+        } else {
+            match mag_actual {
+                Some(m) => {
+                    if m < 3 || m > 128 || (m == 128 && positive) {
+                        return Err("invalid alpha residual magnitude".into());
+                    }
+                    let q = m - 3;
+                    for shift in (0..7u32).rev() {
+                        let bit = (q >> shift) & 1;
+                        let _ = io.bit(2048, bit);
+                    }
+                    m
+                }
+                None => {
+                    let mut q = 0u32;
+                    for _ in 0..7 {
+                        q = (q << 1) | io.bit(2048, 0);
+                    }
+                    q + 3
+                }
+            }
+        }
+    };
+    if mag > 128 || (mag == 128 && positive) {
+        return Err("invalid alpha residual magnitude".into());
+    }
+    let r = if positive {
+        mag as i32
+    } else {
+        -(mag as i32)
+    };
+    Ok(((t as i32 + r).rem_euclid(256)) as u8)
+}
+
+/// Test and code one kind-6 alpha byte. Returns the recovered byte when a
+/// route fully handled the byte (caller bypasses all eight model bits), or
+/// None when ordinary model bits must code it. `actual` is Some(byte) while
+/// encoding and None while decoding, keeping both state machines identical.
+fn code_alpha_byte<IO: BitIo>(
+    io: &mut IO,
+    img: &ImageData,
+    x: usize,
+    y: usize,
+    c: usize,
+    actual: Option<u8>,
+    st: &mut AlphaRouteState,
+) -> Result<Option<u8>, String> {
+    let mask = st.mask;
+    if mask & 1 != 0 {
+        // R06: implicit opaque channel; verified all-255 at selection.
+        if let Some(a) = actual {
+            if a != 255 {
+                return Err("implicit opaque alpha with non-opaque sample".into());
+            }
+        }
+        return Ok(Some(255));
+    }
+    if x == 0 || y == 0 {
+        return Ok(None);
+    }
+    let w = img.width as usize;
+    let ch = img.channels as usize;
+    let px = (y * w + x) * ch + c;
+    let l = img.samples[px - ch] as u8;
+    let u = img.samples[px - w * ch] as u8;
+    let ul = img.samples[px - w * ch - ch] as u8;
+    let ll = if x >= 2 {
+        Some(img.samples[px - 2 * ch] as u8)
+    } else {
+        None
+    };
+
+    let r07_on = mask & (1 << 1) != 0;
+    let r08_on = mask & (1 << 2) != 0;
+    let r09_on = mask & (1 << 3) != 0;
+    let r10_on = mask & (1 << 4) != 0;
+
+    if r07_on && l == 255 && l == u && u == ul {
+        // R07: opaque plateau test, keyed by LL==255 (false at x<2).
+        let key = (ll == Some(255)) as usize;
+        let t = 255u8;
+        let hit = code_bin(io, &mut st.r07[key], actual.map(|a| a == t));
+        if hit {
+            return Ok(Some(t));
+        }
+        if r10_on {
+            return Ok(Some(code_alpha_residual(
+                io,
+                &mut st.residual,
+                t,
+                actual,
+            )?));
+        }
+        return Ok(None);
+    }
+    if r08_on && l == u && u == ul && l != 255 {
+        // R08: nonopaque plateau continuation.
+        let key = ((l >> 5) as usize) * 2
+            + ((x >= 2 && ll == Some(l)) as usize);
+        let t = l;
+        let hit = code_bin(io, &mut st.r08[key], actual.map(|a| a == t));
+        if hit {
+            return Ok(Some(t));
+        }
+        if r10_on {
+            return Ok(Some(code_alpha_residual(
+                io,
+                &mut st.residual,
+                t,
+                actual,
+            )?));
+        }
+        return Ok(None);
+    }
+    if r09_on && l != u && (ul == l || ul == u) {
+        // R09: directional alpha edge.
+        let t = if ul == l { u } else { l };
+        let key = 2 * ((ul == l) as usize) + ((t == 255) as usize);
+        let hit = code_bin(io, &mut st.r09[key], actual.map(|a| a == t));
+        if hit {
+            return Ok(Some(t));
+        }
+        if r10_on {
+            return Ok(Some(code_alpha_residual(
+                io,
+                &mut st.residual,
+                t,
+                actual,
+            )?));
+        }
+        return Ok(None);
+    }
+    if r10_on {
+        // R10: otherwise unclaimed shallow-residual case with T=M.
+        let dl = (l as i32 - u as i32).abs();
+        let du = (u as i32 - ul as i32).abs();
+        if dl.max(du) <= 2 {
+            let t = med_predict(l as u32, u as u32, ul as u32) as u8;
+            let key = (t == 255) as usize;
+            let hit = code_bin(io, &mut st.r10_eq[key], actual.map(|a| a == t));
+            if hit {
+                return Ok(Some(t));
+            }
+            return Ok(Some(code_alpha_residual(
+                io,
+                &mut st.residual,
+                t,
+                actual,
+            )?));
+        }
+    }
+    Ok(None)
 }
 
 fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
@@ -1617,6 +2098,11 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     let capacity = (coded_sample_count / 2 + 16).max(64);
     let mut enc = Encoder::with_capacity(capacity);
     let mut idx = 0usize;
+    let mut alpha = if config.kind == KIND_ALPHA && config.feature_mask != 0 {
+        Some(AlphaRouteState::new(config.feature_mask))
+    } else {
+        None
+    };
     if config.channel_planar {
         // One continuous stream, one channel plane after another.
         for c in 0..ch {
@@ -1643,11 +2129,28 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let byte = img.samples[idx] as u8;
                     idx += 1;
                     model.start_byte(img, x, y, c, 0);
-                    for k in 0..8 {
-                        let bit = ((byte >> (7 - k)) & 1) as u32;
-                        let p = model.predict() as u32;
-                        enc.encode(bit, p);
-                        model.update(bit);
+                    let handled = if c == 3 {
+                        if let Some(st) = alpha.as_mut() {
+                            let mut io = EncIo { enc: &mut enc };
+                            code_alpha_byte(&mut io, img, x, y, c, Some(byte), st)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(rec) = handled {
+                        if rec != byte {
+                            return Err("internal error: alpha shortcut mismatch".into());
+                        }
+                        model.bypass_byte(rec);
+                    } else {
+                        for k in 0..8 {
+                            let bit = ((byte >> (7 - k)) & 1) as u32;
+                            let p = model.predict() as u32;
+                            enc.encode(bit, p);
+                            model.update(bit);
+                        }
                     }
                     model.end_byte(byte);
                 }
@@ -1709,6 +2212,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
+            0,
+            0,
         )?;
         let lo = decode_payload(
             header.width,
@@ -1719,6 +2224,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
+            0,
+            0,
         )?;
         hi.into_iter().zip(lo).map(|(a, b)| (a << 8) | b).collect()
     } else {
@@ -1738,6 +2245,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.channel_planar,
             lifted_rgb,
             &header.v10,
+            header.kind,
+            header.feature_mask,
         )?
     };
     let mut img = ImageData {
@@ -1787,6 +2296,8 @@ fn decode_payload(
     channel_planar: bool,
     lifted_rgb: bool,
     v10: &V10Header,
+    kind: u8,
+    feature_mask: u32,
 ) -> Result<Vec<u16>, String> {
     let w = width as usize;
     let h = height as usize;
@@ -1802,7 +2313,7 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let config = model_config(v10, channel_planar, lifted_rgb);
+    let config = model_config(v10, channel_planar, lifted_rgb, kind, feature_mask);
     if tuning.format_version >= 14 {
         decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
             &mut img, payload, tuning, config,
@@ -1838,6 +2349,11 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
     );
     let mut dec = Decoder::new(payload);
     let mut idx;
+    let mut alpha = if config.kind == KIND_ALPHA && config.feature_mask != 0 {
+        Some(AlphaRouteState::new(config.feature_mask))
+    } else {
+        None
+    };
     if config.channel_planar {
         for c in 0..ch {
             idx = c;
@@ -1863,13 +2379,29 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
             for x in 0..w {
                 for c in 0..ch {
                     model.start_byte(img, x, y, c, 0);
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
+                    let handled = if c == 3 {
+                        if let Some(st) = alpha.as_mut() {
+                            let mut io = DecIo { dec: &mut dec };
+                            code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let byte = if let Some(rec) = handled {
+                        model.bypass_byte(rec);
+                        rec
+                    } else {
+                        let mut byte = 0u8;
+                        for _ in 0..8 {
+                            let p = model.predict() as u32;
+                            let bit = dec.decode(p);
+                            model.update(bit);
+                            byte = (byte << 1) | bit as u8;
+                        }
+                        byte
+                    };
                     model.end_byte(byte);
                     img.samples[idx] = byte as u16;
                     idx += 1;
@@ -2614,6 +3146,305 @@ mod tests {
         t16.format_version = 16;
         let coded16 = encode_with(&rgb, EncodeOptions::default(), "png", t16).unwrap();
         assert_eq!(coded16, f16, "v16 re-encode");
+    }
+
+    fn v19_route_image(w: u32, h: u32, all_opaque: bool) -> ImageData {
+        let mut samples = Vec::with_capacity((w * h * 4) as usize);
+        let x0 = 2u32;
+        let y0 = 2u32;
+        let x1 = (2 + (w / 4)).min(w);
+        let y1 = (2 + (h / 4)).min(h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 37 + y * 17) & 0xff) as u16;
+                // Every horizontal green pair differs.
+                let g = ((x * 91 + y * 53) & 0xff) as u16;
+                let b = ((x * 13 + y * 29) & 0xff) as u16;
+                let mut a = 255u16;
+                if !all_opaque && x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    a = 200;
+                    if x == x0 {
+                        a = 201;
+                    } else if y == y0 {
+                        a = 199;
+                    } else if x == x0 + 1 && y == y0 + 1 {
+                        a = 202; // +2 residual
+                    } else if x == x0 + 2 && y == y0 + 1 {
+                        a = 198; // -2 residual
+                    } else if x == x0 + 3 && y == y0 + 1 {
+                        a = 201; // +1 residual
+                    } else if x == x0 + 4 && y == y0 + 1 {
+                        a = 199; // -1 residual
+                    } else if x == x0 + 1 && y == y0 + 2 {
+                        a = 72; // -128 residual from 200
+                    } else if x == x0 + 2 && y == y0 + 2 {
+                        a = 71; // +127 residual from 200
+                    }
+                }
+                samples.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        ImageData {
+            width: w,
+            height: h,
+            channels: 4,
+            bits: 8,
+            samples,
+        }
+    }
+
+    #[test]
+    fn v19_kind6_selection_and_header_scaffold() {
+        let ok = v19_route_image(24, 16, false);
+        let coded = encode_with(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(coded[5], 19);
+        assert_eq!(coded[30], KIND_ALPHA);
+        assert_eq!(
+            u32::from_le_bytes(coded[31..35].try_into().unwrap()),
+            0x1e
+        );
+        assert!(coded[35..46].iter().all(|&v| v == 0));
+        assert_eq!(coded[46], ext_code("png"));
+        let hdr = read_header(&coded).unwrap();
+        assert_eq!(hdr.kind, KIND_ALPHA);
+        assert_eq!(hdr.feature_mask, 0x1e);
+        assert!(hdr.v10.is_zero());
+        assert_eq!(hdr.tuning.format_version, 18);
+        assert_eq!(hdr.tuning.to_bytes(), Tuning::level(2).to_bytes());
+        let (back, h2) = decode(&coded).unwrap();
+        assert_eq!(back, ok);
+        assert_eq!(h2.kind, KIND_ALPHA);
+        assert_eq!(h2.feature_mask, 0x1e);
+        let coded2 = encode_with(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(coded, coded2, "deterministic kind-6 encode");
+
+        // All-opaque RGBA with changing green selects R06 alone.
+        let opaque = v19_route_image(24, 16, true);
+        let coded_op =
+            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(coded_op[5], 19);
+        let hop = read_header(&coded_op).unwrap();
+        assert_eq!(hop.kind, KIND_ALPHA);
+        assert_eq!(hop.feature_mask, 1);
+        assert_eq!(decode(&coded_op).unwrap().0, opaque);
+
+        // Declined requests fall back to v18 explicitly.
+        let mut flat_green = opaque.clone();
+        for px in flat_green.samples.chunks_exact_mut(4) {
+            px[1] = 77;
+        }
+        let cf =
+            encode_with(&flat_green, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(cf[5], 18);
+        assert_eq!(read_header(&cf).unwrap().kind, 0);
+
+        let mut translucent = opaque.clone();
+        for (i, px) in translucent.samples.chunks_exact_mut(4).enumerate() {
+            if i % 5 == 0 {
+                px[3] = 254;
+            }
+        }
+        let ct =
+            encode_with(&translucent, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(ct[5], 18);
+
+        let small = v19_route_image(3, 16, true);
+        assert_eq!(
+            encode_with(&small, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
+            18
+        );
+        let rgb: ImageData = {
+            let mut s = Vec::new();
+            for y in 0..16u32 {
+                for x in 0..24u32 {
+                    s.extend_from_slice(&[
+                        ((x * 37 + y) & 0xff) as u16,
+                        ((x * 91 + y * 3) & 0xff) as u16,
+                        ((x * 13 + y * 7) & 0xff) as u16,
+                    ]);
+                }
+            }
+            ImageData {
+                width: 24,
+                height: 16,
+                channels: 3,
+                bits: 8,
+                samples: s,
+            }
+        };
+        assert_eq!(
+            encode_with(&rgb, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
+            18
+        );
+        // Only level-2 requests are routed to v19; default/other levels fall
+        // back to v18.
+        assert_eq!(
+            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::default()).unwrap()[5],
+            18
+        );
+        assert_eq!(
+            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::level(1)).unwrap()[5],
+            18
+        );
+    }
+
+    #[test]
+    fn v19_kind6_forced_route_masks_roundtrip() {
+        let plain = v19_route_image(24, 16, false);
+        for mask in [0x02u32, 0x04, 0x08, 0x10, 0x12, 0x14, 0x1e] {
+            let coded =
+                encode_kind6(&plain, "png", Tuning::level(2), mask).unwrap();
+            let hdr = read_header(&coded).unwrap();
+            assert_eq!(hdr.kind, KIND_ALPHA);
+            assert_eq!(hdr.feature_mask, mask);
+            let (back, _) = decode(&coded).unwrap();
+            assert_eq!(back, plain, "mask {mask:#x}");
+        }
+        let opaque = v19_route_image(24, 16, true);
+        for mask in [0x01u32, 0x02, 0x1e] {
+            let coded =
+                encode_kind6(&opaque, "png", Tuning::level(2), mask).unwrap();
+            let (back, hdr) = decode(&coded).unwrap();
+            assert_eq!(back, opaque, "opaque mask {mask:#x}");
+            assert_eq!(hdr.feature_mask, mask);
+        }
+        // R06 requires verified all-opaque alpha.
+        assert!(encode_kind6(&plain, "png", Tuning::level(2), 1).is_err());
+        // Minimum dimensions and odd border sizes still round-trip.
+        for (w, h) in [(4u32, 4u32), (5, 4), (4, 5), (17, 9)] {
+            let img = v19_route_image(w, h, true);
+            let coded = encode_kind6(&img, "png", Tuning::level(2), 0x1e).unwrap();
+            assert_eq!(decode(&coded).unwrap().0, img, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn v19_kind6_header_rejections() {
+        let img = v19_route_image(24, 16, false);
+        let good = encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert!(read_header(&good).is_ok());
+        let reject = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert!(parse_header(&bad).is_err());
+        };
+        // Unknown future version.
+        reject(&|b| b[5] = 20);
+        // Unknown kinds.
+        for k in [0u8, 7, 255] {
+            reject(&move |b| b[30] = k);
+        }
+        // Structural kinds require raw None and a zero mask.
+        reject(&|b| {
+            b[30] = 1;
+            b[31..35].copy_from_slice(&0u32.to_le_bytes());
+        });
+        let mut kind1 = good.clone();
+        kind1[30] = 1;
+        kind1[31..35].copy_from_slice(&0u32.to_le_bytes());
+        kind1[6] = (kind1[6] & !0x3f) | ColorMode::None.to_u8();
+        kind1[7] = 3;
+        assert_eq!(parse_header(&kind1).unwrap().0.kind, 1);
+        reject(&|b| {
+            b[30] = 1;
+            b[31..35].copy_from_slice(&1u32.to_le_bytes());
+        });
+        // Kind 6 layout constraints.
+        reject(&|b| b[31..35].copy_from_slice(&0u32.to_le_bytes()));
+        reject(&|b| b[31..35].copy_from_slice(&0x20u32.to_le_bytes()));
+        reject(&|b| b[31..35].copy_from_slice(&0x03u32.to_le_bytes()));
+        reject(&|b| b[6] = (b[6] & !0x3f) | ColorMode::None.to_u8());
+        reject(&|b| b[7] = 3);
+        reject(&|b| b[8] = 16);
+        reject(&|b| b[6] |= 0x80);
+        reject(&|b| b[6] |= 0x40);
+        // Reserved bytes and tuning must be exact level 2.
+        reject(&|b| b[35] = 1);
+        reject(&|b| b[45] = 1);
+        reject(&|b| b[21] = 14);
+        reject(&|b| b[23] = 1);
+        reject(&|b| b[46] = 8);
+        // Truncated v19 feature area.
+        assert!(parse_header(&good[..40]).is_err());
+        assert!(parse_header(&good[..46]).is_err());
+        assert!(parse_header(&good[..30]).is_err());
+        // Corrupt payload is rejected (CRC or residual validation).
+        let mut corrupt = good.clone();
+        let off = parse_header(&good).unwrap().1;
+        let mid = off + (corrupt.len() - off) / 2;
+        corrupt[mid] ^= 0x55;
+        assert!(decode(&corrupt).is_err());
+    }
+
+    #[test]
+    fn alpha_bin_counter_and_residual_coding() {
+        let mut c = BinCounter::new();
+        assert_eq!(c.p(), 2048);
+        for _ in 0..10 {
+            c.observe(1);
+        }
+        assert_eq!(c.yes, 11);
+        assert_eq!(c.no, 1);
+        let mut h = BinCounter { yes: 2047, no: 2048 };
+        h.observe(1);
+        assert_eq!((h.yes, h.no), (1024, 1024));
+        let mut h2 = BinCounter { yes: 2046, no: 2049 };
+        h2.observe(1);
+        assert_eq!((h2.yes, h2.no), (1024, 1025));
+
+        for &t in &[0u8, 1, 127, 128, 199, 200, 254, 255] {
+            for r in -128i32..=127 {
+                if r == 0 {
+                    continue;
+                }
+                let a = ((t as i32 + r).rem_euclid(256)) as u8;
+                let mut enc = Encoder::new();
+                let mut ec = ResidualCounters::new();
+                let got = {
+                    let mut io = EncIo { enc: &mut enc };
+                    code_alpha_residual(&mut io, &mut ec, t, Some(a)).unwrap()
+                };
+                assert_eq!(got, a);
+                let bytes = enc.finish();
+                let mut dec = Decoder::new(&bytes);
+                let mut dc = ResidualCounters::new();
+                let back = {
+                    let mut io = DecIo { dec: &mut dec };
+                    code_alpha_residual(&mut io, &mut dc, t, None).unwrap()
+                };
+                assert_eq!(back, a, "t={t} r={r}");
+            }
+        }
+        // Positive 128 is illegal; negative 128 is legal and was covered above.
+        for (positive, q, expect_ok) in [(true, 125u32, false), (false, 125, true), (false, 127, false)] {
+            let mut enc = Encoder::new();
+            {
+                let mut io = EncIo { enc: &mut enc };
+                let mut sign = BinCounter::new();
+                let mut m1 = BinCounter::new();
+                let mut m2 = BinCounter::new();
+                let mut p = sign.p();
+                io.bit(p, positive as u32);
+                sign.observe(positive as u32);
+                p = m1.p();
+                io.bit(p, 0);
+                m1.observe(0);
+                p = m2.p();
+                io.bit(p, 0);
+                m2.observe(0);
+                for shift in (0..7u32).rev() {
+                    io.bit(2048, (q >> shift) & 1);
+                }
+            }
+            let bytes = enc.finish();
+            let mut dec = Decoder::new(&bytes);
+            let mut dc = ResidualCounters::new();
+            let res = {
+                let mut io = DecIo { dec: &mut dec };
+                code_alpha_residual(&mut io, &mut dc, 0, None)
+            };
+            assert_eq!(res.is_ok(), expect_ok, "positive={positive} q={q}");
+        }
     }
 
     #[test]

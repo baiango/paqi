@@ -52,8 +52,10 @@ pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 /// the round-5 match domains. Version 15 keeps the same header and geometry
 /// with causal local-shift predictors. Version 16 adds fixed-lift raw low-bit
 /// colour evidence. Version 17 adds round-8 causal raw evidence. Version 18
-/// adds round-9 aligned-tile gradient and seam evidence. Version 19 reserves
-/// the structural-shortcut header and v8..v18 decode behaviour stays frozen.
+/// adds round-9 aligned-tile gradient and seam evidence. Version 19 is the
+/// shortcut header: kinds 1..5 carry verified structural payloads and kind 6
+/// carries the RGBA alpha shortcut mask with v18 model semantics. v8..v18
+/// decode behaviour stays frozen.
 pub const CURRENT_FORMAT_VERSION: u8 = 19;
 
 /// Tunable constants (exposed so benchmark binaries can explore them).
@@ -99,6 +101,11 @@ pub struct ModelConfig {
     pub mismatch_mode: u8,
     pub dc_mode: u8,
     pub ref_mode: u8,
+    /// Version-19 container kind (zero for v8..v18 streams).
+    pub kind: u8,
+    /// Version-19 recommendation feature mask; kept separate from `features`
+    /// so legacy feature-bit meanings never change.
+    pub feature_mask: u32,
 }
 
 impl ModelConfig {
@@ -678,7 +685,7 @@ impl<'a> Frame<'a> {
 }
 
 #[inline]
-fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
+pub(crate) fn med_predict(l: u32, u: u32, ul: u32) -> u32 {
     if ul >= l.max(u) {
         l.min(u)
     } else if ul <= l.min(u) {
@@ -9689,6 +9696,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
+    }
+
+    /// Account for one byte bit that was coded without model prediction
+    /// (version-19 shortcut). The normal model update is skipped, but the
+    /// match model still consumes its predict/update pair, pending bit-only
+    /// tags are invalidated, and the prefix/bitpos advance exactly once.
+    #[inline]
+    pub fn bypass_bit(&mut self, bit: u32) {
+        let _ = self.matchm.predict_bit(self.bitpos, self.prefix);
+        self.matchm.update_bit(bit);
+        self.r19_upd = 0x20;
+        self.raw_low_upd = 0x20;
+        self.prefix = (self.prefix << 1) | bit;
+        self.bitpos += 1;
+    }
+
+    /// Bypass all eight bits of a recovered byte.
+    #[inline]
+    pub fn bypass_byte(&mut self, byte: u8) {
+        for k in 0..8u32 {
+            let bit = ((byte >> (7 - k)) & 1) as u32;
+            self.bypass_bit(bit);
+        }
     }
 
     #[inline]
