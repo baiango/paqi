@@ -2928,7 +2928,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_block_total: [0; 4],
             flat_block_mode: [0; 4],
             flat_block_mode_cnt: [0; 4],
-            flat_g08: if config.kind == crate::codec::KIND_FLAT {
+            flat_g08: if crate::codec::is_flat_kind(config.kind) {
                 vec![FlatCtxEntry::default(); 4 * 16384]
             } else {
                 Vec::new()
@@ -2945,7 +2945,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_g22_active: false,
             flat_g22_key: 0,
             flat_g22_m: 0,
-            flat_h01: if config.kind == crate::codec::KIND_FLAT {
+            flat_h01: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0u16; 8]; 3 * 49 * 3 * 3 * 5]
             } else {
                 Vec::new()
@@ -2953,7 +2953,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_h01_key: usize::MAX,
             flat_h01_center: 0,
             flat_h01_exit: false,
-            flat_h02_hist: if config.kind == crate::codec::KIND_FLAT {
+            flat_h02_hist: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0u16; 6]; 3 * 49 * 9]
             } else {
                 Vec::new()
@@ -2964,7 +2964,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_h02_w: [0; 9],
             flat_h02_dg: [0; 2],
             flat_h02_active: false,
-            flat_h03: if config.kind == crate::codec::KIND_FLAT {
+            flat_h03: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0u16; 2]; 3 * 8 * 6 * 8 * 9 * 5]
             } else {
                 Vec::new()
@@ -2976,7 +2976,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_h03_key: 0,
             flat_h03_j: 0,
             flat_g15_ok: false,
-            flat_j01: if config.kind == crate::codec::KIND_FLAT {
+            flat_j01: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0u16; 2]; 2 * 2 * 8 * 4 * 4]
             } else {
                 Vec::new()
@@ -3000,7 +3000,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_j03_vals: [0; 8],
             flat_j03_vw: [0; 8],
             flat_j03_n: 0,
-            flat_j04: if config.kind == crate::codec::KIND_FLAT {
+            flat_j04: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0i32; 2]; 3 * 5 * 2 * 5 * 3 * 2 * 2]
             } else {
                 Vec::new()
@@ -3013,7 +3013,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_j04_m: 0,
             flat_j04_key: usize::MAX,
             flat_j04_p: 2048,
-            flat_j05: if config.kind == crate::codec::KIND_FLAT {
+            flat_j05: if crate::codec::is_flat_kind(config.kind) {
                 vec![[0u16; 13]; 3 * 4 * 6 * 6 * 6 * 4]
             } else {
                 Vec::new()
@@ -3031,7 +3031,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_l02_exit: false,
             flat_l02_l: 0,
             flat_g08_ok: false,
-            flat_k08: if config.kind == crate::codec::KIND_FLAT {
+            flat_k08: if crate::codec::is_flat_kind(config.kind) {
                 vec![FlatK08Entry::default(); 3 * 16384]
             } else {
                 Vec::new()
@@ -3052,7 +3052,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_k10_exit: false,
             flat_k10_l: 0,
             flat_k10_bucket: 0,
-            flat_k10_w: if config.kind == crate::codec::KIND_FLAT {
+            flat_k10_w: if crate::codec::is_flat_kind(config.kind) {
                 vec![0i32; 6 * 28]
             } else {
                 Vec::new()
@@ -6266,7 +6266,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.cur_y = y as u32;
             self.cur_c = c as u8;
         }
-        if self.config.kind == crate::codec::KIND_FLAT {
+        if crate::codec::is_flat_kind(self.config.kind) {
             self.flat_g08_active = false;
             self.flat_g21_active = false;
             self.flat_g22_active = false;
@@ -9380,7 +9380,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // Kind-7 flat profile: replace the default predictor set with a
         // flat-content expert set. The default model keeps its original
         // 34-predictor meanings because this branch is gated on kind == 7.
-        if self.config.kind == crate::codec::KIND_FLAT {
+        if crate::codec::is_flat_kind(self.config.kind) {
             let c8 = |v: i32| v.clamp(0, 255) as u32;
             let l32 = l as i32;
             let u32 = u as i32;
@@ -10756,7 +10756,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.inputs[pred_base + e] = p.map_or(0, |v| self.stretch_p(v));
             }
         }
-        if self.config.kind == crate::codec::KIND_FLAT && NP >= N_PRED_EXPERTS_V14 {
+        if crate::codec::is_flat_kind(self.config.kind) && NP >= N_PRED_EXPERTS_V14 {
             let bitpos = self.bitpos;
             let s = 7 - bitpos;
             let pf = self.prefix ^ (1u32 << bitpos);
@@ -11650,13 +11650,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     + den / 2)
                     / den;
                 let ret = (out as i32).clamp(1, 4095);
-                if self.config.kind == crate::codec::KIND_FLAT {
+                if crate::codec::is_flat_kind(self.config.kind) {
                     self.flat_j04_p = ret;
                 }
                 return ret;
             }
         }
-        if self.config.kind == crate::codec::KIND_FLAT {
+        if crate::codec::is_flat_kind(self.config.kind) {
             self.flat_j04_p = q;
         }
         q
@@ -11728,7 +11728,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.r19_cnt
                 .update((r19 & 0x0f) as usize, (pred_bit == bit) as u32);
         }
-        if self.config.kind == crate::codec::KIND_FLAT && self.flat_h03_active {
+        if crate::codec::is_flat_kind(self.config.kind) && self.flat_h03_active {
             let h = &mut self.flat_h03[self.flat_h03_key];
             if h[0] as u32 + h[1] as u32 >= 512 {
                 h[0] >>= 1;
@@ -11737,7 +11737,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx = ((bit as u8) ^ self.flat_h03_j) as usize;
             h[idx] += 1;
         }
-        if self.config.kind == crate::codec::KIND_FLAT {
+        if crate::codec::is_flat_kind(self.config.kind) {
             let fmask = FLAT_VARIANT_MASK;
             if fmask & 1 != 0 && self.flat_j01_upd_key != usize::MAX {
                 let h = &mut self.flat_j01[self.flat_j01_upd_key];
@@ -11800,7 +11800,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
-        if self.config.kind == crate::codec::KIND_FLAT {
+        if crate::codec::is_flat_kind(self.config.kind) {
             let lane = self.cur_c.min(3) as usize;
             let b = byte as usize;
             let cnt = self.flat_block_hist[lane][b].saturating_add(1);
