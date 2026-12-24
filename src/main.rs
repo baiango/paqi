@@ -4,7 +4,7 @@ mod av2;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use paqi::codec::{self, EncodeOptions};
+use paqi::codec::{self, EncodeOptions, ImageProfile};
 use paqi::image::{self, ColorMode};
 use paqi::jpeg;
 use paqi::model::Tuning;
@@ -19,15 +19,17 @@ USAGE:
   paqi decompress <file.paqi> [-o <out.y4m>]
   paqi info <file.paq>
 
-Every image is encoded through the same fixed path: G / R-G / B-G transform
-for 8-bit colour, one model, no level or mode switches.
+Every image uses the fixed G / R-G / B-G 8-bit colour path. The default
+profile selects the balanced image model; --config flat enables the flat-content
+RGB plateau predictor profile. Containers are self-describing, so decompression
+needs no profile flag.
 
 OPTIONS:
   -o, --output <path>   output file
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
-      --config <name>   input profile: default (image) or av2 (AVM OBU -> PAQI)
+      --config <name>   input profile: default (image), flat (flat content), or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
@@ -76,6 +78,7 @@ fn run() -> Result<(), String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigKind {
     Default,
+    Flat,
     Av2,
 }
 
@@ -115,11 +118,16 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                 i += 1;
                 config = match args.get(i).map(String::as_str) {
                     Some("default") => ConfigKind::Default,
+                    Some("flat") => ConfigKind::Flat,
                     Some("av2") => ConfigKind::Av2,
                     Some(other) => {
-                        return Err(format!("unknown config '{other}' (expected default or av2)"))
+                        return Err(format!(
+                            "unknown config '{other}' (expected default, flat, or av2)"
+                        ))
                     }
-                    None => return Err("--config needs a name (default or av2)".into()),
+                    None => {
+                        return Err("--config needs a name (default, flat, or av2)".into())
+                    }
                 };
             }
             "--dav2d" => {
@@ -181,7 +189,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     if a.config == ConfigKind::Av2 {
         return compress_av2(&a);
     }
-    if !a.pixels && is_jpeg_file(&a.input) {
+    if a.config != ConfigKind::Flat && !a.pixels && is_jpeg_file(&a.input) {
         let raw = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
         if jpeg::is_jpeg(&raw) {
             return compress_jpeg(&a, raw);
@@ -203,16 +211,27 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         img.bits,
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
+    let profile_label = if a.config == ConfigKind::Flat {
+        "flat profile"
+    } else {
+        "fixed path"
+    };
     println!(
-        "model   fixed path, {} contexts + 30 predictors, lr 2^-{}, count limit {}, colour {}",
+        "model   {}, {} contexts + 30 predictors, lr 2^-{}, count limit {}, colour {}",
+        profile_label,
         tuning.model_mask.count_ones() + 6,
         tuning.lr_shift,
         tuning.limit,
         color_name(ColorMode::Auto.resolved(img.channels, img.bits))
     );
 
+    let profile = if a.config == ConfigKind::Flat {
+        ImageProfile::Flat
+    } else {
+        ImageProfile::Default
+    };
     let t1 = Instant::now();
-    let coded = codec::encode_with(&img, a.opts, suggest_ext(&a.input), tuning)?;
+    let coded = codec::encode_with_profile(&img, a.opts, suggest_ext(&a.input), tuning, profile)?;
     let enc_time = t1.elapsed();
 
     std::fs::write(&a.output, &coded).map_err(|e| format!("{}: {e}", a.output.display()))?;

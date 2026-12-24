@@ -333,9 +333,13 @@ impl V10Header {
 }
 
 /// Version-19 feature bits for recommendations 6..25 are `1 << (i - 6)`.
-/// This build implements the Worker B alpha shortcuts R06..R10 (bits 0..4).
+/// Kind 6 implements the alpha shortcuts R06..R10 (bits 0..4); kind 7 is the
+/// explicit flat-image profile using the RGB flat-region predictor (bit 5).
 pub(crate) const KIND_ALPHA: u8 = 6;
+pub(crate) const KIND_FLAT: u8 = 7;
+pub(crate) const RGB_FLAT_FEATURE: u32 = 1 << 5;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
+pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 
 fn validate_v19_header(
     kind: u8,
@@ -380,6 +384,26 @@ fn validate_v19_header(
                     "v19 unsupported feature bits 0x{:08x}",
                     feature_mask & !ALPHA_FEATURES_IMPLEMENTED
                 ));
+            }
+            if feature_mask & 1 != 0 && feature_mask & 0x1e != 0 {
+                return Err("v19 implicit opaque alpha excludes other alpha routes".into());
+            }
+        }
+        KIND_FLAT => {
+            if color != ColorMode::Diff || (channels != 3 && channels != 4) {
+                return Err("v19 kind 7 requires RGB/RGBA Diff".into());
+            }
+            if feature_mask & RGB_FLAT_FEATURE == 0 {
+                return Err("v19 kind 7 requires the RGB flat-region feature".into());
+            }
+            if feature_mask & !FLAT_FEATURES_IMPLEMENTED != 0 {
+                return Err(format!(
+                    "v19 unsupported flat feature bits 0x{:08x}",
+                    feature_mask & !FLAT_FEATURES_IMPLEMENTED
+                ));
+            }
+            if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
+                return Err("v19 flat RGB stream cannot use alpha routes".into());
             }
             if feature_mask & 1 != 0 && feature_mask & 0x1e != 0 {
                 return Err("v19 implicit opaque alpha excludes other alpha routes".into());
@@ -1128,7 +1152,9 @@ fn header_version(tuning: Tuning, v10: &V10Header, kind: u8, feature_mask: u32) 
     } else if kind <= 5 {
         feature_mask == 0 && tuning.format_version >= 19
     } else {
-        kind == KIND_ALPHA && feature_mask != 0 && tuning.format_version >= 18
+        (kind == KIND_ALPHA || kind == KIND_FLAT)
+            && feature_mask != 0
+            && tuning.format_version >= 18
     };
     if v19_ok && v10.is_zero() && !v10.needs_v11() {
         19
@@ -1252,6 +1278,9 @@ fn validate_v19(
     }
     if kind == KIND_ALPHA && (width < 4 || height < 4) {
         return Err("kind 6 requires width and height >= 4".into());
+    }
+    if kind == KIND_FLAT && (width < 2 || height < 2) {
+        return Err("kind 7 requires width and height >= 2".into());
     }
     Ok(())
 }
@@ -1394,7 +1423,11 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             planar,
             channel_planar,
         )?;
-        tuning.format_version = if kind == KIND_ALPHA { 18 } else { 19 };
+        tuning.format_version = if kind == KIND_ALPHA || kind == KIND_FLAT {
+            18
+        } else {
+            19
+        };
     } else {
         v10.validate_layout(version, color, bits, planar, channel_planar)?;
     }
@@ -1418,6 +1451,15 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         },
         end,
     ))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageProfile {
+    /// Default balanced path: kind-6 alpha shortcuts when eligible, otherwise v18.
+    #[default]
+    Default,
+    /// Explicit flat-image profile: RGB flat-region plateau predictor in kind 7.
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1451,7 +1493,18 @@ pub fn encode_with(
     img: &ImageData,
     opts: EncodeOptions,
     suggest_ext: &str,
+    tuning: Tuning,
+) -> Result<Vec<u8>, String> {
+    encode_with_profile(img, opts, suggest_ext, tuning, ImageProfile::Default)
+}
+
+/// Encode with an explicit image profile (`Default` or `Flat`).
+pub fn encode_with_profile(
+    img: &ImageData,
+    opts: EncodeOptions,
+    suggest_ext: &str,
     mut tuning: Tuning,
+    profile: ImageProfile,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
     if tuning.format_version >= VERSION {
@@ -1459,8 +1512,17 @@ pub fn encode_with(
             if let Some((kind, payload)) = select_structural(img, tuning) {
                 return encode_structural(img, kind, payload, suggest_ext, tuning);
             }
-            if let Some(mask) = select_kind6_mask(img) {
-                return encode_kind6(img, suggest_ext, tuning, mask);
+            match profile {
+                ImageProfile::Default => {
+                    if let Some(mask) = select_kind6_mask(img) {
+                        return encode_kind6(img, suggest_ext, tuning, mask);
+                    }
+                }
+                ImageProfile::Flat => {
+                    if let Some(mask) = select_flat_mask(img) {
+                        return encode_flat(img, suggest_ext, tuning, mask);
+                    }
+                }
             }
         }
         // Only current Auto level-2 8-bit requests above may select v19. Every
@@ -1583,6 +1645,60 @@ fn encode_kind6(
         tuning,
         V10Header::default(),
         KIND_ALPHA,
+        feature_mask,
+    )
+}
+
+fn select_flat_mask(img: &ImageData) -> Option<u32> {
+    if img.bits != 8
+        || (img.channels != 3 && img.channels != 4)
+        || img.width < 2
+        || img.height < 2
+    {
+        return None;
+    }
+    let mut mask = RGB_FLAT_FEATURE;
+    if img.channels == 4 {
+        if img.samples.chunks_exact(4).all(|px| px[3] == 255) {
+            mask |= 1;
+        } else if let Some(alpha_mask) = select_kind6_mask(img) {
+            mask |= alpha_mask;
+        }
+    }
+    Some(mask)
+}
+
+fn encode_flat(
+    img: &ImageData,
+    suggest_ext: &str,
+    tuning: Tuning,
+    feature_mask: u32,
+) -> Result<Vec<u8>, String> {
+    if feature_mask & RGB_FLAT_FEATURE == 0
+        || feature_mask & !FLAT_FEATURES_IMPLEMENTED != 0
+    {
+        return Err("invalid kind-7 feature mask".into());
+    }
+    if img.channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
+        return Err("RGB flat stream cannot use alpha routes".into());
+    }
+    if img.channels == 4
+        && feature_mask & 1 != 0
+        && img.samples.chunks_exact(4).any(|px| px[3] != 255)
+    {
+        return Err("implicit opaque alpha requires all-255 alpha".into());
+    }
+    let mut work = img.clone();
+    color_forward(&mut work, ColorMode::Diff);
+    encode_workspace_with_kind(
+        img,
+        &work,
+        ColorMode::Diff,
+        None,
+        suggest_ext,
+        tuning,
+        V10Header::default(),
+        KIND_FLAT,
         feature_mask,
     )
 }
@@ -1855,6 +1971,18 @@ impl AlphaRouteState {
     }
 }
 
+struct RgbFlatState {
+    plateau: [BinCounter; 6],
+}
+
+impl RgbFlatState {
+    fn new() -> Self {
+        Self {
+            plateau: [BinCounter::new(); 6],
+        }
+    }
+}
+
 trait BitIo {
     fn bit(&mut self, p: u32, bit: u32) -> u32;
 }
@@ -1956,6 +2084,44 @@ fn code_alpha_residual<IO: BitIo>(
         -(mag as i32)
     };
     Ok(((t as i32 + r).rem_euclid(256)) as u8)
+}
+
+/// Test and code one RGB byte with the flat-region plateau predictor. Returns
+/// the recovered byte on a hit (the caller bypasses the eight model bits), or
+/// None when ordinary model bits must code it.
+fn code_rgb_flat_byte<IO: BitIo>(
+    io: &mut IO,
+    img: &ImageData,
+    x: usize,
+    y: usize,
+    c: usize,
+    actual: Option<u8>,
+    st: &mut RgbFlatState,
+) -> Result<Option<u8>, String> {
+    if c >= 3 || x == 0 || y == 0 {
+        return Ok(None);
+    }
+    let w = img.width as usize;
+    let ch = img.channels as usize;
+    let px = (y * w + x) * ch + c;
+    let l = img.samples[px - ch] as u8;
+    let u = img.samples[px - w * ch] as u8;
+    let ul = img.samples[px - w * ch - ch] as u8;
+    if l != u || u != ul {
+        return Ok(None);
+    }
+    let ll = if x >= 2 {
+        img.samples[px - 2 * ch] as u8
+    } else {
+        l
+    };
+    let key = c * 2 + usize::from(ll == l);
+    let hit = code_bin(io, &mut st.plateau[key], actual.map(|a| a == l));
+    if hit {
+        Ok(Some(l))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Test and code one kind-6 alpha byte. Returns the recovered byte when a
@@ -2098,8 +2264,17 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     let capacity = (coded_sample_count / 2 + 16).max(64);
     let mut enc = Encoder::with_capacity(capacity);
     let mut idx = 0usize;
-    let mut alpha = if config.kind == KIND_ALPHA && config.feature_mask != 0 {
+    let mut alpha = if (config.kind == KIND_ALPHA || config.kind == KIND_FLAT)
+        && config.feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0
+    {
         Some(AlphaRouteState::new(config.feature_mask))
+    } else {
+        None
+    };
+    let mut rgb_flat = if (config.kind == KIND_ALPHA || config.kind == KIND_FLAT)
+        && config.feature_mask & RGB_FLAT_FEATURE != 0
+    {
+        Some(RgbFlatState::new())
     } else {
         None
     };
@@ -2136,12 +2311,15 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         } else {
                             None
                         }
+                    } else if let Some(st) = rgb_flat.as_mut() {
+                        let mut io = EncIo { enc: &mut enc };
+                        code_rgb_flat_byte(&mut io, img, x, y, c, Some(byte), st)?
                     } else {
                         None
                     };
                     if let Some(rec) = handled {
                         if rec != byte {
-                            return Err("internal error: alpha shortcut mismatch".into());
+                            return Err("internal error: shortcut mismatch".into());
                         }
                         model.bypass_byte(rec);
                     } else {
@@ -2349,8 +2527,17 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
     );
     let mut dec = Decoder::new(payload);
     let mut idx;
-    let mut alpha = if config.kind == KIND_ALPHA && config.feature_mask != 0 {
+    let mut alpha = if (config.kind == KIND_ALPHA || config.kind == KIND_FLAT)
+        && config.feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0
+    {
         Some(AlphaRouteState::new(config.feature_mask))
+    } else {
+        None
+    };
+    let mut rgb_flat = if (config.kind == KIND_ALPHA || config.kind == KIND_FLAT)
+        && config.feature_mask & RGB_FLAT_FEATURE != 0
+    {
+        Some(RgbFlatState::new())
     } else {
         None
     };
@@ -2386,6 +2573,9 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         } else {
                             None
                         }
+                    } else if let Some(st) = rgb_flat.as_mut() {
+                        let mut io = DecIo { dec: &mut dec };
+                        code_rgb_flat_byte(&mut io, &*img, x, y, c, None, st)?
                     } else {
                         None
                     };
@@ -3374,6 +3564,86 @@ mod tests {
         let mid = off + (corrupt.len() - off) / 2;
         corrupt[mid] ^= 0x55;
         assert!(decode(&corrupt).is_err());
+    }
+
+    #[test]
+    fn flat_profile_kind7_roundtrip_and_default_unchanged() {
+        let img = v19_route_image(24, 16, false);
+        let dflt = encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        assert_eq!(dflt[5], 19);
+        let dh = read_header(&dflt).unwrap();
+        assert_eq!(dh.kind, KIND_ALPHA);
+        assert_eq!(dh.feature_mask & RGB_FLAT_FEATURE, 0);
+
+        let flat = encode_with_profile(
+            &img,
+            EncodeOptions::default(),
+            "png",
+            Tuning::level(2),
+            ImageProfile::Flat,
+        )
+        .unwrap();
+        assert_eq!(flat[5], 19);
+        let fh = read_header(&flat).unwrap();
+        assert_eq!(fh.kind, KIND_FLAT);
+        assert_eq!(fh.feature_mask, RGB_FLAT_FEATURE | 0x1e);
+        assert_eq!(fh.tuning.format_version, 18);
+        let (back, h2) = decode(&flat).unwrap();
+        assert_eq!(back, img);
+        assert_eq!(h2.kind, KIND_FLAT);
+        assert_eq!(h2.feature_mask, RGB_FLAT_FEATURE | 0x1e);
+
+        let opaque = v19_route_image(24, 16, true);
+        let fro = encode_with_profile(
+            &opaque,
+            EncodeOptions::default(),
+            "png",
+            Tuning::level(2),
+            ImageProfile::Flat,
+        )
+        .unwrap();
+        let oh = read_header(&fro).unwrap();
+        assert_eq!(oh.kind, KIND_FLAT);
+        assert_eq!(oh.feature_mask, RGB_FLAT_FEATURE | 1);
+        assert_eq!(decode(&fro).unwrap().0, opaque);
+
+        let rgb: ImageData = {
+            let mut s = Vec::new();
+            for y in 0..16u32 {
+                for x in 0..24u32 {
+                    s.extend_from_slice(&[
+                        ((x * 37 + y * 5) & 0xff) as u16,
+                        ((x * 91 + y * 3) & 0xff) as u16,
+                        ((x * 13 + y * 7) & 0xff) as u16,
+                    ]);
+                }
+            }
+            ImageData {
+                width: 24,
+                height: 16,
+                channels: 3,
+                bits: 8,
+                samples: s,
+            }
+        };
+        let frgb = encode_with_profile(
+            &rgb,
+            EncodeOptions::default(),
+            "png",
+            Tuning::level(2),
+            ImageProfile::Flat,
+        )
+        .unwrap();
+        let rh = read_header(&frgb).unwrap();
+        assert_eq!(rh.kind, KIND_FLAT);
+        assert_eq!(rh.feature_mask, RGB_FLAT_FEATURE);
+        assert_eq!(decode(&frgb).unwrap().0, rgb);
+
+        // Default encode_with remains the default profile.
+        assert_eq!(
+            encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap(),
+            dflt
+        );
     }
 
     #[test]

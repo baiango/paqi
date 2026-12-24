@@ -13,6 +13,6 @@ pub mod model;
 pub mod residual_model;
 pub mod tables;
 
-pub use codec::{decode, encode, EncodeOptions, Header};
+pub use codec::{decode, encode, encode_with_profile, EncodeOptions, Header, ImageProfile};
 pub use image::{ColorMode, ImageData};
 pub use model::Tuning;

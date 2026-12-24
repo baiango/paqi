@@ -41,6 +41,9 @@ cargo build --release
 # force the 2D pixel model for a JPEG instead
 ./target/release/paqi compress photo.jpg -o photo.paq --pixels
 
+# flat-content profile: enables the RGB flat-region plateau predictor
+./target/release/paqi compress flat_render.png --config flat -o flat_render.paq --verify
+
 # inspect a file
 ./target/release/paqi info photo.paq
 
@@ -84,14 +87,17 @@ Options:
 | `--pixels` | force pixel-model coding for JPEG input |
 | `--verify` | decode in memory and compare bit-for-bit |
 | `--compare-png` | also report a PNG baseline and the ratio |
-| `--config <name>` | input profile: `default` (image) or `av2` (AVM OBU → PAQI) |
+| `--config <name>` | input profile: `default` (image), `flat` (flat-content image profile), or `av2` (AVM OBU → PAQI) |
 | `--dav2d <path>` | patched `dav2d` CLI (AV2 profile) |
 | `--dav2d-libdir <path>` | directory containing `libdav2d` (AV2 profile) |
 | `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
-The image CLI uses one fixed path: 8-bit colour uses the `G / R-G / B-G`
-transform, and there is no image-mode or level switch. Explicit colour modes
-and legacy models remain available only through the library API for tests.
+The default image CLI path is fixed: 8-bit colour uses the `G / R-G / B-G`
+transform, with the balanced model and automatic v19 shortcuts. `--config flat`
+opts into the separate kind-7 flat profile with the RGB flat-region plateau
+predictor for flat/3D-rendered content; `.paq` headers are self-describing, so
+decompression needs no profile option. Explicit colour modes and legacy models
+remain available only through the library API for tests.
 
 The compressor is also a library:
 
