@@ -2215,6 +2215,13 @@ pub struct Model<
     flat_h02_w: [u32; 9],
     flat_h02_dg: [u8; 2],
     flat_h02_active: bool,
+    flat_h03: Vec<[u16; 2]>,
+    flat_h03_active: bool,
+    flat_h03_m: i32,
+    flat_h03_a: u8,
+    flat_h03_n: u8,
+    flat_h03_key: usize,
+    flat_h03_j: u8,
     pending_byte: u8,
     pending_x: u32,
     pending_y: u32,
@@ -2881,6 +2888,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_h02_w: [0; 9],
             flat_h02_dg: [0; 2],
             flat_h02_active: false,
+            flat_h03: if config.kind == crate::codec::KIND_FLAT {
+                vec![[0u16; 2]; 3 * 8 * 6 * 8 * 9 * 5]
+            } else {
+                Vec::new()
+            },
+            flat_h03_active: false,
+            flat_h03_m: 0,
+            flat_h03_a: 0,
+            flat_h03_n: 0,
+            flat_h03_key: 0,
+            flat_h03_j: 0,
             pending_byte: 0,
             pending_x: 0,
             pending_y: 0,
@@ -6090,6 +6108,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_g22_active = false;
             self.flat_h01_key = usize::MAX;
             self.flat_h02_active = false;
+            self.flat_h03_active = false;
             if c == 0 && !self.channel_planar && self.layout_channels >= 3 {
                 self.flat_h02_key = [usize::MAX; 3];
                 if x >= 2 && y > 0 && x + 1 < img.width as usize {
@@ -9597,6 +9616,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.preds[33].set(p33);
             self.v33_suffix_ready = false;
+            // H03: calibrate the distance to each binary child of the prefix.
+            self.flat_h03_active = false;
+            if c < 3 && x >= 2 && y >= 2 {
+                let dspan = |a: i32, b: i32| -> i32 {
+                    let v = if chroma { flat_s(a - b) } else { a - b };
+                    v.abs()
+                };
+                let blen = |v: i32| -> i32 {
+                    (32 - (v.abs() as u32).leading_zeros()) as i32
+                };
+                let lift_from = |raw: u32, base: i32| -> i32 {
+                    if chroma {
+                        base + flat_s(raw as i32 - base)
+                    } else {
+                        raw as i32
+                    }
+                };
+                let a_val = (dspan(u32, l32) + dspan(ul32, l32)).min(7);
+                let m_cur = out(flat_m(l32, unwrap(u), unwrap(ul))) as i32;
+                let m_l = out(flat_m(
+                    ll32,
+                    lift_from(ul, ll32),
+                    lift_from(lul, ll32),
+                )) as i32;
+                let m_u = out(flat_m(
+                    ul32,
+                    lift_from(uu, ul32),
+                    lift_from(uul, ul32),
+                )) as i32;
+                let n0 = (blen(dspan(l32, m_l) + dspan(u32, m_u))).min(5);
+                self.flat_h03_m = m_cur;
+                self.flat_h03_a = a_val as u8;
+                self.flat_h03_n = n0 as u8;
+                self.flat_h03_active = true;
+            }
             // H01: prepare the conditional seven-value error law key.
             if c < 3 && x >= 2 && y > 0 && x + 1 < img.width as usize {
                 let a = unwrap(u) - l32;
@@ -9924,6 +9978,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.inputs[self.pred_base + 30] =
                         self.stretch_p(p).clamp(-1280, 1280);
                     self.preds[30].desc = DESC_SKIP;
+                }
+            }
+            if self.flat_h03_active {
+                let w = 1u32 << s;
+                let p = self.prefix ^ (1u32 << bitpos);
+                let v0 = 2 * w * p;
+                let v1 = v0 + w;
+                let m = self.flat_h03_m;
+                let dist = |v: u32| -> i32 {
+                    if self.cur_c == 1 {
+                        let vi = v as i32;
+                        (vi - m).max(m - vi - w as i32 + 1).max(0)
+                    } else {
+                        let t = flat_b(m - v as i32);
+                        (256 - t).min((t - w as i32 + 1).max(0))
+                    }
+                };
+                let d0 = dist(v0);
+                let d1 = dist(v1);
+                let j = (d1 < d0) as u32;
+                let bl = |v: i32| -> usize {
+                    (32 - (v.abs() as u32).leading_zeros()) as usize
+                };
+                let key = (((((self.cur_c as usize * 8 + self.flat_h03_a as usize) * 6
+                    + self.flat_h03_n as usize)
+                    * 8
+                    + s as usize)
+                    * 9
+                    + bl(d0 - d1).min(8))
+                    * 5)
+                    + bl(d0.min(d1)).min(4);
+                let h = self.flat_h03[key];
+                self.flat_h03_key = key;
+                self.flat_h03_j = j as u8;
+                let total = h[0] as u32 + h[1] as u32;
+                if total >= 4 {
+                    let p = (4096u32 * (1 + h[(1 ^ j) as usize] as u32) / (2 + total))
+                        .clamp(1, 4095) as i32;
+                    self.inputs[self.pred_base + 22] = self.stretch_p(p);
+                    self.preds[22].desc = DESC_SKIP;
                 }
             }
         }
@@ -10575,6 +10669,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pred_bit = (r19 >> 4) as u32;
             self.r19_cnt
                 .update((r19 & 0x0f) as usize, (pred_bit == bit) as u32);
+        }
+        if self.config.kind == crate::codec::KIND_FLAT && self.flat_h03_active {
+            let h = &mut self.flat_h03[self.flat_h03_key];
+            if h[0] as u32 + h[1] as u32 >= 512 {
+                h[0] >>= 1;
+                h[1] >>= 1;
+            }
+            let idx = ((bit as u8) ^ self.flat_h03_j) as usize;
+            h[idx] += 1;
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
