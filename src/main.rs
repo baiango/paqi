@@ -20,16 +20,16 @@ USAGE:
   paqi info <file.paq>
 
 Every image uses the fixed G / R-G / B-G 8-bit colour path. The default
-profile selects the balanced image model; --config flat enables the flat-content
-RGB plateau predictor profile. Containers are self-describing, so decompression
-needs no profile flag.
+profile selects the balanced image model; --config flat enables the separate
+flat-content predictor set and RGB plateau route. Containers are self-describing,
+so decompression needs no profile flag.
 
 OPTIONS:
   -o, --output <path>   output file
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
-      --config <name>   input profile: default (image), flat (flat content), or av2 (AVM OBU -> PAQI)
+      --config <name>   input profile: default (image), flat (flat predictor set), or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)

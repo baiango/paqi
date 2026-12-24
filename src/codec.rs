@@ -1458,7 +1458,8 @@ pub enum ImageProfile {
     /// Default balanced path: kind-6 alpha shortcuts when eligible, otherwise v18.
     #[default]
     Default,
-    /// Explicit flat-image profile: RGB flat-region plateau predictor in kind 7.
+    /// Explicit flat-image profile: dedicated kind-7 flat predictor set plus
+    /// the RGB flat-region plateau route.
     Flat,
 }
 

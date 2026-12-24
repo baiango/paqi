@@ -8842,6 +8842,59 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
 
+        // Kind-7 flat profile: replace the default predictor set with a
+        // flat-content expert set. The default model keeps its original
+        // 34-predictor meanings because this branch is gated on kind == 7.
+        if self.config.kind == crate::codec::KIND_FLAT {
+            let c8 = |v: i32| v.clamp(0, 255) as u32;
+            let ph = c8(3 * l as i32 - 3 * ll as i32 + lll as i32);
+            let pv = c8(3 * u as i32 - 3 * uu as i32 + uuu as i32);
+            let qh = c8(4 * l as i32 - 6 * ll as i32 + 4 * lll as i32 - llll as i32);
+            let plane = c8(l as i32 + u as i32 - ul as i32);
+            let avg = (l + u) >> 1;
+            self.preds[0].set(if l == u && u == ul { l } else { med });
+            self.preds[1].set(if l == u && u == uu { u } else { med });
+            self.preds[2].set(if ul == u && u == ur { u } else { med });
+            self.preds[3].set(if l == ll { l } else { med });
+            self.preds[4].set(if u == uu { u } else { med });
+            self.preds[5].set(l);
+            self.preds[6].set(u);
+            self.preds[7].set(avg);
+            self.preds[8].set(plane);
+            self.preds[9].set(gap);
+            self.preds[10].set(c8(2 * l as i32 - ll as i32));
+            self.preds[11].set(c8(2 * u as i32 - uu as i32));
+            self.preds[12].set(ph);
+            self.preds[13].set(pv);
+            self.preds[14].set(qh);
+            self.preds[15].set(c8((3 * l as i32 - ll as i32) / 2));
+            self.preds[16].set(c8((3 * u as i32 - uu as i32) / 2));
+            self.preds[17].set(c8((ph as i32 + pv as i32) / 2));
+            self.preds[18].set(c8(l as i32 + (u as i32 - ul as i32) / 4));
+            self.preds[19].set(c8(u as i32 + (l as i32 - ul as i32) / 4));
+            self.preds[20].set(c8(l as i32 + (u as i32 - ul as i32) / 2));
+            self.preds[21].set(c8(u as i32 + (l as i32 - ul as i32) / 2));
+            self.preds[22].set(c8(l as i32 + 3 * (u as i32 - ul as i32) / 4));
+            self.preds[23].set(c8(u as i32 + 3 * (l as i32 - ul as i32) / 4));
+            let slope_xy = (l as i32 - ll as i32) + (u as i32 - uu as i32);
+            self.preds[24].set(c8(avg as i32 + slope_xy / 4));
+            self.preds[25].set(c8(avg as i32 - slope_xy / 4));
+            self.preds[26].set(c8(
+                l as i32 + ((u as i32 - ul as i32) + (l as i32 - ll as i32)) / 2,
+            ));
+            self.preds[27].set(c8(
+                u as i32 + ((l as i32 - ul as i32) + (u as i32 - uu as i32)) / 2,
+            ));
+            let diag = ((2 * ul as i32 - uul as i32) + (2 * ur as i32 - uur as i32)) / 2;
+            self.preds[28].set(c8(diag));
+            self.preds[29].set(c8((2 * u as i32 + uu as i32) / 3));
+            self.preds[30].set(c8((2 * l as i32 + ll as i32) / 3));
+            self.preds[31].set(pc_cur & 255);
+            self.preds[32].set(pc_left & 255);
+            self.preds[33].reset();
+            self.v33_suffix_ready = false;
+        }
+
         // Maintain the list of predictor experts that are valid for this
         // byte; inactive experts stay at a zero mixer input without paying a
         // per-bit scan over every reserved slot. Permanent spatial slots are

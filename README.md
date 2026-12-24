@@ -41,7 +41,7 @@ cargo build --release
 # force the 2D pixel model for a JPEG instead
 ./target/release/paqi compress photo.jpg -o photo.paq --pixels
 
-# flat-content profile: enables the RGB flat-region plateau predictor
+# flat-content profile: dedicated flat predictor set + RGB plateau route
 ./target/release/paqi compress flat_render.png --config flat -o flat_render.paq --verify
 
 # inspect a file
@@ -94,10 +94,11 @@ Options:
 
 The default image CLI path is fixed: 8-bit colour uses the `G / R-G / B-G`
 transform, with the balanced model and automatic v19 shortcuts. `--config flat`
-opts into the separate kind-7 flat profile with the RGB flat-region plateau
-predictor for flat/3D-rendered content; `.paq` headers are self-describing, so
-decompression needs no profile option. Explicit colour modes and legacy models
-remain available only through the library API for tests.
+opts into the separate kind-7 flat profile with its own flat predictor experts
+and RGB flat-region plateau route for flat/3D-rendered content; `.paq` headers
+are self-describing, so decompression needs no profile option. Explicit colour
+modes and legacy models remain available only through the library API for
+tests.
 
 The compressor is also a library:
 
