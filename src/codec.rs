@@ -465,7 +465,7 @@ fn validate_v19_header(
                 return Err("v19 kind 8 requires the joint plateau feature".into());
             }
             let rev = flat_revision(feature_mask);
-            if rev != 0 && rev != 4 && rev != 5 {
+            if rev != 0 && rev != 4 && rev != 5 && rev != 6 {
                 return Err("v19 kind 8 unsupported revision".into());
             }
             if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
@@ -1594,6 +1594,7 @@ pub fn encode_with_profile(
                             | FLAT_JOINT_FEATURE
                             | (5 << FLAT_REV_SHIFT);
                         if profile == ImageProfile::FlatTop5 {
+                            fm = (fm & !FLAT_REV_MASK) | (6 << FLAT_REV_SHIFT);
                             fm |= FLAT_TOP5_DEDICATED_FEATURE | FLAT_TOP5_V2_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
@@ -1721,7 +1722,7 @@ fn encode_flat_v2(
         return Err("invalid kind-8 feature mask".into());
     }
     let rev = flat_revision(feature_mask);
-    if rev != 0 && rev != 4 && rev != 5 {
+    if rev != 0 && rev != 4 && rev != 5 && rev != 6 {
         return Err("unsupported kind-8 revision".into());
     }
     if img.channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {

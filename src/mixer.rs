@@ -8,6 +8,8 @@ pub struct Mixer {
     pub n: usize,
     pub n_sets: usize,
     w: Vec<i32>,
+    use_count: Vec<u16>,
+    uses: Vec<u16>,
     inputs: Vec<i32>,
     squash_tbl: &'static [i16; 4096],
     pub sel: usize,
@@ -124,42 +126,64 @@ unsafe fn dot_n4(ws: *const i32, xs: *const i32) -> i64 {
 fn update_weights(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
     let n = ws.len().min(xs.len());
     #[cfg(target_arch = "aarch64")]
-    if lr_shift == 12 {
-        unsafe {
-            use std::arch::aarch64::*;
-            let mut i = 0usize;
-            let verr = vdupq_n_s32(err);
-            let vlo = vdupq_n_s32(-(1 << 22));
-            let vhi = vdupq_n_s32(1 << 22);
-            let wp = ws.as_mut_ptr();
-            let xp = xs.as_ptr();
-            while i + 8 <= n {
-                let w0 = vld1q_s32(wp.add(i));
-                let x0 = vld1q_s32(xp.add(i));
-                let w1 = vld1q_s32(wp.add(i + 4));
-                let x1 = vld1q_s32(xp.add(i + 4));
-                let d0 = vshrq_n_s32::<12>(vmulq_s32(verr, x0));
-                let d1 = vshrq_n_s32::<12>(vmulq_s32(verr, x1));
-                let n0 = vminq_s32(vmaxq_s32(vaddq_s32(w0, d0), vlo), vhi);
-                let n1 = vminq_s32(vmaxq_s32(vaddq_s32(w1, d1), vlo), vhi);
-                vst1q_s32(wp.add(i), n0);
-                vst1q_s32(wp.add(i + 4), n1);
-                i += 8;
+    {
+        macro_rules! simd_upd {
+            ($sh:expr) => {
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0usize;
+                    let verr = vdupq_n_s32(err);
+                    let vlo = vdupq_n_s32(-(1 << 22));
+                    let vhi = vdupq_n_s32(1 << 22);
+                    let wp = ws.as_mut_ptr();
+                    let xp = xs.as_ptr();
+                    while i + 8 <= n {
+                        let w0 = vld1q_s32(wp.add(i));
+                        let x0 = vld1q_s32(xp.add(i));
+                        let w1 = vld1q_s32(wp.add(i + 4));
+                        let x1 = vld1q_s32(xp.add(i + 4));
+                        let d0 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x0));
+                        let d1 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x1));
+                        let n0 = vminq_s32(vmaxq_s32(vaddq_s32(w0, d0), vlo), vhi);
+                        let n1 = vminq_s32(vmaxq_s32(vaddq_s32(w1, d1), vlo), vhi);
+                        vst1q_s32(wp.add(i), n0);
+                        vst1q_s32(wp.add(i + 4), n1);
+                        i += 8;
+                    }
+                    while i + 4 <= n {
+                        let w = vld1q_s32(wp.add(i));
+                        let x = vld1q_s32(xp.add(i));
+                        let d = vshrq_n_s32::<$sh>(vmulq_s32(verr, x));
+                        let nw = vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi);
+                        vst1q_s32(wp.add(i), nw);
+                        i += 4;
+                    }
+                    while i < n {
+                        let d = (err * *xp.add(i)) >> $sh;
+                        *wp.add(i) = (*wp.add(i) + d).clamp(-(1 << 22), 1 << 22);
+                        i += 1;
+                    }
+                }
+            };
+        }
+        match lr_shift {
+            10 => {
+                simd_upd!(10);
+                return;
             }
-            while i + 4 <= n {
-                let w = vld1q_s32(wp.add(i));
-                let x = vld1q_s32(xp.add(i));
-                let d = vshrq_n_s32::<12>(vmulq_s32(verr, x));
-                let nw = vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi);
-                vst1q_s32(wp.add(i), nw);
-                i += 4;
+            11 => {
+                simd_upd!(11);
+                return;
             }
-            while i < n {
-                let d = (err * *xp.add(i)) >> 12;
-                *wp.add(i) = (*wp.add(i) + d).clamp(-(1 << 22), 1 << 22);
-                i += 1;
+            12 => {
+                simd_upd!(12);
+                return;
             }
-            return;
+            13 => {
+                simd_upd!(13);
+                return;
+            }
+            _ => {}
         }
     }
     for i in 0..n {
@@ -185,11 +209,56 @@ impl Mixer {
             n,
             n_sets,
             w: vec![(65536 / init_div.max(1) as i32).max(1); n * n_sets],
+            use_count: vec![0; n_sets],
+            uses: vec![0; n_sets],
             inputs: vec![0; n],
             squash_tbl: std::sync::LazyLock::force(&crate::tables::SQUASH),
             sel: 0,
             pr: 2048,
             lr_shift: lr_shift.clamp(8, 24),
+        }
+    }
+
+    #[inline]
+    pub fn bump_use(&mut self) {
+        let s = self.sel;
+        if let Some(c) = self.uses.get_mut(s) {
+            *c = c.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn use_count_sel(&self) -> u16 {
+        self.uses[self.sel]
+    }
+
+    /// Weight update with an explicit per-call learning-rate shift.
+    #[inline]
+    pub fn update_with_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
+        let err = (bit as i32) * 4096 - self.pr;
+        let base = self.sel * self.n;
+        let ws = &mut self.w[base..base + self.n];
+        update_weights(ws, inputs, err, lr_shift);
+    }
+
+    /// Coarse-to-fine gate warmup: for the first `threshold` uses of `fine`,
+    /// keep using `coarse` and mirror the current coarse weights into the fine
+    /// row. Afterwards the fine row takes over.
+    #[inline]
+    pub fn backoff_sel(&mut self, fine: usize, coarse: usize, threshold: u16) -> usize {
+        if threshold == 0 || fine == coarse || coarse >= self.n_sets {
+            return fine;
+        }
+        let c = self.use_count[fine];
+        if c < threshold {
+            self.use_count[fine] = c + 1;
+            let n = self.n;
+            let fb = fine * n;
+            let cb = coarse * n;
+            self.w.copy_within(cb..cb + n, fb);
+            coarse
+        } else {
+            fine
         }
     }
 

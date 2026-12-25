@@ -19,6 +19,20 @@ pub const N_MODELS: usize = 20;
 pub const N_MODELS_V10: usize = 22;
 pub const N_MODELS_V11: usize = 26;
 
+/// Per-gate adaptive learning-rate schedule for the revision-6 flat-top5
+/// mixer. Newly allocated fine gates learn quickly, then settle to the base
+/// 2^-12 rate.
+#[inline]
+fn flat_top5_lr_shift(uses: u16) -> u32 {
+    if uses <= 2048 {
+        10
+    } else if uses <= 8192 {
+        11
+    } else {
+        12
+    }
+}
+
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
 /// Each expert proposes the byte that a simple spatial predictor expects. Its
@@ -1986,6 +2000,10 @@ pub struct Model<
     flat_v2: bool,
     flat_act: u8,
     flat_med_ref: u8,
+    flat_orient: u8,
+    flat_plateau: u8,
+    /// Revision-6 flat-top5 mixer (richer gates, adaptive learning rates).
+    flat_mix_v3: bool,
     flat_logits: [i32; 4],
     flat_res_idx: usize,
     flat_res: Option<CounterTable>,
@@ -2824,6 +2842,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask
                 & (crate::codec::FLAT_TOP5_DEDICATED_FEATURE | crate::codec::FLAT_TOP5_V2_FEATURE)
                 != 0;
+        let flat_mix_v3 = pred_compact
+            && config.feature_mask & crate::codec::FLAT_TOP5_V2_FEATURE != 0
+            && crate::codec::flat_revision(config.feature_mask) >= 6;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -2843,39 +2864,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             n_inputs
         };
-        let mixer = Mixer::with_lr_scaled(
-            mixer_n,
-            mixer_init_div,
-            4 * 4 * 4 * 16 * 8,
-            tuning.lr_shift,
-        );
+        let lr1 = tuning.lr_shift;
+        let mix1_sets = if pred_compact {
+            512
+        } else {
+            4 * 4 * 4 * 16 * 8
+        };
+        let mix2_sets = if flat_mix_v3 { 32768 } else { 512 };
+        let mixer = Mixer::with_lr_scaled(mixer_n, mixer_init_div, mix1_sets, lr1);
         let mixer_pred = if pred_compact {
-            Some(Mixer::with_lr_scaled(
-                12,
-                10,
-                4 * 4 * 4 * 16 * 8,
-                tuning.lr_shift,
-            ))
+            Some(Mixer::with_lr_scaled(12, 10, mix2_sets, lr1))
         } else {
             None
         };
         let mixer3 = if pred_compact {
-            Some(Mixer::with_lr_scaled(
-                12,
-                10,
-                4 * 4 * 4 * 16 * 8,
-                tuning.lr_shift,
-            ))
+            Some(Mixer::with_lr_scaled(12, 10, 512, lr1))
         } else {
             None
         };
+        let out_sets = 4 * 4 * 4 * 16 * 8;
+        let lr_out = if flat_mix_v3 { 13 } else { tuning.lr_shift };
         let mixer_out = if pred_compact {
-            Some(Mixer::with_lr_scaled(
-                4,
-                3,
-                4 * 4 * 4 * 16 * 8,
-                tuning.lr_shift,
-            ))
+            Some(Mixer::with_lr_scaled(4, 3, out_sets, lr_out))
         } else {
             None
         };
@@ -2910,6 +2920,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v2,
             flat_act: 0,
             flat_med_ref: 0,
+            flat_orient: 0,
+            flat_plateau: 0,
+            flat_mix_v3,
             flat_logits: [0; 4],
             flat_res_idx: 0,
             flat_res,
@@ -6854,8 +6867,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             12..=31 => 2,
             _ => 3,
         };
+        let dgrad = dv - dh;
+        let orient = if dgrad > 32 {
+            0u8
+        } else if dgrad > 0 {
+            1
+        } else if dgrad > -32 {
+            2
+        } else {
+            3
+        };
+        let plateau = if l != ll {
+            0u8
+        } else if ll != lll {
+            1
+        } else if lll != llll {
+            2
+        } else {
+            3
+        };
         self.flat_act = act as u8;
         self.flat_med_ref = med as u8;
+        self.flat_orient = orient;
+        self.flat_plateau = plateau;
 
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
@@ -11725,16 +11759,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_res_idx = idx;
             self.inputs[11] = self.stretch_tbl[p as usize] as i32;
         }
-        let nsets = self.mixer.n_sets - 1;
-        let sel = (self.mix_gate + bitpos as usize).min(nsets);
-        let sel2 = ((self.ch * 16 + (self.med_q as usize & 15)) * 8 + bitpos as usize).min(nsets);
-        let sel3 = ((self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8 + bitpos as usize)
-            .min(nsets);
+        let ch = self.ch;
+        let gate_state = (self.sel_base >> 2) & 3;
+        let pstate = self.sel_base & 3;
+        let act = self.flat_act as usize;
+        let med = self.med_q as usize & 15;
+        let lbh = (self.left_byte as usize) >> 4;
+        let orient = self.flat_orient as usize;
+        let plateau = self.flat_plateau as usize;
+        let n1 = self.mixer.n_sets - 1;
+        let sel = (self.mix_gate + bitpos as usize).min(n1);
+        let n2 = self.mixer_pred.as_ref().unwrap().n_sets - 1;
+        let sel2 = if self.flat_mix_v3 {
+            (((((ch * 16 + med) * 4 + act) * 4 + orient) * 4 + gate_state) * 8
+                + bitpos as usize)
+                .min(n2)
+        } else {
+            (((ch * 16 + med) * 8) + bitpos as usize).min(n2)
+        };
+        let n3 = self.mixer3.as_ref().unwrap().n_sets - 1;
+        let sel3 = (((ch * 16 + lbh) * 8) + bitpos as usize).min(n3);
+        let no = self.mixer_out.as_ref().unwrap().n_sets - 1;
+        let out_sel = if self.flat_mix_v3 {
+            let fine = (((((ch * 4 + gate_state) * 4 + act) * 4 + plateau) * 4 + pstate) * 8
+                + bitpos as usize)
+                .min(no);
+            let coarse = (ch * 8 + bitpos as usize).min(no);
+            self.mixer_out
+                .as_mut()
+                .unwrap()
+                .backoff_sel(fine, coarse, 16)
+        } else {
+            (ch * 8 + bitpos as usize).min(no)
+        };
         self.mixer.sel = sel;
         self.mixer_pred.as_mut().unwrap().sel = sel2;
         self.mixer3.as_mut().unwrap().sel = sel3;
-        self.mixer_out.as_mut().unwrap().sel =
-            (self.ch * 8 + bitpos as usize).min(nsets);
+        self.mixer_out.as_mut().unwrap().sel = out_sel;
+        if self.flat_mix_v3 {
+            self.mixer.bump_use();
+            self.mixer_pred.as_mut().unwrap().bump_use();
+            self.mixer3.as_mut().unwrap().bump_use();
+            self.mixer_out.as_mut().unwrap().bump_use();
+        }
         let view = &self.inputs[..12];
         let pr_a = self.mixer.predict_n12(view);
         let pr_b = self.mixer_pred.as_mut().unwrap().predict_n12(view);
@@ -11805,14 +11872,43 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let view = &self.inputs[..12];
-        {
+        if self.flat_mix_v3 {
+            let s1 = flat_top5_lr_shift(self.mixer.use_count_sel());
+            let s2 = flat_top5_lr_shift(self.mixer_pred.as_ref().unwrap().use_count_sel());
+            let s3 = flat_top5_lr_shift(self.mixer3.as_ref().unwrap().use_count_sel());
+            if s1 == 12 && s2 == 12 && s3 == 12 {
+                let m1 = &mut self.mixer;
+                let m2 = self.mixer_pred.as_mut().unwrap();
+                let m3 = self.mixer3.as_mut().unwrap();
+                Mixer::update_three_n12(m1, m2, m3, bit, view);
+            } else {
+                self.mixer.update_with_shift(bit, view, s1);
+                self.mixer_pred
+                    .as_mut()
+                    .unwrap()
+                    .update_with_shift(bit, view, s2);
+                self.mixer3
+                    .as_mut()
+                    .unwrap()
+                    .update_with_shift(bit, view, s3);
+            }
+        } else {
             let m1 = &mut self.mixer;
             let m2 = self.mixer_pred.as_mut().unwrap();
             let m3 = self.mixer3.as_mut().unwrap();
             Mixer::update_three_n12(m1, m2, m3, bit, view);
         }
         let logits = self.flat_logits;
-        self.mixer_out.as_mut().unwrap().update_n4(bit, &logits);
+        if self.flat_mix_v3 {
+            let uses = self.mixer_out.as_ref().unwrap().use_count_sel();
+            let sh = if uses <= 4096 { 12 } else { 13 };
+            self.mixer_out
+                .as_mut()
+                .unwrap()
+                .update_with_shift(bit, &logits, sh);
+        } else {
+            self.mixer_out.as_mut().unwrap().update_n4(bit, &logits);
+        }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
     }
