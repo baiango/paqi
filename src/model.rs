@@ -2788,12 +2788,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mix_n = bias_pos + 1;
         let counter_row = CounterTable::row_for_limit(tuning.limit);
         let new_flat = config.kind == crate::codec::KIND_FLAT_V2
-            && (config.feature_mask >> crate::codec::FLAT_REV_SHIFT) >= 5;
+            && crate::codec::flat_revision(config.feature_mask) >= 5;
         let flat_fmask = if new_flat { 0 } else { FLAT_VARIANT_MASK };
         let new_default = tuning.model_tier >= 1
             && tuning.format_version >= 18
             && (config.kind == 0 || config.kind == crate::codec::KIND_ALPHA);
-        let pred_mask = if new_flat {
+        let flat_top5 = config.kind == crate::codec::KIND_FLAT_V2
+            && config.feature_mask & crate::codec::FLAT_TOP5_FEATURE != 0;
+        let pred_mask = if flat_top5 {
+            crate::codec::FLAT_TOP5_PREDICTOR_MASK
+        } else if new_flat {
             (1u64 << 25) - 1
         } else if new_default {
             (1u64 << 17) - 1

@@ -342,10 +342,21 @@ pub(crate) const RGB_FLAT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_REV_SHIFT: u32 = 6;
 pub(crate) const FLAT_REV_MASK: u32 = 7 << FLAT_REV_SHIFT;
+/// Experimental kind-8 feature bit: keep only the five flat predictor slots
+/// with the largest leave-one-out contribution on the VN low-contrast set.
+pub(crate) const FLAT_TOP5_FEATURE: u32 = 1 << 9;
+/// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
+pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
+    (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 23);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 =
-    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_REV_MASK;
+    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_REV_MASK | FLAT_TOP5_FEATURE;
+
+#[inline]
+pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
+    (feature_mask & FLAT_REV_MASK) >> FLAT_REV_SHIFT
+}
 
 #[inline]
 pub(crate) fn is_flat_kind(kind: u8) -> bool {
@@ -438,7 +449,7 @@ fn validate_v19_header(
             if feature_mask & FLAT_JOINT_FEATURE == 0 {
                 return Err("v19 kind 8 requires the joint plateau feature".into());
             }
-            let rev = feature_mask >> FLAT_REV_SHIFT;
+            let rev = flat_revision(feature_mask);
             if rev != 0 && rev != 4 && rev != 5 {
                 return Err("v19 kind 8 unsupported revision".into());
             }
@@ -1498,9 +1509,12 @@ pub enum ImageProfile {
     /// Default balanced path: kind-6 alpha shortcuts when eligible, otherwise v18.
     #[default]
     Default,
-    /// Explicit flat-image profile: dedicated kind-7 flat predictor set plus
+    /// Explicit flat-image profile: dedicated kind-8 flat predictor set plus
     /// the RGB flat-region plateau route.
     Flat,
+    /// Experimental flat profile restricted to the top five flat predictor
+    /// slots (23, 21, 4, 16, 9) selected by leave-one-out ablation.
+    FlatTop5,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1559,11 +1573,14 @@ pub fn encode_with_profile(
                         return encode_kind6(img, suggest_ext, tuning, mask);
                     }
                 }
-                ImageProfile::Flat => {
+                ImageProfile::Flat | ImageProfile::FlatTop5 => {
                     if let Some(mask) = select_flat_mask(img) {
-                        let fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
+                        let mut fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
                             | FLAT_JOINT_FEATURE
                             | (5 << FLAT_REV_SHIFT);
+                        if profile == ImageProfile::FlatTop5 {
+                            fm |= FLAT_TOP5_FEATURE;
+                        }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
                 }
@@ -1688,7 +1705,7 @@ fn encode_flat_v2(
     {
         return Err("invalid kind-8 feature mask".into());
     }
-    let rev = feature_mask >> FLAT_REV_SHIFT;
+    let rev = flat_revision(feature_mask);
     if rev != 0 && rev != 4 && rev != 5 {
         return Err("unsupported kind-8 revision".into());
     }
@@ -2484,7 +2501,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         None
     };
     let omit_forced = config.kind == KIND_FLAT_V2
-        && (config.feature_mask >> FLAT_REV_SHIFT) >= 4;
+        && flat_revision(config.feature_mask) >= 4;
     if config.channel_planar {
         // One continuous stream, one channel plane after another.
         for c in 0..ch {
@@ -2772,7 +2789,7 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         None
     };
     let omit_forced = config.kind == KIND_FLAT_V2
-        && (config.feature_mask >> FLAT_REV_SHIFT) >= 4;
+        && flat_revision(config.feature_mask) >= 4;
     if config.channel_planar {
         for c in 0..ch {
             idx = c;
