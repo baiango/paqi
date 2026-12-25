@@ -29,7 +29,7 @@ OPTIONS:
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
-      --config <name>   input profile: default (image), flat (flat predictor set), flat-top5 (flat + top 5 predictors), or av2 (AVM OBU -> PAQI)
+      --config <name>   input profile: default (image), flat (flat predictor set), flat-top5 / flat-top5-v2 (flat + top 5 predictors), or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
@@ -80,6 +80,7 @@ enum ConfigKind {
     Default,
     Flat,
     FlatTop5,
+    FlatTop5V2,
     Av2,
 }
 
@@ -121,15 +122,16 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                     Some("default") => ConfigKind::Default,
                     Some("flat") => ConfigKind::Flat,
                     Some("flat-top5") => ConfigKind::FlatTop5,
+                    Some("flat-top5-v2") => ConfigKind::FlatTop5V2,
                     Some("av2") => ConfigKind::Av2,
                     Some(other) => {
                         return Err(format!(
-                            "unknown config '{other}' (expected default, flat, flat-top5, or av2)"
+                            "unknown config '{other}' (expected default, flat, flat-top5, flat-top5-v2, or av2)"
                         ))
                     }
                     None => {
                         return Err(
-                            "--config needs a name (default, flat, flat-top5, or av2)".into(),
+                            "--config needs a name (default, flat, flat-top5, flat-top5-v2, or av2)".into(),
                         )
                     }
                 };
@@ -193,7 +195,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     if a.config == ConfigKind::Av2 {
         return compress_av2(&a);
     }
-    if !matches!(a.config, ConfigKind::Flat | ConfigKind::FlatTop5)
+    if !matches!(a.config, ConfigKind::Flat | ConfigKind::FlatTop5 | ConfigKind::FlatTop5V2)
         && !a.pixels
         && is_jpeg_file(&a.input)
     {
@@ -221,9 +223,10 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let profile_label = match a.config {
         ConfigKind::Flat => "flat profile",
         ConfigKind::FlatTop5 => "flat profile + top 5 predictors",
+        ConfigKind::FlatTop5V2 => "flat profile + top 5 predictors v2",
         _ => "fixed path",
     };
-    let pred_label = if a.config == ConfigKind::FlatTop5 {
+    let pred_label = if matches!(a.config, ConfigKind::FlatTop5 | ConfigKind::FlatTop5V2) {
         "5 predictors"
     } else {
         "30 predictors"
@@ -241,6 +244,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let profile = match a.config {
         ConfigKind::Flat => ImageProfile::Flat,
         ConfigKind::FlatTop5 => ImageProfile::FlatTop5,
+        ConfigKind::FlatTop5V2 => ImageProfile::FlatTop5V2,
         _ => ImageProfile::Default,
     };
     let t1 = Instant::now();

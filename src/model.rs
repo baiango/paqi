@@ -1983,6 +1983,11 @@ pub struct Model<
     pred_compact: bool,
     /// Mixer input offset for each predictor slot (or 255 when disabled).
     pred_pos: [u8; NP],
+    flat_v2: bool,
+    flat_act: u8,
+    flat_med_ref: u8,
+    flat_res_idx: usize,
+    flat_res: Option<CounterTable>,
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
@@ -2757,8 +2762,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if tuning.format_version >= 11 {
             tuning.model_mask |= 0x3f0_0000;
         }
+        let flat_v2 = config.kind == crate::codec::KIND_FLAT_V2
+            && config.feature_mask & crate::codec::FLAT_TOP5_V2_FEATURE != 0;
+
         if config.kind == crate::codec::KIND_FLAT_V2
-            && config.feature_mask & crate::codec::FLAT_TOP5_DEDICATED_FEATURE != 0
+            && config.feature_mask
+                & (crate::codec::FLAT_TOP5_DEDICATED_FEATURE | crate::codec::FLAT_TOP5_V2_FEATURE)
+                != 0
         {
             tuning.model_mask = crate::codec::FLAT_TOP5_CONTEXT_MASK;
         }
@@ -2810,7 +2820,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_top5_legacy = config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask & crate::codec::FLAT_TOP5_FEATURE != 0;
         let pred_compact = config.kind == crate::codec::KIND_FLAT_V2
-            && config.feature_mask & crate::codec::FLAT_TOP5_DEDICATED_FEATURE != 0;
+            && config.feature_mask
+                & (crate::codec::FLAT_TOP5_DEDICATED_FEATURE | crate::codec::FLAT_TOP5_V2_FEATURE)
+                != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -2866,6 +2878,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             None
         };
+        let flat_res = if flat_v2 {
+            Some(CounterTable::with_limit(12, 15))
+        } else {
+            None
+        };
         let mut pred_pos = [0u8; NP];
         if pred_compact {
             let mut n = 0u8;
@@ -2889,6 +2906,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_mask,
             pred_compact,
             pred_pos,
+            flat_v2,
+            flat_act: 0,
+            flat_med_ref: 0,
+            flat_res_idx: 0,
+            flat_res,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
@@ -6785,20 +6807,53 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (l, ul)
         };
-        let med = med_predict(l, u, ul);
-        let dh = (l as i32 - ll as i32).abs()
-            + (u as i32 - ul as i32).abs()
-            + (ur as i32 - u as i32).abs();
-        let dv = (l as i32 - ul as i32).abs()
-            + (u as i32 - uu as i32).abs()
-            + (ur as i32 - nne as i32).abs();
+        let v2 = self.flat_v2;
+        let chroma = c == 0 || c == 2;
+        let med = if v2 && chroma {
+            let lw = l as i32;
+            let uw = lw + flat_s(u as i32 - lw);
+            let ulw = lw + flat_s(ul as i32 - lw);
+            flat_b(flat_m(lw, uw, ulw)) as u32
+        } else {
+            med_predict(l, u, ul)
+        };
+        let dabs = |a: u32, b: u32| -> i32 {
+            let d = if v2 && chroma {
+                flat_s(a as i32 - b as i32)
+            } else {
+                a as i32 - b as i32
+            };
+            d.abs()
+        };
+        let dh = dabs(l, ll) + dabs(u, ul) + dabs(ur, u);
+        let dv = dabs(l, ul) + dabs(u, uu) + dabs(ur, nne);
         let gap = if dv - dh > 32 {
             l
         } else if dv - dh < -32 {
             u
+        } else if v2 && chroma {
+            let lw = l as i32;
+            let uw = lw + flat_s(u as i32 - lw);
+            let urw = lw + flat_s(ur as i32 - lw);
+            let ulw = lw + flat_s(ul as i32 - lw);
+            flat_b((lw + uw) / 2 + (urw - ulw) / 4) as u32
         } else {
             ((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4).clamp(0, 255) as u32
         };
+        let activity = if v2 && chroma {
+            flat_s(l as i32 - u as i32).unsigned_abs()
+                + flat_s(u as i32 - ul as i32).unsigned_abs()
+        } else {
+            (l as i32 - u as i32).unsigned_abs() + (u as i32 - ul as i32).unsigned_abs()
+        };
+        let act = match activity {
+            0..=3 => 0,
+            4..=11 => 1,
+            12..=31 => 2,
+            _ => 3,
+        };
+        self.flat_act = act as u8;
+        self.flat_med_ref = med as u8;
 
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
@@ -6841,7 +6896,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ll32 = ll as i32;
         let uu32 = uu as i32;
         let uuu32 = uuu as i32;
-        let chroma = c == 0 || c == 2;
         let out = |v: i32| -> u32 {
             if chroma {
                 flat_b(v) as u32
@@ -6856,7 +6910,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 raw as i32
             }
         };
-        self.preds[0].set(if u == uu { u } else { med });
+        let p0 = if u == uu { u } else { med };
+        self.preds[0].set(p0);
         self.preds[1].set(gap);
         let old_edge = if dv - dh > 12 {
             l
@@ -6954,15 +7009,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             old23
         };
         self.preds[4].set(p23);
-
-        let activity =
-            (l as i32 - u as i32).unsigned_abs() + (u as i32 - ul as i32).unsigned_abs();
-        let act = match activity {
-            0..=3 => 0,
-            4..=11 => 1,
-            12..=31 => 2,
-            _ => 3,
-        };
         self.ch = c.min(3);
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
@@ -11647,6 +11693,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.inputs[pred_base + o] = unsafe { *tbl.get_unchecked(p as usize) as i32 };
             n += 1;
         }
+        if self.flat_v2 {
+            let plow = prefix ^ (1u32 << bitpos);
+            let lo = (plow << (8 - bitpos)) as i32;
+            let mid = lo + (1i32 << (7 - bitpos));
+            let pbyte = self.flat_med_ref as i32;
+            let chroma = self.cur_c == 0 || self.cur_c == 2;
+            let d = if chroma {
+                -flat_s(pbyte - mid)
+            } else {
+                mid - pbyte
+            };
+            let a = d.unsigned_abs();
+            let mag = match a {
+                0..=7 => a,
+                8..=15 => 8 + ((a - 8) >> 1),
+                16..=31 => 12,
+                32..=63 => 13,
+                64..=127 => 14,
+                _ => 15,
+            };
+            let bin = (mag + 16 * (d < 0) as u32) as usize;
+            let idx = (((self.cur_c as usize * 8 + bitpos as usize) * 4
+                + self.flat_act as usize)
+                * 32
+                + bin)
+                & 4095;
+            let p = self.flat_res.as_ref().unwrap().p(idx);
+            self.flat_res_idx = idx;
+            self.inputs[11] = self.stretch_tbl[p as usize] as i32;
+        }
         let nsets = self.mixer.n_sets - 1;
         let sel = (self.mix_gate + bitpos as usize).min(nsets);
         let sel2 = ((self.ch * 16 + (self.med_q as usize & 15)) * 8 + bitpos as usize).min(nsets);
@@ -11692,6 +11768,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let e = self.live_preds[k] as usize;
             unsafe { self.preds.get_unchecked_mut(e) }.update_desc(bit, target);
             k += 1;
+        }
+        if self.flat_v2 {
+            if let Some(res) = self.flat_res.as_mut() {
+                res.update(self.flat_res_idx, bit);
+            }
         }
         let view = &self.inputs[..12];
         self.mixer.update_with(bit, view);
