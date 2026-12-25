@@ -345,13 +345,24 @@ pub(crate) const FLAT_REV_MASK: u32 = 7 << FLAT_REV_SHIFT;
 /// Experimental kind-8 feature bit: keep only the five flat predictor slots
 /// with the largest leave-one-out contribution on the VN low-contrast set.
 pub(crate) const FLAT_TOP5_FEATURE: u32 = 1 << 9;
+/// Dedicated five-predictor flat path: computes only five byte predictors and
+/// packs them into contiguous mixer slots. Kept separate so earlier sparse
+/// streams still decode.
+pub(crate) const FLAT_TOP5_DEDICATED_FEATURE: u32 = 1 << 10;
 /// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
 pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
     (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 23);
+/// Four context models selected by greedy ablation on the VN set:
+/// 12 (cross-channel), 1 (left), 8 (2x2 quantised), 13 (two-channel).
+pub(crate) const FLAT_TOP5_CONTEXT_MASK: u32 =
+    (1 << 1) | (1 << 8) | (1 << 12) | (1 << 13);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
-pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 =
-    ALPHA_FEATURES_IMPLEMENTED | FLAT_JOINT_FEATURE | FLAT_REV_MASK | FLAT_TOP5_FEATURE;
+pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
+    | FLAT_JOINT_FEATURE
+    | FLAT_REV_MASK
+    | FLAT_TOP5_FEATURE
+    | FLAT_TOP5_DEDICATED_FEATURE;
 
 #[inline]
 pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
@@ -1579,7 +1590,7 @@ pub fn encode_with_profile(
                             | FLAT_JOINT_FEATURE
                             | (5 << FLAT_REV_SHIFT);
                         if profile == ImageProfile::FlatTop5 {
-                            fm |= FLAT_TOP5_FEATURE;
+                            fm |= FLAT_TOP5_DEDICATED_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }

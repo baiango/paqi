@@ -1978,12 +1978,20 @@ pub struct Model<
     counter_row: &'static [u32; 256],
     flat_fmask: u32,
     pred_mask: u64,
+    /// Pack the live flat predictor inputs contiguously in the mixer input
+    /// array instead of leaving them at their predictor-slot indices.
+    pred_compact: bool,
+    /// Mixer input offset for each predictor slot (or 255 when disabled).
+    pred_pos: [u8; NP],
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
     /// R43: active context hashes packed by dense active ordinal.
     dense_hashes: [u32; NM],
     mixer: Mixer,
+    /// Dedicated flat-top5 second-level mixers: predictor mixer and output mixer.
+    mixer_pred: Option<Mixer>,
+    mixer_out: Option<Mixer>,
     matchm: MatchModel,
     indirect: IndirectModel,
     tuning: Tuning,
@@ -2748,6 +2756,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if tuning.format_version >= 11 {
             tuning.model_mask |= 0x3f0_0000;
         }
+        if config.kind == crate::codec::KIND_FLAT_V2
+            && config.feature_mask & crate::codec::FLAT_TOP5_DEDICATED_FEATURE != 0
+        {
+            tuning.model_mask = crate::codec::FLAT_TOP5_CONTEXT_MASK;
+        }
         let mut table_bits: Vec<u32> = match NM {
             N_MODELS => TABLE_BITS.to_vec(),
             N_MODELS_V10 => TABLE_BITS_V10.to_vec(),
@@ -2793,9 +2806,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let new_default = tuning.model_tier >= 1
             && tuning.format_version >= 18
             && (config.kind == 0 || config.kind == crate::codec::KIND_ALPHA);
-        let flat_top5 = config.kind == crate::codec::KIND_FLAT_V2
+        let flat_top5_legacy = config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask & crate::codec::FLAT_TOP5_FEATURE != 0;
-        let pred_mask = if flat_top5 {
+        let pred_compact = config.kind == crate::codec::KIND_FLAT_V2
+            && config.feature_mask & crate::codec::FLAT_TOP5_DEDICATED_FEATURE != 0;
+        let pred_mask = if pred_compact {
+            (1u64 << 5) - 1
+        } else if flat_top5_legacy {
             crate::codec::FLAT_TOP5_PREDICTOR_MASK
         } else if new_flat {
             (1u64 << 25) - 1
@@ -2804,25 +2821,70 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             u64::MAX
         };
+        let mixer_n = if pred_compact { 11 } else { mix_n };
+        let mixer_init_div = if pred_compact {
+            10
+        } else if tuning.format_version >= 14 {
+            mix_n
+        } else {
+            n_inputs
+        };
+        let mixer = Mixer::with_lr_scaled(
+            mixer_n,
+            mixer_init_div,
+            4 * 4 * 4 * 16 * 8,
+            tuning.lr_shift,
+        );
+        let mixer_pred = if pred_compact {
+            Some(Mixer::with_lr_scaled(
+                11,
+                10,
+                4 * 4 * 4 * 16 * 8,
+                tuning.lr_shift,
+            ))
+        } else {
+            None
+        };
+        let mixer_out = if pred_compact {
+            Some(Mixer::with_lr_scaled(
+                2,
+                2,
+                4 * 4 * 4 * 16 * 8,
+                tuning.lr_shift,
+            ))
+        } else {
+            None
+        };
+        let mut pred_pos = [0u8; NP];
+        if pred_compact {
+            let mut n = 0u8;
+            for e in 0..NP {
+                if (pred_mask >> e) & 1 != 0 {
+                    pred_pos[e] = n;
+                    n += 1;
+                } else {
+                    pred_pos[e] = 255;
+                }
+            }
+        } else {
+            for (e, p) in pred_pos.iter_mut().enumerate() {
+                *p = e as u8;
+            }
+        }
         Self {
             counters,
             counter_row,
             flat_fmask,
             pred_mask,
+            pred_compact,
+            pred_pos,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
             dense_hashes: [0; NM],
-            mixer: Mixer::with_lr_scaled(
-                mix_n,
-                if tuning.format_version >= 14 {
-                    mix_n
-                } else {
-                    n_inputs
-                },
-                4 * 4 * 4 * 16 * 8,
-                tuning.lr_shift,
-            ),
+            mixer,
+            mixer_pred,
+            mixer_out,
             matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: if config.has(6) {
                 IndirectModel::new_v2(total_bytes)
@@ -5853,7 +5915,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_high,
             phase,
         };
-        if self.tuning.format_version >= 17 {
+        if self.tuning.format_version >= 17 && !self.pred_compact {
             self.raw_lane_step(f, x, y);
         }
     }
@@ -6641,10 +6703,296 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.r23_last1 = y as i32;
     }
 
+    /// Dedicated start-of-byte path for the four-context, five-predictor
+    /// flat-top5 profile. It avoids the general v18 reference/hash prelude.
+    fn start_byte_flat_top5(
+        &mut self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        c: usize,
+        aux: u32,
+    ) {
+        self.cur_x = x as u32;
+        self.cur_y = y as u32;
+        self.cur_c = c as u8;
+        self.matchm.begin_byte();
+        let f = Frame::new(img);
+        let (xi, yi) = (x as isize, y as isize);
+        let interior = f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize;
+        let nb = if interior {
+            f.neighbours_interior(x, y, c)
+        } else {
+            f.neighbours_generic(xi, yi, c)
+        };
+        let Neighbours {
+            l,
+            ll,
+            lll,
+            llll,
+            u,
+            uu,
+            uuu,
+            ul,
+            ur,
+            lul,
+            uul,
+            nne,
+            uur,
+        } = nb;
+        if c == 0 && !self.channel_planar {
+            self.fill_source_cache(&f, x, y, interior, l);
+        }
+        let (pc_cur, pc_left) = if !self.channel_planar && c > 0 {
+            if interior {
+                (
+                    f.get_window(xi, yi, c - 1, true),
+                    f.get_window(xi - 1, yi, c - 1, true),
+                )
+            } else {
+                (f.get(xi, yi, c - 1), f.get(xi - 1, yi, c - 1))
+            }
+        } else {
+            (l, ul)
+        };
+        let (pc2_cur, pc2_left) = if !self.channel_planar && c > 1 {
+            if interior {
+                (
+                    f.get_window(xi, yi, c - 2, true),
+                    f.get_window(xi - 1, yi, c - 2, true),
+                )
+            } else {
+                (f.get(xi, yi, c - 2), f.get(xi - 1, yi, c - 2))
+            }
+        } else {
+            (l, ul)
+        };
+        let med = med_predict(l, u, ul);
+        let dh = (l as i32 - ll as i32).abs()
+            + (u as i32 - ul as i32).abs()
+            + (ur as i32 - u as i32).abs();
+        let dv = (l as i32 - ul as i32).abs()
+            + (u as i32 - uu as i32).abs()
+            + (ur as i32 - nne as i32).abs();
+        let gap = if dv - dh > 32 {
+            l
+        } else if dv - dh < -32 {
+            u
+        } else {
+            ((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4).clamp(0, 255) as u32
+        };
+
+        // Four active context models: slot 12 (cross-channel), slot 1
+        // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
+        let ch = c as u32 + 1;
+        let salt = mix2(
+            ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
+            0x5EED_1234,
+        );
+        self.hashes[1] = mix2(mix2(salt, l), 0x02);
+        let ql4 = l >> 4;
+        let qu4 = u >> 4;
+        let qul4 = ul >> 4;
+        let qur4 = ur >> 4;
+        self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
+        self.hashes[12] = if !self.channel_planar && c > 0 {
+            mix2(mix2(salt, pc_cur), mix2(pc_left, 0x0d))
+        } else {
+            mix2(mix2(salt, l), mix2(ll, u))
+        };
+        self.hashes[13] = if !self.channel_planar && c >= 2 {
+            if c == 2 {
+                mix2(mix2(mix2(salt, pc2_cur), mix2(pc_cur, l)), 0x0e)
+            } else {
+                let r0 = f.get(xi, yi, 0);
+                let g = f.get(xi, yi, 1);
+                mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e)
+            }
+        } else if !self.channel_planar && c == 1 {
+            mix2(mix2(salt, pc_cur), mix2(l, u))
+        } else {
+            mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
+        };
+
+        // Five byte predictors into contiguous slots 0..4.
+        let c8 = |v: i32| v.clamp(0, 255) as u32;
+        let l32 = l as i32;
+        let u32 = u as i32;
+        let ul32 = ul as i32;
+        let ur32 = ur as i32;
+        let ll32 = ll as i32;
+        let uu32 = uu as i32;
+        let uuu32 = uuu as i32;
+        let chroma = c == 0 || c == 2;
+        let out = |v: i32| -> u32 {
+            if chroma {
+                flat_b(v) as u32
+            } else {
+                flat_c(v) as u32
+            }
+        };
+        let unwrap = |raw: u32| -> i32 {
+            if chroma {
+                l32 + flat_s(raw as i32 - l32)
+            } else {
+                raw as i32
+            }
+        };
+        self.preds[0].set(if u == uu { u } else { med });
+        self.preds[1].set(gap);
+        let old_edge = if dv - dh > 12 {
+            l
+        } else if dh - dv > 12 {
+            u
+        } else {
+            c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
+        };
+        let p16 = if c < 3 && x >= 2 && y >= 2 {
+            let lu = unwrap(l);
+            let uu_w = unwrap(u);
+            let ul_w = unwrap(ul);
+            let ur_w = unwrap(ur);
+            let ll_w = unwrap(ll);
+            let uuu_w2 = unwrap(uu);
+            let lul_w = unwrap(lul);
+            let uul_w = unwrap(uul);
+            let nne_w = unwrap(nne);
+            let uur_w = unwrap(uur);
+            let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
+            let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
+            let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
+            let cul = 2
+                * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
+            let cur = 2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
+            let mut best = lu;
+            let mut best_cost = cl;
+            if cu < best_cost {
+                best_cost = cu;
+                best = uu_w;
+            }
+            if cul < best_cost {
+                best_cost = cul;
+                best = ul_w;
+            }
+            if cur < best_cost {
+                best = ur_w;
+            }
+            out(best)
+        } else {
+            old_edge
+        };
+        self.preds[2].set(p16);
+        let cc_horiz = if !self.channel_planar && c > 0 {
+            l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
+        } else {
+            c8(l32 + (l32 - ll32) / 2)
+        };
+        let p21 = if c == 2 && x > 0 && y > 0 {
+            let g0 = pc_cur as i32;
+            let d0 = pc2_cur as i32;
+            let g_l = f.get(xi - 1, yi, 1) as i32;
+            let g_u = f.get(xi, yi - 1, 1) as i32;
+            let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+            let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
+            let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
+            let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
+            let bl = flat_b(l32 + g_l);
+            let bu = flat_b(u32 + g_u);
+            let bul = flat_b(ul32 + g_ul);
+            let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
+            let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
+            flat_b(blue - g0) as u32
+        } else {
+            cc_horiz
+        };
+        self.preds[3].set(p21);
+        let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
+        let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
+            let g_l = f.get(xi - 1, yi, 1) as i32;
+            let g_u = f.get(xi, yi - 1, 1) as i32;
+            let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
+            let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+            let d0 = pc2_cur as i32;
+            let eps = [l, u, f.get(xi + 1, yi - 1, 2), ul];
+            let gs = [g_l, g_u, g_ur, g_ul];
+            let ds = [
+                f.get(xi - 1, yi, 0) as i32,
+                f.get(xi, yi - 1, 0) as i32,
+                f.get(xi + 1, yi - 1, 0) as i32,
+                f.get(xi - 1, yi - 1, 0) as i32,
+            ];
+            let g0 = pc_cur as i32;
+            let mut best = eps[0];
+            let mut best_cost = 2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
+            for k in 1..4 {
+                let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = eps[k];
+                }
+            }
+            best
+        } else {
+            old23
+        };
+        self.preds[4].set(p23);
+
+        let activity =
+            (l as i32 - u as i32).unsigned_abs() + (u as i32 - ul as i32).unsigned_abs();
+        let act = match activity {
+            0..=3 => 0,
+            4..=11 => 1,
+            12..=31 => 2,
+            _ => 3,
+        };
+        self.ch = c.min(3);
+        let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
+            let raw_high = if img.channels >= 3 && !self.channel_planar {
+                self.src_cache.raw_high
+            } else {
+                activity >= 12
+            };
+            let t_high = act >= 2;
+            match (t_high, raw_high) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (true, true) => 3,
+            }
+        } else {
+            act
+        };
+        self.left_byte = l as u8;
+        self.direct_index = aux == 0;
+        self.med_q = med >> 4;
+        self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
+        self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
+        self.mix_gate = if self.tuning.mix_med {
+            (self.sel_base * 16 + self.med_q as usize) * 8
+        } else {
+            self.sel_base * 8
+        };
+        for a in 0..self.n_active_ctx {
+            let slot = self.active_ctx[a] as usize;
+            self.dense_hashes[a] = self.hashes[slot];
+        }
+        self.n_live_preds = 5;
+        for e in 0..5 {
+            self.live_preds[e] = e as u8;
+        }
+        self.mix_end = self.pred_base + 5;
+        self.prefix = 1;
+        self.bitpos = 0;
+    }
+
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
     /// `aux` is 0 for 8 bit images / the high byte of 16 bit images, and
     /// `2*high_byte + 1` for the low byte of a 16 bit sample.
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
+        if self.pred_compact {
+            self.start_byte_flat_top5(img, x, y, c, aux);
+            return;
+        }
         let flat_kind = crate::codec::is_flat_kind(self.config.kind);
         if self.tuning.format_version >= 12 {
             self.observe_pending(img);
@@ -6911,7 +7259,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                if x >= 2 && y > 0 && x + 1 < img.width as usize {
+                if (self.pred_mask >> 30) & 1 != 0
+                    && x >= 2
+                    && y > 0
+                    && x + 1 < img.width as usize
+                {
                     let f = Frame::new(img);
                     let xi = x as isize;
                     let yi = y as isize;
@@ -9857,6 +10209,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let llll32 = llll as i32;
             let uuu32 = uuu as i32;
             let chroma = c == 0 || c == 2;
+            let en = |slot: u32| -> bool { (self.pred_mask >> slot) & 1 != 0 };
             let out = |v: i32| -> u32 {
                 if chroma {
                     flat_b(v) as u32
@@ -9876,427 +10229,504 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let qh = c8(4 * l32 - 6 * ll32 + 4 * lll32 - llll32);
             let plane = c8(l32 + u32 - ul32);
             let avg = (l + u) >> 1;
-            self.preds[0].set(if l == u && u == ul { l } else { med });
+            if en(0) {
+                self.preds[0].set(if l == u && u == ul { l } else { med });
+            }
             // F01: circular LOCO-I on D/E; G uses G22 adaptive MED bias or
             // plateau-up; alpha retains plateau-up.
-            let old_p1 = if l == u && u == uu { u } else { med };
-            let p1 = if chroma {
-                out(flat_m(l32, unwrap(u), unwrap(ul)))
-            } else if c == 1 && x > 0 && y > 0 && x + 1 < img.width as usize {
-                let sgn = |v: i32| -> usize {
-                    if v > 0 {
-                        2
-                    } else if v < 0 {
-                        0
-                    } else {
-                        1
-                    }
+            if en(1) {
+                let old_p1 = if l == u && u == uu { u } else { med };
+                let p1 = if chroma {
+                    out(flat_m(l32, unwrap(u), unwrap(ul)))
+                } else if c == 1 && x > 0 && y > 0 && x + 1 < img.width as usize {
+                    let sgn = |v: i32| -> usize {
+                        if v > 0 {
+                            2
+                        } else if v < 0 {
+                            0
+                        } else {
+                            1
+                        }
+                    };
+                    let key = sgn(l32 - ul32)
+                        + 3 * (sgn(u32 - ul32)
+                            + 3 * (sgn(ur32 - u32) + 3 * sgn(l32 - ll32)));
+                    let s = self.flat_g22[key];
+                    let m = med as i32;
+                    self.flat_g22_active = true;
+                    self.flat_g22_key = key as u8;
+                    self.flat_g22_m = m;
+                    out(m + flat_r(s, 32).clamp(-3, 3))
+                } else {
+                    old_p1
                 };
-                let key = sgn(l32 - ul32)
-                    + 3 * (sgn(u32 - ul32)
-                        + 3 * (sgn(ur32 - u32) + 3 * sgn(l32 - ll32)));
-                let s = self.flat_g22[key];
-                let m = med as i32;
-                self.flat_g22_active = true;
-                self.flat_g22_key = key as u8;
-                self.flat_g22_m = m;
-                out(m + flat_r(s, 32).clamp(-3, 3))
-            } else {
-                old_p1
-            };
-            self.preds[1].set(p1);
+                self.preds[1].set(p1);
+            }
             // F03: plateau escape by one level on exits; old plateau-diag otherwise.
             let exit = x > 0 && y > 0 && l == u && u == ul;
-            let p2 = if c < 3 && exit {
-                let lu = unwrap(l);
-                let llu = unwrap(ll);
-                let uu_w = unwrap(u);
-                let uuu_w = unwrap(uu);
-                let uru = unwrap(ur);
-                let t = (lu - llu) + (uu_w - uuu_w) + (uru - uu_w);
-                let delta = if t > 0 {
-                    1
-                } else if t < 0 {
-                    -1
-                } else if c == 1 && lu >= 224 {
-                    -1
+            if en(2) {
+                let p2 = if c < 3 && exit {
+                    let lu = unwrap(l);
+                    let llu = unwrap(ll);
+                    let uu_w = unwrap(u);
+                    let uuu_w = unwrap(uu);
+                    let uru = unwrap(ur);
+                    let t = (lu - llu) + (uu_w - uuu_w) + (uru - uu_w);
+                    let delta = if t > 0 {
+                        1
+                    } else if t < 0 {
+                        -1
+                    } else if c == 1 && lu >= 224 {
+                        -1
+                    } else {
+                        1
+                    };
+                    let mut pred = lu + delta;
+                    if out(pred) == l {
+                        pred = lu - if lu >= 128 { 1 } else { -1 };
+                    }
+                    out(pred)
+                } else if ul == u && u == ur {
+                    u
                 } else {
-                    1
+                    med
                 };
-                let mut pred = lu + delta;
-                if out(pred) == l {
-                    pred = lu - if lu >= 128 { 1 } else { -1 };
-                }
-                out(pred)
-            } else if ul == u && u == ur {
-                u
+                self.preds[2].set(p2);
+            }
+            if en(3) {
+                let old3 = if l == ll { l } else { med };
+                let p3 = if c < 3 && x >= 8 {
+                    let mut a = [0i32; 8];
+                    for i in 0..8 {
+                        let raw = f.get(xi - 8 + i as isize, yi, c);
+                        a[i] = unwrap(raw);
+                    }
+                    let dir = if a[7] > a[0] {
+                        1
+                    } else if a[7] < a[0] {
+                        -1
+                    } else {
+                        0
+                    };
+                    let mut valid = dir != 0;
+                    if valid {
+                        for i in 1..8 {
+                            let d = (a[i] - a[i - 1]) * dir;
+                            if d != 0 && d != 1 {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut chosen: Option<u32> = None;
+                    if valid {
+                        let a0 = a[0];
+                        for q in 2..=8i32 {
+                            let mut keys = [0i32; 256];
+                            let mut counts = [0i32; 256];
+                            let mut n = 0usize;
+                            let mut total = 0i32;
+                            for p in 1..q {
+                                let mut lo = 0i32;
+                                let mut hi = q - 1;
+                                for i in 0..8i32 {
+                                    let d = dir * (a[i as usize] - a0);
+                                    let lb = q * d - i * p;
+                                    let hb = q * (d + 1) - 1 - i * p;
+                                    lo = lo.max(lb);
+                                    hi = hi.min(hb);
+                                    if lo > hi {
+                                        break;
+                                    }
+                                }
+                                if lo <= hi {
+                                    for ph in lo..=hi {
+                                        let pred = a0 + dir * ((8 * p + ph) / q);
+                                        if let Some(pos) = keys[..n].iter().position(|&v| v == pred) {
+                                            counts[pos] += 1;
+                                        } else if n < 256 {
+                                            keys[n] = pred;
+                                            counts[n] = 1;
+                                            n += 1;
+                                        }
+                                        total += 1;
+                                    }
+                                }
+                            }
+                            if total > 0 {
+                                let mut best = 0usize;
+                                for j in 1..n {
+                                    if counts[j] > counts[best] {
+                                        best = j;
+                                    }
+                                }
+                                if counts[best] * 2 > total {
+                                    chosen = Some(out(keys[best]));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    chosen.unwrap_or(old3)
+                } else {
+                    old3
+                };
+                self.preds[3].set(p3);
+            }
+            if en(4) {
+                self.preds[4].set(if u == uu { u } else { med });
+            }
+            if en(5) {
+                self.preds[5].set(l);
+            }
+            if en(6) {
+                self.preds[6].set(u);
+            }
+            if en(7) {
+                self.preds[7].set(avg);
+            }
+            if en(8) {
+                self.preds[8].set(plane);
+            }
+            if en(9) {
+                self.preds[9].set(gap);
+            }
+            if en(10) {
+                self.preds[10].set(c8(2 * l32 - ll32));
+            }
+            if en(11) {
+                self.preds[11].set(c8(2 * u32 - uu32));
+            }
+            if en(12) {
+                self.preds[12].set(ph);
+            }
+            if en(13) {
+                self.preds[13].set(pv);
+            }
+            if en(14) {
+                let old14 = qh;
+                // F10: quantized long-baseline horizontal slope.
+                let p14 = if c < 3 && x >= 3 && y >= 1 {
+                    let lu = unwrap(l);
+                    let llu = unwrap(ll);
+                    let lllu = unwrap(lll);
+                    let llllu = unwrap(llll);
+                    let s = flat_r(lu - llllu, 3);
+                    let err = ((lu - llu - s).abs())
+                        .max((llu - lllu - s).abs())
+                        .max((lllu - llllu - s).abs());
+                    if err <= 1 {
+                        out(lu + s)
+                    } else {
+                        out(flat_m(lu, unwrap(u), unwrap(ul)))
+                    }
+                } else {
+                    old14
+                };
+                self.preds[14].set(p14);
+            }
+            if en(15) {
+                let pp = l32 + u32 - ul32;
+                let pa = (pp - l32).abs();
+                let pb = (pp - u32).abs();
+                let pc = (pp - ul32).abs();
+                let paeth = if pa <= pb && pa <= pc {
+                    l
+                } else if pb <= pc {
+                    u
+                } else {
+                    ul
+                };
+                self.preds[15].set(paeth);
+            }
+            // F11: four-direction edge copy; old edge-directed fallback.
+            let p16 = if en(16) {
+                let dh = (l32 - ll32).abs() + (u32 - ul32).abs() + (ur32 - u32).abs();
+                let dv =
+                    (l32 - ul32).abs() + (u32 - uu32).abs() + (ur32 - nne as i32).abs();
+                let old_edge = if dv - dh > 12 {
+                    l
+                } else if dh - dv > 12 {
+                    u
+                } else {
+                    c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
+                };
+                let p16 = if c < 3 && x >= 2 && y >= 2 {
+                    let lu = unwrap(l);
+                    let uu_w = unwrap(u);
+                    let ul_w = unwrap(ul);
+                    let ur_w = unwrap(ur);
+                    let ll_w = unwrap(ll);
+                    let uuu_w2 = unwrap(uu);
+                    let lul_w = unwrap(lul);
+                    let uul_w = unwrap(uul);
+                    let nne_w = unwrap(nne);
+                    let uur_w = unwrap(uur);
+                    let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
+                    let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
+                    let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
+                    let cul = 2
+                        * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
+                    let cur =
+                        2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
+                    let mut best = lu;
+                    let mut best_cost = cl;
+                    if cu < best_cost {
+                        best_cost = cu;
+                        best = uu_w;
+                    }
+                    if cul < best_cost {
+                        best_cost = cul;
+                        best = ul_w;
+                    }
+                    if cur < best_cost {
+                        best = ur_w;
+                    }
+                    out(best)
+                } else {
+                    old_edge
+                };
+                self.preds[16].set(p16);
+                p16
             } else {
                 med
             };
-            self.preds[2].set(p2);
-            let old3 = if l == ll { l } else { med };
-            let p3 = if c < 3 && x >= 8 {
-                let mut a = [0i32; 8];
-                for i in 0..8 {
-                    let raw = f.get(xi - 8 + i as isize, yi, c);
-                    a[i] = unwrap(raw);
-                }
-                let dir = if a[7] > a[0] {
-                    1
-                } else if a[7] < a[0] {
-                    -1
-                } else {
-                    0
-                };
-                let mut valid = dir != 0;
-                if valid {
-                    for i in 1..8 {
-                        let d = (a[i] - a[i - 1]) * dir;
-                        if d != 0 && d != 1 {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                let mut chosen: Option<u32> = None;
-                if valid {
-                    let a0 = a[0];
-                    for q in 2..=8i32 {
-                        let mut keys = [0i32; 256];
-                        let mut counts = [0i32; 256];
-                        let mut n = 0usize;
-                        let mut total = 0i32;
-                        for p in 1..q {
-                            let mut lo = 0i32;
-                            let mut hi = q - 1;
-                            for i in 0..8i32 {
-                                let d = dir * (a[i as usize] - a0);
-                                let lb = q * d - i * p;
-                                let hb = q * (d + 1) - 1 - i * p;
-                                lo = lo.max(lb);
-                                hi = hi.min(hb);
-                                if lo > hi {
-                                    break;
-                                }
-                            }
-                            if lo <= hi {
-                                for ph in lo..=hi {
-                                    let pred = a0 + dir * ((8 * p + ph) / q);
-                                    if let Some(pos) = keys[..n].iter().position(|&v| v == pred) {
-                                        counts[pos] += 1;
-                                    } else if n < 256 {
-                                        keys[n] = pred;
-                                        counts[n] = 1;
-                                        n += 1;
-                                    }
-                                    total += 1;
-                                }
-                            }
-                        }
-                        if total > 0 {
-                            let mut best = 0usize;
-                            for j in 1..n {
-                                if counts[j] > counts[best] {
-                                    best = j;
-                                }
-                            }
-                            if counts[best] * 2 > total {
-                                chosen = Some(out(keys[best]));
-                            }
-                            break;
-                        }
-                    }
-                }
-                chosen.unwrap_or(old3)
-            } else {
-                old3
-            };
-            self.preds[3].set(p3);
-            self.preds[4].set(if u == uu { u } else { med });
-            self.preds[5].set(l);
-            self.preds[6].set(u);
-            self.preds[7].set(avg);
-            self.preds[8].set(plane);
-            self.preds[9].set(gap);
-            self.preds[10].set(c8(2 * l32 - ll32));
-            self.preds[11].set(c8(2 * u32 - uu32));
-            self.preds[12].set(ph);
-            self.preds[13].set(pv);
-            self.preds[14].set(qh);
-            let old14 = qh;
-            // F10: quantized long-baseline horizontal slope.
-            let p14 = if c < 3 && x >= 3 && y >= 1 {
-                let lu = unwrap(l);
-                let llu = unwrap(ll);
-                let lllu = unwrap(lll);
-                let llllu = unwrap(llll);
-                let s = flat_r(lu - llllu, 3);
-                let err = ((lu - llu - s).abs())
-                    .max((llu - lllu - s).abs())
-                    .max((lllu - llllu - s).abs());
-                if err <= 1 {
-                    out(lu + s)
-                } else {
-                    out(flat_m(lu, unwrap(u), unwrap(ul)))
-                }
-            } else {
-                old14
-            };
-            self.preds[14].set(p14);
-            let pp = l32 + u32 - ul32;
-            let pa = (pp - l32).abs();
-            let pb = (pp - u32).abs();
-            let pc = (pp - ul32).abs();
-            let paeth = if pa <= pb && pa <= pc {
-                l
-            } else if pb <= pc {
-                u
-            } else {
-                ul
-            };
-            self.preds[15].set(paeth);
-            // F11: four-direction edge copy; old edge-directed fallback.
-            let dh = (l32 - ll32).abs() + (u32 - ul32).abs() + (ur32 - u32).abs();
-            let dv = (l32 - ul32).abs() + (u32 - uu32).abs() + (ur32 - nne as i32).abs();
-            let old_edge = if dv - dh > 12 {
-                l
-            } else if dh - dv > 12 {
-                u
-            } else {
-                c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
-            };
-            let p16 = if c < 3 && x >= 2 && y >= 2 {
-                let lu = unwrap(l);
-                let uu_w = unwrap(u);
-                let ul_w = unwrap(ul);
-                let ur_w = unwrap(ur);
-                let ll_w = unwrap(ll);
-                let uuu_w2 = unwrap(uu);
-                let lul_w = unwrap(lul);
-                let uul_w = unwrap(uul);
-                let nne_w = unwrap(nne);
-                let uur_w = unwrap(uur);
-                let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
-                let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
-                let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
-                let cul = 2
-                    * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
-                let cur = 2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
-                let mut best = lu;
-                let mut best_cost = cl;
-                if cu < best_cost {
-                    best_cost = cu;
-                    best = uu_w;
-                }
-                if cul < best_cost {
-                    best_cost = cul;
-                    best = ul_w;
-                }
-                if cur < best_cost {
-                    best = ur_w;
-                }
-                out(best)
-            } else {
-                old_edge
-            };
-            self.preds[16].set(p16);
-            self.preds[17].set(c8((ph as i32 + pv as i32) / 2));
+            if en(17) {
+                self.preds[17].set(c8((ph as i32 + pv as i32) / 2));
+            }
             let hcurv = (l32 - ll32) - (ul32 - lul as i32);
             let vcurv = (u32 - uu32) - (ul32 - uul as i32);
-            let mixed = l32 - ul32 - ll32 + lul as i32;
-            let old18 = c8(plane as i32 + (mixed + hcurv - vcurv) / 4);
-            // F02: circular plane on D/E.
-            let p18 = if c < 3 && chroma {
-                out(l32 + u32 - ul32)
-            } else {
-                old18
-            };
-            self.preds[18].set(p18);
-            let uuuu = f.get(xi, yi - 4, c) as i32;
-            self.preds[19].set(c8(4 * u32 - 6 * uu32 + 4 * uuu32 - uuuu));
-            self.preds[20].set(c8(l32 + (u32 - ul32) / 2));
-            let cc_horiz = if !self.channel_planar && c > 0 {
-                l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
-            } else {
-                c8(l32 + (l32 - ll32) / 2)
-            };
-            let old21 = cc_horiz;
-            // F20: red residual transferred into blue on lane 2.
-            let p21 = if c == 2 && x > 0 && y > 0 {
-                let g0 = pc_cur as i32;
-                let d0 = pc2_cur as i32;
-                let g_l = f.get(xi - 1, yi, 1) as i32;
-                let g_u = f.get(xi, yi - 1, 1) as i32;
-                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
-                let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
-                let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
-                let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
-                let bl = flat_b(l32 + g_l);
-                let bu = flat_b(u32 + g_u);
-                let bul = flat_b(ul32 + g_ul);
-                let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
-                let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
-                flat_b(blue - g0) as u32
-            } else {
-                old21
-            };
-            self.preds[21].set(p21);
-            self.preds[22].set(c8(l32 + 3 * (u32 - ul32) / 4));
-            let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
-            // F22: green-guided chroma edge copy on lane 2.
-            let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
-                let g_l = f.get(xi - 1, yi, 1) as i32;
-                let g_u = f.get(xi, yi - 1, 1) as i32;
-                let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
-                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
-                let d0 = pc2_cur as i32;
-                let eps = [l, u, f.get(xi + 1, yi - 1, 2), ul];
-                let gs = [g_l, g_u, g_ur, g_ul];
-                let ds = [
-                    f.get(xi - 1, yi, 0) as i32,
-                    f.get(xi, yi - 1, 0) as i32,
-                    f.get(xi + 1, yi - 1, 0) as i32,
-                    f.get(xi - 1, yi - 1, 0) as i32,
-                ];
-                let g0 = pc_cur as i32;
-                let mut best = eps[0];
-                let mut best_cost =
-                    2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
-                for k in 1..4 {
-                    let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best = eps[k];
-                    }
-                }
-                best
-            } else {
-                old23
-            };
-            self.preds[23].set(p23);
-            let mut mp = [med as i32, plane as i32, ph as i32, pv as i32];
-            mp.sort_unstable();
-            self.preds[24].set(c8((mp[1] + mp[2]) / 2));
-            let tile_total = self.flat_block_total[c.min(3)] as i32;
-            let tile_mode_cnt = self.flat_block_mode_cnt[c.min(3)] as i32;
-            let dl = (l32 - ll32).abs();
-            let du = (u32 - uu32).abs();
-            let tile_pred = if tile_total >= 4 && tile_mode_cnt * 2 >= tile_total {
-                self.flat_block_mode[c.min(3)] as u32
-            } else if dl < du {
-                c8(2 * l32 - ll32)
-            } else if du < dl {
-                c8(2 * u32 - uu32)
-            } else if (l32 - uu32).abs() < (u32 - ul32).abs() {
-                l
-            } else {
-                plane
-            };
-            let old26 = c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2);
-            // G08: last occurrence of an exact spatial context.
-            let p26 = if c < 3 && x >= 2 && y >= 1 && x + 1 < img.width as usize {
-                let key = (l as u64)
-                    | ((ll as u64) << 8)
-                    | ((u as u64) << 16)
-                    | ((ul as u64) << 24)
-                    | ((ur as u64) << 32);
-                let lane = c.min(3);
-                let idx = lane * 16384
-                    + ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize);
-                self.flat_g08_active = true;
-                self.flat_g08_idx = idx;
-                self.flat_g08_key = key;
-                let e = self.flat_g08[idx];
-                if e.valid && e.tag == key && e.conf >= 2 {
-                    self.flat_g08_ok = true;
-                    e.byte as u32
+            let p18 = if en(18) {
+                let mixed = l32 - ul32 - ll32 + lul as i32;
+                let old18 = c8(plane as i32 + (mixed + hcurv - vcurv) / 4);
+                // F02: circular plane on D/E.
+                let p18 = if c < 3 && chroma {
+                    out(l32 + u32 - ul32)
                 } else {
-                    old26
-                }
-            } else {
-                old26
-            };
-            self.preds[26].set(p26);
-            let old27 = c8(plane as i32 + (hcurv + vcurv) / 4);
-            // F05: symmetric mixed-derivative surface.
-            let p27 = if c < 3 && x >= 2 && y >= 2 {
-                let lu = unwrap(l);
-                let llu = unwrap(ll);
-                let ulu = unwrap(ul);
-                let lulu = unwrap(lul);
-                let uu_w = unwrap(u);
-                let uuu_w = unwrap(uu);
-                let uulu = unwrap(uul);
-                let p_plane = lu + uu_w - ulu;
-                let aa = lu - llu - ulu + lulu;
-                let tt = uu_w - uuu_w - ulu + uulu;
-                let k = if (aa - tt).abs() <= 2 {
-                    flat_r(aa + tt, 2)
-                } else {
-                    flat_mid3(0, aa, tt)
+                    old18
                 };
-                out(p_plane + k.clamp(-4, 4))
-            } else {
-                old27
-            };
-            self.preds[27].set(p27);
-            let old28 = {
-                let diag = ((2 * ul32 - uul as i32) + (2 * ur32 - uur as i32)) / 2;
-                c8(diag)
-            };
-            // F07: centered vertical extrapolation.
-            let p28 = if c < 3 && x >= 2 && y >= 2 {
-                let ul_w = unwrap(ul);
-                let uul_w = unwrap(uul);
-                let u_w = unwrap(u);
-                let uu_w = unwrap(uu);
-                let ur_w = unwrap(ur);
-                let nne_w = unwrap(nne);
-                let vv = 2 * u_w - uu_w;
-                out(flat_r((2 * ul_w - uul_w) + 2 * vv + (2 * ur_w - nne_w), 4))
-            } else {
-                old28
-            };
-            self.preds[28].set(p28);
-            // G21: recent coding loss chooses an expert in the current bucket.
-            let p25 = if c < 3 && x >= 2 && y >= 2 && x + 1 < img.width as usize {
-                let cands = [
-                    med as u8,
-                    l as u8,
-                    u as u8,
-                    p16 as u8,
-                    p18 as u8,
-                    p28 as u8,
-                ];
-                let lane = c.min(3);
-                let b0 = ((l32 - u32).abs() > 8) as usize;
-                let b1 = (l == ll) as usize;
-                let b2 = (u == uu) as usize;
-                let bucket = lane * 8 + b0 * 4 + b1 * 2 + b2;
-                self.flat_g21_active = true;
-                self.flat_g21_bucket = bucket as u8;
-                self.flat_g21_cands = cands;
-                if self.flat_g21_count[bucket] >= 8 {
-                    let mut best = 0usize;
-                    for k in 1..6 {
-                        if self.flat_g21_loss[bucket][k] < self.flat_g21_loss[bucket][best] {
-                            best = k;
-                        }
-                    }
-                    cands[best] as u32
-                } else {
-                    tile_pred
-                }
-            } else {
-                tile_pred
-            };
-            self.preds[25].set(p25);
-            self.preds[29].set(if tile_total > 0 {
-                self.flat_block_mode[c.min(3)] as u32
+                self.preds[18].set(p18);
+                p18
             } else {
                 med
-            });
-            self.preds[30].set(c8((2 * l32 + ll32) / 3));
+            };
+            if en(19) {
+                let uuuu = f.get(xi, yi - 4, c) as i32;
+                self.preds[19].set(c8(4 * u32 - 6 * uu32 + 4 * uuu32 - uuuu));
+            }
+            if en(20) {
+                self.preds[20].set(c8(l32 + (u32 - ul32) / 2));
+            }
+            if en(21) {
+                let cc_horiz = if !self.channel_planar && c > 0 {
+                    l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
+                } else {
+                    c8(l32 + (l32 - ll32) / 2)
+                };
+                let old21 = cc_horiz;
+                // F20: red residual transferred into blue on lane 2.
+                let p21 = if c == 2 && x > 0 && y > 0 {
+                    let g0 = pc_cur as i32;
+                    let d0 = pc2_cur as i32;
+                    let g_l = f.get(xi - 1, yi, 1) as i32;
+                    let g_u = f.get(xi, yi - 1, 1) as i32;
+                    let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                    let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
+                    let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
+                    let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
+                    let bl = flat_b(l32 + g_l);
+                    let bu = flat_b(u32 + g_u);
+                    let bul = flat_b(ul32 + g_ul);
+                    let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
+                    let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
+                    flat_b(blue - g0) as u32
+                } else {
+                    old21
+                };
+                self.preds[21].set(p21);
+            }
+            if en(22) {
+                self.preds[22].set(c8(l32 + 3 * (u32 - ul32) / 4));
+            }
+            if en(23) {
+                let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
+                // F22: green-guided chroma edge copy on lane 2.
+                let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
+                    let g_l = f.get(xi - 1, yi, 1) as i32;
+                    let g_u = f.get(xi, yi - 1, 1) as i32;
+                    let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
+                    let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                    let d0 = pc2_cur as i32;
+                    let eps = [l, u, f.get(xi + 1, yi - 1, 2), ul];
+                    let gs = [g_l, g_u, g_ur, g_ul];
+                    let ds = [
+                        f.get(xi - 1, yi, 0) as i32,
+                        f.get(xi, yi - 1, 0) as i32,
+                        f.get(xi + 1, yi - 1, 0) as i32,
+                        f.get(xi - 1, yi - 1, 0) as i32,
+                    ];
+                    let g0 = pc_cur as i32;
+                    let mut best = eps[0];
+                    let mut best_cost =
+                        2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
+                    for k in 1..4 {
+                        let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best = eps[k];
+                        }
+                    }
+                    best
+                } else {
+                    old23
+                };
+                self.preds[23].set(p23);
+            }
+            if en(24) {
+                let mut mp = [med as i32, plane as i32, ph as i32, pv as i32];
+                mp.sort_unstable();
+                self.preds[24].set(c8((mp[1] + mp[2]) / 2));
+            }
+            let tile_total = self.flat_block_total[c.min(3)] as i32;
+            let tile_mode_cnt = self.flat_block_mode_cnt[c.min(3)] as i32;
+            let tile_pred = if en(25) || en(29) {
+                let dl = (l32 - ll32).abs();
+                let du = (u32 - uu32).abs();
+                if tile_total >= 4 && tile_mode_cnt * 2 >= tile_total {
+                    self.flat_block_mode[c.min(3)] as u32
+                } else if dl < du {
+                    c8(2 * l32 - ll32)
+                } else if du < dl {
+                    c8(2 * u32 - uu32)
+                } else if (l32 - uu32).abs() < (u32 - ul32).abs() {
+                    l
+                } else {
+                    plane
+                }
+            } else {
+                med
+            };
+            if en(26) {
+                let old26 = c8(l32 + ((u32 - ul32) + (l32 - ll32)) / 2);
+                // G08: last occurrence of an exact spatial context.
+                let p26 = if c < 3 && x >= 2 && y >= 1 && x + 1 < img.width as usize {
+                    let key = (l as u64)
+                        | ((ll as u64) << 8)
+                        | ((u as u64) << 16)
+                        | ((ul as u64) << 24)
+                        | ((ur as u64) << 32);
+                    let lane = c.min(3);
+                    let idx = lane * 16384
+                        + ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize);
+                    self.flat_g08_active = true;
+                    self.flat_g08_idx = idx;
+                    self.flat_g08_key = key;
+                    let e = self.flat_g08[idx];
+                    if e.valid && e.tag == key && e.conf >= 2 {
+                        self.flat_g08_ok = true;
+                        e.byte as u32
+                    } else {
+                        old26
+                    }
+                } else {
+                    old26
+                };
+                self.preds[26].set(p26);
+            }
+            if en(27) {
+                let old27 = c8(plane as i32 + (hcurv + vcurv) / 4);
+                // F05: symmetric mixed-derivative surface.
+                let p27 = if c < 3 && x >= 2 && y >= 2 {
+                    let lu = unwrap(l);
+                    let llu = unwrap(ll);
+                    let ulu = unwrap(ul);
+                    let lulu = unwrap(lul);
+                    let uu_w = unwrap(u);
+                    let uuu_w = unwrap(uu);
+                    let uulu = unwrap(uul);
+                    let p_plane = lu + uu_w - ulu;
+                    let aa = lu - llu - ulu + lulu;
+                    let tt = uu_w - uuu_w - ulu + uulu;
+                    let k = if (aa - tt).abs() <= 2 {
+                        flat_r(aa + tt, 2)
+                    } else {
+                        flat_mid3(0, aa, tt)
+                    };
+                    out(p_plane + k.clamp(-4, 4))
+                } else {
+                    old27
+                };
+                self.preds[27].set(p27);
+            }
+            let p28 = if en(28) {
+                let old28 = {
+                    let diag = ((2 * ul32 - uul as i32) + (2 * ur32 - uur as i32)) / 2;
+                    c8(diag)
+                };
+                // F07: centered vertical extrapolation.
+                let p28 = if c < 3 && x >= 2 && y >= 2 {
+                    let ul_w = unwrap(ul);
+                    let uul_w = unwrap(uul);
+                    let u_w = unwrap(u);
+                    let uu_w = unwrap(uu);
+                    let ur_w = unwrap(ur);
+                    let nne_w = unwrap(nne);
+                    let vv = 2 * u_w - uu_w;
+                    out(flat_r((2 * ul_w - uul_w) + 2 * vv + (2 * ur_w - nne_w), 4))
+                } else {
+                    old28
+                };
+                self.preds[28].set(p28);
+                p28
+            } else {
+                med
+            };
+            if en(25) {
+                // G21: recent coding loss chooses an expert in the current bucket.
+                let p25 = if c < 3 && x >= 2 && y >= 2 && x + 1 < img.width as usize {
+                    let cands = [
+                        med as u8,
+                        l as u8,
+                        u as u8,
+                        p16 as u8,
+                        p18 as u8,
+                        p28 as u8,
+                    ];
+                    let lane = c.min(3);
+                    let b0 = ((l32 - u32).abs() > 8) as usize;
+                    let b1 = (l == ll) as usize;
+                    let b2 = (u == uu) as usize;
+                    let bucket = lane * 8 + b0 * 4 + b1 * 2 + b2;
+                    self.flat_g21_active = true;
+                    self.flat_g21_bucket = bucket as u8;
+                    self.flat_g21_cands = cands;
+                    if self.flat_g21_count[bucket] >= 8 {
+                        let mut best = 0usize;
+                        for k in 1..6 {
+                            if self.flat_g21_loss[bucket][k] < self.flat_g21_loss[bucket][best] {
+                                best = k;
+                            }
+                        }
+                        cands[best] as u32
+                    } else {
+                        tile_pred
+                    }
+                } else {
+                    tile_pred
+                };
+                self.preds[25].set(p25);
+            }
+            if en(29) {
+                self.preds[29].set(if tile_total > 0 {
+                    self.flat_block_mode[c.min(3)] as u32
+                } else {
+                    med
+                });
+            }
+            if en(30) {
+                self.preds[30].set(c8((2 * l32 + ll32) / 3));
+            }
+            if en(31) {
             let old31 = pc_cur & 255;
             let p31 = if c == 0 && x > 0 && y > 0 {
                 // G20: achromatic material hypothesis on D.
@@ -10405,6 +10835,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 old31
             };
             self.preds[31].set(p31);
+            }
+
+            if en(32) {
             let old32 = pc_left & 255;
             // F19: blue plane minus known green on lane 2.
             let p32 = if c == 2 && x > 0 && y > 0 {
@@ -10420,6 +10853,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 old32
             };
             self.preds[32].set(p32);
+            }
+
+            if en(33) {
             let pc_up = if !self.channel_planar && c > 0 && y > 0 {
                 f.get(xi, yi - 1, c - 1)
             } else {
@@ -10442,10 +10878,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 old33
             };
             self.preds[33].set(p33);
+            }
+
             self.v33_suffix_ready = false;
             // H03: calibrate the distance to each binary child of the prefix.
             self.flat_h03_active = false;
-            if c < 3 && x >= 2 && y >= 2 {
+            if !self.pred_compact && c < 3 && x >= 2 && y >= 2 {
                 let dspan = |a: i32, b: i32| -> i32 {
                     let v = if chroma { flat_s(a - b) } else { a - b };
                     v.abs()
@@ -10497,6 +10935,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_h01_exit = exit;
                 }
             }
+            if en(30) {
             // H02: marginalize unknown raw colors through the Diff transform.
             if c < 3 && !self.channel_planar && self.layout_channels >= 3 {
                 let ok = |j: usize| {
@@ -10549,6 +10988,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_h02_w = w;
                     self.flat_h02_active = true;
                 }
+            }
             }
             let fmask = self.flat_fmask;
             // J01: departure from a clamped raw channel on G / E fallback.
@@ -10950,7 +11390,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             // K08: palette-permutation pattern dictionary on slot 26.
-            if FLAT_VARIANT_MASK & 0x1000 != 0
+            if self.flat_fmask & 0x1000 != 0
                 && self.flat_k08_valid
                 && !self.flat_g08_ok
             {
@@ -10988,7 +11428,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             // K10: online nonlinear spatial interaction energy on slot 7.
-            if FLAT_VARIANT_MASK & 0x4000 != 0
+            if self.flat_fmask & 0x4000 != 0
                 && c < 3
                 && x >= 3
                 && y >= 3
@@ -11022,7 +11462,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_k10_bucket = (c * 2 + (a_val <= 1) as usize) as u8;
                 }
             }
-            if c < 3 {
+            if !self.pred_compact && c < 3 {
                 self.flat_l02_exit = exit;
                 self.flat_l02_l = l as u8;
             }
@@ -11100,6 +11540,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         self.mix_end = if self.n_live_preds == 0 {
             self.pred_base
+        } else if self.pred_compact {
+            self.pred_base + self.n_live_preds
         } else {
             self.pred_base + 1 + self.live_preds[self.n_live_preds - 1] as usize
         };
@@ -11129,9 +11571,141 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    #[inline]
+    fn predict_flat_top5(&mut self) -> i32 {
+        let bitpos = self.bitpos;
+        let prefix = self.prefix;
+        let prefix_byte = prefix & 255;
+        let ps = self.salts[prefix_byte as usize];
+        let tbl = self.stretch_tbl;
+        let ch = self.ch as u32;
+        let left_byte = self.left_byte as u32;
+        let direct = self.direct_index;
+        let mut a = 0usize;
+        if direct {
+            while a < self.n_direct_ctx {
+                let i = self.active_ctx[a] as usize;
+                let raw = if i == 0 {
+                    (ch << 8) | prefix_byte
+                } else {
+                    (ch << 16) | (prefix_byte << 8) | left_byte
+                };
+                let counter = unsafe { self.counters.get_unchecked(a) };
+                let idx = (raw as usize) & counter.mask();
+                let p = counter.p_premasked(idx);
+                self.idx[a] = idx;
+                self.inputs[a] = tbl[p as usize] as i32;
+                a += 1;
+            }
+        }
+        while a < self.n_active_ctx {
+            let counter = unsafe { self.counters.get_unchecked(a) };
+            let idx = (self.dense_hashes[a] ^ ps) as usize & counter.mask();
+            let p = counter.p_premasked(idx);
+            self.idx[a] = idx;
+            self.inputs[a] = tbl[p as usize] as i32;
+            a += 1;
+        }
+        if self.tuning.use_match {
+            let p = self.matchm.predict_bit(bitpos, prefix);
+            self.inputs[self.match_pos] = p.map_or(0, |v| self.stretch_p(v));
+        } else {
+            self.matchm.predict_bit(bitpos, prefix);
+        }
+        let prefix_low = prefix ^ (1u32 << bitpos);
+        let shift = 8 - bitpos;
+        let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
+        let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
+        let pred_base = self.pred_base;
+        let mut n = 0usize;
+        while n < self.n_live_preds {
+            let e = self.live_preds[n] as usize;
+            let p = unsafe {
+                self.preds
+                    .get_unchecked_mut(e)
+                    .predict_rescue_hashed(bitpos, prefix_low, shift, rescue_b, bit_mul)
+            };
+            let o = self.pred_pos[e] as usize;
+            self.inputs[pred_base + o] = unsafe { *tbl.get_unchecked(p as usize) as i32 };
+            n += 1;
+        }
+        let sel = (self.mix_gate + bitpos as usize).min(self.mixer.n_sets - 1);
+        let sel_alt = (self.ch * 16 + (self.med_q as usize & 15)) * 8 + bitpos as usize;
+        self.mixer.sel = sel;
+        self.mixer_pred.as_mut().unwrap().sel = sel_alt.min(self.mixer.n_sets - 1);
+        self.mixer_out.as_mut().unwrap().sel = (self.ch * 8 + bitpos as usize)
+            .min(self.mixer.n_sets - 1);
+        let end = self.pred_base + 5;
+        let pr_a = self
+            .mixer
+            .predict_with_logit_bounded(&self.inputs[..end], 0, 256);
+        let pr_b = self
+            .mixer_pred
+            .as_mut()
+            .unwrap()
+            .predict_with_logit_bounded(&self.inputs[..end], 0, 256);
+        let logits = [self.stretch_p(pr_a), self.stretch_p(pr_b)];
+        let pr = self
+            .mixer_out
+            .as_mut()
+            .unwrap()
+            .predict_with_logit(&logits, 0);
+        pr.clamp(1, 4095)
+    }
+
+    #[inline]
+    fn update_flat_top5(&mut self, bit: u32) {
+        let target = bit as i32 * 65535;
+        let idx = self.idx;
+        let n = self.n_active_ctx;
+        let row = self.counter_row;
+        let mut a = 0usize;
+        while a < n {
+            unsafe {
+                self.counters
+                    .get_unchecked_mut(a)
+                    .update_premasked_target_row(*idx.get_unchecked(a), target, row);
+            }
+            a += 1;
+        }
+        self.matchm.update_bit(bit);
+        let mut k = 0usize;
+        while k < self.n_live_preds {
+            let e = self.live_preds[k] as usize;
+            unsafe { self.preds.get_unchecked_mut(e) }.update_desc(bit, target);
+            k += 1;
+        }
+        let end = self.pred_base + 5;
+        self.mixer
+            .update_with_bounded(bit, &self.inputs[..end], 256);
+        self.mixer_pred.as_mut().unwrap().update_with_bounded(
+            bit,
+            &self.inputs[..end],
+            256,
+        );
+        let logits = [
+            self.stretch_p(self.mixer.pr),
+            self.stretch_p(self.mixer_pred.as_ref().unwrap().pr),
+        ];
+        self.mixer_out
+            .as_mut()
+            .unwrap()
+            .update_with(bit, &logits);
+        self.prefix = (self.prefix << 1) | bit;
+        self.bitpos += 1;
+    }
+
+    #[inline]
+    fn end_byte_flat_top5(&mut self, byte: u8) {
+        self.matchm.end_byte(byte);
+    }
+
     /// Probability (12 bit) that the next bit is 1.
     #[inline]
     pub fn predict(&mut self) -> i32 {
+        if self.pred_compact {
+            return self.predict_flat_top5();
+        }
         let prefix_byte = self.prefix & 255;
         let ps = self.salts[prefix_byte as usize];
         let tbl = self.stretch_tbl;
@@ -11207,6 +11781,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
             let live = &self.live_preds;
             let live = &live[..self.n_live_preds];
+            let pred_pos = &self.pred_pos;
             let preds = &mut self.preds;
             let inputs = &mut self.inputs;
             let tbl = self.stretch_tbl;
@@ -11236,15 +11811,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
-                // SAFETY: probabilities are 12-bit values in 0..4096.
+                let o0 = unsafe { *pred_pos.get_unchecked(e0) as usize };
+                let o1 = unsafe { *pred_pos.get_unchecked(e1) as usize };
+                let o2 = unsafe { *pred_pos.get_unchecked(e2) as usize };
+                let o3 = unsafe { *pred_pos.get_unchecked(e3) as usize };
+                // SAFETY: probabilities are 12-bit values in 0..4096 and
+                // compact/live positions stay within the mixer input slice.
                 unsafe {
-                    *inputs.get_unchecked_mut(pred_base + e0) =
+                    *inputs.get_unchecked_mut(pred_base + o0) =
                         *tbl.get_unchecked(p0 as usize) as i32;
-                    *inputs.get_unchecked_mut(pred_base + e1) =
+                    *inputs.get_unchecked_mut(pred_base + o1) =
                         *tbl.get_unchecked(p1 as usize) as i32;
-                    *inputs.get_unchecked_mut(pred_base + e2) =
+                    *inputs.get_unchecked_mut(pred_base + o2) =
                         *tbl.get_unchecked(p2 as usize) as i32;
-                    *inputs.get_unchecked_mut(pred_base + e3) =
+                    *inputs.get_unchecked_mut(pred_base + o3) =
                         *tbl.get_unchecked(p3 as usize) as i32;
                 }
             }
@@ -11255,17 +11835,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         bitpos, prefix_low, shift, rescue_b, bit_mul,
                     )
                 };
+                let o = unsafe { *pred_pos.get_unchecked(e) as usize };
                 // SAFETY: probabilities are 12-bit values in 0..4096.
                 let s = unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 unsafe {
-                    *inputs.get_unchecked_mut(pred_base + e) = s;
+                    *inputs.get_unchecked_mut(pred_base + o) = s;
                 }
             }
         } else {
             for a in 0..self.n_live_preds {
                 let e = self.live_preds[a] as usize;
                 let p = self.preds[e].predict(self.bitpos, self.prefix, false);
-                self.inputs[pred_base + e] = p.map_or(0, |v| self.stretch_p(v));
+                let o = self.pred_pos[e] as usize;
+                self.inputs[pred_base + o] = p.map_or(0, |v| self.stretch_p(v));
             }
         }
         if crate::codec::is_flat_kind(self.config.kind) && NP >= N_PRED_EXPERTS_V14 {
@@ -11295,7 +11877,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if a[0] + a[1] > 2 {
                         let p = ((4096u64 * a[1] as u64) / (a[0] + a[1]) as u64)
                             .clamp(1, 4095) as i32;
-                        self.inputs[self.pred_base + 4] =
+                        let pos = self.pred_pos[4] as usize;
+                        self.inputs[self.pred_base + pos] =
                             self.stretch_p(p).clamp(-1536, 1536);
                         self.preds[4].desc = DESC_SKIP;
                     }
@@ -11557,7 +12140,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_k10_upd_sq = sq.min(i32::MAX as i64) as i32;
                 }
             }
-            if s == 0 {
+            if !self.pred_compact && s == 0 {
                 let lv = self.flat_l02_l as u32;
                 if self.flat_l02_exit && pf == (lv >> 1) {
                     let forced = 1 - (self.flat_l02_l & 1);
@@ -12159,6 +12742,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
+        if self.pred_compact {
+            self.update_flat_top5(bit);
+            return;
+        }
         let target = (bit as i32) * 65535;
         {
             let n = self.n_active_ctx;
@@ -12307,6 +12894,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.pred_compact {
+            self.end_byte_flat_top5(byte);
+            return;
+        }
         if crate::codec::is_flat_kind(self.config.kind) {
             let lane = self.cur_c.min(3) as usize;
             let b = byte as usize;
@@ -12364,9 +12955,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     h[7] += 1;
                 }
             }
-            if lane < 2 {
-                self.flat_h02_dg[lane] = byte;
-            }
+            if (self.pred_mask >> 30) & 1 != 0 {
+                if lane < 2 {
+                    self.flat_h02_dg[lane] = byte;
+                }
             if lane == 2 && !self.channel_planar && self.layout_channels >= 3 {
                 let g = self.flat_h02_dg[1] as i32;
                 let col = [
@@ -12389,6 +12981,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         h[5] += 1;
                     }
                 }
+            }
             }
             if self.flat_fmask & 16 != 0 && self.flat_j05_active {
                 if !(self.flat_j05_exit && byte == self.flat_j05_lraw) {
