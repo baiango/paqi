@@ -219,17 +219,22 @@ impl Mixer {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bump_use(&mut self) {
-        let s = self.sel;
-        if let Some(c) = self.uses.get_mut(s) {
-            *c = c.saturating_add(1);
+        debug_assert!(self.sel < self.uses.len());
+        // All decision thresholds are <= 8192; saturating here preserves
+        // the exact learning-rate schedule while avoiding a write-once-hot
+        // cache update for frequently used gates.
+        let c = unsafe { self.uses.get_unchecked_mut(self.sel) };
+        if *c < 8193 {
+            *c += 1;
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn use_count_sel(&self) -> u16 {
-        self.uses[self.sel]
+        debug_assert!(self.sel < self.uses.len());
+        unsafe { *self.uses.get_unchecked(self.sel) }
     }
 
     /// Weight update with an explicit per-call learning-rate shift.
@@ -244,7 +249,7 @@ impl Mixer {
     /// Coarse-to-fine gate warmup: for the first `threshold` uses of `fine`,
     /// keep using `coarse` and mirror the current coarse weights into the fine
     /// row. Afterwards the fine row takes over.
-    #[inline]
+    #[inline(always)]
     pub fn backoff_sel(&mut self, fine: usize, coarse: usize, threshold: u16) -> usize {
         if threshold == 0 || fine == coarse || coarse >= self.n_sets {
             return fine;
@@ -298,6 +303,59 @@ impl Mixer {
         let dot = unsafe { dot_n4(ws, inputs.as_ptr()) };
         self.pr = self.squash_logit((dot >> 16) as i32);
         self.pr
+    }
+
+    /// Fused prediction of three 12-input first-level mixers sharing the same
+    /// input vector. Loads the input vector once instead of three times.
+    #[inline(always)]
+    pub fn predict_three_n12(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
+        debug_assert!(a.n == 12 && b.n == 12 && c.n == 12 && inputs.len() >= 12);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * 12);
+            let pb = b.w.as_ptr().add(b.sel * 12);
+            let pc = c.w.as_ptr().add(c.sel * 12);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            let mut i = 0usize;
+            while i < 12 {
+                let x = vld1q_s32(xp.add(i));
+                let xlo = vget_low_s32(x);
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                i += 4;
+            }
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            let prc = c.squash_logit((dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (a.predict_n12(inputs), b.predict_n12(inputs), c.predict_n12(inputs))
+        }
     }
 
     /// Like [`Mixer::predict_with`] but adds an external signed logit (in the
@@ -417,6 +475,110 @@ impl Mixer {
                 b.w[pb + i] = (b.w[pb + i] + db).clamp(-(1 << 22), 1 << 22);
                 c.w[pc + i] = (c.w[pc + i] + dc).clamp(-(1 << 22), 1 << 22);
             }
+        }
+    }
+
+    /// Fused update of three 12-input first-level mixers with independent
+    /// per-mixer learning-rate shifts (used by the adaptive revision-6 path).
+    #[inline(always)]
+    pub fn update_three_n12_shift(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        debug_assert!(a.n == 12 && b.n == 12 && c.n == 12 && inputs.len() >= 12);
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let va = vdupq_n_s32(ea);
+            let vb = vdupq_n_s32(eb);
+            let vc = vdupq_n_s32(ec);
+            let vsa = vdupq_n_s32(-(sa as i32));
+            let vsb = vdupq_n_s32(-(sb as i32));
+            let vsc = vdupq_n_s32(-(sc as i32));
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * 12);
+            let pb = b.w.as_mut_ptr().add(b.sel * 12);
+            let pc = c.w.as_mut_ptr().add(c.sel * 12);
+            let mut i = 0usize;
+            while i < 12 {
+                let x = vld1q_s32(xp.add(i));
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
+                vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
+                vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                i += 4;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * 12;
+            let pb = b.sel * 12;
+            let pc = c.sel * 12;
+            for i in 0..12 {
+                let x = inputs[i];
+                let da = (ea * x) >> sa;
+                let db = (eb * x) >> sb;
+                let dc = (ec * x) >> sc;
+                a.w[pa + i] = (a.w[pa + i] + da).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + db).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + dc).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
+    /// Fast update for the 4-input output mixer with an explicit LR shift.
+    #[inline(always)]
+    pub fn update_n4_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
+        debug_assert!(self.n == 4 && inputs.len() >= 4);
+        let err = bit as i32 * 4096 - self.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            macro_rules! upd_n4 {
+                ($sh:expr) => {{
+                    let verr = vdupq_n_s32(err);
+                    let vlo = vdupq_n_s32(-(1 << 22));
+                    let vhi = vdupq_n_s32(1 << 22);
+                    let wp = self.w.as_mut_ptr().add(self.sel * 4);
+                    let x = vld1q_s32(inputs.as_ptr());
+                    let w = vld1q_s32(wp);
+                    let d = vshrq_n_s32::<$sh>(vmulq_s32(verr, x));
+                    vst1q_s32(wp, vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi));
+                }};
+            }
+            match lr_shift {
+                12 => {
+                    upd_n4!(12);
+                    return;
+                }
+                13 => {
+                    upd_n4!(13);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let base = self.sel * 4;
+        for i in 0..4 {
+            let d = (err * inputs[i]) >> lr_shift;
+            self.w[base + i] = (self.w[base + i] + d).clamp(-(1 << 22), 1 << 22);
         }
     }
 

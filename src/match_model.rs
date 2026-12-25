@@ -163,12 +163,19 @@ pub struct MatchModel {
 
 impl MatchModel {
     pub fn new(total_bytes: usize, format_version: u8) -> Self {
+        Self::new_with_level(total_bytes, format_version, 0)
+    }
+
+    /// Construct a match model with optional reduced candidate levels.
+    /// `match_lite` 0 keeps all format-version features; 3 keeps the core raw,
+    /// periodic and horizontal-normalized candidates used by flat-top5.
+    pub(crate) fn new_with_level(total_bytes: usize, format_version: u8, match_lite: u8) -> Self {
         let bits = (usize::BITS - total_bytes.max(1).leading_zeros()).clamp(12, 22);
         let size = 1usize << bits;
         let small = format_version >= 9 && total_bytes <= SMALL_STREAM;
         let (min_match, hash_len) = if small { (6, 6) } else { (MIN_MATCH, HASH_LEN) };
-        let norm_enabled = format_version >= 13;
-        let v14 = format_version >= 14;
+        let norm_enabled = format_version >= 13 && match_lite < 4;
+        let v14 = format_version >= 14 && match_lite < 3;
         let norm_bits = bits.saturating_sub(2).max(12);
         let norm_table = if norm_enabled {
             vec![0u32; 1usize << norm_bits]
@@ -186,8 +193,8 @@ impl MatchModel {
         } else {
             Vec::new()
         };
-        let v15 = format_version >= 15;
-        let v16 = format_version >= 16;
+        let v15 = format_version >= 15 && v14 && match_lite < 2;
+        let v16 = format_version >= 16 && v15 && match_lite < 1;
         let rec_tag = if v16 { vec![0u64; 65536] } else { Vec::new() };
         let rec_y = if v16 { vec![0u32; 65536] } else { Vec::new() };
         let tri_table = if v15 {

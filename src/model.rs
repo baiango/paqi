@@ -923,10 +923,29 @@ fn flat_b(v: i32) -> i32 {
     v & 255
 }
 
-#[inline]
+#[inline(always)]
 fn flat_s(v: i32) -> i32 {
     (v.wrapping_add(128) & 255) - 128
 }
+
+const fn flat_res_mag_lut() -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut a = 0usize;
+    while a < 256 {
+        out[a] = match a {
+            0..=7 => a as u8,
+            8..=15 => (8 + ((a - 8) >> 1)) as u8,
+            16..=31 => 12,
+            32..=63 => 13,
+            64..=127 => 14,
+            _ => 15,
+        };
+        a += 1;
+    }
+    out
+}
+
+const FLAT_RES_MAG: [u8; 256] = flat_res_mag_lut();
 
 #[inline]
 fn flat_c(v: i32) -> i32 {
@@ -2865,7 +2884,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_inputs
         };
         let lr1 = tuning.lr_shift;
-        let mix1_sets = if pred_compact {
+        let mix1_sets = if flat_mix_v3 {
             512
         } else {
             4 * 4 * 4 * 16 * 8
@@ -2934,7 +2953,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mixer_pred,
             mixer3,
             mixer_out,
-            matchm: MatchModel::new(total_bytes, tuning.format_version),
+            matchm: MatchModel::new_with_level(
+                total_bytes,
+                tuning.format_version,
+                if config.kind == crate::codec::KIND_FLAT_V2
+                    && crate::codec::flat_revision(config.feature_mask) >= 7
+                {
+                    3
+                } else {
+                    0
+                },
+            ),
             indirect: if config.has(6) {
                 IndirectModel::new_v2(total_bytes)
             } else if tuning.use_indirect {
@@ -11681,30 +11710,58 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ch = self.ch as u32;
         let left_byte = self.left_byte as u32;
         let direct = self.direct_index;
-        let mut a = 0usize;
-        if direct {
-            while a < self.n_direct_ctx {
-                let i = self.active_ctx[a] as usize;
-                let raw = if i == 0 {
-                    (ch << 8) | prefix_byte
-                } else {
-                    (ch << 16) | (prefix_byte << 8) | left_byte
-                };
+        if direct && self.n_direct_ctx == 1 && self.n_active_ctx == 4 {
+            // Common flat-top5 layout: slot 1 direct-indexed plus slots
+            // 8/12/13 hashed. Unrolled to avoid loop bookkeeping per byte.
+            let raw = (ch << 16) | (prefix_byte << 8) | left_byte;
+            unsafe {
+                let c0 = self.counters.get_unchecked(0);
+                let idx0 = (raw as usize) & c0.mask();
+                let p0 = c0.p_premasked(idx0);
+                self.idx[0] = idx0;
+                self.inputs[0] = tbl[p0 as usize] as i32;
+                let c1 = self.counters.get_unchecked(1);
+                let idx1 = (self.dense_hashes[1] ^ ps) as usize & c1.mask();
+                let p1 = c1.p_premasked(idx1);
+                self.idx[1] = idx1;
+                self.inputs[1] = tbl[p1 as usize] as i32;
+                let c2 = self.counters.get_unchecked(2);
+                let idx2 = (self.dense_hashes[2] ^ ps) as usize & c2.mask();
+                let p2 = c2.p_premasked(idx2);
+                self.idx[2] = idx2;
+                self.inputs[2] = tbl[p2 as usize] as i32;
+                let c3 = self.counters.get_unchecked(3);
+                let idx3 = (self.dense_hashes[3] ^ ps) as usize & c3.mask();
+                let p3 = c3.p_premasked(idx3);
+                self.idx[3] = idx3;
+                self.inputs[3] = tbl[p3 as usize] as i32;
+            }
+        } else {
+            let mut a = 0usize;
+            if direct {
+                while a < self.n_direct_ctx {
+                    let i = self.active_ctx[a] as usize;
+                    let raw = if i == 0 {
+                        (ch << 8) | prefix_byte
+                    } else {
+                        (ch << 16) | (prefix_byte << 8) | left_byte
+                    };
+                    let counter = unsafe { self.counters.get_unchecked(a) };
+                    let idx = (raw as usize) & counter.mask();
+                    let p = counter.p_premasked(idx);
+                    self.idx[a] = idx;
+                    self.inputs[a] = tbl[p as usize] as i32;
+                    a += 1;
+                }
+            }
+            while a < self.n_active_ctx {
                 let counter = unsafe { self.counters.get_unchecked(a) };
-                let idx = (raw as usize) & counter.mask();
+                let idx = (self.dense_hashes[a] ^ ps) as usize & counter.mask();
                 let p = counter.p_premasked(idx);
                 self.idx[a] = idx;
                 self.inputs[a] = tbl[p as usize] as i32;
                 a += 1;
             }
-        }
-        while a < self.n_active_ctx {
-            let counter = unsafe { self.counters.get_unchecked(a) };
-            let idx = (self.dense_hashes[a] ^ ps) as usize & counter.mask();
-            let p = counter.p_premasked(idx);
-            self.idx[a] = idx;
-            self.inputs[a] = tbl[p as usize] as i32;
-            a += 1;
         }
         if self.tuning.use_match {
             let p = self.matchm.predict_bit(bitpos, prefix);
@@ -11717,38 +11774,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
         let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
         let pred_base = self.pred_base;
-        let mut n = 0usize;
-        while n < self.n_live_preds {
-            let e = self.live_preds[n] as usize;
-            let p = unsafe {
-                self.preds
-                    .get_unchecked_mut(e)
-                    .predict_rescue_hashed(bitpos, prefix_low, shift, rescue_b, bit_mul)
-            };
-            let o = self.pred_pos[e] as usize;
-            self.inputs[pred_base + o] = unsafe { *tbl.get_unchecked(p as usize) as i32 };
-            n += 1;
+        if self.pred_compact && self.n_live_preds == 5 {
+            macro_rules! pred_input {
+                ($e:expr) => {{
+                    let p = unsafe {
+                        self.preds
+                            .get_unchecked_mut($e)
+                            .predict_rescue_hashed(bitpos, prefix_low, shift, rescue_b, bit_mul)
+                    };
+                    self.inputs[pred_base + $e] =
+                        unsafe { *tbl.get_unchecked(p as usize) as i32 };
+                }};
+            }
+            pred_input!(0);
+            pred_input!(1);
+            pred_input!(2);
+            pred_input!(3);
+            pred_input!(4);
+        } else {
+            let mut n = 0usize;
+            while n < self.n_live_preds {
+                let e = self.live_preds[n] as usize;
+                let p = unsafe {
+                    self.preds
+                        .get_unchecked_mut(e)
+                        .predict_rescue_hashed(bitpos, prefix_low, shift, rescue_b, bit_mul)
+                };
+                let o = self.pred_pos[e] as usize;
+                self.inputs[pred_base + o] = unsafe { *tbl.get_unchecked(p as usize) as i32 };
+                n += 1;
+            }
         }
         if self.flat_v2 {
             let plow = prefix ^ (1u32 << bitpos);
             let lo = (plow << (8 - bitpos)) as i32;
             let mid = lo + (1i32 << (7 - bitpos));
             let pbyte = self.flat_med_ref as i32;
-            let chroma = self.cur_c == 0 || self.cur_c == 2;
+            let chroma = self.cur_c & 1 == 0;
             let d = if chroma {
                 -flat_s(pbyte - mid)
             } else {
                 mid - pbyte
             };
-            let a = d.unsigned_abs();
-            let mag = match a {
-                0..=7 => a,
-                8..=15 => 8 + ((a - 8) >> 1),
-                16..=31 => 12,
-                32..=63 => 13,
-                64..=127 => 14,
-                _ => 15,
-            };
+            let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as u32;
             let bin = (mag + 16 * (d < 0) as u32) as usize;
             let idx = (((self.cur_c as usize * 8 + bitpos as usize) * 4
                 + self.flat_act as usize)
@@ -11803,9 +11871,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.mixer_out.as_mut().unwrap().bump_use();
         }
         let view = &self.inputs[..12];
-        let pr_a = self.mixer.predict_n12(view);
-        let pr_b = self.mixer_pred.as_mut().unwrap().predict_n12(view);
-        let pr_c = self.mixer3.as_mut().unwrap().predict_n12(view);
+        let (pr_a, pr_b, pr_c) = Mixer::predict_three_n12(
+            &mut self.mixer,
+            self.mixer_pred.as_mut().unwrap(),
+            self.mixer3.as_mut().unwrap(),
+            view,
+        );
         let logits = [
             self.stretch_p(pr_a),
             self.stretch_p(pr_b),
@@ -11820,43 +11891,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     fn update_flat_top5(&mut self, bit: u32) {
         let target = bit as i32 * 65535;
-        let idx = self.idx;
         let n = self.n_active_ctx;
         let row = self.counter_row;
         if n == 4 {
+            let idx = self.idx.as_ptr();
+            let counters = self.counters.as_mut_ptr();
             unsafe {
-                self.counters
-                    .get_unchecked_mut(0)
-                    .update_premasked_target_row(idx[0], target, row);
-                self.counters
-                    .get_unchecked_mut(1)
-                    .update_premasked_target_row(idx[1], target, row);
-                self.counters
-                    .get_unchecked_mut(2)
-                    .update_premasked_target_row(idx[2], target, row);
-                self.counters
-                    .get_unchecked_mut(3)
-                    .update_premasked_target_row(idx[3], target, row);
+                (*counters.add(0)).update_premasked_target_row(*idx.add(0), target, row);
+                (*counters.add(1)).update_premasked_target_row(*idx.add(1), target, row);
+                (*counters.add(2)).update_premasked_target_row(*idx.add(2), target, row);
+                (*counters.add(3)).update_premasked_target_row(*idx.add(3), target, row);
             }
         } else {
+            let idx = self.idx.as_ptr();
+            let counters = self.counters.as_mut_ptr();
             let mut a = 0usize;
             while a < n {
                 unsafe {
-                    self.counters
-                        .get_unchecked_mut(a)
-                        .update_premasked_target_row(*idx.get_unchecked(a), target, row);
+                    (*counters.add(a))
+                        .update_premasked_target_row(*idx.add(a), target, row);
                 }
                 a += 1;
             }
         }
         self.matchm.update_bit(bit);
         if self.n_live_preds == 5 {
+            let preds = self.preds.as_mut_ptr();
             unsafe {
-                self.preds.get_unchecked_mut(0).update_desc(bit, target);
-                self.preds.get_unchecked_mut(1).update_desc(bit, target);
-                self.preds.get_unchecked_mut(2).update_desc(bit, target);
-                self.preds.get_unchecked_mut(3).update_desc(bit, target);
-                self.preds.get_unchecked_mut(4).update_desc(bit, target);
+                (*preds.add(0)).update_desc(bit, target);
+                (*preds.add(1)).update_desc(bit, target);
+                (*preds.add(2)).update_desc(bit, target);
+                (*preds.add(3)).update_desc(bit, target);
+                (*preds.add(4)).update_desc(bit, target);
             }
         } else {
             let mut k = 0usize;
@@ -11876,21 +11942,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let s1 = flat_top5_lr_shift(self.mixer.use_count_sel());
             let s2 = flat_top5_lr_shift(self.mixer_pred.as_ref().unwrap().use_count_sel());
             let s3 = flat_top5_lr_shift(self.mixer3.as_ref().unwrap().use_count_sel());
+            let m1 = &mut self.mixer;
+            let m2 = self.mixer_pred.as_mut().unwrap();
+            let m3 = self.mixer3.as_mut().unwrap();
             if s1 == 12 && s2 == 12 && s3 == 12 {
-                let m1 = &mut self.mixer;
-                let m2 = self.mixer_pred.as_mut().unwrap();
-                let m3 = self.mixer3.as_mut().unwrap();
                 Mixer::update_three_n12(m1, m2, m3, bit, view);
             } else {
-                self.mixer.update_with_shift(bit, view, s1);
-                self.mixer_pred
-                    .as_mut()
-                    .unwrap()
-                    .update_with_shift(bit, view, s2);
-                self.mixer3
-                    .as_mut()
-                    .unwrap()
-                    .update_with_shift(bit, view, s3);
+                Mixer::update_three_n12_shift(m1, m2, m3, bit, view, s1, s2, s3);
             }
         } else {
             let m1 = &mut self.mixer;
@@ -11900,12 +11958,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let logits = self.flat_logits;
         if self.flat_mix_v3 {
-            let uses = self.mixer_out.as_ref().unwrap().use_count_sel();
+            let mout = self.mixer_out.as_mut().unwrap();
+            let uses = mout.use_count_sel();
             let sh = if uses <= 4096 { 12 } else { 13 };
-            self.mixer_out
-                .as_mut()
-                .unwrap()
-                .update_with_shift(bit, &logits, sh);
+            mout.update_n4_shift(bit, &logits, sh);
         } else {
             self.mixer_out.as_mut().unwrap().update_n4(bit, &logits);
         }
