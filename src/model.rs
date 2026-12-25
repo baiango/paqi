@@ -33,6 +33,17 @@ fn flat_top5_lr_shift(uses: u16) -> u32 {
     }
 }
 
+#[inline]
+fn lr_profile(uses: u16, t1: u16, t2: u16) -> u32 {
+    if uses <= t1 {
+        10
+    } else if uses <= t2 {
+        11
+    } else {
+        12
+    }
+}
+
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
 /// Each expert proposes the byte that a simple spatial predictor expects. Its
@@ -1246,6 +1257,42 @@ impl PredExpert {
         }
     }
 
+    /// Relative split-distance rescue keyed by (channel, bitpos, activity,
+    /// distance bucket) instead of the absolute prefix+prediction.
+    #[inline(always)]
+    fn predict_rescue_rel(
+        &mut self,
+        bitpos: u32,
+        prefix_low: u32,
+        shift: u32,
+        ch: usize,
+        act: usize,
+        chroma: bool,
+    ) -> i32 {
+        if (self.pred as u32) >> shift != prefix_low {
+            let mid = ((prefix_low << shift) + (1u32 << (shift - 1))) as i32;
+            let d = if chroma {
+                -flat_s(self.pred as i32 - mid)
+            } else {
+                mid - self.pred as i32
+            };
+            let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as usize;
+            let bin = mag | (((d < 0) as usize) << 4);
+            let idx = (((ch * 8 + bitpos as usize) * 4 + act) << 5) | bin;
+            self.desc = idx as u16;
+            return self.rescue.p_premasked(idx);
+        }
+        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
+        let idx = (bitpos as usize * 256) + self.conf_lo as usize;
+        let pc = self.conf.p_premasked(idx);
+        self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
+        if pbit == 1 {
+            pc
+        } else {
+            4096 - pc
+        }
+    }
+
     #[inline(always)]
     fn update(&mut self, bit: u32) {
         match self.mode {
@@ -2021,6 +2068,13 @@ pub struct Model<
     flat_med_ref: u8,
     flat_orient: u8,
     flat_plateau: u8,
+    flat_dep: u8,
+    flat_v3: bool,
+    /// Cached per-byte mixer gate bases for flat-v3 streams.
+    sel2_base: usize,
+    sel3_base: usize,
+    out_fine_base: usize,
+    out_coarse_base: usize,
     /// Revision-6 flat-top5 mixer (richer gates, adaptive learning rates).
     flat_mix_v3: bool,
     flat_logits: [i32; 4],
@@ -2864,6 +2918,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_mix_v3 = pred_compact
             && config.feature_mask & crate::codec::FLAT_TOP5_V2_FEATURE != 0
             && crate::codec::flat_revision(config.feature_mask) >= 6;
+        let flat_v3 = pred_compact
+            && config.feature_mask & crate::codec::FLAT_TOP5_V3_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -2889,7 +2945,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             4 * 4 * 4 * 16 * 8
         };
-        let mix2_sets = if flat_mix_v3 { 32768 } else { 512 };
+        let mix2_sets = if flat_mix_v3 {
+            if flat_v3 {
+                16384
+            } else {
+                32768
+            }
+        } else {
+            512
+        };
         let mixer = Mixer::with_lr_scaled(mixer_n, mixer_init_div, mix1_sets, lr1);
         let mixer_pred = if pred_compact {
             Some(Mixer::with_lr_scaled(12, 10, mix2_sets, lr1))
@@ -2941,6 +3005,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_med_ref: 0,
             flat_orient: 0,
             flat_plateau: 0,
+            flat_dep: 0,
+            flat_v3,
+            sel2_base: 0,
+            sel3_base: 0,
+            out_fine_base: 0,
+            out_coarse_base: 0,
             flat_mix_v3,
             flat_logits: [0; 4],
             flat_res_idx: 0,
@@ -6852,8 +6922,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             (l, ul)
         };
         let v2 = self.flat_v2;
+        let v3 = self.flat_v3;
         let chroma = c == 0 || c == 2;
-        let med = if v2 && chroma {
+        let all_eq = v3 && l == u && l == ul && l == ur;
+        let med = if all_eq {
+            l
+        } else if v2 && chroma {
             let lw = l as i32;
             let uw = lw + flat_s(u as i32 - lw);
             let ulw = lw + flat_s(ul as i32 - lw);
@@ -6869,9 +6943,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             d.abs()
         };
-        let dh = dabs(l, ll) + dabs(u, ul) + dabs(ur, u);
-        let dv = dabs(l, ul) + dabs(u, uu) + dabs(ur, nne);
-        let gap = if dv - dh > 32 {
+        let (dh, dv) = if all_eq {
+            (dabs(l, ll), dabs(l, uu) + dabs(l, nne))
+        } else {
+            (
+                dabs(l, ll) + dabs(u, ul) + dabs(ur, u),
+                dabs(l, ul) + dabs(u, uu) + dabs(ur, nne),
+            )
+        };
+        let gap = if all_eq {
+            l
+        } else if dv - dh > 32 {
             l
         } else if dv - dh < -32 {
             u
@@ -6884,7 +6966,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             ((l as i32 + u as i32) / 2 + (ur as i32 - ul as i32) / 4).clamp(0, 255) as u32
         };
-        let activity = if v2 && chroma {
+        let activity = if all_eq {
+            0
+        } else if v2 && chroma {
             flat_s(l as i32 - u as i32).unsigned_abs()
                 + flat_s(u as i32 - ul as i32).unsigned_abs()
         } else {
@@ -6919,6 +7003,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_med_ref = med as u8;
         self.flat_orient = orient;
         self.flat_plateau = plateau;
+        self.flat_dep = (activity == 0) as u8;
 
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
@@ -6940,14 +7025,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         self.hashes[13] = if !self.channel_planar && c >= 2 {
             if c == 2 {
-                mix2(mix2(mix2(salt, pc2_cur), mix2(pc_cur, l)), 0x0e)
+                if v3 {
+                    // Direct packed pair of the previous two channels at the
+                    // current pixel. v3 replaces the noisy left-neighbour term.
+                    mix2(salt, (pc2_cur << 8) | pc_cur)
+                } else {
+                    mix2(mix2(mix2(salt, pc2_cur), mix2(pc_cur, l)), 0x0e)
+                }
             } else {
                 let r0 = f.get(xi, yi, 0);
                 let g = f.get(xi, yi, 1);
                 mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e)
             }
         } else if !self.channel_planar && c == 1 {
-            mix2(mix2(salt, pc_cur), mix2(l, u))
+            if v3 {
+                let qd = grad8(flat_s(pc_cur as i32 - pc_left as i32));
+                mix2(mix2(salt, l), mix2(u, qd))
+            } else {
+                mix2(mix2(salt, pc_cur), mix2(l, u))
+            }
+        } else if v3 {
+            // Red-chroma v3 context: spatial neighbours plus plateau state.
+            let flags = ((ul == l) as u32)
+                | (((ul == u) as u32) << 1)
+                | ((plateau as u32) << 2);
+            mix2(mix2(mix2(salt, l), mix2(u, flags)), 0x0f)
         } else {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
@@ -6978,10 +7080,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let p0 = if u == uu { u } else { med };
         self.preds[0].set(p0);
         self.preds[1].set(gap);
-        let old_edge = if dv - dh > 12 {
+        let old_edge = if all_eq {
+            l
+        } else if dv - dh > 12 {
             l
         } else if dh - dv > 12 {
             u
+        } else if v3 && chroma {
+            flat_b(l32 + flat_s(u32 - l32) / 2 + flat_s(ur32 - ul32) / 4) as u32
         } else {
             c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
         };
@@ -7028,23 +7134,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let p21 = if c == 2 && x > 0 && y > 0 {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
-            let g_l = f.get(xi - 1, yi, 1) as i32;
-            let g_u = f.get(xi, yi - 1, 1) as i32;
-            let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
-            let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
-            let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
-            let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
-            let bl = flat_b(l32 + g_l);
-            let bu = flat_b(u32 + g_u);
-            let bul = flat_b(ul32 + g_ul);
-            let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
-            let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
-            flat_b(blue - g0) as u32
+            if self.flat_v3 {
+                let med_raw = self.src_cache.med;
+                let er = flat_b(d0 + g0) - (med_raw & 0xff) as i32;
+                let blue_med = ((med_raw >> 16) & 0xff) as i32;
+                let blue = flat_c(blue_med + er.clamp(-16, 16));
+                flat_b(blue - g0) as u32
+            } else {
+                let g_l = f.get(xi - 1, yi, 1) as i32;
+                let g_u = f.get(xi, yi - 1, 1) as i32;
+                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                let rl = flat_b(f.get(xi - 1, yi, 0) as i32 + g_l);
+                let ru = flat_b(f.get(xi, yi - 1, 0) as i32 + g_u);
+                let rul = flat_b(f.get(xi - 1, yi - 1, 0) as i32 + g_ul);
+                let bl = flat_b(l32 + g_l);
+                let bu = flat_b(u32 + g_u);
+                let bul = flat_b(ul32 + g_ul);
+                let er = flat_b(d0 + g0) - flat_m(rl, ru, rul);
+                let blue = flat_c(flat_m(bl, bu, bul) + er.clamp(-16, 16));
+                flat_b(blue - g0) as u32
+            }
+        } else if self.flat_v3 && c == 1 && !self.channel_planar {
+            l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255
+        } else if self.flat_v3 && c == 2 && !self.channel_planar {
+            l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255
         } else {
             cc_horiz
         };
         self.preds[3].set(p21);
-        let old23 = c8(u32 + 3 * (l32 - ul32) / 4);
+        let old23 = if self.flat_v3 && chroma {
+            flat_b(u32 + 3 * flat_s(l32 - ul32) / 4) as u32
+        } else {
+            c8(u32 + 3 * (l32 - ul32) / 4)
+        };
         let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
             let g_l = f.get(xi - 1, yi, 1) as i32;
             let g_u = f.get(xi, yi - 1, 1) as i32;
@@ -7101,6 +7223,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.sel_base * 8
         };
+        if self.flat_v3 {
+            let act_u = self.flat_act as usize;
+            let gs = (self.sel_base >> 2) & 3;
+            let pst = self.sel_base & 3;
+            self.sel2_base =
+                ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_u) * 4
+                    + self.flat_orient as usize)
+                    * 2
+                    + self.flat_dep as usize)
+                    * 8;
+            self.sel3_base = (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
+            self.out_fine_base = ((((self.ch * 4 + gs) * 4 + act_u) * 4
+                + self.flat_plateau as usize)
+                * 4
+                + pst)
+                * 8;
+            self.out_coarse_base = self.ch * 8;
+        }
         for a in 0..self.n_active_ctx {
             let slot = self.active_ctx[a] as usize;
             self.dense_hashes[a] = self.hashes[slot];
@@ -11771,16 +11911,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let prefix_low = prefix ^ (1u32 << bitpos);
         let shift = 8 - bitpos;
+        let v3 = self.flat_v3;
         let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
         let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
         let pred_base = self.pred_base;
         if self.pred_compact && self.n_live_preds == 5 {
+            let rel_ch = self.ch;
+            let rel_act = self.flat_act as usize;
+            let rel_chroma = self.cur_c & 1 == 0;
             macro_rules! pred_input {
                 ($e:expr) => {{
                     let p = unsafe {
-                        self.preds
-                            .get_unchecked_mut($e)
-                            .predict_rescue_hashed(bitpos, prefix_low, shift, rescue_b, bit_mul)
+                        if $e != 0 && v3 {
+                            self.preds.get_unchecked_mut($e).predict_rescue_rel(
+                                bitpos,
+                                prefix_low,
+                                shift,
+                                rel_ch,
+                                rel_act,
+                                rel_chroma,
+                            )
+                        } else {
+                            self.preds
+                                .get_unchecked_mut($e)
+                                .predict_rescue_hashed(
+                                    bitpos, prefix_low, shift, rescue_b, bit_mul,
+                                )
+                        }
                     };
                     self.inputs[pred_base + $e] =
                         unsafe { *tbl.get_unchecked(p as usize) as i32 };
@@ -11818,48 +11975,78 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as u32;
             let bin = (mag + 16 * (d < 0) as u32) as usize;
-            let idx = (((self.cur_c as usize * 8 + bitpos as usize) * 4
-                + self.flat_act as usize)
-                * 32
+            let act_eff = if v3 {
+                if self.flat_dep != 0 {
+                    0
+                } else {
+                    (self.flat_act as usize + 1).min(3)
+                }
+            } else {
+                self.flat_act as usize
+            };
+            let idx = ((((self.cur_c as usize * 8 + bitpos as usize) * 4 + act_eff) * 32)
                 + bin)
                 & 4095;
             let p = self.flat_res.as_ref().unwrap().p(idx);
             self.flat_res_idx = idx;
             self.inputs[11] = self.stretch_tbl[p as usize] as i32;
         }
-        let ch = self.ch;
-        let gate_state = (self.sel_base >> 2) & 3;
-        let pstate = self.sel_base & 3;
-        let act = self.flat_act as usize;
-        let med = self.med_q as usize & 15;
-        let lbh = (self.left_byte as usize) >> 4;
-        let orient = self.flat_orient as usize;
-        let plateau = self.flat_plateau as usize;
-        let n1 = self.mixer.n_sets - 1;
-        let sel = (self.mix_gate + bitpos as usize).min(n1);
-        let n2 = self.mixer_pred.as_ref().unwrap().n_sets - 1;
-        let sel2 = if self.flat_mix_v3 {
-            (((((ch * 16 + med) * 4 + act) * 4 + orient) * 4 + gate_state) * 8
-                + bitpos as usize)
-                .min(n2)
-        } else {
-            (((ch * 16 + med) * 8) + bitpos as usize).min(n2)
-        };
-        let n3 = self.mixer3.as_ref().unwrap().n_sets - 1;
-        let sel3 = (((ch * 16 + lbh) * 8) + bitpos as usize).min(n3);
-        let no = self.mixer_out.as_ref().unwrap().n_sets - 1;
-        let out_sel = if self.flat_mix_v3 {
-            let fine = (((((ch * 4 + gate_state) * 4 + act) * 4 + plateau) * 4 + pstate) * 8
-                + bitpos as usize)
-                .min(no);
-            let coarse = (ch * 8 + bitpos as usize).min(no);
-            self.mixer_out
+        let sel;
+        let sel2;
+        let sel3;
+        let out_sel;
+        if self.flat_v3 {
+            let bit = bitpos as usize;
+            let n1 = self.mixer.n_sets - 1;
+            sel = (self.mix_gate + bit).min(n1);
+            sel2 = self.sel2_base + bit;
+            sel3 = self.sel3_base + bit;
+            let fine = self.out_fine_base + bit;
+            let coarse = self.out_coarse_base + bit;
+            out_sel = self
+                .mixer_out
                 .as_mut()
                 .unwrap()
-                .backoff_sel(fine, coarse, 16)
+                .backoff_sel(fine, coarse, 8);
         } else {
-            (ch * 8 + bitpos as usize).min(no)
-        };
+            let ch = self.ch;
+            let gate_state = (self.sel_base >> 2) & 3;
+            let pstate = self.sel_base & 3;
+            let act = self.flat_act as usize;
+            let med = self.med_q as usize & 15;
+            let lbh = (self.left_byte as usize) >> 4;
+            let n1 = self.mixer.n_sets - 1;
+            sel = (self.mix_gate + bitpos as usize).min(n1);
+            let n2 = self.mixer_pred.as_ref().unwrap().n_sets - 1;
+            sel2 = if self.flat_mix_v3 {
+                (((((ch * 16 + med) * 4 + act) * 4 + self.flat_orient as usize) * 4
+                    + gate_state)
+                    * 8
+                    + bitpos as usize)
+                    .min(n2)
+            } else {
+                (((ch * 16 + med) * 8) + bitpos as usize).min(n2)
+            };
+            let n3 = self.mixer3.as_ref().unwrap().n_sets - 1;
+            sel3 = (((ch * 16 + lbh) * 8) + bitpos as usize).min(n3);
+            let no = self.mixer_out.as_ref().unwrap().n_sets - 1;
+            out_sel = if self.flat_mix_v3 {
+                let fine = (((((ch * 4 + gate_state) * 4 + act) * 4
+                    + self.flat_plateau as usize)
+                    * 4
+                    + pstate)
+                    * 8
+                    + bitpos as usize)
+                    .min(no);
+                let coarse = (ch * 8 + bitpos as usize).min(no);
+                self.mixer_out
+                    .as_mut()
+                    .unwrap()
+                    .backoff_sel(fine, coarse, 16)
+            } else {
+                (ch * 8 + bitpos as usize).min(no)
+            };
+        }
         self.mixer.sel = sel;
         self.mixer_pred.as_mut().unwrap().sel = sel2;
         self.mixer3.as_mut().unwrap().sel = sel3;
@@ -11940,7 +12127,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let view = &self.inputs[..12];
         if self.flat_mix_v3 {
             let s1 = flat_top5_lr_shift(self.mixer.use_count_sel());
-            let s2 = flat_top5_lr_shift(self.mixer_pred.as_ref().unwrap().use_count_sel());
+            let m2_uses = self.mixer_pred.as_ref().unwrap().use_count_sel();
+            let s2 = if self.flat_v3 {
+                lr_profile(m2_uses, 2048, 4096)
+            } else {
+                flat_top5_lr_shift(m2_uses)
+            };
             let s3 = flat_top5_lr_shift(self.mixer3.as_ref().unwrap().use_count_sel());
             let m1 = &mut self.mixer;
             let m2 = self.mixer_pred.as_mut().unwrap();

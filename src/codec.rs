@@ -352,6 +352,10 @@ pub(crate) const FLAT_TOP5_DEDICATED_FEATURE: u32 = 1 << 10;
 /// Ratio improvements for the dedicated flat-top5 profile: modular chroma
 /// predictors/activity and the residual split-distance input model.
 pub(crate) const FLAT_TOP5_V2_FEATURE: u32 = 1 << 11;
+/// Revision-7 flat-top5 model refinements: reversed cross-channel green
+/// residual, relative rescue buckets, channel-specific slot-13 contexts,
+/// plateau-departure residual classes, and refined mixer gates/rates.
+pub(crate) const FLAT_TOP5_V3_FEATURE: u32 = 1 << 12;
 /// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
 pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
     (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 23);
@@ -366,7 +370,8 @@ pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
     | FLAT_REV_MASK
     | FLAT_TOP5_FEATURE
     | FLAT_TOP5_DEDICATED_FEATURE
-    | FLAT_TOP5_V2_FEATURE;
+    | FLAT_TOP5_V2_FEATURE
+    | FLAT_TOP5_V3_FEATURE;
 
 #[inline]
 pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
@@ -1595,7 +1600,9 @@ pub fn encode_with_profile(
                             | (5 << FLAT_REV_SHIFT);
                         if profile == ImageProfile::FlatTop5 {
                             fm = (fm & !FLAT_REV_MASK) | (7 << FLAT_REV_SHIFT);
-                            fm |= FLAT_TOP5_DEDICATED_FEATURE | FLAT_TOP5_V2_FEATURE;
+                            fm |= FLAT_TOP5_DEDICATED_FEATURE
+                                | FLAT_TOP5_V2_FEATURE
+                                | FLAT_TOP5_V3_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
@@ -3949,6 +3956,35 @@ mod tests {
             encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap(),
             dflt
         );
+    }
+
+    #[test]
+    fn flat_top5_v3_roundtrip_and_rev7_compat() {
+        let rgb = fixture_rgb(24, 20);
+        let rgba = v19_route_image(24, 16, false);
+        for img in [&rgb, &rgba] {
+            let coded = encode_with_profile(
+                img,
+                EncodeOptions::default(),
+                "png",
+                Tuning::level(2),
+                ImageProfile::FlatTop5,
+            )
+            .unwrap();
+            let hdr = read_header(&coded).unwrap();
+            assert_eq!(hdr.kind, KIND_FLAT_V2);
+            assert_ne!(hdr.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
+            assert_ne!(hdr.feature_mask & FLAT_TOP5_V2_FEATURE, 0);
+            assert_eq!(decode(&coded).unwrap().0, *img);
+
+            // The same revision-7 header without the v3 bit must keep the
+            // historical model path and decode its own stream.
+            let old_mask = hdr.feature_mask & !FLAT_TOP5_V3_FEATURE;
+            let old = encode_flat_v2(img, "png", Tuning::level(2), old_mask).unwrap();
+            let oh = read_header(&old).unwrap();
+            assert_eq!(oh.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
+            assert_eq!(decode(&old).unwrap().0, *img);
+        }
     }
 
     #[test]
