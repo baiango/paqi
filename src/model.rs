@@ -1170,6 +1170,18 @@ impl PredExpert {
         self.desc = DESC_SKIP;
     }
 
+    /// Proposal for a relative-rescue expert: the hashed rescue path (and its
+    /// pred_mul9 key) is never used for these slots, so avoid the multiply.
+    #[inline]
+    fn set_rel(&mut self, pred: u32) {
+        debug_assert!(pred <= 255);
+        self.pred = pred as u8;
+        self.conf_lo = pred as u8;
+        self.valid = true;
+        self.mode = 0;
+        self.desc = DESC_SKIP;
+    }
+
     /// R10: install a slot-26 proposal whose confidence table pools by
     /// channel and the high nibble of the predicted byte.
     #[inline]
@@ -1268,9 +1280,10 @@ impl PredExpert {
         ch: usize,
         act: usize,
         chroma: bool,
+        mid: i32,
+        _half: i32,
     ) -> i32 {
         if (self.pred as u32) >> shift != prefix_low {
-            let mid = ((prefix_low << shift) + (1u32 << (shift - 1))) as i32;
             let d = if chroma {
                 -flat_s(self.pred as i32 - mid)
             } else {
@@ -2070,6 +2083,9 @@ pub struct Model<
     flat_plateau: u8,
     flat_dep: u8,
     flat_v3: bool,
+    flat_v4: bool,
+    flat_sel2_code: u8,
+    flat_rows: [&'static [u32; 256]; 4],
     /// Cached per-byte mixer gate bases for flat-v3 streams.
     sel2_base: usize,
     sel3_base: usize,
@@ -2920,6 +2936,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && crate::codec::flat_revision(config.feature_mask) >= 6;
         let flat_v3 = pred_compact
             && config.feature_mask & crate::codec::FLAT_TOP5_V3_FEATURE != 0;
+        let flat_v4 = pred_compact
+            && config.feature_mask & crate::codec::FLAT_TOP5_V4_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3007,6 +3025,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_plateau: 0,
             flat_dep: 0,
             flat_v3,
+            flat_v4,
+            flat_sel2_code: 0,
+            flat_rows: {
+                let base = CounterTable::row_for_limit(tuning.limit);
+                let mut rows = [base; 4];
+                if flat_v4 {
+                    // Slots [1, 8, 12, 13]: direct left 31, 2x2 15, cross 7,
+                    // two-channel 7.
+                    rows[0] = CounterTable::row_for_limit(31);
+                    rows[2] = CounterTable::row_for_limit(7);
+                    rows[3] = CounterTable::row_for_limit(7);
+                }
+                rows
+            },
             sel2_base: 0,
             sel3_base: 0,
             out_fine_base: 0,
@@ -6923,6 +6955,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let v2 = self.flat_v2;
         let v3 = self.flat_v3;
+        let v4 = self.flat_v4;
         let chroma = c == 0 || c == 2;
         let all_eq = v3 && l == u && l == ul && l == ur;
         let med = if all_eq {
@@ -7012,7 +7045,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
             0x5EED_1234,
         );
-        self.hashes[1] = mix2(mix2(salt, l), 0x02);
+        self.hashes[1] = if aux == 0 {
+            0
+        } else {
+            mix2(mix2(salt, l), 0x02)
+        };
         let ql4 = l >> 4;
         let qu4 = u >> 4;
         let qul4 = ul >> 4;
@@ -7053,7 +7090,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
-
         // Five byte predictors into contiguous slots 0..4.
         let c8 = |v: i32| v.clamp(0, 255) as u32;
         let l32 = l as i32;
@@ -7079,7 +7115,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let p0 = if u == uu { u } else { med };
         self.preds[0].set(p0);
-        self.preds[1].set(gap);
+        if v3 {
+            self.preds[1].set_rel(gap);
+        } else {
+            self.preds[1].set(gap);
+        }
         let old_edge = if all_eq {
             l
         } else if dv - dh > 12 {
@@ -7092,45 +7132,54 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
         };
         let p16 = if c < 3 && x >= 2 && y >= 2 {
-            let lu = unwrap(l);
-            let uu_w = unwrap(u);
-            let ul_w = unwrap(ul);
-            let ur_w = unwrap(ur);
-            let ll_w = unwrap(ll);
-            let uuu_w2 = unwrap(uu);
-            let lul_w = unwrap(lul);
-            let uul_w = unwrap(uul);
-            let nne_w = unwrap(nne);
-            let uur_w = unwrap(uur);
-            let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
-            let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
-            let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
-            let cul = 2
-                * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
-            let cur = 2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
-            let mut best = lu;
-            let mut best_cost = cl;
-            if cu < best_cost {
-                best_cost = cu;
-                best = uu_w;
+            if all_eq {
+                l
+            } else {
+                let lu = unwrap(l);
+                let uu_w = unwrap(u);
+                let ul_w = unwrap(ul);
+                let ur_w = unwrap(ur);
+                let ll_w = unwrap(ll);
+                let uuu_w2 = unwrap(uu);
+                let lul_w = unwrap(lul);
+                let uul_w = unwrap(uul);
+                let nne_w = unwrap(nne);
+                let uur_w = unwrap(uur);
+                let nw2_w = unwrap(f.get(xi - 2, yi - 2, c));
+                let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
+                let cu = 3 * ((uu_w - uuu_w2).abs() + (lu - ul_w).abs());
+                let cul = 2
+                    * ((ul_w - nw2_w).abs() + (uu_w - uul_w).abs() + (lu - lul_w).abs());
+                let cur = 2 * ((ur_w - uur_w).abs() + (uu_w - nne_w).abs() + (lu - uu_w).abs());
+                let mut best = lu;
+                let mut best_cost = cl;
+                if cu < best_cost {
+                    best_cost = cu;
+                    best = uu_w;
+                }
+                if cul < best_cost {
+                    best_cost = cul;
+                    best = ul_w;
+                }
+                if cur < best_cost {
+                    best = ur_w;
+                }
+                out(best)
             }
-            if cul < best_cost {
-                best_cost = cul;
-                best = ul_w;
-            }
-            if cur < best_cost {
-                best = ur_w;
-            }
-            out(best)
         } else {
             old_edge
         };
-        self.preds[2].set(p16);
+        if v3 {
+            self.preds[2].set_rel(p16);
+        } else {
+            self.preds[2].set(p16);
+        }
         let cc_horiz = if !self.channel_planar && c > 0 {
             l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
         } else {
             c8(l32 + (l32 - ll32) / 2)
         };
+        let mut blue_ev_m1b = false;
         let p21 = if c == 2 && x > 0 && y > 0 {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
@@ -7138,7 +7187,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let med_raw = self.src_cache.med;
                 let er = flat_b(d0 + g0) - (med_raw & 0xff) as i32;
                 let blue_med = ((med_raw >> 16) & 0xff) as i32;
-                let blue = flat_c(blue_med + er.clamp(-16, 16));
+                let mut e = er;
+                if v4 {
+                    let eg = g0 - ((med_raw >> 8) & 0xff) as i32;
+                    blue_ev_m1b = (er - eg).abs() > 3;
+                    e = eg + (er - eg).clamp(-3, 3);
+                }
+                let blue = flat_c(blue_med + e.clamp(-16, 16));
                 flat_b(blue - g0) as u32
             } else {
                 let g_l = f.get(xi - 1, yi, 1) as i32;
@@ -7161,41 +7216,54 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             cc_horiz
         };
-        self.preds[3].set(p21);
+        if v3 {
+            self.preds[3].set_rel(p21);
+        } else {
+            self.preds[3].set(p21);
+        }
         let old23 = if self.flat_v3 && chroma {
             flat_b(u32 + 3 * flat_s(l32 - ul32) / 4) as u32
         } else {
             c8(u32 + 3 * (l32 - ul32) / 4)
         };
         let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
-            let g_l = f.get(xi - 1, yi, 1) as i32;
-            let g_u = f.get(xi, yi - 1, 1) as i32;
-            let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
-            let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
-            let d0 = pc2_cur as i32;
-            let eps = [l, u, f.get(xi + 1, yi - 1, 2), ul];
-            let gs = [g_l, g_u, g_ur, g_ul];
-            let ds = [
-                f.get(xi - 1, yi, 0) as i32,
-                f.get(xi, yi - 1, 0) as i32,
-                f.get(xi + 1, yi - 1, 0) as i32,
-                f.get(xi - 1, yi - 1, 0) as i32,
-            ];
             let g0 = pc_cur as i32;
-            let mut best = eps[0];
-            let mut best_cost = 2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
-            for k in 1..4 {
-                let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = eps[k];
+            let d0 = pc2_cur as i32;
+            let g_l = f.get(xi - 1, yi, 1) as i32;
+            let d_l = f.get(xi - 1, yi, 0) as i32;
+            if g0 == g_l && d0 == d_l {
+                l
+            } else {
+                let g_u = f.get(xi, yi - 1, 1) as i32;
+                let g_ur = f.get(xi + 1, yi - 1, 1) as i32;
+                let g_ul = f.get(xi - 1, yi - 1, 1) as i32;
+                let eps = [l, u, ur, ul];
+                let gs = [g_l, g_u, g_ur, g_ul];
+                let ds = [
+                    d_l,
+                    f.get(xi, yi - 1, 0) as i32,
+                    f.get(xi + 1, yi - 1, 0) as i32,
+                    f.get(xi - 1, yi - 1, 0) as i32,
+                ];
+                let mut best = eps[0];
+                let mut best_cost = 2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
+                for k in 1..4 {
+                    let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best = eps[k];
+                    }
                 }
+                best
             }
-            best
         } else {
             old23
         };
-        self.preds[4].set(p23);
+        if v3 {
+            self.preds[4].set_rel(p23);
+        } else {
+            self.preds[4].set(p23);
+        }
         self.ch = c.min(3);
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
@@ -7225,13 +7293,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         if self.flat_v3 {
             let act_u = self.flat_act as usize;
+            let dep0 = self.flat_dep as usize;
+            let mut code = act_u * 2 + dep0;
+            if v4 && code == 0 && x > 0 && y > 0 {
+                if c == 1 {
+                    let d0 = pc_cur as i32;
+                    let dl = pc_left as i32;
+                    if flat_s(d0 - dl).abs() >= 2 {
+                        code = 3;
+                    }
+                } else if c == 2 && blue_ev_m1b {
+                    code = 5;
+                }
+            }
+            self.flat_sel2_code = code as u8;
+            let act_sel = code >> 1;
+            let dep_sel = code & 1;
             let gs = (self.sel_base >> 2) & 3;
             let pst = self.sel_base & 3;
             self.sel2_base =
-                ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_u) * 4
+                ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
                     + self.flat_orient as usize)
                     * 2
-                    + self.flat_dep as usize)
+                    + dep_sel)
                     * 8;
             self.sel3_base = (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
             self.out_fine_base = ((((self.ch * 4 + gs) * 4 + act_u) * 4
@@ -11914,6 +11998,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v3 = self.flat_v3;
         let rescue_b = prefix.wrapping_mul(257).wrapping_mul(0x85EB_CA77);
         let bit_mul = bitpos.wrapping_mul(0x9E37_79B1);
+        let res_half = 1i32 << (shift - 1);
+        let res_mid = ((prefix_low << shift) as i32) + res_half;
         let pred_base = self.pred_base;
         if self.pred_compact && self.n_live_preds == 5 {
             let rel_ch = self.ch;
@@ -11930,6 +12016,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 rel_ch,
                                 rel_act,
                                 rel_chroma,
+                                res_mid,
+                                res_half,
                             )
                         } else {
                             self.preds
@@ -11963,9 +12051,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if self.flat_v2 {
-            let plow = prefix ^ (1u32 << bitpos);
-            let lo = (plow << (8 - bitpos)) as i32;
-            let mid = lo + (1i32 << (7 - bitpos));
+            let mid = res_mid;
             let pbyte = self.flat_med_ref as i32;
             let chroma = self.cur_c & 1 == 0;
             let d = if chroma {
@@ -12079,15 +12165,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     fn update_flat_top5(&mut self, bit: u32) {
         let target = bit as i32 * 65535;
         let n = self.n_active_ctx;
-        let row = self.counter_row;
+        let rows = self.flat_rows;
         if n == 4 {
             let idx = self.idx.as_ptr();
             let counters = self.counters.as_mut_ptr();
             unsafe {
-                (*counters.add(0)).update_premasked_target_row(*idx.add(0), target, row);
-                (*counters.add(1)).update_premasked_target_row(*idx.add(1), target, row);
-                (*counters.add(2)).update_premasked_target_row(*idx.add(2), target, row);
-                (*counters.add(3)).update_premasked_target_row(*idx.add(3), target, row);
+                (*counters.add(0)).update_premasked_target_row(*idx.add(0), target, rows[0]);
+                (*counters.add(1)).update_premasked_target_row(*idx.add(1), target, rows[1]);
+                (*counters.add(2)).update_premasked_target_row(*idx.add(2), target, rows[2]);
+                (*counters.add(3)).update_premasked_target_row(*idx.add(3), target, rows[3]);
             }
         } else {
             let idx = self.idx.as_ptr();
@@ -12095,8 +12181,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mut a = 0usize;
             while a < n {
                 unsafe {
-                    (*counters.add(a))
-                        .update_premasked_target_row(*idx.add(a), target, row);
+                    (*counters.add(a)).update_premasked_target_row(
+                        *idx.add(a),
+                        target,
+                        rows[a.min(3)],
+                    );
                 }
                 a += 1;
             }
@@ -13333,6 +13422,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
+    }
+
+    /// Record the joint plateau route computed by the RGB shortcut state for
+    /// the current pixel's red (channel 0) byte. Only revision-8 streams use
+    /// this signal in prepared hashes and mixer selectors.
+    #[inline]
+    pub fn set_flat_route(&mut self, m: u8, copies: u8) {
+        if !self.flat_v4 || self.cur_c != 0 || self.n_active_ctx != 4 {
+            return;
+        }
+        let route = if m & 2 == 0 {
+            0u8
+        } else if copies & 2 != 0 {
+            1
+        } else {
+            2
+        };
+        const ROUTE_SALT: [u32; 3] = [0, 0x9E37_79B1, 0x85EB_CA77];
+        self.dense_hashes[3] ^= ROUTE_SALT[route as usize];
+        if self.flat_sel2_code == 0 && route != 0 {
+            // Code 0 (act=0,dep=0) -> code 7 (act=3,dep=1).
+            self.sel2_base += (3 * 4 * 2 + 1) * 8;
+            self.flat_sel2_code = 7;
+        }
     }
 
     /// Account for one byte bit that was coded without model prediction
@@ -15818,6 +15931,112 @@ mod tests {
         assert!(!ring.active);
         ring.push([0, 0, 0]);
         assert!(!ring.active, "recomputed mask is only refreshed per 64 pushes");
+    }
+
+    fn flat_top5_v4_config(with_v4: bool) -> ModelConfig {
+        let mut fm = crate::codec::FLAT_JOINT_FEATURE
+            | (7 << crate::codec::FLAT_REV_SHIFT)
+            | crate::codec::FLAT_TOP5_DEDICATED_FEATURE
+            | crate::codec::FLAT_TOP5_V2_FEATURE
+            | crate::codec::FLAT_TOP5_V3_FEATURE;
+        if with_v4 {
+            fm |= crate::codec::FLAT_TOP5_V4_FEATURE;
+        }
+        ModelConfig {
+            lifted_rgb: true,
+            kind: crate::codec::KIND_FLAT_V2,
+            feature_mask: fm,
+            ..ModelConfig::default()
+        }
+    }
+
+    #[test]
+    fn flat_v4_route_edge_cases_and_disabled_path() {
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            flat_top5_v4_config(true),
+        );
+        m.configure_layout(16, 3, false);
+        m.cur_c = 0;
+        assert_eq!(m.n_active_ctx, 4);
+        // Border/unconstrained route (m=0, copies=0): no salt, no selector move.
+        m.dense_hashes[3] = 0x1234_5678;
+        m.flat_sel2_code = 0;
+        m.sel2_base = 4000;
+        m.set_flat_route(0, 0);
+        assert_eq!(m.dense_hashes[3], 0x1234_5678);
+        assert_eq!(m.sel2_base, 4000);
+        assert_eq!(m.flat_sel2_code, 0);
+        // Green copy route.
+        m.dense_hashes[3] = 0x1111_1111;
+        m.set_flat_route(2, 2);
+        assert_eq!(m.dense_hashes[3], 0x1111_1111 ^ 0x9E37_79B1);
+        assert_eq!(m.sel2_base, 4000 + 200);
+        assert_eq!(m.flat_sel2_code, 7);
+        // Green departure route.
+        m.dense_hashes[3] = 0x2222_2222;
+        m.flat_sel2_code = 0;
+        m.sel2_base = 4000;
+        m.set_flat_route(2, 0);
+        assert_eq!(m.dense_hashes[3], 0x2222_2222 ^ 0x85EB_CA77);
+        assert_eq!(m.sel2_base, 4200);
+        // Non-red channel does not touch red prepared state.
+        m.cur_c = 1;
+        m.dense_hashes[3] = 0x3333_3333;
+        m.sel2_base = 4000;
+        m.flat_sel2_code = 0;
+        m.set_flat_route(2, 2);
+        assert_eq!(m.dense_hashes[3], 0x3333_3333);
+        assert_eq!(m.sel2_base, 4000);
+        // Disabled V4 stream ignores route updates entirely.
+        let mut m3 = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            flat_top5_v4_config(false),
+        );
+        m3.configure_layout(16, 3, false);
+        m3.cur_c = 0;
+        m3.dense_hashes[3] = 0x4444_4444;
+        m3.flat_sel2_code = 0;
+        m3.sel2_base = 4000;
+        m3.set_flat_route(2, 2);
+        assert_eq!(m3.dense_hashes[3], 0x4444_4444);
+        assert_eq!(m3.sel2_base, 4000);
+        assert_eq!(m3.flat_sel2_code, 0);
+    }
+
+    #[test]
+    fn flat_v3_rescue_relative_index_bounds() {
+        for &chroma in &[false, true] {
+            for ch in 0..4usize {
+                for act in 0..4usize {
+                    for bitpos in 1..=7u32 {
+                        let shift = 8 - bitpos;
+                        let half = 1i32 << (shift - 1);
+                        for pred in 0..256u32 {
+                            let actual_prefix = pred >> shift;
+                            let prefix_low =
+                                if actual_prefix > 0 { actual_prefix - 1 } else { 1 };
+                            assert_ne!(pred >> shift, prefix_low);
+                            let mid = ((prefix_low << shift) as i32) + half;
+                            let mut e = PredExpert::new();
+                            e.set_rel(pred);
+                            let p = e.predict_rescue_rel(
+                                bitpos, prefix_low, shift, ch, act, chroma, mid, half,
+                            );
+                            assert!((1..=4095).contains(&p));
+                            assert!(e.desc & DESC_SKIP == 0);
+                            let idx = (e.desc & 0x0fff) as usize;
+                            assert!(idx < 4096);
+                            let _ = e.rescue.p_premasked(idx);
+                        }
+                    }
+                }
+            }
+        }
     }
 
 }

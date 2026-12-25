@@ -356,6 +356,10 @@ pub(crate) const FLAT_TOP5_V2_FEATURE: u32 = 1 << 11;
 /// residual, relative rescue buckets, channel-specific slot-13 contexts,
 /// plateau-departure residual classes, and refined mixer gates/rates.
 pub(crate) const FLAT_TOP5_V3_FEATURE: u32 = 1 << 12;
+/// Revision-8 flat-top5 model refinements: green-route-aware red context
+/// hashing, blue red/green residual clamp, route/evidence mixer2 states and
+/// per-slot counter limits.
+pub(crate) const FLAT_TOP5_V4_FEATURE: u32 = 1 << 13;
 /// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
 pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
     (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 23);
@@ -371,7 +375,8 @@ pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
     | FLAT_TOP5_FEATURE
     | FLAT_TOP5_DEDICATED_FEATURE
     | FLAT_TOP5_V2_FEATURE
-    | FLAT_TOP5_V3_FEATURE;
+    | FLAT_TOP5_V3_FEATURE
+    | FLAT_TOP5_V4_FEATURE;
 
 #[inline]
 pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
@@ -1602,7 +1607,8 @@ pub fn encode_with_profile(
                             fm = (fm & !FLAT_REV_MASK) | (7 << FLAT_REV_SHIFT);
                             fm |= FLAT_TOP5_DEDICATED_FEATURE
                                 | FLAT_TOP5_V2_FEATURE
-                                | FLAT_TOP5_V3_FEATURE;
+                                | FLAT_TOP5_V3_FEATURE
+                                | FLAT_TOP5_V4_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
@@ -2551,6 +2557,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let byte = img.samples[idx] as u8;
                     idx += 1;
                     model.start_byte(img, x, y, c, 0);
+                    let mut flat_route = None;
                     let handled = if c == 3 {
                         if let Some(st) = alpha.as_mut() {
                             let mut io = EncIo { enc: &mut enc };
@@ -2560,10 +2567,17 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         }
                     } else if let Some(st) = rgb_flat.as_mut() {
                         let mut io = EncIo { enc: &mut enc };
-                        code_rgb_flat_byte(&mut io, img, x, y, c, Some(byte), st)?
+                        let r = code_rgb_flat_byte(&mut io, img, x, y, c, Some(byte), st)?;
+                        if c == 0 {
+                            flat_route = Some((st.m, st.copies));
+                        }
+                        r
                     } else {
                         None
                     };
+                    if let Some((m, copies)) = flat_route {
+                        model.set_flat_route(m, copies);
+                    }
                     if let Some(rec) = handled {
                         if rec != byte {
                             return Err("internal error: shortcut mismatch".into());
@@ -2838,6 +2852,7 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
             for x in 0..w {
                 for c in 0..ch {
                     model.start_byte(img, x, y, c, 0);
+                    let mut flat_route = None;
                     let handled = if c == 3 {
                         if let Some(st) = alpha.as_mut() {
                             let mut io = DecIo { dec: &mut dec };
@@ -2847,10 +2862,17 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         }
                     } else if let Some(st) = rgb_flat.as_mut() {
                         let mut io = DecIo { dec: &mut dec };
-                        code_rgb_flat_byte(&mut io, &*img, x, y, c, None, st)?
+                        let r = code_rgb_flat_byte(&mut io, &*img, x, y, c, None, st)?;
+                        if c == 0 {
+                            flat_route = Some((st.m, st.copies));
+                        }
+                        r
                     } else {
                         None
                     };
+                    if let Some((m, copies)) = flat_route {
+                        model.set_flat_route(m, copies);
+                    }
                     let byte = if let Some(rec) = handled {
                         model.bypass_byte(rec);
                         rec
@@ -3975,16 +3997,69 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V2_FEATURE, 0);
+            assert_ne!(hdr.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
 
-            // The same revision-7 header without the v3 bit must keep the
+            // The same revision-7 header without the v3/v4 bits must keep the
             // historical model path and decode its own stream.
-            let old_mask = hdr.feature_mask & !FLAT_TOP5_V3_FEATURE;
+            let old_mask = hdr.feature_mask
+                & !(FLAT_TOP5_V3_FEATURE | FLAT_TOP5_V4_FEATURE);
             let old = encode_flat_v2(img, "png", Tuning::level(2), old_mask).unwrap();
             let oh = read_header(&old).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
+            assert_eq!(oh.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
             assert_eq!(decode(&old).unwrap().0, *img);
         }
+    }
+
+    #[test]
+    fn flat_top5_v4_roundtrip_and_v3_compat() {
+        let rgb = fixture_rgb(24, 20);
+        let rgba = v19_route_image(24, 16, false);
+        for img in [&rgb, &rgba] {
+            let coded = encode_with_profile(
+                img,
+                EncodeOptions::default(),
+                "png",
+                Tuning::level(2),
+                ImageProfile::FlatTop5,
+            )
+            .unwrap();
+            let hdr = read_header(&coded).unwrap();
+            assert_eq!(hdr.kind, KIND_FLAT_V2);
+            assert_ne!(hdr.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
+            assert_eq!(decode(&coded).unwrap().0, *img);
+
+            // Clearing V4 preserves the exact revision-7/V3 path.
+            let v3_mask = hdr.feature_mask & !FLAT_TOP5_V4_FEATURE;
+            let v3 = encode_flat_v2(img, "png", Tuning::level(2), v3_mask).unwrap();
+            let vh = read_header(&v3).unwrap();
+            assert_eq!(vh.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
+            assert_ne!(vh.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
+            assert_ne!(v3, coded);
+            assert_eq!(decode(&v3).unwrap().0, *img);
+
+            // Unsupported V4-namespace bits are rejected by encoder validation.
+            assert!(encode_flat_v2(
+                img,
+                "png",
+                Tuning::level(2),
+                v3_mask | (1 << 14)
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn flat_top5_v3_frozen_stream_decodes_and_reencodes() {
+        let bytes: &[u8] = include_bytes!("../tests/data/fixtures/flat_top5_v3_rgb.paq.bin");
+        let (back, hdr) = decode(bytes).unwrap();
+        assert_eq!(back, fixture_rgb(24, 20));
+        assert_eq!(hdr.kind, KIND_FLAT_V2);
+        assert_ne!(hdr.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
+        assert_eq!(hdr.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
+        let re = encode_flat_v2(&back, "ppm", Tuning::level(2), hdr.feature_mask).unwrap();
+        assert_eq!(re, bytes);
     }
 
     #[test]
