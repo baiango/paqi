@@ -1986,6 +1986,7 @@ pub struct Model<
     flat_v2: bool,
     flat_act: u8,
     flat_med_ref: u8,
+    flat_logits: [i32; 4],
     flat_res_idx: usize,
     flat_res: Option<CounterTable>,
     active_ctx: [u8; NM],
@@ -2909,6 +2910,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v2,
             flat_act: 0,
             flat_med_ref: 0,
+            flat_logits: [0; 4],
             flat_res_idx: 0,
             flat_res,
             active_ctx,
@@ -11734,16 +11736,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.mixer_out.as_mut().unwrap().sel =
             (self.ch * 8 + bitpos as usize).min(nsets);
         let view = &self.inputs[..12];
-        let pr_a = self.mixer.predict_with(view);
-        let pr_b = self.mixer_pred.as_mut().unwrap().predict_with(view);
-        let pr_c = self.mixer3.as_mut().unwrap().predict_with(view);
+        let pr_a = self.mixer.predict_n12(view);
+        let pr_b = self.mixer_pred.as_mut().unwrap().predict_n12(view);
+        let pr_c = self.mixer3.as_mut().unwrap().predict_n12(view);
         let logits = [
             self.stretch_p(pr_a),
             self.stretch_p(pr_b),
             self.stretch_p(pr_c),
             0,
         ];
-        let pr = self.mixer_out.as_mut().unwrap().predict_with(&logits);
+        self.flat_logits = logits;
+        let pr = self.mixer_out.as_mut().unwrap().predict_n4(&logits);
         pr.clamp(1, 4095)
     }
 
@@ -11753,21 +11756,48 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let idx = self.idx;
         let n = self.n_active_ctx;
         let row = self.counter_row;
-        let mut a = 0usize;
-        while a < n {
+        if n == 4 {
             unsafe {
                 self.counters
-                    .get_unchecked_mut(a)
-                    .update_premasked_target_row(*idx.get_unchecked(a), target, row);
+                    .get_unchecked_mut(0)
+                    .update_premasked_target_row(idx[0], target, row);
+                self.counters
+                    .get_unchecked_mut(1)
+                    .update_premasked_target_row(idx[1], target, row);
+                self.counters
+                    .get_unchecked_mut(2)
+                    .update_premasked_target_row(idx[2], target, row);
+                self.counters
+                    .get_unchecked_mut(3)
+                    .update_premasked_target_row(idx[3], target, row);
             }
-            a += 1;
+        } else {
+            let mut a = 0usize;
+            while a < n {
+                unsafe {
+                    self.counters
+                        .get_unchecked_mut(a)
+                        .update_premasked_target_row(*idx.get_unchecked(a), target, row);
+                }
+                a += 1;
+            }
         }
         self.matchm.update_bit(bit);
-        let mut k = 0usize;
-        while k < self.n_live_preds {
-            let e = self.live_preds[k] as usize;
-            unsafe { self.preds.get_unchecked_mut(e) }.update_desc(bit, target);
-            k += 1;
+        if self.n_live_preds == 5 {
+            unsafe {
+                self.preds.get_unchecked_mut(0).update_desc(bit, target);
+                self.preds.get_unchecked_mut(1).update_desc(bit, target);
+                self.preds.get_unchecked_mut(2).update_desc(bit, target);
+                self.preds.get_unchecked_mut(3).update_desc(bit, target);
+                self.preds.get_unchecked_mut(4).update_desc(bit, target);
+            }
+        } else {
+            let mut k = 0usize;
+            while k < self.n_live_preds {
+                let e = self.live_preds[k] as usize;
+                unsafe { self.preds.get_unchecked_mut(e) }.update_desc(bit, target);
+                k += 1;
+            }
         }
         if self.flat_v2 {
             if let Some(res) = self.flat_res.as_mut() {
@@ -11775,16 +11805,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let view = &self.inputs[..12];
-        self.mixer.update_with(bit, view);
-        self.mixer_pred.as_mut().unwrap().update_with(bit, view);
-        self.mixer3.as_mut().unwrap().update_with(bit, view);
-        let logits = [
-            self.stretch_p(self.mixer.pr),
-            self.stretch_p(self.mixer_pred.as_ref().unwrap().pr),
-            self.stretch_p(self.mixer3.as_ref().unwrap().pr),
-            0,
-        ];
-        self.mixer_out.as_mut().unwrap().update_with(bit, &logits);
+        {
+            let m1 = &mut self.mixer;
+            let m2 = self.mixer_pred.as_mut().unwrap();
+            let m3 = self.mixer3.as_mut().unwrap();
+            Mixer::update_three_n12(m1, m2, m3, bit, view);
+        }
+        let logits = self.flat_logits;
+        self.mixer_out.as_mut().unwrap().update_n4(bit, &logits);
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
     }
