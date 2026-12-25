@@ -349,10 +349,8 @@ pub(crate) const FLAT_TOP5_FEATURE: u32 = 1 << 9;
 /// packs them into contiguous mixer slots. Kept separate so earlier sparse
 /// streams still decode.
 pub(crate) const FLAT_TOP5_DEDICATED_FEATURE: u32 = 1 << 10;
-/// Experimental ratio improvements for the dedicated flat-top5 profile:
-/// modular chroma predictors/activity, predictor-agreement mixer gate,
-/// channel/activity confidence keys, residual split-distance input, and a
-/// slower output-mixer learning rate.
+/// Ratio improvements for the dedicated flat-top5 profile: modular chroma
+/// predictors/activity and the residual split-distance input model.
 pub(crate) const FLAT_TOP5_V2_FEATURE: u32 = 1 << 11;
 /// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
 pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
@@ -1529,11 +1527,9 @@ pub enum ImageProfile {
     /// Explicit flat-image profile: dedicated kind-8 flat predictor set plus
     /// the RGB flat-region plateau route.
     Flat,
-    /// Experimental flat profile restricted to the top five flat predictor
-    /// slots (23, 21, 4, 16, 9) selected by leave-one-out ablation.
+    /// Dedicated flat profile restricted to four context models and five
+    /// predictors, with modular chroma and residual-distance modelling.
     FlatTop5,
-    /// FlatTop5 with the V2 ratio experiments enabled.
-    FlatTop5V2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1592,14 +1588,12 @@ pub fn encode_with_profile(
                         return encode_kind6(img, suggest_ext, tuning, mask);
                     }
                 }
-                ImageProfile::Flat | ImageProfile::FlatTop5 | ImageProfile::FlatTop5V2 => {
+                ImageProfile::Flat | ImageProfile::FlatTop5 => {
                     if let Some(mask) = select_flat_mask(img) {
                         let mut fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
                             | FLAT_JOINT_FEATURE
                             | (5 << FLAT_REV_SHIFT);
                         if profile == ImageProfile::FlatTop5 {
-                            fm |= FLAT_TOP5_DEDICATED_FEATURE;
-                        } else if profile == ImageProfile::FlatTop5V2 {
                             fm |= FLAT_TOP5_DEDICATED_FEATURE | FLAT_TOP5_V2_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
