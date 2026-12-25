@@ -177,6 +177,23 @@ eight files decode bit-exactly, and the ten general-benchmark images total
 for verified structural payloads (R01–R05) and layout-gated RGBA alpha shortcut
 routes (R06–R10); declined inputs fall back to the unchanged v18 path.
 
+## Benchmark
+
+Default profile, P6 PPM inputs and outputs, measured on an Apple M4 with
+`hw.ncpu = 10`. Each image is encoded and decoded by a single-threaded `paqi`
+process; the dataset runs use 10 worker processes in parallel. Wall time is
+from launching all image processes until all finish, including CLI startup and
+file I/O; CPU time is the aggregate user+system time of the worker processes.
+
+| dataset | images | PPM bytes | compressed bytes | encode wall (s) | encode CPU (s) | decode wall (s) | decode CPU (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kodak | 24 | 28,311,912 | 8,793,459 | 12.720 | 107.385 | 12.852 | 109.187 |
+| LPCB | 107 | 3,462,571,880 | 1,104,280,779 | 1568.790 | 15187.398 | 1691.873 | 15410.359 |
+| UCID | 1,338 | 789,204,582 | 383,683,947 | 359.450 | 3469.322 | 363.147 | 3501.397 |
+
+The earlier 24-image Kodak total in Results predates the current default
+profile; this table measures the current default profile.
+
 ## How it works
 
 ### Coding
