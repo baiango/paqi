@@ -1989,8 +1989,9 @@ pub struct Model<
     /// R43: active context hashes packed by dense active ordinal.
     dense_hashes: [u32; NM],
     mixer: Mixer,
-    /// Dedicated flat-top5 second-level mixers: predictor mixer and output mixer.
+    /// Dedicated flat-top5 extra first-level mixers and output mixer.
     mixer_pred: Option<Mixer>,
+    mixer3: Option<Mixer>,
     mixer_out: Option<Mixer>,
     matchm: MatchModel,
     indirect: IndirectModel,
@@ -2821,7 +2822,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             u64::MAX
         };
-        let mixer_n = if pred_compact { 11 } else { mix_n };
+        let mixer_n = if pred_compact { 12 } else { mix_n };
         let mixer_init_div = if pred_compact {
             10
         } else if tuning.format_version >= 14 {
@@ -2837,7 +2838,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         );
         let mixer_pred = if pred_compact {
             Some(Mixer::with_lr_scaled(
-                11,
+                12,
+                10,
+                4 * 4 * 4 * 16 * 8,
+                tuning.lr_shift,
+            ))
+        } else {
+            None
+        };
+        let mixer3 = if pred_compact {
+            Some(Mixer::with_lr_scaled(
+                12,
                 10,
                 4 * 4 * 4 * 16 * 8,
                 tuning.lr_shift,
@@ -2847,8 +2858,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let mixer_out = if pred_compact {
             Some(Mixer::with_lr_scaled(
-                2,
-                2,
+                4,
+                3,
                 4 * 4 * 4 * 16 * 8,
                 tuning.lr_shift,
             ))
@@ -2884,6 +2895,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             dense_hashes: [0; NM],
             mixer,
             mixer_pred,
+            mixer3,
             mixer_out,
             matchm: MatchModel::new(total_bytes, tuning.format_version),
             indirect: if config.has(6) {
@@ -2897,7 +2909,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             indirect_on,
             salts: build_prefix_salts(),
             idx: [0; NM],
-            inputs: [0; NI],
+            inputs: {
+                let mut inputs = [0; NI];
+                if pred_compact {
+                    inputs[10] = 256;
+                }
+                inputs
+            },
             hashes: [0; NM],
             left_byte: 0,
             direct_index: false,
@@ -11629,27 +11647,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.inputs[pred_base + o] = unsafe { *tbl.get_unchecked(p as usize) as i32 };
             n += 1;
         }
-        let sel = (self.mix_gate + bitpos as usize).min(self.mixer.n_sets - 1);
-        let sel_alt = (self.ch * 16 + (self.med_q as usize & 15)) * 8 + bitpos as usize;
+        let nsets = self.mixer.n_sets - 1;
+        let sel = (self.mix_gate + bitpos as usize).min(nsets);
+        let sel2 = ((self.ch * 16 + (self.med_q as usize & 15)) * 8 + bitpos as usize).min(nsets);
+        let sel3 = ((self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8 + bitpos as usize)
+            .min(nsets);
         self.mixer.sel = sel;
-        self.mixer_pred.as_mut().unwrap().sel = sel_alt.min(self.mixer.n_sets - 1);
-        self.mixer_out.as_mut().unwrap().sel = (self.ch * 8 + bitpos as usize)
-            .min(self.mixer.n_sets - 1);
-        let end = self.pred_base + 5;
-        let pr_a = self
-            .mixer
-            .predict_with_logit_bounded(&self.inputs[..end], 0, 256);
-        let pr_b = self
-            .mixer_pred
-            .as_mut()
-            .unwrap()
-            .predict_with_logit_bounded(&self.inputs[..end], 0, 256);
-        let logits = [self.stretch_p(pr_a), self.stretch_p(pr_b)];
-        let pr = self
-            .mixer_out
-            .as_mut()
-            .unwrap()
-            .predict_with_logit(&logits, 0);
+        self.mixer_pred.as_mut().unwrap().sel = sel2;
+        self.mixer3.as_mut().unwrap().sel = sel3;
+        self.mixer_out.as_mut().unwrap().sel =
+            (self.ch * 8 + bitpos as usize).min(nsets);
+        let view = &self.inputs[..12];
+        let pr_a = self.mixer.predict_with(view);
+        let pr_b = self.mixer_pred.as_mut().unwrap().predict_with(view);
+        let pr_c = self.mixer3.as_mut().unwrap().predict_with(view);
+        let logits = [
+            self.stretch_p(pr_a),
+            self.stretch_p(pr_b),
+            self.stretch_p(pr_c),
+            0,
+        ];
+        let pr = self.mixer_out.as_mut().unwrap().predict_with(&logits);
         pr.clamp(1, 4095)
     }
 
@@ -11675,22 +11693,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe { self.preds.get_unchecked_mut(e) }.update_desc(bit, target);
             k += 1;
         }
-        let end = self.pred_base + 5;
-        self.mixer
-            .update_with_bounded(bit, &self.inputs[..end], 256);
-        self.mixer_pred.as_mut().unwrap().update_with_bounded(
-            bit,
-            &self.inputs[..end],
-            256,
-        );
+        let view = &self.inputs[..12];
+        self.mixer.update_with(bit, view);
+        self.mixer_pred.as_mut().unwrap().update_with(bit, view);
+        self.mixer3.as_mut().unwrap().update_with(bit, view);
         let logits = [
             self.stretch_p(self.mixer.pr),
             self.stretch_p(self.mixer_pred.as_ref().unwrap().pr),
+            self.stretch_p(self.mixer3.as_ref().unwrap().pr),
+            0,
         ];
-        self.mixer_out
-            .as_mut()
-            .unwrap()
-            .update_with(bit, &logits);
+        self.mixer_out.as_mut().unwrap().update_with(bit, &logits);
         self.prefix = (self.prefix << 1) | bit;
         self.bitpos += 1;
     }
