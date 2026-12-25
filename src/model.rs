@@ -1047,13 +1047,18 @@ static PRED_RESCUE_UPDATE_ROW: [u32; 256] = build_pred_update_row(31);
 /// 64-byte cache line, so prediction and update touch one line per expert.
 struct ExpertTable<const N: usize, const LIMIT: u32> {
     slots: Box<[u32; N]>,
+    /// Non-power-of-two heap spacer that decorrelates the large table
+    /// allocations in the CPU cache.
+    _stagger: Box<[u8; 16448]>,
 }
 
 impl<const N: usize, const LIMIT: u32> ExpertTable<N, LIMIT> {
     #[inline]
     fn new() -> Self {
+        let _stagger = Box::new([0u8; 16448]);
         Self {
             slots: Box::new([0x8000u32; N]),
+            _stagger,
         }
     }
 
@@ -1116,13 +1121,14 @@ impl<const N: usize, const LIMIT: u32> ExpertTable<N, LIMIT> {
 #[repr(align(64))]
 struct PredExpert {
     pred: u8,
-    /// Confidence-table low index byte. Normally equals `pred`; slot 26 pools
-    /// by channel and high nibble via `set_pooled` (R10).
-    conf_lo: u8,
+    /// Confidence-table low index. Normally equals `pred`; slot 26 pools
+    /// by channel and high nibble via `set_pooled` (R10). V5 adds a second
+    /// 2048-slot bank in bit 11 for context-conditioned confidence keys.
+    conf_lo: u16,
     /// R44: cached `pred * 9 * 0x9E37_79B1` term of the rescue hash.
     pred_mul9: u32,
     valid: bool,
-    conf: ExpertTable<2048, PRED_CONF_LIMIT>,
+    conf: ExpertTable<4096, PRED_CONF_LIMIT>,
     idx: usize,
     pbit: u8,
     /// 0 = no active update, 1 = confidence table, 2 = rescue table.
@@ -1163,7 +1169,7 @@ impl PredExpert {
     fn set(&mut self, pred: u32) {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
-        self.conf_lo = pred as u8;
+        self.conf_lo = pred as u16;
         self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
@@ -1176,7 +1182,7 @@ impl PredExpert {
     fn set_rel(&mut self, pred: u32) {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
-        self.conf_lo = pred as u8;
+        self.conf_lo = pred as u16;
         self.valid = true;
         self.mode = 0;
         self.desc = DESC_SKIP;
@@ -1188,7 +1194,7 @@ impl PredExpert {
     fn set_pooled(&mut self, pred: u32, c: u32) {
         debug_assert!(pred <= 255);
         self.pred = pred as u8;
-        self.conf_lo = (16 * c + (pred >> 4)) as u8;
+        self.conf_lo = (16 * c + (pred >> 4)) as u16;
         self.pred_mul9 = pred.wrapping_mul(9).wrapping_mul(0x9E37_79B1);
         self.valid = true;
         self.mode = 0;
@@ -2084,6 +2090,11 @@ pub struct Model<
     flat_dep: u8,
     flat_v3: bool,
     flat_v4: bool,
+    flat_v5: bool,
+    flat_green_sat: bool,
+    flat_blue_exact: bool,
+    flat_lane3_off: usize,
+    flat_lane3_mask: i32,
     flat_sel2_code: u8,
     flat_rows: [&'static [u32; 256]; 4],
     /// Cached per-byte mixer gate bases for flat-v3 streams.
@@ -2938,6 +2949,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V3_FEATURE != 0;
         let flat_v4 = pred_compact
             && config.feature_mask & crate::codec::FLAT_TOP5_V4_FEATURE != 0;
+        let flat_v5 = pred_compact
+            && config.feature_mask & crate::codec::FLAT_TOP5_V5_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -2986,12 +2999,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let out_sets = 4 * 4 * 4 * 16 * 8;
         let lr_out = if flat_mix_v3 { 13 } else { tuning.lr_shift };
         let mixer_out = if pred_compact {
-            Some(Mixer::with_lr_scaled(4, 3, out_sets, lr_out))
+            let mut m = Mixer::with_lr_scaled(4, 3, out_sets, lr_out);
+            if flat_v5 {
+                m.zero_lane(3);
+            }
+            Some(m)
         } else {
             None
         };
         let flat_res = if flat_v2 {
-            Some(CounterTable::with_limit(12, 15))
+            Some(CounterTable::with_limit(12, if flat_v5 { 31 } else { 15 }))
         } else {
             None
         };
@@ -3026,6 +3043,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_dep: 0,
             flat_v3,
             flat_v4,
+            flat_v5,
+            flat_green_sat: false,
+            flat_blue_exact: false,
+            flat_lane3_off: 0,
+            flat_lane3_mask: 0,
             flat_sel2_code: 0,
             flat_rows: {
                 let base = CounterTable::row_for_limit(tuning.limit);
@@ -6956,6 +6978,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v2 = self.flat_v2;
         let v3 = self.flat_v3;
         let v4 = self.flat_v4;
+        let sat_r = self.flat_v5
+            && c == 1
+            && !self.channel_planar
+            && x > 0
+            && {
+                let rr = self.src_cache.l & 255;
+                rr == 0 || rr == 255
+            };
+        self.flat_green_sat = sat_r;
         let chroma = c == 0 || c == 2;
         let all_eq = v3 && l == u && l == ul && l == ur;
         let med = if all_eq {
@@ -7226,12 +7257,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             c8(u32 + 3 * (l32 - ul32) / 4)
         };
+        let mut left_exact = false;
+        let mut best_cost_out = 255i32;
         let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
             let g_l = f.get(xi - 1, yi, 1) as i32;
             let d_l = f.get(xi - 1, yi, 0) as i32;
             if g0 == g_l && d0 == d_l {
+                left_exact = true;
+                best_cost_out = 0;
                 l
             } else {
                 let g_u = f.get(xi, yi - 1, 1) as i32;
@@ -7254,16 +7289,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         best = eps[k];
                     }
                 }
+                best_cost_out = best_cost;
                 best
             }
         } else {
             old23
         };
+        let blue_exact = left_exact || best_cost_out <= 1;
+        self.flat_blue_exact = blue_exact;
         if v3 {
             self.preds[4].set_rel(p23);
         } else {
             self.preds[4].set(p23);
         }
+        let mut lane3_off = 0usize;
+        let mut lane3_mask = 0i32;
+        if self.flat_v5 {
+            const BANK: u16 = 1 << 11;
+            if sat_r {
+                self.preds[3].conf_lo = p21 as u16 | BANK;
+                lane3_off = 3;
+                lane3_mask = -1;
+            }
+            if blue_exact && c == 2 && !self.channel_planar {
+                self.preds[4].conf_lo = p23 as u16 | BANK;
+                if lane3_mask == 0 {
+                    lane3_off = 4;
+                }
+                lane3_mask = -1;
+            }
+            if x > 0 && y > 0 && c < 3 && activity == 0 {
+                if p0 == l {
+                    self.preds[0].conf_lo = p0 as u16 | BANK;
+                }
+                if gap == l {
+                    self.preds[1].conf_lo = gap as u16 | BANK;
+                }
+                if p16 == l {
+                    self.preds[2].conf_lo = p16 as u16 | BANK;
+                }
+            }
+        }
+        self.flat_lane3_off = lane3_off;
+        self.flat_lane3_mask = lane3_mask;
         self.ch = c.min(3);
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
@@ -7306,6 +7374,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     code = 5;
                 }
             }
+            if c == 1 && sat_r {
+                // V5 green saturation mixer2 routing: 0->5, 2/3->7.
+                if code == 0 {
+                    code = 5;
+                } else if code == 2 || code == 3 {
+                    code = 7;
+                }
+            }
             self.flat_sel2_code = code as u8;
             let act_sel = code >> 1;
             let dep_sel = code & 1;
@@ -7325,17 +7401,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 * 8;
             self.out_coarse_base = self.ch * 8;
         }
-        for a in 0..self.n_active_ctx {
-            let slot = self.active_ctx[a] as usize;
-            self.dense_hashes[a] = self.hashes[slot];
+        if self.n_active_ctx == 4
+            && self.active_ctx[0] == 1
+            && self.active_ctx[1] == 8
+            && self.active_ctx[2] == 12
+            && self.active_ctx[3] == 13
+        {
+            self.dense_hashes[0] = self.hashes[1];
+            self.dense_hashes[1] = self.hashes[8];
+            self.dense_hashes[2] = self.hashes[12];
+            self.dense_hashes[3] = self.hashes[13];
+        } else {
+            for a in 0..self.n_active_ctx {
+                let slot = self.active_ctx[a] as usize;
+                self.dense_hashes[a] = self.hashes[slot];
+            }
         }
         self.n_live_preds = 5;
-        for e in 0..5 {
-            self.live_preds[e] = e as u8;
-        }
+        self.live_preds[..5].copy_from_slice(&[0, 1, 2, 3, 4]);
         self.mix_end = self.pred_base + 5;
         self.prefix = 1;
         self.bitpos = 0;
+    }
+
+    /// Lightweight start for a byte whose eight bits are fully recovered by
+    /// the joint-plateau shortcut. Only the match-model byte boundary is
+    /// advanced; the next ordinary start_byte recomputes all prediction state.
+    #[inline]
+    pub fn start_bypass_byte(&mut self, x: usize, y: usize, c: usize) {
+        self.cur_x = x as u32;
+        self.cur_y = y as u32;
+        self.cur_c = c as u8;
+        self.matchm.begin_byte();
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
@@ -12150,11 +12247,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.mixer3.as_mut().unwrap(),
             view,
         );
+        let l3 = self.stretch_p(pr_c);
+        let lane3 = if self.flat_v5 {
+            (self.inputs[self.pred_base + self.flat_lane3_off] >> 1) & self.flat_lane3_mask
+        } else {
+            0
+        };
         let logits = [
             self.stretch_p(pr_a),
             self.stretch_p(pr_b),
-            self.stretch_p(pr_c),
-            0,
+            l3,
+            lane3,
         ];
         self.flat_logits = logits;
         let pr = self.mixer_out.as_mut().unwrap().predict_n4(&logits);
@@ -13465,10 +13568,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Bypass all eight bits of a recovered byte.
     #[inline]
     pub fn bypass_byte(&mut self, byte: u8) {
-        for k in 0..8u32 {
-            let bit = ((byte >> (7 - k)) & 1) as u32;
-            self.bypass_bit(bit);
-        }
+        self.matchm.bypass_byte_bits(byte);
+        self.r19_upd = 0x20;
+        self.raw_low_upd = 0x20;
+        self.prefix = 0x100 | byte as u32;
+        self.bitpos = 8;
     }
 
     #[inline]
@@ -16036,6 +16140,193 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn flat_top5_v5_config(with_v5: bool) -> ModelConfig {
+        let mut fm = crate::codec::FLAT_JOINT_FEATURE
+            | (7 << crate::codec::FLAT_REV_SHIFT)
+            | crate::codec::FLAT_TOP5_DEDICATED_FEATURE
+            | crate::codec::FLAT_TOP5_V2_FEATURE
+            | crate::codec::FLAT_TOP5_V3_FEATURE
+            | crate::codec::FLAT_TOP5_V4_FEATURE;
+        if with_v5 {
+            fm |= crate::codec::FLAT_TOP5_V5_FEATURE;
+        }
+        ModelConfig {
+            lifted_rgb: true,
+            kind: crate::codec::KIND_FLAT_V2,
+            feature_mask: fm,
+            ..ModelConfig::default()
+        }
+    }
+
+    fn flat_top5_test_model(with_v5: bool) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            flat_top5_v5_config(with_v5),
+        );
+        m.configure_layout(16, 3, false);
+        m
+    }
+
+    #[test]
+    fn flat_v5_confidence_bank_index_bounds() {
+        for bank in [0usize, 1 << 11] {
+            for pred in 0..256u32 {
+                for bitpos in 0..8u32 {
+                    let shift = 8 - bitpos;
+                    let mut e = PredExpert::new();
+                    e.set_rel(pred);
+                    e.conf_lo = e.conf_lo | bank as u16;
+                    // Force the matching-prefix confidence path.
+                    let prefix_low = pred >> shift;
+                    let p = e.predict_rescue_rel(
+                        bitpos,
+                        prefix_low,
+                        shift,
+                        2,
+                        3,
+                        true,
+                        ((prefix_low << shift) as i32) + (1 << (shift - 1)),
+                        1 << (shift - 1),
+                    );
+                    assert!((1..=4095).contains(&p));
+                    assert_eq!(e.desc & DESC_SKIP, 0);
+                    assert_ne!(e.desc & DESC_CONF, 0);
+                    let idx = (e.desc & 0x0fff) as usize;
+                    assert_eq!(idx, bitpos as usize * 256 + pred as usize + bank);
+                    assert!(idx < 4096);
+                    let _ = e.conf.p_premasked(idx);
+                }
+            }
+        }
+        // Hashed-rescue variant with the provenance bank for expert 0.
+        for pred in 0..256u32 {
+            let mut e = PredExpert::new();
+            e.set(pred);
+            e.conf_lo |= 1 << 11;
+            let bitpos = 3u32;
+            let shift = 8 - bitpos;
+            let prefix_low = pred >> shift;
+            let p = e.predict_rescue_hashed(
+                bitpos,
+                prefix_low,
+                shift,
+                0x1234_5678,
+                0x9E37_79B1,
+            );
+            assert!((1..=4095).contains(&p));
+            let idx = (e.desc & 0x0fff) as usize;
+            assert_eq!(idx, bitpos as usize * 256 + pred as usize + (1 << 11));
+            assert!(idx < 4096);
+        }
+    }
+
+    #[test]
+    fn flat_v5_saturation_and_guide_borders() {
+        let mut samples = vec![0u16; 16 * 6 * 3];
+        for (i, v) in samples.iter_mut().enumerate() {
+            *v = ((i * 37) & 0xff) as u16;
+        }
+        let img = ImageData {
+            width: 16,
+            height: 6,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        // Raw red (channel 0 + channel 1) at pixel (0, 0) = 0 or 255.
+        for &(r0, expect_sat) in &[(0u16, true), (255u16, true), (127u16, false)] {
+            for &with_v5 in &[true, false] {
+                let mut m = flat_top5_test_model(with_v5);
+                let mut im = img.clone();
+                im.samples[0] = 0;
+                im.samples[1] = r0;
+                m.start_byte(&im, 1, 0, 0, 0);
+                m.start_byte(&im, 1, 0, 1, 0);
+                assert_eq!(
+                    m.flat_green_sat,
+                    with_v5 && expect_sat,
+                    "r0={r0} v5={with_v5}"
+                );
+                assert_eq!(
+                    m.preds[3].conf_lo >= (1 << 11),
+                    with_v5 && expect_sat,
+                    "bank3 r0={r0} v5={with_v5}"
+                );
+                // x == 0 must never qualify.
+                let mut im0 = img.clone();
+                im0.samples[1] = r0;
+                m.start_byte(&im0, 0, 0, 0, 0);
+                m.start_byte(&im0, 0, 0, 1, 0);
+                assert!(!m.flat_green_sat);
+                assert!(m.preds[3].conf_lo < (1 << 11));
+                // Channel 2 uses the blue guide, not green saturation.
+                m.start_byte(&im, 1, 0, 0, 0);
+                m.start_byte(&im, 1, 0, 2, 0);
+                assert!(!m.flat_green_sat);
+                assert!(m.preds[3].conf_lo < (1 << 11));
+            }
+        }
+        // Blue left-exact guide at interior (x=1, y=1), channel 2.
+        for &with_v5 in &[true, false] {
+            let mut m = flat_top5_test_model(with_v5);
+            let mut im = img.clone();
+            let idx = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+            im.samples[idx(1, 1, 0)] = 10;
+            im.samples[idx(1, 1, 1)] = 20;
+            im.samples[idx(0, 1, 0)] = 10;
+            im.samples[idx(0, 1, 1)] = 20;
+            m.start_byte(&im, 1, 1, 2, 0);
+            assert!(m.flat_blue_exact);
+            assert_eq!(m.preds[4].conf_lo >= (1 << 11), with_v5);
+            // Border right edge (x + 1 == width) never qualifies.
+            m.start_byte(&im, 15, 1, 2, 0);
+            assert!(!m.flat_blue_exact);
+            assert!(m.preds[4].conf_lo < (1 << 11));
+            // Top row and x == 0 never qualify.
+            m.start_byte(&im, 1, 0, 2, 0);
+            assert!(!m.flat_blue_exact);
+            m.start_byte(&im, 0, 1, 2, 0);
+            assert!(!m.flat_blue_exact);
+            // Guide from the up neighbour with cost 0 (cost <= 1 threshold).
+            let mut im2 = img.clone();
+            im2.samples[idx(2, 2, 0)] = 33;
+            im2.samples[idx(2, 2, 1)] = 44;
+            im2.samples[idx(2, 1, 0)] = 33;
+            im2.samples[idx(2, 1, 1)] = 44;
+            im2.samples[idx(1, 2, 0)] = 50;
+            im2.samples[idx(1, 2, 1)] = 60;
+            m.start_byte(&im2, 2, 2, 2, 0);
+            assert!(m.flat_blue_exact);
+            assert_eq!(m.preds[4].conf_lo >= (1 << 11), with_v5);
+        }
+        // Interior flat plateau arms the departure banks for experts 0..2.
+        for &with_v5 in &[true, false] {
+            let mut m = flat_top5_test_model(with_v5);
+            let mut im = img.clone();
+            for y in 0..6 {
+                for x in 0..16 {
+                    for c in 0..3 {
+                        im.samples[(y * 16 + x) * 3 + c] = 100;
+                    }
+                }
+            }
+            m.start_byte(&im, 4, 4, 0, 0);
+            assert_eq!(m.preds[0].conf_lo >= (1 << 11), with_v5);
+            assert_eq!(m.preds[1].conf_lo >= (1 << 11), with_v5);
+            assert_eq!(m.preds[2].conf_lo >= (1 << 11), with_v5);
+            // Borders and V4 streams stay on the base bank.
+            m.start_byte(&im, 0, 4, 0, 0);
+            assert!(m.preds[0].conf_lo < (1 << 11));
+            m.start_byte(&im, 4, 0, 0, 0);
+            assert!(m.preds[0].conf_lo < (1 << 11));
+            assert!(m.preds[1].conf_lo < (1 << 11));
+            assert!(m.preds[2].conf_lo < (1 << 11));
         }
     }
 

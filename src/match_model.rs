@@ -1223,6 +1223,29 @@ impl MatchModel {
         }
     }
 
+    /// Bulk equivalent of eight predict/update-bit pairs for a byte coded
+    /// without model prediction (bypass path). Byte-identical to the scalar
+    /// loop, including final bit_valid/sm_idx/pbit state.
+    #[inline]
+    pub fn bypass_byte_bits(&mut self, byte: u8) {
+        if !self.valid {
+            self.bit_valid = false;
+            return;
+        }
+        let eq = ((self.pred ^ byte).leading_zeros() as usize).min(8);
+        let base = self.match_base;
+        for k in 0..eq {
+            self.sm.update(base + k, 1);
+        }
+        if eq < 8 {
+            self.sm.update(base + eq, 0);
+        }
+        let last = eq.min(7);
+        self.sm_idx = base + last;
+        self.pbit = (((self.pred as u32) >> (7 - last)) & 1) as u8;
+        self.bit_valid = eq >= 7;
+    }
+
     /// Record the byte that was just coded.
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
@@ -2267,4 +2290,52 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn bypass_byte_bits_matches_eight_bit_loop() {
+        let build = || {
+            let mut m = MatchModel::new(1024, 15);
+            m.configure(16, 3, false);
+            m.sm = CounterTable::new(12);
+            m
+        };
+        let mut cases = Vec::new();
+        for valid in [false, true] {
+            for &pred in &[0u8, 0xff, 0x5a, 0xa5, 0x80, 0x01] {
+                for &byte in &[0u8, 0xff, 0x5a, 0xa5, 0x80, 0x01, 0x7f] {
+                    for &base in &[0usize, 8, 640, 767, 1024] {
+                        cases.push((valid, pred, byte, base));
+                    }
+                }
+            }
+        }
+        for (valid, pred, byte, base) in cases {
+            let mut bulk = build();
+            let mut scalar = build();
+            bulk.valid = valid;
+            bulk.pred = pred;
+            bulk.match_base = base;
+            scalar.valid = valid;
+            scalar.pred = pred;
+            scalar.match_base = base;
+            bulk.bypass_byte_bits(byte);
+            let mut prefix = 1u32;
+            for k in 0..8u32 {
+                let bit = ((byte >> (7 - k)) & 1) as u32;
+                let _ = scalar.predict_bit(k, prefix);
+                scalar.update_bit(bit);
+                prefix = (prefix << 1) | bit;
+            }
+            assert_eq!(bulk.bit_valid, scalar.bit_valid, "{valid} {pred} {byte} {base}");
+            assert_eq!(bulk.sm_idx, scalar.sm_idx, "{valid} {pred} {byte} {base}");
+            assert_eq!(bulk.pbit, scalar.pbit, "{valid} {pred} {byte} {base}");
+            for idx in base..base + 8 {
+                assert_eq!(
+                    bulk.sm.p(idx),
+                    scalar.sm.p(idx),
+                    "idx={idx} {valid} {pred} {byte} {base}"
+                );
+            }
+        }
+    }
+
 }

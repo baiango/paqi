@@ -219,6 +219,14 @@ impl Mixer {
         }
     }
 
+    /// Zero one input lane's weights across every gate row.
+    pub fn zero_lane(&mut self, lane: usize) {
+        let n = self.n;
+        for row in 0..self.n_sets {
+            self.w[row * n + lane] = 0;
+        }
+    }
+
     #[inline(always)]
     pub fn bump_use(&mut self) {
         debug_assert!(self.sel < self.uses.len());
