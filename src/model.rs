@@ -78,6 +78,10 @@ pub struct Tuning {
     /// It is derived, not serialized, and selects legacy (8) or current (9)
     /// model semantics.
     pub format_version: u8,
+    /// Serialized model tier in the formerly reserved tuning byte. Tier 0
+    /// keeps historical v18/kind-8 model behavior; tier 1 selects the compact
+    /// default predictor profile.
+    pub model_tier: u8,
 }
 
 pub const ALL_MODELS: u32 = (1u32 << N_MODELS) - 1;
@@ -127,6 +131,7 @@ impl Default for Tuning {
             mix_med: false,
             model_mask: ALL_MODELS,
             pred_experts: true,
+            model_tier: 0,
         }
     }
 }
@@ -189,7 +194,7 @@ impl Tuning {
         [
             self.limit.clamp(4, 255) as u8,
             self.lr_shift.clamp(8, 24) as u8,
-            0, // reserved (formerly APM rate)
+            self.model_tier,
             self.table_delta.clamp(-8, 8) as i8 as u8,
             flags,
             mask[0],
@@ -205,11 +210,13 @@ impl Tuning {
         let table_delta = b[3] as i8 as i32;
         let flags = b[4];
         let mask = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
+        let model_tier = b[2];
         if !(4..=255).contains(&limit)
             || !(8..=24).contains(&lr_shift)
             || !(-8..=8).contains(&table_delta)
             || mask == 0
             || mask & !ALL_MODELS != 0
+            || model_tier > 1
         {
             return Err("invalid model parameters in header".into());
         }
@@ -224,6 +231,7 @@ impl Tuning {
             mix_med: flags & 4 != 0,
             model_mask: mask,
             pred_experts: flags & 8 != 0,
+            model_tier,
         })
     }
 }
@@ -1968,6 +1976,8 @@ pub struct Model<
 > {
     counters: Vec<CounterTable>,
     counter_row: &'static [u32; 256],
+    flat_fmask: u32,
+    pred_mask: u64,
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
@@ -2777,9 +2787,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bias_pos = pred_base + n_preds;
         let mix_n = bias_pos + 1;
         let counter_row = CounterTable::row_for_limit(tuning.limit);
+        let new_flat = config.kind == crate::codec::KIND_FLAT_V2
+            && (config.feature_mask >> crate::codec::FLAT_REV_SHIFT) >= 5;
+        let flat_fmask = if new_flat { 0 } else { FLAT_VARIANT_MASK };
+        let new_default = tuning.model_tier >= 1
+            && tuning.format_version >= 18
+            && (config.kind == 0 || config.kind == crate::codec::KIND_ALPHA);
+        let pred_mask = if new_flat {
+            (1u64 << 25) - 1
+        } else if new_default {
+            (1u64 << 17) - 1
+        } else {
+            u64::MAX
+        };
         Self {
             counters,
             counter_row,
+            flat_fmask,
+            pred_mask,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
@@ -6652,7 +6677,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && x >= 3
                 && y >= 3
                 && x + 2 < img.width as usize
-                && FLAT_VARIANT_MASK & 0x1000 != 0
+                && self.flat_fmask & 0x1000 != 0
             {
                 let f = Frame::new(img);
                 let xi = x as isize;
@@ -6731,7 +6756,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if c == 0 && !self.channel_planar && self.layout_channels >= 3 {
                 self.flat_h02_key = [usize::MAX; 3];
                 self.flat_j02_occ_n = 0;
-                if FLAT_VARIANT_MASK & 2 != 0 && x >= 5 && y >= 4 {
+                if self.flat_fmask & 2 != 0 && x >= 5 && y >= 4 {
                     let f = Frame::new(img);
                     let xi = x as isize;
                     let yi = y as isize;
@@ -10521,7 +10546,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_h02_active = true;
                 }
             }
-            let fmask = FLAT_VARIANT_MASK;
+            let fmask = self.flat_fmask;
             // J01: departure from a clamped raw channel on G / E fallback.
             if fmask & 1 != 0 && (c == 1 || c == 2) && x >= 2 && y >= 2
                 && x + 1 < img.width as usize
@@ -11004,19 +11029,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // per-bit scan over every reserved slot. Permanent spatial slots are
         // always live, so only invalid conditional slots need clearing.
         if flat_kind && self.tuning.pred_experts && self.n_preds == 34 {
-            // The flat expert section above sets every slot valid, so the
-            // live list is the fixed 0..34 order.
-            for e in 0..self.n_preds {
-                self.live_preds[e] = e as u8;
+            if self.pred_mask == u64::MAX {
+                // The flat expert section above sets every slot valid, so the
+                // live list is the fixed 0..34 order.
+                for e in 0..self.n_preds {
+                    self.live_preds[e] = e as u8;
+                }
+                self.n_live_preds = self.n_preds;
+            } else {
+                self.n_live_preds = 0;
+                for e in 0..self.n_preds {
+                    if (self.pred_mask >> e) & 1 != 0 {
+                        self.live_preds[self.n_live_preds] = e as u8;
+                        self.n_live_preds += 1;
+                    } else {
+                        self.inputs[self.pred_base + e] = 0;
+                    }
+                }
             }
-            self.n_live_preds = self.n_preds;
         } else if self.tuning.pred_experts {
             self.n_live_preds = 0;
+            let pmask = self.pred_mask;
             for e in 0..self.n_preds {
-                if self.preds[e].valid {
+                let allowed = (pmask >> e) & 1 != 0;
+                if allowed && self.preds[e].valid {
                     self.live_preds[self.n_live_preds] = e as u8;
                     self.n_live_preds += 1;
-                } else if !(e < 17 && e != 14 && e != 15) {
+                } else if !allowed || !(e < 17 && e != 14 && e != 15) {
                     self.inputs[self.pred_base + e] = 0;
                 }
             }
@@ -11232,7 +11271,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_j01_upd_key = usize::MAX;
             self.flat_j04_key = usize::MAX;
             self.flat_k10_upd_active = false;
-            let fmask = FLAT_VARIANT_MASK;
+            let fmask = self.flat_fmask;
             if self.flat_h01_key != usize::MAX {
                 let h = &self.flat_h01[self.flat_h01_key];
                 if h[7] >= 8 {
@@ -12199,7 +12238,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h[idx] += 1;
         }
         if crate::codec::is_flat_kind(self.config.kind) {
-            let fmask = FLAT_VARIANT_MASK;
+            let fmask = self.flat_fmask;
             if fmask & 1 != 0 && self.flat_j01_upd_key != usize::MAX {
                 let h = &mut self.flat_j01[self.flat_j01_upd_key];
                 if h[0] as u32 + h[1] as u32 >= 1024 {
@@ -12347,7 +12386,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
-            if FLAT_VARIANT_MASK & 16 != 0 && self.flat_j05_active {
+            if self.flat_fmask & 16 != 0 && self.flat_j05_active {
                 if !(self.flat_j05_exit && byte == self.flat_j05_lraw) {
                     let m = self.flat_j05_m as usize;
                     let target_lift = if lane == 1 {
@@ -12390,7 +12429,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     h[class] = h[class].saturating_add(1);
                 }
             }
-            if FLAT_VARIANT_MASK & 0x1000 != 0 && self.flat_k08_valid {
+            if self.flat_fmask & 0x1000 != 0 && self.flat_k08_valid {
                 let mut label = 5usize;
                 for k in 0..self.flat_k08_distinct as usize {
                     if self.flat_k08_reps[k] == byte {

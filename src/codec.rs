@@ -368,7 +368,12 @@ fn validate_v19_header(
     if bits != 8 {
         return Err("v19 container requires 8-bit samples".into());
     }
-    if tuning_bytes != &Tuning::level(2).to_bytes() {
+    let tier0 = Tuning::level(2).to_bytes();
+    let mut tier1 = tier0;
+    tier1[2] = 1;
+    let tuning_ok = tuning_bytes == &tier0
+        || (kind == KIND_ALPHA && tuning_bytes == &tier1);
+    if !tuning_ok {
         return Err("v19 container requires ordinary level-2 tuning".into());
     }
     match kind {
@@ -434,7 +439,7 @@ fn validate_v19_header(
                 return Err("v19 kind 8 requires the joint plateau feature".into());
             }
             let rev = feature_mask >> FLAT_REV_SHIFT;
-            if rev != 0 && rev != 4 {
+            if rev != 0 && rev != 4 && rev != 5 {
                 return Err("v19 kind 8 unsupported revision".into());
             }
             if channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
@@ -1558,7 +1563,7 @@ pub fn encode_with_profile(
                     if let Some(mask) = select_flat_mask(img) {
                         let fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
                             | FLAT_JOINT_FEATURE
-                            | (4 << FLAT_REV_SHIFT);
+                            | (5 << FLAT_REV_SHIFT);
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
                 }
@@ -1684,7 +1689,7 @@ fn encode_flat_v2(
         return Err("invalid kind-8 feature mask".into());
     }
     let rev = feature_mask >> FLAT_REV_SHIFT;
-    if rev != 0 && rev != 4 {
+    if rev != 0 && rev != 4 && rev != 5 {
         return Err("unsupported kind-8 revision".into());
     }
     if img.channels == 3 && feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
@@ -1820,6 +1825,11 @@ fn encode_workspace_with_kind(
     } else {
         emitted_version
     };
+    if (emitted_version == 18 && kind == 0)
+        || (emitted_version == 19 && kind == KIND_ALPHA)
+    {
+        eff_tuning.model_tier = 1;
+    }
     // Channel-planar raw layout and the aligned transform are version 9
     // features; a legacy container must stay on the version 8 layout. The v10
     // interleaved variant bit selects raster order even for raw streams.
@@ -2474,7 +2484,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         None
     };
     let omit_forced = config.kind == KIND_FLAT_V2
-        && (config.feature_mask >> FLAT_REV_SHIFT) == 4;
+        && (config.feature_mask >> FLAT_REV_SHIFT) >= 4;
     if config.channel_planar {
         // One continuous stream, one channel plane after another.
         for c in 0..ch {
@@ -2762,7 +2772,7 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         None
     };
     let omit_forced = config.kind == KIND_FLAT_V2
-        && (config.feature_mask >> FLAT_REV_SHIFT) == 4;
+        && (config.feature_mask >> FLAT_REV_SHIFT) >= 4;
     if config.channel_planar {
         for c in 0..ch {
             idx = c;
@@ -3642,7 +3652,9 @@ mod tests {
         assert_eq!(hdr.feature_mask, 0x1e);
         assert!(hdr.v10.is_zero());
         assert_eq!(hdr.tuning.format_version, 18);
-        assert_eq!(hdr.tuning.to_bytes(), Tuning::level(2).to_bytes());
+        let mut expected_tuning = Tuning::level(2).to_bytes();
+        expected_tuning[2] = 1;
+        assert_eq!(hdr.tuning.to_bytes(), expected_tuning);
         let (back, h2) = decode(&coded).unwrap();
         assert_eq!(back, ok);
         assert_eq!(h2.kind, KIND_ALPHA);
@@ -3781,6 +3793,7 @@ mod tests {
         kind1[31..35].copy_from_slice(&0u32.to_le_bytes());
         kind1[6] = (kind1[6] & !0x3f) | ColorMode::None.to_u8();
         kind1[7] = 3;
+        kind1[23] = 0;
         assert_eq!(parse_header(&kind1).unwrap().0.kind, 1);
         reject(&|b| {
             b[30] = 1;
@@ -3799,7 +3812,7 @@ mod tests {
         reject(&|b| b[35] = 1);
         reject(&|b| b[45] = 1);
         reject(&|b| b[21] = 14);
-        reject(&|b| b[23] = 1);
+        reject(&|b| b[23] = 2);
         reject(&|b| b[46] = 8);
         // Truncated v19 feature area.
         assert!(parse_header(&good[..40]).is_err());
@@ -3835,7 +3848,7 @@ mod tests {
         assert_eq!(fh.kind, KIND_FLAT_V2);
         assert_eq!(
             fh.feature_mask,
-            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 0x1e
+            FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT) | 0x1e
         );
         assert_eq!(fh.tuning.format_version, 18);
         let (back, h2) = decode(&flat).unwrap();
@@ -3843,7 +3856,7 @@ mod tests {
         assert_eq!(h2.kind, KIND_FLAT_V2);
         assert_eq!(
             h2.feature_mask,
-            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 0x1e
+            FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT) | 0x1e
         );
 
         let opaque = v19_route_image(24, 16, true);
@@ -3859,7 +3872,7 @@ mod tests {
         assert_eq!(oh.kind, KIND_FLAT_V2);
         assert_eq!(
             oh.feature_mask,
-            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT) | 1
+            FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT) | 1
         );
         assert_eq!(decode(&fro).unwrap().0, opaque);
 
@@ -3894,7 +3907,7 @@ mod tests {
         assert_eq!(rh.kind, KIND_FLAT_V2);
         assert_eq!(
             rh.feature_mask,
-            FLAT_JOINT_FEATURE | (4 << FLAT_REV_SHIFT)
+            FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT)
         );
         assert_eq!(decode(&frgb).unwrap().0, rgb);
 
