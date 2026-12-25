@@ -1278,6 +1278,7 @@ impl PredExpert {
     /// Relative split-distance rescue keyed by (channel, bitpos, activity,
     /// distance bucket) instead of the absolute prefix+prediction.
     #[inline(always)]
+    #[allow(dead_code)]
     fn predict_rescue_rel(
         &mut self,
         bitpos: u32,
@@ -1285,6 +1286,23 @@ impl PredExpert {
         shift: u32,
         ch: usize,
         act: usize,
+        chroma: bool,
+        mid: i32,
+        half: i32,
+    ) -> i32 {
+        let base = (ch * 32 + act) << 5;
+        self.predict_rescue_rel_base(
+            bitpos, prefix_low, shift, base, chroma, mid, half,
+        )
+    }
+
+    #[inline(always)]
+    fn predict_rescue_rel_base(
+        &mut self,
+        bitpos: u32,
+        prefix_low: u32,
+        shift: u32,
+        base: usize,
         chroma: bool,
         mid: i32,
         _half: i32,
@@ -1297,7 +1315,7 @@ impl PredExpert {
             };
             let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as usize;
             let bin = mag | (((d < 0) as usize) << 4);
-            let idx = (((ch * 8 + bitpos as usize) * 4 + act) << 5) | bin;
+            let idx = base | ((bitpos as usize) << 7) | bin;
             self.desc = idx as u16;
             return self.rescue.p_premasked(idx);
         }
@@ -2092,6 +2110,9 @@ pub struct Model<
     flat_v4: bool,
     flat_v5: bool,
     flat_v6: bool,
+    flat_v7: bool,
+    flat_transfer_act: u8,
+    flat_blue_route: u8,
     flat_green_sat: bool,
     flat_blue_exact: bool,
     flat_lane3_off: usize,
@@ -2107,6 +2128,9 @@ pub struct Model<
     flat_mix_v3: bool,
     flat_logits: [i32; 4],
     flat_res_idx: usize,
+    flat_res_base: usize,
+    flat_rescue_base: usize,
+    flat_rescue_base_transfer: usize,
     flat_res: Option<CounterTable>,
     active_ctx: [u8; NM],
     n_active_ctx: usize,
@@ -2954,6 +2978,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V5_FEATURE != 0;
         let flat_v6 = pred_compact
             && config.feature_mask & crate::codec::FLAT_TOP5_V6_FEATURE != 0;
+        let flat_v7 = flat_v6
+            && config.feature_mask & crate::codec::FLAT_TOP5_V7_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3048,6 +3074,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v4,
             flat_v5,
             flat_v6,
+            flat_v7,
+            flat_transfer_act: 0,
+            flat_blue_route: 0,
             flat_green_sat: false,
             flat_blue_exact: false,
             flat_lane3_off: 0,
@@ -3072,6 +3101,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_mix_v3,
             flat_logits: [0; 4],
             flat_res_idx: 0,
+            flat_res_base: 0,
+            flat_rescue_base: 0,
+            flat_rescue_base_transfer: 0,
             flat_res,
             active_ctx,
             n_active_ctx,
@@ -6983,6 +7015,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v3 = self.flat_v3;
         let v4 = self.flat_v4;
         let v6 = self.flat_v6;
+        let v7 = self.flat_v7;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7049,6 +7082,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             12..=31 => 2,
             _ => 3,
         };
+        let transfer_act = if activity == 0 {
+            0
+        } else {
+            (act + 1).min(3)
+        };
         let dgrad = dv - dh;
         let orient = if dgrad > 32 {
             0u8
@@ -7069,10 +7107,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             3
         };
         self.flat_act = act as u8;
+        self.flat_transfer_act = transfer_act as u8;
         self.flat_med_ref = med as u8;
         self.flat_orient = orient;
         self.flat_plateau = plateau;
         self.flat_dep = (activity == 0) as u8;
+        let res_act_eff = if v3 { transfer_act } else { act };
+        self.flat_res_base = ((c * 32 + res_act_eff as usize) << 5);
+
+        let v7_blue_interior =
+            v7 && c == 2 && x > 0 && y > 0 && !self.channel_planar;
+        let (b7_er, b7_eg, b7_med) = if v7_blue_interior {
+            let med_raw = self.src_cache.med;
+            (
+                flat_b(pc2_cur as i32 + pc_cur as i32) - (med_raw & 0xff) as i32,
+                pc_cur as i32 - ((med_raw >> 8) & 0xff) as i32,
+                ((med_raw >> 16) & 0xff) as i32,
+            )
+        } else {
+            (0, 0, 0)
+        };
 
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
@@ -7092,7 +7146,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let qur4 = ur >> 4;
         self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
         self.hashes[12] = if !self.channel_planar && c > 0 {
-            if v6 && c == 2 && x > 0 && y > 0 && activity == 0 {
+            if v7_blue_interior && activity != 0 {
+                let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
+                let provenance = if b7_er == 0 { 0u32 } else { 1 };
+                let key = (med << 4) | (qg << 1) | provenance;
+                mix2(salt ^ 0xA24B_AED5, key)
+            } else if v6 && c == 2 && x > 0 && y > 0 && activity == 0 {
                 let eg = pc_cur as i32 - ((self.src_cache.med >> 8) & 255) as i32;
                 let q = (eg.clamp(-3, 3) + 3) as u32;
                 mix2(salt ^ 0xD1B5_4A35, (l << 3) | q)
@@ -7224,19 +7283,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let d0 = pc2_cur as i32;
             if self.flat_v3 {
                 let med_raw = self.src_cache.med;
-                let er = flat_b(d0 + g0) - (med_raw & 0xff) as i32;
-                let blue_med = ((med_raw >> 16) & 0xff) as i32;
+                let er = if v7_blue_interior {
+                    b7_er
+                } else {
+                    flat_b(d0 + g0) - (med_raw & 0xff) as i32
+                };
+                let blue_med = if v7_blue_interior {
+                    b7_med
+                } else {
+                    ((med_raw >> 16) & 0xff) as i32
+                };
                 let mut e = er;
                 let mut eg_v6 = 0i32;
                 if v4 {
-                    let eg = g0 - ((med_raw >> 8) & 0xff) as i32;
+                    let eg = if v7_blue_interior {
+                        b7_eg
+                    } else {
+                        g0 - ((med_raw >> 8) & 0xff) as i32
+                    };
                     blue_ev_m1b = (er - eg).abs() > 3;
                     e = eg + (er - eg).clamp(-3, 3);
                     if v6 {
                         eg_v6 = eg;
                     }
                 } else if v6 {
-                    eg_v6 = g0 - ((med_raw >> 8) & 0xff) as i32;
+                    eg_v6 = if v7_blue_interior {
+                        b7_eg
+                    } else {
+                        g0 - ((med_raw >> 8) & 0xff) as i32
+                    };
                 }
                 if v6 {
                     blue_eg = eg_v6;
@@ -7278,6 +7353,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && blue_eg != 0
         {
             p16 = flat_b(l32 - blue_eg.signum()) as u32;
+        }
+        if v7
+            && c == 2
+            && x > 0
+            && y > 0
+            && !self.channel_planar
+            && activity != 0
+            && b7_eg.abs() == 1
+            && b7_er != 0
+            && (b7_er - b7_eg).abs() <= 3
+            && (p16 == p0 || p16 == gap)
+        {
+            p16 = flat_b(b7_med - pc_cur as i32) as u32;
+        }
+        if v7
+            && c == 1
+            && x > 0
+            && y > 0
+            && !self.channel_planar
+            && !sat_r
+            && activity == 0
+            && p16 == l
+        {
+            let dd = flat_s(pc_cur as i32 - pc_left as i32);
+            if dd.abs() >= 2 {
+                p16 = c8(l32 + dd.signum()) as u32;
+            }
         }
         if v3 {
             self.preds[2].set_rel(p16);
@@ -7376,6 +7478,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_lane3_off = lane3_off;
         self.flat_lane3_mask = lane3_mask;
         self.ch = c.min(3);
+        let res_act = self.flat_act as usize;
+        self.flat_rescue_base = (self.ch * 32 + res_act) << 5;
+        let res_act_transfer = if v7 {
+            self.flat_transfer_act as usize
+        } else {
+            res_act
+        };
+        self.flat_rescue_base_transfer = (self.ch * 32 + res_act_transfer) << 5;
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
                 self.src_cache.raw_high
@@ -7436,9 +7546,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let dep_sel = code & 1;
             let gs = (self.sel_base >> 2) & 3;
             let pst = self.sel_base & 3;
+            let mut orient_sel = self.flat_orient as usize;
+            if v7
+                && c == 1
+                && !self.channel_planar
+                && code == 0
+                && self.flat_blue_route != 0
+            {
+                orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
+            }
             self.sel2_base =
                 ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
-                    + self.flat_orient as usize)
+                    + orient_sel)
                     * 2
                     + dep_sel)
                     * 8;
@@ -9417,6 +9536,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             4..=11 => 1,
             12..=31 => 2,
             _ => 3,
+        };
+        let transfer_act = if activity == 0 {
+            0
+        } else if activity <= 3 {
+            1
+        } else if activity <= 11 {
+            2
+        } else {
+            3
         };
         self.ch = c.min(3);
         let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
@@ -12180,19 +12308,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_mid = ((prefix_low << shift) as i32) + res_half;
         let pred_base = self.pred_base;
         if self.pred_compact && self.n_live_preds == 5 {
-            let rel_ch = self.ch;
-            let rel_act = self.flat_act as usize;
             let rel_chroma = self.cur_c & 1 == 0;
+            let rel_base = self.flat_rescue_base;
+            let rel_base_transfer = self.flat_rescue_base_transfer;
             macro_rules! pred_input {
-                ($e:expr) => {{
+                ($e:expr, $base:expr) => {{
                     let p = unsafe {
                         if $e != 0 && v3 {
-                            self.preds.get_unchecked_mut($e).predict_rescue_rel(
+                            self.preds.get_unchecked_mut($e).predict_rescue_rel_base(
                                 bitpos,
                                 prefix_low,
                                 shift,
-                                rel_ch,
-                                rel_act,
+                                $base,
                                 rel_chroma,
                                 res_mid,
                                 res_half,
@@ -12209,11 +12336,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         unsafe { *tbl.get_unchecked(p as usize) as i32 };
                 }};
             }
-            pred_input!(0);
-            pred_input!(1);
-            pred_input!(2);
-            pred_input!(3);
-            pred_input!(4);
+            pred_input!(0, rel_base);
+            pred_input!(1, rel_base);
+            pred_input!(2, rel_base_transfer);
+            pred_input!(3, rel_base);
+            pred_input!(4, rel_base);
         } else {
             let mut n = 0usize;
             while n < self.n_live_preds {
@@ -12239,18 +12366,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as u32;
             let bin = (mag + 16 * (d < 0) as u32) as usize;
-            let act_eff = if v3 {
-                if self.flat_dep != 0 {
-                    0
-                } else {
-                    (self.flat_act as usize + 1).min(3)
-                }
-            } else {
-                self.flat_act as usize
-            };
-            let idx = ((((self.cur_c as usize * 8 + bitpos as usize) * 4 + act_eff) * 32)
-                + bin)
-                & 4095;
+            let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
             let p = self.flat_res.as_ref().unwrap().p(idx);
             self.flat_res_idx = idx;
             self.inputs[11] = self.stretch_tbl[p as usize] as i32;
@@ -13608,11 +13724,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.bitpos += 1;
     }
 
+    /// Record the joint plateau route for the current pixel's blue lane
+    /// (channel 2) from the RGB shortcut state. Called for every red byte,
+    /// including the fast copied-red bypass path.
+    #[inline]
+    pub fn set_flat_blue_route(&mut self, m: u8, copies: u8) {
+        if !self.flat_v7 {
+            return;
+        }
+        self.flat_blue_route = if m & 4 == 0 {
+            0
+        } else if copies & 4 != 0 {
+            1
+        } else {
+            2
+        };
+    }
+
     /// Record the joint plateau route computed by the RGB shortcut state for
     /// the current pixel's red (channel 0) byte. Only revision-8 streams use
     /// this signal in prepared hashes and mixer selectors.
     #[inline]
     pub fn set_flat_route(&mut self, m: u8, copies: u8) {
+        if self.flat_v7 && self.cur_c == 0 {
+            self.flat_blue_route = if m & 4 == 0 {
+                0
+            } else if copies & 4 != 0 {
+                1
+            } else {
+                2
+            };
+        }
         if !self.flat_v4 || self.cur_c != 0 || self.n_active_ctx != 4 {
             return;
         }
@@ -13625,10 +13767,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         const ROUTE_SALT: [u32; 3] = [0, 0x9E37_79B1, 0x85EB_CA77];
         self.dense_hashes[3] ^= ROUTE_SALT[route as usize];
-        if self.flat_sel2_code == 0 && route != 0 {
-            // Code 0 (act=0,dep=0) -> code 7 (act=3,dep=1).
-            self.sel2_base += (3 * 4 * 2 + 1) * 8;
-            self.flat_sel2_code = 7;
+        if route != 0 {
+            let old = self.flat_sel2_code;
+            let new = if old == 0 {
+                if self.flat_v7 && route == 2 { 3u8 } else { 7u8 }
+            } else if self.flat_v7 && old == 1 && route == 1 {
+                5u8
+            } else {
+                old
+            };
+            if new != old {
+                let contrib = |code: u8| {
+                    (((code >> 1) as usize * 8) + (code & 1) as usize) * 8
+                };
+                self.sel2_base = self.sel2_base - contrib(old) + contrib(new);
+                self.flat_sel2_code = new;
+            }
         }
     }
 
@@ -16191,6 +16345,70 @@ mod tests {
         assert_eq!(m3.dense_hashes[3], 0x4444_4444);
         assert_eq!(m3.sel2_base, 4000);
         assert_eq!(m3.flat_sel2_code, 0);
+    }
+
+    #[test]
+    fn flat_v7_route_codes_and_blue_route_state() {
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let cfg = ModelConfig {
+            lifted_rgb: true,
+            kind: crate::codec::KIND_FLAT_V2,
+            feature_mask: crate::codec::FLAT_JOINT_FEATURE
+                | (7 << crate::codec::FLAT_REV_SHIFT)
+                | crate::codec::FLAT_TOP5_DEDICATED_FEATURE
+                | crate::codec::FLAT_TOP5_V2_FEATURE
+                | crate::codec::FLAT_TOP5_V3_FEATURE
+                | crate::codec::FLAT_TOP5_V4_FEATURE
+                | crate::codec::FLAT_TOP5_V5_FEATURE
+                | crate::codec::FLAT_TOP5_V6_FEATURE
+                | crate::codec::FLAT_TOP5_V7_FEATURE,
+            ..ModelConfig::default()
+        };
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096, tuning, cfg,
+        );
+        m.configure_layout(16, 3, false);
+        m.cur_c = 0;
+        assert_eq!(m.n_active_ctx, 4);
+        assert!(m.flat_v7);
+        // V7 splits red low-activity routes: green copy -> 7, departure -> 3.
+        m.flat_sel2_code = 0;
+        m.sel2_base = 4000;
+        m.set_flat_route(2, 2);
+        assert_eq!(m.flat_sel2_code, 7);
+        assert_eq!(m.sel2_base, 4200);
+        m.flat_sel2_code = 0;
+        m.sel2_base = 4000;
+        m.set_flat_route(2, 0);
+        assert_eq!(m.flat_sel2_code, 3);
+        assert_eq!(m.sel2_base, 4072);
+        // Red code 1 with a green-copy route relocates to code 5.
+        m.flat_sel2_code = 1;
+        m.sel2_base = 4000;
+        m.set_flat_route(2, 2);
+        assert_eq!(m.flat_sel2_code, 5);
+        assert_eq!(m.sel2_base, 4128);
+        // Blue route setter: constrained copy/departure, unconstrained mask,
+        // and border/m==0 reset.
+        m.set_flat_blue_route(4, 0);
+        assert_eq!(m.flat_blue_route, 2);
+        m.set_flat_blue_route(4, 4);
+        assert_eq!(m.flat_blue_route, 1);
+        m.set_flat_blue_route(0, 0);
+        assert_eq!(m.flat_blue_route, 0);
+        m.set_flat_blue_route(2, 0);
+        assert_eq!(m.flat_blue_route, 0);
+        // V6-only streams keep the historical mapping and ignore the setter.
+        let mut v6 = flat_top5_v6_model(true, false);
+        v6.cur_c = 0;
+        v6.flat_sel2_code = 0;
+        v6.sel2_base = 4000;
+        v6.set_flat_route(2, 0);
+        assert_eq!(v6.flat_sel2_code, 7);
+        assert_eq!(v6.sel2_base, 4200);
+        v6.set_flat_blue_route(4, 4);
+        assert_eq!(v6.flat_blue_route, 0);
     }
 
     #[test]
