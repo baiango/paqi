@@ -245,6 +245,18 @@ impl Mixer {
         unsafe { *self.uses.get_unchecked(self.sel) }
     }
 
+    /// Increment the selected gate's use count and return the post-increment
+    /// saturated count. Fuses the flat-top5 LR lookup with the usage update.
+    #[inline(always)]
+    pub fn bump_use_count_sel(&mut self) -> u16 {
+        debug_assert!(self.sel < self.uses.len());
+        let c = unsafe { self.uses.get_unchecked_mut(self.sel) };
+        if *c < 8193 {
+            *c += 1;
+        }
+        *c
+    }
+
     /// Weight update with an explicit per-call learning-rate shift.
     #[inline]
     pub fn update_with_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
@@ -688,6 +700,36 @@ mod tests {
                 assert!(p1 < p0, "negative bias {bias}: {p0} -> {p1}");
             }
         }
+    }
+
+    #[test]
+    fn bump_use_count_sel_matches_legacy_post_increment_saturation() {
+        let mut fused = Mixer::with_lr(2, 4, 12);
+        let mut legacy = Mixer::with_lr(2, 4, 12);
+        for sel in 0..4usize {
+            fused.sel = sel;
+            legacy.sel = sel;
+            for start in [0u16, 1, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65535] {
+                fused.uses[sel] = start;
+                legacy.uses[sel] = start;
+                legacy.bump_use();
+                let expect = legacy.use_count_sel();
+                assert_eq!(fused.bump_use_count_sel(), expect, "sel={sel} start={start}");
+                assert_eq!(fused.uses[sel], legacy.uses[sel]);
+                assert_eq!(fused.uses[sel], expect);
+            }
+        }
+        // Repeated increments stay exact through the saturation ceiling.
+        fused.uses.fill(0);
+        legacy.uses.fill(0);
+        fused.sel = 2;
+        legacy.sel = 2;
+        for _ in 0..8200 {
+            legacy.bump_use();
+            let expect = legacy.use_count_sel();
+            assert_eq!(fused.bump_use_count_sel(), expect);
+        }
+        assert_eq!(fused.use_count_sel(), 8193);
     }
 
     #[test]

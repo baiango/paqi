@@ -174,6 +174,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn premasked_target_update_matches_update_for_all_bits() {
+        let mut a = CounterTable::with_limit(12, 15);
+        let mut b = CounterTable::with_limit(12, 15);
+        for step in 0..512usize {
+            let idx = (step * 37 + 11) & 4095;
+            let bit = ((step * 13 + 5) & 1) as u32;
+            a.update(idx, bit);
+            b.update_premasked_target(idx, bit as i32 * 65535);
+            assert_eq!(a.slots, b.slots, "step {step}");
+        }
+        // Premasked update works for an unmasked-equivalent index already
+        // reduced to the table mask.
+        for idx in [0usize, 1, 2047, 4095] {
+            let mut c = CounterTable::with_limit(12, 15);
+            let mut d = CounterTable::with_limit(12, 15);
+            for bit in [0u32, 1, 1, 0, 1] {
+                c.update(idx, bit);
+                d.update_premasked_target(idx & d.mask(), bit as i32 * 65535);
+                assert_eq!(c.slots, d.slots);
+            }
+        }
+    }
+
+    #[test]
     fn learns_ones() {
         let mut c = CounterTable::new(4);
         for _ in 0..200 {

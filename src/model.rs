@@ -315,6 +315,11 @@ fn mix2_prehashed(a: u32, b_mul: u32) -> u32 {
     h ^ (h >> 13)
 }
 
+/// Precomputed flat-top5 byte salts for aux == 0 and channels 0..2
+/// (`mix2((c + 1) * 0x9E37_79B1, 0x5EED_1234)`). Exact fallback remains for
+/// other aux/channel combinations.
+const FLAT_BYTE_SALTS: [u32; 3] = [0x9B07_4E84, 0xA8A9_C259, 0x1001_4C61];
+
 /// Number of differing bytes between two equal-length slices. Every lane
 /// accumulates a mismatch bit; the sum is independent of the evaluation
 /// order, so vector and scalar paths agree exactly.
@@ -2205,6 +2210,7 @@ pub struct Model<
     flat_v8: bool,
     flat_v9: bool,
     flat_v10: bool,
+    flat_v11: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3081,6 +3087,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V9_FEATURE != 0;
         let flat_v10 = flat_v9
             && config.feature_mask & crate::codec::FLAT_TOP5_V10_FEATURE != 0;
+        let flat_v11 = flat_v10
+            && config.feature_mask & crate::codec::FLAT_TOP5_V11_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3179,6 +3187,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v8,
             flat_v9,
             flat_v10,
+            flat_v11,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7123,6 +7132,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v7 = self.flat_v7;
         let v8 = self.flat_v8;
         let v10 = self.flat_v10;
+        let v11 = self.flat_v11;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7234,14 +7244,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (0, 0, 0)
         };
+        let v11_blue_eg0 = v11
+            && v7_blue_interior
+            && activity != 0
+            && b7_eg == 0;
+        let v11_blue_disagree = v11_blue_eg0 && b7_er == 0;
+        let v11_blue_off = if v11_blue_eg0 {
+            flat_s(b7_med - pc_cur as i32 - med as i32)
+        } else {
+            0
+        };
 
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
         let ch = c as u32 + 1;
-        let salt = mix2(
-            ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
-            0x5EED_1234,
-        );
+        let salt = if aux == 0 && c < 3 {
+            FLAT_BYTE_SALTS[c]
+        } else {
+            mix2(
+                ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
+                0x5EED_1234,
+            )
+        };
         self.hashes[1] = if aux == 0 {
             0
         } else {
@@ -7256,7 +7280,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if v7_blue_interior && activity != 0 {
                 let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
                 let provenance = if b7_er == 0 { 0u32 } else { 1 };
-                let key = (med << 4) | (qg << 1) | provenance;
+                let mut suffix = (qg << 1) | provenance;
+                if v11_blue_disagree && v11_blue_off != 0 {
+                    suffix = 14 | (v11_blue_off > 0) as u32;
+                }
+                let mut key = (med << 4) | suffix;
+                if v11_blue_eg0 && b7_er != 0 && v11_blue_off == 0 {
+                    key = 0x1000 | (med << 1) | (b7_er > 0) as u32;
+                }
                 mix2(salt ^ 0xA24B_AED5, key)
             } else if v6 && c == 2 && x > 0 && y > 0 && activity == 0 {
                 if v8 && v7_blue_interior && b7_eg == 0 && b7_er != 0 {
@@ -7559,6 +7590,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             old23
         };
+        let p11a_apply = v11
+            && c == 0
+            && !self.channel_planar
+            && x >= 2
+            && y >= 2
+            && x + 1 < img.width as usize
+            && activity == 0
+            && ur == l
+            && ll != l;
+        let p11a_p = if p11a_apply {
+            flat_b(l32 + flat_s(ll32 - l32).signum()) as u32
+        } else {
+            0
+        };
         let mut left_exact = false;
         let mut best_cost_out = 255i32;
         let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
@@ -7602,6 +7647,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else if p10a_apply {
             p10a_p
+        } else if p11a_apply {
+            p11a_p
         } else {
             old23
         };
@@ -12623,12 +12670,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.mixer_pred.as_mut().unwrap().sel = sel2;
         self.mixer3.as_mut().unwrap().sel = sel3;
         self.mixer_out.as_mut().unwrap().sel = out_sel;
-        if self.flat_mix_v3 {
-            self.mixer.bump_use();
-            self.mixer_pred.as_mut().unwrap().bump_use();
-            self.mixer3.as_mut().unwrap().bump_use();
-            self.mixer_out.as_mut().unwrap().bump_use();
-        }
         let view = &self.inputs[..12];
         let (pr_a, pr_b, pr_c) = Mixer::predict_three_n12(
             &mut self.mixer,
@@ -12702,19 +12743,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if self.flat_v2 {
             if let Some(res) = self.flat_res.as_mut() {
-                res.update(self.flat_res_idx, bit);
+                res.update_premasked_target(self.flat_res_idx, target);
             }
         }
         let view = &self.inputs[..12];
         if self.flat_mix_v3 {
-            let s1 = flat_top5_lr_shift(self.mixer.use_count_sel());
-            let m2_uses = self.mixer_pred.as_ref().unwrap().use_count_sel();
+            let s1 = flat_top5_lr_shift(self.mixer.bump_use_count_sel());
+            let m2_uses = self.mixer_pred.as_mut().unwrap().bump_use_count_sel();
             let s2 = if self.flat_v3 {
                 lr_profile(m2_uses, 2048, 4096)
             } else {
                 flat_top5_lr_shift(m2_uses)
             };
-            let s3 = flat_top5_lr_shift(self.mixer3.as_ref().unwrap().use_count_sel());
+            let s3 = flat_top5_lr_shift(self.mixer3.as_mut().unwrap().bump_use_count_sel());
             let m1 = &mut self.mixer;
             let m2 = self.mixer_pred.as_mut().unwrap();
             let m3 = self.mixer3.as_mut().unwrap();
@@ -12732,7 +12773,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let logits = self.flat_logits;
         if self.flat_mix_v3 {
             let mout = self.mixer_out.as_mut().unwrap();
-            let uses = mout.use_count_sel();
+            let uses = mout.bump_use_count_sel();
             let sh = if uses <= 4096 { 12 } else { 13 };
             mout.update_n4_shift(bit, &logits, sh);
         } else {
@@ -16932,6 +16973,31 @@ mod tests {
         m
     }
 
+    fn flat_top5_v11_model(
+        with_v11: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE
+            | crate::codec::FLAT_TOP5_V9_FEATURE
+            | crate::codec::FLAT_TOP5_V10_FEATURE;
+        if with_v11 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V11_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
     #[inline]
     fn pack_raw_rgb(r: u32, g: u32, b: u32) -> u32 {
         (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16)
@@ -17798,6 +17864,181 @@ mod tests {
                 full.end_byte(b);
                 fast.end_byte(b);
             }
+        }
+    }
+
+    #[test]
+    fn flat_v11_blue_med_disagreement_and_red_return() {
+        let idx_at = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+        let base = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![100u16; 16 * 8 * 3],
+        };
+        let mut blue_img = |u_b: u16, ul_b: u16, cur_r: u16, cur_g: u16| {
+            let mut im = base.clone();
+            for y in 0..8 {
+                for x in 0..16 {
+                    im.samples[idx_at(x, y, 0)] = 10;
+                    im.samples[idx_at(x, y, 1)] = 100;
+                    im.samples[idx_at(x, y, 2)] = 20;
+                }
+            }
+            im.samples[idx_at(5, 4, 2)] = u_b;
+            im.samples[idx_at(4, 4, 2)] = ul_b;
+            im.samples[idx_at(5, 5, 0)] = cur_r;
+            im.samples[idx_at(5, 5, 1)] = cur_g;
+            im
+        };
+        let salt3 = mix2(3u32.wrapping_mul(0x9E37_79B1), 0x5EED_1234);
+        // C11a: zero-error blue MED agreement keeps suffix 6; disagreement
+        // splits by signed off into suffixes 14/15.
+        let agree = blue_img(20, 22, 10, 100);
+        let pos = blue_img(200, 20, 10, 100);
+        let neg = blue_img(50, 20, 10, 100);
+        for (img, expected_key) in [
+            (&agree, (20u32 << 4) | 6),
+            (&pos, (200u32 << 4) | 15),
+            (&neg, (50u32 << 4) | 14),
+        ] {
+            let mut v10 = flat_top5_v11_model(false, false);
+            let mut v11 = flat_top5_v11_model(true, false);
+            for m in [&mut v10, &mut v11] {
+                m.start_byte(img, 5, 5, 0, 0);
+                m.start_byte(img, 5, 5, 2, 0);
+            }
+            assert_eq!(
+                v11.hashes[12],
+                mix2(salt3 ^ 0xA24B_AED5, expected_key)
+            );
+            if expected_key & 15 == 6 {
+                assert_eq!(v11.hashes[12], v10.hashes[12]);
+            } else {
+                assert_ne!(v11.hashes[12], v10.hashes[12]);
+            }
+        }
+        let mut p10 = flat_top5_v11_model(false, false);
+        let mut p11 = flat_top5_v11_model(true, false);
+        for m in [&mut p10, &mut p11] {
+            m.start_byte(&pos, 5, 5, 0, 0);
+            m.start_byte(&pos, 5, 5, 2, 0);
+        }
+        let mut n11 = flat_top5_v11_model(true, false);
+        n11.start_byte(&neg, 5, 5, 0, 0);
+        n11.start_byte(&neg, 5, 5, 2, 0);
+        assert_ne!(p11.hashes[12], n11.hashes[12]);
+        // C11b: red-only error (eg == 0, er != 0) subdivides agreeing MED
+        // by red-error sign outside the existing 12-bit key space, and keeps
+        // the old suffix-7 key when MED estimates disagree.
+        let er_pos_agree = blue_img(20, 22, 11, 100);
+        let er_neg_agree = blue_img(20, 22, 9, 100);
+        let er_disagree = blue_img(50, 20, 11, 100);
+        for (img, expected) in [
+            (&er_pos_agree, 0x1000u32 | (20 << 1) | 1),
+            (&er_neg_agree, 0x1000u32 | (20 << 1)),
+            (&er_disagree, (50u32 << 4) | 7),
+        ] {
+            let mut v11 = flat_top5_v11_model(true, false);
+            v11.start_byte(img, 5, 5, 0, 0);
+            v11.start_byte(img, 5, 5, 2, 0);
+            assert_eq!(v11.hashes[12], mix2(salt3 ^ 0xA24B_AED5, expected));
+        }
+        // Planar blue streams and activity-0 blue streams keep V10 hashes.
+        for img in [&agree, &pos, &er_pos_agree] {
+            let mut a = flat_top5_v11_model(false, true);
+            let mut b = flat_top5_v11_model(true, true);
+            for m in [&mut a, &mut b] {
+                m.start_byte(img, 5, 5, 0, 0);
+                m.start_byte(img, 5, 5, 2, 0);
+            }
+            assert_eq!(a.hashes[12], b.hashes[12]);
+        }
+
+        // P11a: red departure returns one step toward LL when UR == L and
+        // LL != L at activity 0 (also when UU differs, relaxed condition).
+        let mut red = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![100u16; 16 * 8 * 3],
+        };
+        red.samples[idx_at(3, 5, 0)] = 104; // LL
+        red.samples[idx_at(6, 4, 0)] = 100; // UR == L
+        red.samples[idx_at(5, 3, 0)] = 120; // UU ignored by relaxed check
+        let mut r10 = flat_top5_v11_model(false, false);
+        let mut r11 = flat_top5_v11_model(true, false);
+        r10.start_byte(&red, 5, 5, 0, 0);
+        r11.start_byte(&red, 5, 5, 0, 0);
+        assert_eq!(r10.preds[4].pred, 100);
+        assert_eq!(r11.preds[4].pred, 101);
+        assert_eq!(r10.preds[4].conf_lo, 100);
+        assert_eq!(r11.preds[4].conf_lo, 101);
+        assert_eq!(r10.flat_lane3_off, r11.flat_lane3_off);
+        assert_eq!(r10.flat_lane3_mask, r11.flat_lane3_mask);
+        // V10 priority preserved when UR != L (both take P10a).
+        let mut prio = red.clone();
+        prio.samples[idx_at(6, 4, 0)] = 104;
+        let mut p10 = flat_top5_v11_model(false, false);
+        let mut p11 = flat_top5_v11_model(true, false);
+        p10.start_byte(&prio, 5, 5, 0, 0);
+        p11.start_byte(&prio, 5, 5, 0, 0);
+        assert_eq!(p10.preds[4].pred, p11.preds[4].pred);
+        assert_eq!(p10.preds[4].conf_lo, p11.preds[4].conf_lo);
+        // Border, non-zero activity, and planar streams stay on V10.
+        for &(x, y) in &[(15usize, 5usize), (5, 0)] {
+            let mut a = flat_top5_v11_model(false, false);
+            let mut b = flat_top5_v11_model(true, false);
+            a.start_byte(&red, x, y, 0, 0);
+            b.start_byte(&red, x, y, 0, 0);
+            assert_eq!(a.preds[4].pred, b.preds[4].pred);
+            assert_eq!(a.preds[4].conf_lo, b.preds[4].conf_lo);
+        }
+        let mut act = red.clone();
+        act.samples[idx_at(5, 4, 0)] = 102; // L != U -> activity != 0
+        let mut a10 = flat_top5_v11_model(false, false);
+        let mut a11 = flat_top5_v11_model(true, false);
+        a10.start_byte(&act, 5, 5, 0, 0);
+        a11.start_byte(&act, 5, 5, 0, 0);
+        assert_eq!(a10.preds[4].pred, a11.preds[4].pred);
+        let mut pa = flat_top5_v11_model(false, true);
+        let mut pb = flat_top5_v11_model(true, true);
+        pa.start_byte(&red, 5, 5, 0, 0);
+        pb.start_byte(&red, 5, 5, 0, 0);
+        assert_eq!(pa.preds[4].pred, pb.preds[4].pred);
+        assert_eq!(pa.preds[4].conf_lo, pb.preds[4].conf_lo);
+    }
+
+    #[test]
+    fn flat_v11_byte_salts_match_mix2() {
+        for c in 0..3usize {
+            let ch = c as u32 + 1;
+            assert_eq!(
+                FLAT_BYTE_SALTS[c],
+                mix2(ch.wrapping_mul(0x9E37_79B1), 0x5EED_1234),
+                "channel {c}"
+            );
+        }
+        // Non-zero aux / channel >= 3 fallback still matches the formula.
+        for &(c, aux) in &[(0usize, 1u32), (2, 7), (3, 0), (4, 2)] {
+            let ch = c as u32 + 1;
+            let salt = if aux == 0 && c < 3 {
+                FLAT_BYTE_SALTS[c]
+            } else {
+                mix2(
+                    ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
+                    0x5EED_1234,
+                )
+            };
+            assert_eq!(
+                salt,
+                mix2(
+                    ch.wrapping_mul(0x9E37_79B1) ^ aux.wrapping_mul(0x85EB_CA77),
+                    0x5EED_1234
+                )
+            );
         }
     }
 
