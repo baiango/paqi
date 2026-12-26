@@ -1302,7 +1302,8 @@ impl PredExpert {
         bit_mul: u32,
         stretch: &[i16; 4097],
     ) -> i32 {
-        if (self.pred as u32) >> shift != prefix_low {
+        let above = (self.pred as u32) >> (shift - 1);
+        if above >> 1 != prefix_low {
             let mut h = self.pred_mul9.wrapping_add(bit_mul) ^ rescue_b;
             h ^= h >> 15;
             h = h.wrapping_mul(0x2545_F491);
@@ -1311,7 +1312,7 @@ impl PredExpert {
             let raw = self.rescue.raw_premasked(idx);
             return unsafe { *stretch.get_unchecked(raw) as i32 };
         }
-        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
+        let pbit = above & 1;
         let idx = (bitpos as usize * 256) + self.conf_lo as usize;
         let raw = self.conf.raw_premasked(idx);
         self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
@@ -1332,7 +1333,8 @@ impl PredExpert {
         _half: i32,
         stretch: &[i16; 4097],
     ) -> i32 {
-        if (self.pred as u32) >> shift != prefix_low {
+        let above = (self.pred as u32) >> (shift - 1);
+        if above >> 1 != prefix_low {
             let d = if chroma {
                 -flat_s(self.pred as i32 - mid)
             } else {
@@ -1345,7 +1347,7 @@ impl PredExpert {
             let raw = self.rescue.raw_premasked(idx);
             return unsafe { *stretch.get_unchecked(raw) as i32 };
         }
-        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
+        let pbit = above & 1;
         let idx = (bitpos as usize * 256) + self.conf_lo as usize;
         let raw = self.conf.raw_premasked(idx);
         self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
@@ -2211,6 +2213,7 @@ pub struct Model<
     flat_v9: bool,
     flat_v10: bool,
     flat_v11: bool,
+    flat_v12: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3089,6 +3092,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V10_FEATURE != 0;
         let flat_v11 = flat_v10
             && config.feature_mask & crate::codec::FLAT_TOP5_V11_FEATURE != 0;
+        let flat_v12 = flat_v11
+            && config.feature_mask & crate::codec::FLAT_TOP5_V12_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3188,6 +3193,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v9,
             flat_v10,
             flat_v11,
+            flat_v12,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7133,6 +7139,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v8 = self.flat_v8;
         let v10 = self.flat_v10;
         let v11 = self.flat_v11;
+        let v12 = self.flat_v12;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7279,15 +7286,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.hashes[12] = if !self.channel_planar && c > 0 {
             if v7_blue_interior && activity != 0 {
                 let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
-                let provenance = if b7_er == 0 { 0u32 } else { 1 };
-                let mut suffix = (qg << 1) | provenance;
-                if v11_blue_disagree && v11_blue_off != 0 {
-                    suffix = 14 | (v11_blue_off > 0) as u32;
-                }
-                let mut key = (med << 4) | suffix;
-                if v11_blue_eg0 && b7_er != 0 && v11_blue_off == 0 {
-                    key = 0x1000 | (med << 1) | (b7_er > 0) as u32;
-                }
+                let key = if v12 && b7_eg != 0 && b7_er != 0 {
+                    let de = b7_er - b7_eg;
+                    if de != 0 {
+                        0x2000 | (med << 4) | (qg << 1) | (de > 0) as u32
+                    } else {
+                        (med << 4) | (qg << 1) | 1
+                    }
+                } else {
+                    let provenance = if b7_er == 0 { 0u32 } else { 1 };
+                    let mut suffix = (qg << 1) | provenance;
+                    if v11_blue_disagree && v11_blue_off != 0 {
+                        suffix = 14 | (v11_blue_off > 0) as u32;
+                    }
+                    let mut key = (med << 4) | suffix;
+                    if v11_blue_eg0 && b7_er != 0 && v11_blue_off == 0 {
+                        key = 0x1000 | (med << 1) | (b7_er > 0) as u32;
+                    }
+                    key
+                };
                 mix2(salt ^ 0xA24B_AED5, key)
             } else if v6 && c == 2 && x > 0 && y > 0 && activity == 0 {
                 if v8 && v7_blue_interior && b7_eg == 0 && b7_er != 0 {
@@ -7526,9 +7543,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && !self.channel_planar
             && activity == 0
             && p16 == l
-            && blue_eg != 0
         {
-            p16 = flat_b(l32 - blue_eg.signum()) as u32;
+            if blue_eg != 0 {
+                p16 = flat_b(l32 - blue_eg.signum()) as u32;
+            } else if v12 && ur != l && x + 1 < img.width as usize {
+                p16 = flat_b(l32 + flat_s(ur32 - l32).signum()) as u32;
+            }
         }
         if v7
             && c == 2
@@ -7792,6 +7812,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else if b7_er == b7_eg {
                     orient_sel = 3;
                 }
+            }
+            if v12 && v7_blue_interior && code == 2 {
+                orient_sel = if best_cost_out == 0 {
+                    0
+                } else if best_cost_out == 1 {
+                    3
+                } else {
+                    1 + (dgrad <= 0) as usize
+                };
             }
             self.sel2_base =
                 ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
@@ -16998,6 +17027,32 @@ mod tests {
         m
     }
 
+    fn flat_top5_v12_model(
+        with_v12: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE
+            | crate::codec::FLAT_TOP5_V9_FEATURE
+            | crate::codec::FLAT_TOP5_V10_FEATURE
+            | crate::codec::FLAT_TOP5_V11_FEATURE;
+        if with_v12 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V12_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
     #[inline]
     fn pack_raw_rgb(r: u32, g: u32, b: u32) -> u32 {
         (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16)
@@ -18042,4 +18097,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn flat_v12_blue_context_departure_and_reliability_route() {
+        let idx_at = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+        let base = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        let mut plateau = base.clone();
+        for y in 0..8 {
+            for x in 0..16 {
+                plateau.samples[idx_at(x, y, 0)] = 10;
+                plateau.samples[idx_at(x, y, 1)] = 100;
+                plateau.samples[idx_at(x, y, 2)] = 20;
+            }
+        }
+        let a11 = flat_top5_v12_model(false, false);
+        let a12 = flat_top5_v12_model(true, false);
+        assert!(!a11.flat_v12 && a12.flat_v12);
+        assert_eq!(
+            a12.hashes[0],
+            a11.hashes[0]
+        );
+
+        // C12a: active blue with both raw/chroma residual errors nonzero and
+        // unequal splits on the sign of their difference in the 0x2000 range.
+        let mut found = false;
+        'find_c12a: for &(cr, cg) in &[(10u16, 100u16), (22, 108), (250, 40)] {
+            for &(bl, bu, bul) in &[
+                (30u16, 20u16, 15u16),
+                (12, 28, 40),
+                (200, 40, 90),
+                (0, 255, 128),
+            ] {
+                let mut im = plateau.clone();
+                im.samples[idx_at(5, 5, 0)] = cr;
+                im.samples[idx_at(5, 5, 1)] = cg;
+                im.samples[idx_at(4, 5, 2)] = bl;
+                im.samples[idx_at(5, 4, 2)] = bu;
+                im.samples[idx_at(4, 4, 2)] = bul;
+                let mut v11 = flat_top5_v12_model(false, false);
+                let mut v12 = flat_top5_v12_model(true, false);
+                v11.start_byte(&im, 5, 5, 0, 0);
+                let med_raw = v11.src_cache.med;
+                let er = flat_b(cr as i32 + cg as i32) - (med_raw & 0xff) as i32;
+                let eg = cg as i32 - ((med_raw >> 8) & 0xff) as i32;
+                let de = er - eg;
+                let activity = flat_s(bl as i32 - bu as i32).unsigned_abs()
+                    + flat_s(bu as i32 - bul as i32).unsigned_abs();
+                if activity == 0 || er == 0 || eg == 0 || de == 0 {
+                    continue;
+                }
+                v11.start_byte(&im, 5, 5, 2, 0);
+                v12.start_byte(&im, 5, 5, 0, 0);
+                v12.start_byte(&im, 5, 5, 2, 0);
+                let qg = (eg.clamp(-3, 3) + 3) as u32;
+                let med = v12.flat_med_ref as u32;
+                let key = 0x2000 | (med << 4) | (qg << 1) | (de > 0) as u32;
+                assert_eq!(
+                    v12.hashes[12],
+                    mix2(FLAT_BYTE_SALTS[2] ^ 0xA24B_AED5, key)
+                );
+                assert_ne!(v12.hashes[12], v11.hashes[12]);
+                found = true;
+                break 'find_c12a;
+            }
+        }
+        assert!(found, "expected a C12a trigger case");
+
+        // P12a: blue activity-0 departure with UR != L takes one step toward
+        // UR and drops out of the P16 confidence bank.
+        let mut dep = plateau.clone();
+        dep.samples[idx_at(6, 4, 2)] = 24;
+        let mut p11 = flat_top5_v12_model(false, false);
+        let mut p12 = flat_top5_v12_model(true, false);
+        for m in [&mut p11, &mut p12] {
+            m.start_byte(&dep, 5, 5, 0, 0);
+            m.start_byte(&dep, 5, 5, 2, 0);
+        }
+        assert_eq!(p11.preds[2].pred, 20);
+        assert_eq!(p12.preds[2].pred, 21);
+        assert_eq!(p11.preds[2].conf_lo, 20 | (1 << 11));
+        assert_eq!(p12.preds[2].conf_lo, 21);
+        assert_eq!(p11.flat_lane3_off, p12.flat_lane3_off);
+        assert_eq!(p11.flat_lane3_mask, p12.flat_lane3_mask);
+        // Planar blue streams bypass P12a.
+        let mut pa = flat_top5_v12_model(false, true);
+        let mut pb = flat_top5_v12_model(true, true);
+        pa.start_byte(&dep, 5, 5, 0, 0);
+        pa.start_byte(&dep, 5, 5, 2, 0);
+        pb.start_byte(&dep, 5, 5, 0, 0);
+        pb.start_byte(&dep, 5, 5, 2, 0);
+        assert_eq!(pa.preds[2].pred, pb.preds[2].pred);
+
+        // M12a2: blue activity 4..11 (code 2) left-exact cost-0 route picks
+        // orientation 0 regardless of the spatial gradient orientation.
+        let mut route = plateau.clone();
+        route.samples[idx_at(4, 5, 2)] = 23;
+        route.samples[idx_at(4, 4, 2)] = 21;
+        let mut r11 = flat_top5_v12_model(false, false);
+        let mut r12 = flat_top5_v12_model(true, false);
+        for m in [&mut r11, &mut r12] {
+            m.start_byte(&route, 5, 5, 0, 0);
+            m.start_byte(&route, 5, 5, 2, 0);
+        }
+        assert_eq!(r11.flat_sel2_code, 2);
+        assert_eq!(r12.flat_sel2_code, 2);
+        assert_eq!(r11.flat_orient, 2);
+        assert_eq!(r12.sel2_base + 32, r11.sel2_base);
+    }
 }

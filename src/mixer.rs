@@ -472,12 +472,12 @@ impl Mixer {
                 let wa = vld1q_s32(pa.add(i));
                 let wb = vld1q_s32(pb.add(i));
                 let wc = vld1q_s32(pc.add(i));
-                let da = vshrq_n_s32::<12>(vmulq_s32(va, x));
-                let db = vshrq_n_s32::<12>(vmulq_s32(vb, x));
-                let dc = vshrq_n_s32::<12>(vmulq_s32(vc, x));
-                vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
-                vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
-                vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                let na = vsraq_n_s32::<12>(wa, vmulq_s32(va, x));
+                let nb = vsraq_n_s32::<12>(wb, vmulq_s32(vb, x));
+                let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
                 i += 4;
             }
         }
@@ -519,31 +519,54 @@ impl Mixer {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let va = vdupq_n_s32(ea);
-            let vb = vdupq_n_s32(eb);
-            let vc = vdupq_n_s32(ec);
-            let vsa = vdupq_n_s32(-(sa as i32));
-            let vsb = vdupq_n_s32(-(sb as i32));
-            let vsc = vdupq_n_s32(-(sc as i32));
             let vlo = vdupq_n_s32(-(1 << 22));
             let vhi = vdupq_n_s32(1 << 22);
             let xp = inputs.as_ptr();
             let pa = a.w.as_mut_ptr().add(a.sel * 12);
             let pb = b.w.as_mut_ptr().add(b.sel * 12);
             let pc = c.w.as_mut_ptr().add(c.sel * 12);
-            let mut i = 0usize;
-            while i < 12 {
-                let x = vld1q_s32(xp.add(i));
-                let wa = vld1q_s32(pa.add(i));
-                let wb = vld1q_s32(pb.add(i));
-                let wc = vld1q_s32(pc.add(i));
-                let da = vshlq_s32(vmulq_s32(va, x), vsa);
-                let db = vshlq_s32(vmulq_s32(vb, x), vsb);
-                let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
-                vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
-                vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
-                vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
-                i += 4;
+            if (10..=12).contains(&sa)
+                && (10..=12).contains(&sb)
+                && (10..=12).contains(&sc)
+            {
+                let va = vdupq_n_s32(ea << (12 - sa));
+                let vb = vdupq_n_s32(eb << (12 - sb));
+                let vc = vdupq_n_s32(ec << (12 - sc));
+                let mut i = 0usize;
+                while i < 12 {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let na = vsraq_n_s32::<12>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<12>(wb, vmulq_s32(vb, x));
+                    let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                    i += 4;
+                }
+            } else {
+                let va = vdupq_n_s32(ea);
+                let vb = vdupq_n_s32(eb);
+                let vc = vdupq_n_s32(ec);
+                let vsa = vdupq_n_s32(-(sa as i32));
+                let vsb = vdupq_n_s32(-(sb as i32));
+                let vsc = vdupq_n_s32(-(sc as i32));
+                let mut i = 0usize;
+                while i < 12 {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                    let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                    let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                    i += 4;
+                }
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -756,6 +779,121 @@ mod tests {
             b.update_with(bit, &inputs);
             assert_eq!(a.pr, b.pr);
             assert_eq!(a.w, b.w, "weights diverge at step {step}");
+        }
+    }
+
+    #[test]
+    fn update_three_n12_shift_matches_scalar_for_all_shift_combos() {
+        let mut seed = 0x9E37_79B9u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        let mut inputs_pool: Vec<[i32; 12]> = Vec::new();
+        // Exact multiples of powers of two and boundaries exercise signed
+        // arithmetic shifts and saturation.
+        inputs_pool.push([0, 1, -1, 256, -256, 512, -512, 1024, -1024, 2047, -2047, 2048]);
+        inputs_pool.push([-2047, 2047, -2048, 2048, 4095, -4095, 4096, -4096, 1, -1, 0, 129]);
+        for _ in 0..8 {
+            let mut v = [0i32; 12];
+            for x in &mut v {
+                *x = (next() % 4097) - 2048;
+            }
+            inputs_pool.push(v);
+        }
+        let weights_pool = [
+            [0i32; 12],
+            [1, -1, 1 << 22, -(1 << 22), (1 << 22) - 1, -(1 << 22) - 1,
+             65536, -65536, 1 << 20, -(1 << 20), 12345, -54321],
+            [(1 << 22) - 3, (1 << 22) - 2, (1 << 22) - 1, -(1 << 22) + 3,
+             -(1 << 22) + 2, -(1 << 22) + 1, 1 << 21, -(1 << 21), 7, -7, 3, -3],
+        ];
+        let prs = [1i32, 2048, 4095, next() % 4096];
+        for sa in 10..=12u32 {
+            for sb in 10..=12u32 {
+                for sc in 10..=12u32 {
+                    for (inp, wts, pr) in inputs_pool.iter().enumerate().flat_map(|(ii, inp)| {
+                        weights_pool.iter().enumerate().map(move |(wi, wts)| {
+                            (inp, *wts, prs[(ii + wi) % prs.len()])
+                        })
+                    }) {
+                        for bit in 0..=1u32 {
+                            let mk = |w: &[i32; 12]| {
+                                let mut m = Mixer::with_lr(12, 3, 12);
+                                m.sel = 1;
+                                for i in 0..12 {
+                                    m.w[12 + i] = w[i];
+                                }
+                                m.pr = pr;
+                                m
+                            };
+                            let mut a = mk(&wts);
+                            let mut b = mk(&wts);
+                            let mut c = mk(&wts);
+                            Mixer::update_three_n12_shift(
+                                &mut a, &mut b, &mut c, bit, inp, sa, sb, sc,
+                            );
+                            let target = bit as i32 * 4096;
+                            for i in 0..12 {
+                                let x = inp[i];
+                                let ea = target - pr;
+                                let expect_a = (wts[i] + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                                let expect_b = (wts[i] + ((ea * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                                let expect_c = (wts[i] + ((ea * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+                                assert_eq!(a.w[12 + i], expect_a, "sa={sa} sb={sb} sc={sc} bit={bit} i={i}");
+                                assert_eq!(b.w[12 + i], expect_b, "sa={sa} sb={sb} sc={sc} bit={bit} i={i}");
+                                assert_eq!(c.w[12 + i], expect_c, "sa={sa} sb={sb} sc={sc} bit={bit} i={i}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_three_n12_matches_scalar_for_all_bits_and_bounds() {
+        let mut seed = 0x2545_F491u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+            (seed >> 33) as i32
+        };
+        let mut inputs = [0i32; 12];
+        inputs[0] = -2048;
+        inputs[1] = 2048;
+        inputs[2] = 2047;
+        inputs[3] = -2047;
+        for x in inputs.iter_mut().skip(4) {
+            *x = (next() % 4097) - 2048;
+        }
+        for &w0 in &[0i32, (1 << 22) - 5, -(1 << 22) + 5, 65536, -65536] {
+            for &pr in &[1i32, 2048, 4095, 777] {
+                for bit in 0..=1u32 {
+                    let mut w = [0i32; 12];
+                    for i in 0..12 {
+                        w[i] = if i == 0 { w0 } else { w0.wrapping_add((next() % 2001) - 1000) };
+                    }
+                    let mut a = Mixer::with_lr(12, 3, 12);
+                    let mut b = Mixer::with_lr(12, 3, 12);
+                    let mut c = Mixer::with_lr(12, 3, 12);
+                    for m in [&mut a, &mut b, &mut c] {
+                        m.sel = 2;
+                        for i in 0..12 {
+                            m.w[24 + i] = w[i];
+                        }
+                        m.pr = pr;
+                    }
+                    Mixer::update_three_n12(&mut a, &mut b, &mut c, bit, &inputs);
+                    let target = bit as i32 * 4096;
+                    let ea = target - pr;
+                    for i in 0..12 {
+                        let expect = (w[i] + ((ea * inputs[i]) >> 12)).clamp(-(1 << 22), 1 << 22);
+                        assert_eq!(a.w[24 + i], expect);
+                        assert_eq!(b.w[24 + i], expect);
+                        assert_eq!(c.w[24 + i], expect);
+                    }
+                }
+            }
         }
     }
 }
