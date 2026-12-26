@@ -1089,6 +1089,15 @@ impl<const N: usize, const LIMIT: u32> ExpertTable<N, LIMIT> {
     }
 
     #[inline(always)]
+    fn raw_premasked(&self, idx: usize) -> usize {
+        debug_assert!(idx < N);
+        // SAFETY: callers mask or bound `idx`.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p16 = (s & 0xffff) as i32;
+        ((p16 + 8) >> 4) as usize
+    }
+
+    #[inline(always)]
     fn update_premasked_target(&mut self, idx: usize, target: i32) {
         debug_assert!(idx < N);
         // SAFETY: callers mask or bound `idx`.
@@ -1273,6 +1282,70 @@ impl PredExpert {
         } else {
             4096 - pc
         }
+    }
+
+    /// Flat-top5 padded-stretch variant of `predict_rescue_hashed`: returns
+    /// the stretched probability directly from raw 0..=4096 counter values so
+    /// the caller avoids a clamp branch and a dependent stretch lookup.
+    #[inline(always)]
+    fn predict_rescue_hashed_stretch(
+        &mut self,
+        bitpos: u32,
+        prefix_low: u32,
+        shift: u32,
+        rescue_b: u32,
+        bit_mul: u32,
+        stretch: &[i16; 4097],
+    ) -> i32 {
+        if (self.pred as u32) >> shift != prefix_low {
+            let mut h = self.pred_mul9.wrapping_add(bit_mul) ^ rescue_b;
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2545_F491);
+            let idx = (h ^ (h >> 13)) as usize & self.rescue.mask();
+            self.desc = idx as u16;
+            let raw = self.rescue.raw_premasked(idx);
+            return unsafe { *stretch.get_unchecked(raw) as i32 };
+        }
+        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
+        let idx = (bitpos as usize * 256) + self.conf_lo as usize;
+        let raw = self.conf.raw_premasked(idx);
+        self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
+        let pos = if pbit == 1 { raw } else { 4096 - raw };
+        unsafe { *stretch.get_unchecked(pos) as i32 }
+    }
+
+    /// Flat-top5 padded-stretch variant of `predict_rescue_rel_base`.
+    #[inline(always)]
+    fn predict_rescue_rel_base_stretch(
+        &mut self,
+        bitpos: u32,
+        prefix_low: u32,
+        shift: u32,
+        base: usize,
+        chroma: bool,
+        mid: i32,
+        _half: i32,
+        stretch: &[i16; 4097],
+    ) -> i32 {
+        if (self.pred as u32) >> shift != prefix_low {
+            let d = if chroma {
+                -flat_s(self.pred as i32 - mid)
+            } else {
+                mid - self.pred as i32
+            };
+            let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as usize;
+            let bin = mag | (((d < 0) as usize) << 4);
+            let idx = base | ((bitpos as usize) << 7) | bin;
+            self.desc = idx as u16;
+            let raw = self.rescue.raw_premasked(idx);
+            return unsafe { *stretch.get_unchecked(raw) as i32 };
+        }
+        let pbit = ((self.pred as u32) >> (shift - 1)) & 1;
+        let idx = (bitpos as usize * 256) + self.conf_lo as usize;
+        let raw = self.conf.raw_premasked(idx);
+        self.desc = DESC_CONF | idx as u16 | (((pbit == 0) as u16) << 13);
+        let pos = if pbit == 1 { raw } else { 4096 - raw };
+        unsafe { *stretch.get_unchecked(pos) as i32 }
     }
 
     /// Relative split-distance rescue keyed by (channel, bitpos, activity,
@@ -2131,6 +2204,7 @@ pub struct Model<
     flat_v7: bool,
     flat_v8: bool,
     flat_v9: bool,
+    flat_v10: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -2203,6 +2277,7 @@ pub struct Model<
     /// co-located samples from another (not yet coded) plane.
     channel_planar: bool,
     stretch_tbl: &'static [i16; 4096],
+    stretch_padded: &'static [i16; 4097],
     /// Version-12+ universal causal reference adaptation. For every channel,
     /// row lags 1..=64 and column lags 1..=64 accumulate prediction costs from
     /// already decoded bytes. `row_fast`/`col_fast` decay quickly (recent
@@ -3004,6 +3079,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V8_FEATURE != 0;
         let flat_v9 = flat_v8
             && config.feature_mask & crate::codec::FLAT_TOP5_V9_FEATURE != 0;
+        let flat_v10 = flat_v9
+            && config.feature_mask & crate::codec::FLAT_TOP5_V10_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3101,6 +3178,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v7,
             flat_v8,
             flat_v9,
+            flat_v10,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -3200,6 +3278,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ref_valid: false,
             channel_planar: config.channel_planar,
             stretch_tbl: std::sync::LazyLock::force(&crate::tables::STRETCH),
+            stretch_padded: std::sync::LazyLock::force(&crate::tables::STRETCH_PADDED),
             row_err: Box::new([[0; REF_LAGS + 1]; 4]),
             col_err: Box::new([[0; REF_LAGS + 1]; 4]),
             row_fast: Box::new([[0; REF_LAGS + 1]; 4]),
@@ -7043,6 +7122,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v6 = self.flat_v6;
         let v7 = self.flat_v7;
         let v8 = self.flat_v8;
+        let v10 = self.flat_v10;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7185,11 +7265,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     let eg = pc_cur as i32 - ((self.src_cache.med >> 8) & 255) as i32;
                     let q = (eg.clamp(-3, 3) + 3) as u32;
-                    mix2(salt ^ 0xD1B5_4A35, (l << 3) | q)
+                    let base_key = (l << 3) | q;
+                    let mut key = base_key;
+                    if v10 && eg != 0 && ur != l {
+                        let du = flat_s(ur as i32 - l as i32);
+                        let agrees = du != 0 && ((du ^ eg) < 0);
+                        if !agrees {
+                            key = 0x1000 | (l << 4) | (q << 1);
+                        }
+                    }
+                    mix2(salt ^ 0xD1B5_4A35, key)
                 }
             } else {
                 mix2(mix2(salt, pc_cur), mix2(pc_left, 0x0d))
             }
+        } else if v10
+            && !self.channel_planar
+            && c == 0
+            && x > 0
+            && y > 0
+            && x + 1 < img.width as usize
+            && activity == 0
+        {
+            let d = flat_s(ur as i32 - l as i32);
+            let q = (d.clamp(-2, 2) + 2) as u32;
+            let key = (l << 4) | (q << 1) | (ll == l) as u32;
+            mix2(salt ^ 0x6D2B_79F5, key)
         } else {
             mix2(mix2(salt, l), mix2(ll, u))
         };
@@ -7440,6 +7541,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             c8(u32 + 3 * (l32 - ul32) / 4)
         };
+        let p10a_apply = v10
+            && !self.channel_planar
+            && x > 0
+            && y > 0
+            && x + 1 < img.width as usize
+            && c < 2
+            && activity == 0
+            && ur != l;
+        let p10a_p = if p10a_apply {
+            let delta = if c == 0 {
+                flat_s(ur32 - l32)
+            } else {
+                ur32 - l32
+            };
+            out(l32 + delta.signum()) as u32
+        } else {
+            old23
+        };
         let mut left_exact = false;
         let mut best_cost_out = 255i32;
         let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
@@ -7481,6 +7600,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 best_cost_out = best_cost;
                 best
             }
+        } else if p10a_apply {
+            p10a_p
         } else {
             old23
         };
@@ -7511,6 +7632,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     lane3_off = 4;
                 }
                 lane3_mask = -1;
+            }
+            if v10 && p10a_apply {
+                self.preds[4].conf_lo = p23 as u16 | BANK;
             }
             if x > 0 && y > 0 && c < 3 && activity == 0 {
                 if p0 == l {
@@ -7614,6 +7738,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && b7_er != 0
             {
                 orient_sel = 3;
+            }
+            if v10 && v7_blue_interior && code == 7 {
+                if b7_er == 0 {
+                    orient_sel = 0;
+                } else if b7_er == b7_eg {
+                    orient_sel = 3;
+                }
             }
             self.sel2_base =
                 ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
@@ -12297,6 +12428,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prefix_byte = prefix & 255;
         let ps = self.salts[prefix_byte as usize];
         let tbl = self.stretch_tbl;
+        let tblp = self.stretch_padded;
         let ch = self.ch as u32;
         let left_byte = self.left_byte as u32;
         let direct = self.direct_index;
@@ -12307,24 +12439,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 let c0 = self.counters.get_unchecked(0);
                 let idx0 = (raw as usize) & c0.mask();
-                let p0 = c0.p_premasked(idx0);
+                let p0 = c0.raw_premasked(idx0);
                 self.idx[0] = idx0;
-                self.inputs[0] = tbl[p0 as usize] as i32;
+                self.inputs[0] = *tblp.get_unchecked(p0) as i32;
                 let c1 = self.counters.get_unchecked(1);
                 let idx1 = (self.dense_hashes[1] ^ ps) as usize & c1.mask();
-                let p1 = c1.p_premasked(idx1);
+                let p1 = c1.raw_premasked(idx1);
                 self.idx[1] = idx1;
-                self.inputs[1] = tbl[p1 as usize] as i32;
+                self.inputs[1] = *tblp.get_unchecked(p1) as i32;
                 let c2 = self.counters.get_unchecked(2);
                 let idx2 = (self.dense_hashes[2] ^ ps) as usize & c2.mask();
-                let p2 = c2.p_premasked(idx2);
+                let p2 = c2.raw_premasked(idx2);
                 self.idx[2] = idx2;
-                self.inputs[2] = tbl[p2 as usize] as i32;
+                self.inputs[2] = *tblp.get_unchecked(p2) as i32;
                 let c3 = self.counters.get_unchecked(3);
                 let idx3 = (self.dense_hashes[3] ^ ps) as usize & c3.mask();
-                let p3 = c3.p_premasked(idx3);
+                let p3 = c3.raw_premasked(idx3);
                 self.idx[3] = idx3;
-                self.inputs[3] = tbl[p3 as usize] as i32;
+                self.inputs[3] = *tblp.get_unchecked(p3) as i32;
             }
         } else {
             let mut a = 0usize;
@@ -12338,18 +12470,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let counter = unsafe { self.counters.get_unchecked(a) };
                     let idx = (raw as usize) & counter.mask();
-                    let p = counter.p_premasked(idx);
+                    let p = counter.raw_premasked(idx);
                     self.idx[a] = idx;
-                    self.inputs[a] = tbl[p as usize] as i32;
+                    self.inputs[a] = unsafe { *tblp.get_unchecked(p) as i32 };
                     a += 1;
                 }
             }
             while a < self.n_active_ctx {
                 let counter = unsafe { self.counters.get_unchecked(a) };
                 let idx = (self.dense_hashes[a] ^ ps) as usize & counter.mask();
-                let p = counter.p_premasked(idx);
+                let p = counter.raw_premasked(idx);
                 self.idx[a] = idx;
-                self.inputs[a] = tbl[p as usize] as i32;
+                self.inputs[a] = unsafe { *tblp.get_unchecked(p) as i32 };
                 a += 1;
             }
         }
@@ -12373,9 +12505,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let rel_base_transfer = self.flat_rescue_base_transfer;
             macro_rules! pred_input {
                 ($e:expr, $base:expr) => {{
-                    let p = unsafe {
+                    let s = unsafe {
                         if $e != 0 && v3 {
-                            self.preds.get_unchecked_mut($e).predict_rescue_rel_base(
+                            self.preds.get_unchecked_mut($e).predict_rescue_rel_base_stretch(
                                 bitpos,
                                 prefix_low,
                                 shift,
@@ -12383,17 +12515,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 rel_chroma,
                                 res_mid,
                                 res_half,
+                                tblp,
                             )
                         } else {
                             self.preds
                                 .get_unchecked_mut($e)
-                                .predict_rescue_hashed(
-                                    bitpos, prefix_low, shift, rescue_b, bit_mul,
+                                .predict_rescue_hashed_stretch(
+                                    bitpos, prefix_low, shift, rescue_b, bit_mul, tblp,
                                 )
                         }
                     };
-                    self.inputs[pred_base + $e] =
-                        unsafe { *tbl.get_unchecked(p as usize) as i32 };
+                    self.inputs[pred_base + $e] = s;
                 }};
             }
             pred_input!(0, rel_base);
@@ -12427,9 +12559,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as u32;
             let bin = (mag + 16 * (d < 0) as u32) as usize;
             let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
-            let p = self.flat_res.as_ref().unwrap().p(idx);
+            let raw = self.flat_res.as_ref().unwrap().raw_premasked(idx);
             self.flat_res_idx = idx;
-            self.inputs[11] = self.stretch_tbl[p as usize] as i32;
+            self.inputs[11] = unsafe { *tblp.get_unchecked(raw) as i32 };
         }
         let sel;
         let sel2;
@@ -16776,6 +16908,30 @@ mod tests {
         m
     }
 
+    fn flat_top5_v10_model(
+        with_v10: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE
+            | crate::codec::FLAT_TOP5_V9_FEATURE;
+        if with_v10 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V10_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
     #[inline]
     fn pack_raw_rgb(r: u32, g: u32, b: u32) -> u32 {
         (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16)
@@ -17366,6 +17522,181 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn flat_v10_departure_predictors_context_and_routes() {
+        let idx_at = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+        let mut base = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![100u16; 16 * 8 * 3],
+        };
+        // P10a: red and green activity-0 departures toward UR, bank event,
+        // and unchanged V9/V10 on borders and planar streams.
+        let mut red = base.clone();
+        red.samples[idx_at(6, 4, 0)] = 104;
+        let mut v9 = flat_top5_v10_model(false, false);
+        let mut v10 = flat_top5_v10_model(true, false);
+        v9.start_byte(&red, 5, 5, 0, 0);
+        v10.start_byte(&red, 5, 5, 0, 0);
+        assert_eq!(v9.preds[4].pred, 100);
+        assert_eq!(v10.preds[4].pred, 101);
+        assert_eq!(v9.preds[4].conf_lo, 100);
+        assert_eq!(v10.preds[4].conf_lo, 101 | (1 << 11));
+        // C10a2/C10a3 red slot-12 directional departure context.
+        let salt1 = mix2(0x9E37_79B1, 0x5EED_1234);
+        let l = 100u32;
+        let d = flat_s(104 - 100);
+        let q = (d.clamp(-2, 2) + 2) as u32;
+        let key = (l << 4) | (q << 1) | 1;
+        assert_eq!(v10.hashes[12], mix2(salt1 ^ 0x6D2B_79F5, key));
+        assert_eq!(
+            v9.hashes[12],
+            mix2(mix2(salt1, l), mix2(100, 100))
+        );
+        // Green departure: old23 is also exactly L; red step uses raw delta.
+        let mut green = base.clone();
+        green.samples[idx_at(6, 4, 1)] = 104;
+        let mut g9 = flat_top5_v10_model(false, false);
+        let mut g10 = flat_top5_v10_model(true, false);
+        for m in [&mut g9, &mut g10] {
+            m.start_byte(&green, 5, 5, 0, 0);
+            m.start_byte(&green, 5, 5, 1, 0);
+        }
+        assert_eq!(g9.preds[4].pred, 100);
+        assert_eq!(g10.preds[4].pred, 101);
+        assert_eq!(g9.preds[4].conf_lo, 100);
+        assert_eq!(g10.preds[4].conf_lo, 101 | (1 << 11));
+        // Border (x + 1 == width) and planar streams preserve V9 exactly.
+        for &(x, y) in &[(15usize, 5usize), (5, 0)] {
+            let mut a = flat_top5_v10_model(false, false);
+            let mut b = flat_top5_v10_model(true, false);
+            for m in [&mut a, &mut b] {
+                m.start_byte(&base, x, y, 0, 0);
+            }
+            assert_eq!(a.preds[4].pred, b.preds[4].pred);
+            assert_eq!(a.preds[4].conf_lo, b.preds[4].conf_lo);
+        }
+        let mut pa = flat_top5_v10_model(false, true);
+        let mut pb = flat_top5_v10_model(true, true);
+        pa.start_byte(&red, 5, 5, 0, 0);
+        pb.start_byte(&red, 5, 5, 0, 0);
+        assert_eq!(pa.preds[4].pred, pb.preds[4].pred);
+        assert_eq!(pa.preds[4].conf_lo, pb.preds[4].conf_lo);
+        assert_eq!(pa.hashes[12], pb.hashes[12]);
+
+        // Blue activity-0 plateau with green innovation +2; blue UR differs
+        // to exercise C10b support/opposition tagging.
+        let mut blue_base = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: Vec::with_capacity(16 * 8 * 3),
+        };
+        for _ in 0..16 * 8 {
+            blue_base.samples.extend_from_slice(&[10, 100, 20]);
+        }
+        let bidx = idx_at(5, 5, 0);
+        blue_base.samples[bidx + 1] = 102; // green innovation +2
+        blue_base.samples[bidx] = 8; // raw red current 110 -> er 0
+        let salt3 = mix2(3u32.wrapping_mul(0x9E37_79B1), 0x5EED_1234);
+        let old_key = (20u32 << 3) | 5;
+        let old_hash = mix2(salt3 ^ 0xD1B5_4A35, old_key);
+        // Opposition: du = +2, eg = +2 (same sign) -> tagged key.
+        let mut opp = blue_base.clone();
+        opp.samples[idx_at(6, 4, 2)] = 22;
+        let mut o9 = flat_top5_v10_model(false, false);
+        let mut o10 = flat_top5_v10_model(true, false);
+        for m in [&mut o9, &mut o10] {
+            m.start_byte(&opp, 5, 5, 0, 0);
+            m.start_byte(&opp, 5, 5, 2, 0);
+        }
+        assert_eq!(o9.hashes[12], old_hash);
+        assert_eq!(
+            o10.hashes[12],
+            mix2(salt3 ^ 0xD1B5_4A35, 0x1000 | (20 << 4) | (5 << 1))
+        );
+        assert_ne!(o10.hashes[12], o9.hashes[12]);
+        // Agreement: du = -2, eg = +2 -> preserved V6 row.
+        let mut agree = blue_base.clone();
+        agree.samples[idx_at(6, 4, 2)] = 18;
+        let mut a9 = flat_top5_v10_model(false, false);
+        let mut a10 = flat_top5_v10_model(true, false);
+        for m in [&mut a9, &mut a10] {
+            m.start_byte(&agree, 5, 5, 0, 0);
+            m.start_byte(&agree, 5, 5, 2, 0);
+        }
+        assert_eq!(a10.hashes[12], old_hash);
+        assert_eq!(a9.hashes[12], old_hash);
+
+        // M10a: blue departure code 7 orientation routing by red residual.
+        let mut blue = blue_base.clone();
+        blue.samples[idx_at(6, 4, 2)] = 20; // uniform blue activity 0
+        let mut b9 = flat_top5_v10_model(false, false);
+        let mut b10 = flat_top5_v10_model(true, false);
+        for m in [&mut b9, &mut b10] {
+            m.start_byte(&blue, 5, 5, 0, 0);
+            m.start_byte(&blue, 5, 5, 2, 0);
+        }
+        assert_eq!(b9.flat_sel2_code, 7);
+        assert_eq!(b10.flat_sel2_code, 7);
+        let old_orient = b9.flat_orient as isize;
+        assert_eq!(
+            b10.sel2_base as isize,
+            b9.sel2_base as isize - old_orient * 16
+        );
+        // er == eg == +2 routes orientation row 3 instead of generic row.
+        blue.samples[bidx] = 10; // raw red 112 -> er 2
+        let mut e9 = flat_top5_v10_model(false, false);
+        let mut e10 = flat_top5_v10_model(true, false);
+        for m in [&mut e9, &mut e10] {
+            m.start_byte(&blue, 5, 5, 0, 0);
+            m.start_byte(&blue, 5, 5, 2, 0);
+        }
+        assert_eq!(e10.flat_sel2_code, 7);
+        assert_eq!(
+            e10.sel2_base as isize,
+            e9.sel2_base as isize + (3 - old_orient) * 16
+        );
+        // er nonzero and != eg keeps the V9 orientation row.
+        blue.samples[bidx] = 9; // raw red 111 -> er 1
+        let mut n9 = flat_top5_v10_model(false, false);
+        let mut n10 = flat_top5_v10_model(true, false);
+        for m in [&mut n9, &mut n10] {
+            m.start_byte(&blue, 5, 5, 0, 0);
+            m.start_byte(&blue, 5, 5, 2, 0);
+        }
+        assert_eq!(n10.sel2_base, n9.sel2_base);
+        // Planar streams keep the V9 orientation.
+        let mut blue_p = blue.clone();
+        blue_p.samples[bidx] = 8;
+        let mut p9 = flat_top5_v10_model(false, true);
+        let mut p10 = flat_top5_v10_model(true, true);
+        for m in [&mut p9, &mut p10] {
+            m.start_byte(&blue_p, 5, 5, 0, 0);
+            m.start_byte(&blue_p, 5, 5, 2, 0);
+        }
+        assert_eq!(p10.sel2_base, p9.sel2_base);
+        assert_eq!(p9.flat_sel2_code, 1);
+        assert_eq!(p10.flat_sel2_code, 1);
+    }
+
+    #[test]
+    fn flat_v10_expert_padded_stretch_matches_old_all_states() {
+        let padded = std::sync::LazyLock::force(&crate::tables::STRETCH_PADDED);
+        let stretch = std::sync::LazyLock::force(&crate::tables::STRETCH);
+        let mut e = ExpertTable::<4096, 63>::new();
+        for p16 in 0..=65535u32 {
+            e.slots[0] = p16;
+            let p = e.p_premasked(0) as usize;
+            let raw = e.raw_premasked(0);
+            assert_eq!(padded[raw], stretch[p], "p16={p16}");
+            assert_eq!(padded[4096 - raw], stretch[4096 - p], "inv p16={p16}");
         }
     }
 

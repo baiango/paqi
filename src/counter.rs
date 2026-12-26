@@ -98,6 +98,17 @@ impl CounterTable {
         }
     }
 
+    /// Unclamped 0..=4096 quantised probability for flat-top5 padded stretch
+    /// lookups.
+    #[inline(always)]
+    pub fn raw_premasked(&self, idx: usize) -> usize {
+        debug_assert!(idx < self.slots.len());
+        // SAFETY: callers mask the index.
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p16 = (s & 0xffff) as i32;
+        ((p16 + 8) >> 4) as usize
+    }
+
     #[inline]
     pub fn update(&mut self, idx: usize, bit: u32) {
         self.update_premasked(idx & self.mask, bit);
@@ -211,6 +222,20 @@ mod tests {
                 c.update(0, 1);
             }
             assert!(c.p(0) > 3900);
+        }
+    }
+
+    #[test]
+    fn padded_stretch_matches_clamped_all_states_both_directions() {
+        let padded = std::sync::LazyLock::force(&crate::tables::STRETCH_PADDED);
+        let stretch = std::sync::LazyLock::force(&crate::tables::STRETCH);
+        let mut c = CounterTable::with_limit(4, 127);
+        for p16 in 0..=65535u32 {
+            c.slots[0] = p16;
+            let p = c.p_premasked(0) as usize;
+            let raw = c.raw_premasked(0);
+            assert_eq!(padded[raw], stretch[p], "p16={p16}");
+            assert_eq!(padded[4096 - raw], stretch[4096 - p], "inv p16={p16}");
         }
     }
 

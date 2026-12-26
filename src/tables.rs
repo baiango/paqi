@@ -31,6 +31,21 @@ fn build_stretch() -> [i16; 4096] {
 pub static SQUASH: LazyLock<[i16; 4096]> = LazyLock::new(build_squash);
 pub static STRETCH: LazyLock<[i16; 4096]> = LazyLock::new(build_stretch);
 
+fn build_stretch_padded() -> [i16; 4097] {
+    let stretch = LazyLock::force(&STRETCH);
+    let mut t = [0i16; 4097];
+    let mut i = 0usize;
+    while i <= 4096 {
+        t[i] = stretch[i.clamp(1, 4095)];
+        i += 1;
+    }
+    t
+}
+
+/// Flat-top5 padded stretch table: raw counter indices 0..=4096 map exactly to
+/// the clamped 1..=4095 stretch lookup without a per-call branch.
+pub static STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_stretch_padded);
+
 /// Map a logit (scaled by 256) to a 12 bit probability.
 #[inline]
 pub fn squash(x: i32) -> i32 {
