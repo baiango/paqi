@@ -1360,6 +1360,24 @@ impl PredExpert {
             self.rescue.update_premasked_target(idx, target);
         }
     }
+
+    /// Update a guaranteed-live descriptor (no DESC_SKIP encoding).
+    #[inline(always)]
+    fn update_live_desc(&mut self, _bit: u32, target: i32) {
+        debug_assert!(self.desc & DESC_SKIP == 0);
+        let d = self.desc;
+        let idx = (d & 0x0fff) as usize;
+        if d & DESC_CONF != 0 {
+            let t = if d & DESC_INVERT != 0 {
+                65535 - target
+            } else {
+                target
+            };
+            self.conf.update_premasked_target(idx, t);
+        } else {
+            self.rescue.update_premasked_target(idx, target);
+        }
+    }
 }
 
 /// Causal 16-byte expert certification window (v14). Scores whether an expert
@@ -2112,6 +2130,7 @@ pub struct Model<
     flat_v6: bool,
     flat_v7: bool,
     flat_v8: bool,
+    flat_v9: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -2983,6 +3002,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V7_FEATURE != 0;
         let flat_v8 = flat_v7
             && config.feature_mask & crate::codec::FLAT_TOP5_V8_FEATURE != 0;
+        let flat_v9 = flat_v8
+            && config.feature_mask & crate::codec::FLAT_TOP5_V9_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3079,6 +3100,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v6,
             flat_v7,
             flat_v8,
+            flat_v9,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7288,6 +7310,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut blue_ev_m1b = false;
         let mut blue_eg = 0i32;
         let mut blue_red_only = false;
+        let mut p9a_bank_hit = false;
         let p21 = if c == 2 && x > 0 && y > 0 {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
@@ -7347,7 +7370,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 flat_b(blue - g0) as u32
             }
         } else if self.flat_v3 && c == 1 && !self.channel_planar {
-            l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255
+            let mut p = l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255;
+            if self.flat_v9 && x > 0 && y > 0 && !sat_r {
+                let ru = self.src_cache.u & 255;
+                if ru == 0 || ru == 255 {
+                    let cand = ru.wrapping_sub(pc_cur) & 255;
+                    if (cand as i32 - u as i32).abs() <= 3 {
+                        p = cand;
+                        p9a_bank_hit = true;
+                    }
+                }
+            }
+            p
         } else if self.flat_v3 && c == 2 && !self.channel_planar {
             l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255
         } else {
@@ -7466,6 +7500,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 lane3_off = 3;
                 lane3_mask = -1;
             }
+            if self.flat_v9 && p9a_bank_hit && !sat_r {
+                self.preds[3].conf_lo = p21 as u16 | BANK;
+                lane3_off = 3;
+                lane3_mask = -1;
+            }
             if blue_exact && c == 2 && !self.channel_planar {
                 self.preds[4].conf_lo = p23 as u16 | BANK;
                 if lane3_mask == 0 {
@@ -7567,6 +7606,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if v8 && v7_blue_interior && code == 0 && best_cost_out == 0 {
                 orient_sel = if left_exact { 0 } else { 3 };
+            }
+            if self.flat_v9
+                && v7_blue_interior
+                && code == 1
+                && b7_eg == 0
+                && b7_er != 0
+            {
+                orient_sel = 3;
             }
             self.sel2_base =
                 ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
@@ -12507,11 +12554,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.n_live_preds == 5 {
             let preds = self.preds.as_mut_ptr();
             unsafe {
-                (*preds.add(0)).update_desc(bit, target);
-                (*preds.add(1)).update_desc(bit, target);
-                (*preds.add(2)).update_desc(bit, target);
-                (*preds.add(3)).update_desc(bit, target);
-                (*preds.add(4)).update_desc(bit, target);
+                (*preds.add(0)).update_live_desc(bit, target);
+                (*preds.add(1)).update_live_desc(bit, target);
+                (*preds.add(2)).update_live_desc(bit, target);
+                (*preds.add(3)).update_live_desc(bit, target);
+                (*preds.add(4)).update_live_desc(bit, target);
             }
         } else {
             let mut k = 0usize;
@@ -13780,7 +13827,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         const ROUTE_SALT: [u32; 3] = [0, 0x9E37_79B1, 0x85EB_CA77];
         self.dense_hashes[3] ^= ROUTE_SALT[route as usize];
-        if route != 0 {
+        if self.flat_v9 && route == 0 && self.flat_blue_route == 1 {
+            // Blue-copy evidence for red mixer routing/orientation when the
+            // green route is absent.
+            let old = self.flat_sel2_code;
+            if self.flat_orient != 0 {
+                self.sel2_base -= self.flat_orient as usize * 16;
+            }
+            let new = match old {
+                0 | 6 => 7u8,
+                2 => 3u8,
+                4 => 5u8,
+                _ => old,
+            };
+            if new != old {
+                let contrib = |code: u8| {
+                    (((code >> 1) as usize * 8) + (code & 1) as usize) * 8
+                };
+                self.sel2_base = self.sel2_base - contrib(old) + contrib(new);
+                self.flat_sel2_code = new;
+            }
+        } else if route != 0 {
             let old = self.flat_sel2_code;
             let new = if old == 0 {
                 if self.flat_v7 && route == 2 { 3u8 } else { 7u8 }
@@ -16686,6 +16753,34 @@ mod tests {
         m
     }
 
+    fn flat_top5_v9_model(
+        with_v9: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE;
+        if with_v9 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V9_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
+    #[inline]
+    fn pack_raw_rgb(r: u32, g: u32, b: u32) -> u32 {
+        (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16)
+    }
+
     fn blue_departure_image(w: usize, h: usize) -> ImageData {
         let mut samples = vec![0u16; w * h * 3];
         // Uniform plateau around (5,5) with raw green 100 and blue delta 20.
@@ -16963,6 +17058,315 @@ mod tests {
             m.start_byte(&im, 5, 5, 2, 0);
         }
         assert_eq!(a.sel2_base, b.sel2_base);
+    }
+
+    #[test]
+    fn flat_v9_upper_saturated_green_predictor_bank_lane_and_borders() {
+        let base = {
+            let mut im = ImageData {
+                width: 16,
+                height: 8,
+                channels: 3,
+                bits: 8,
+                samples: vec![0u16; 16 * 8 * 3],
+            };
+            for y in 0..8 {
+                for x in 0..16 {
+                    let idx = (y * 16 + x) * 3;
+                    im.samples[idx] = 10; // R-G
+                    im.samples[idx + 1] = 100; // G
+                    im.samples[idx + 2] = 20; // B-G
+                }
+            }
+            im
+        };
+        // Upper raw red 255, upper green 100; left raw red 110 (not
+        // saturated); current G 102 gives candidate 255 - 153 = 102.
+        let mut im = base.clone();
+        let idx = (5 * 16 + 5) * 3;
+        im.samples[idx] = 153;
+        im.samples[idx + 1] = 102;
+        let uid = (4 * 16 + 5) * 3;
+        im.samples[uid] = 155; // raw red 255 with upper G 100
+        im.samples[uid + 1] = 100;
+        let run = |im: &ImageData, with_v9: bool, planar: bool| {
+            let mut m = flat_top5_v9_model(with_v9, planar);
+            if !planar {
+                m.raw_prev = vec![0; 16];
+                m.raw_cur = vec![0; 16];
+                m.raw_prev[5] = pack_raw_rgb(255, 100, 120);
+                m.raw_prev[4] = pack_raw_rgb(110, 100, 120);
+            }
+            m.start_byte(im, 5, 5, 0, 0);
+            m.start_byte(im, 5, 5, 1, 0);
+            (m.preds[3].pred, m.preds[3].conf_lo, m.flat_lane3_off, m.flat_lane3_mask)
+        };
+        let v8 = run(&im, false, false);
+        let v9 = run(&im, true, false);
+        // Old p21 = 100 + 10 - 153 = 213; new p21 = 102.
+        assert_eq!(v8.0, 213);
+        assert_eq!(v9.0, 102);
+        assert_eq!(v8.1, 213);
+        assert_eq!(v9.1, 102 | (1 << 11));
+        assert_eq!(v8.2, 0);
+        assert_eq!(v8.3, 0);
+        assert_eq!(v9.2, 3);
+        assert_eq!(v9.3, -1);
+
+        // Difference > 3 from up green: predictor and bank unchanged.
+        let mut far = im.clone();
+        far.samples[idx] = 153;
+        far.samples[idx + 1] = 102;
+        far.samples[uid] = 149; // raw red 255 with upper G 106
+        far.samples[uid + 1] = 106;
+        let mut v8f = flat_top5_v9_model(false, false);
+        let mut v9f = flat_top5_v9_model(true, false);
+        for m in [&mut v8f, &mut v9f] {
+            m.raw_prev = vec![0; 16];
+            m.raw_cur = vec![0; 16];
+            m.raw_prev[5] = pack_raw_rgb(255, 106, 120);
+            m.raw_prev[4] = pack_raw_rgb(110, 100, 120);
+            m.start_byte(&far, 5, 5, 0, 0);
+            m.start_byte(&far, 5, 5, 1, 0);
+        }
+        assert_eq!(v9f.preds[3].pred, v8f.preds[3].pred);
+        assert_eq!(v9f.preds[3].conf_lo, v8f.preds[3].conf_lo);
+        assert_eq!(v9f.flat_lane3_mask, v8f.flat_lane3_mask);
+
+        // Unsaturated upper raw red: no new predictor.
+        let mut v8u = flat_top5_v9_model(false, false);
+        let mut v9u = flat_top5_v9_model(true, false);
+        for m in [&mut v8u, &mut v9u] {
+            m.raw_prev = vec![0; 16];
+            m.raw_cur = vec![0; 16];
+            m.raw_prev[5] = pack_raw_rgb(110, 100, 120);
+            m.raw_prev[4] = pack_raw_rgb(110, 100, 120);
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 1, 0);
+        }
+        assert_eq!(v9u.preds[3].pred, v8u.preds[3].pred);
+
+        // Saturated left raw red suppresses the new predictor (V5 bank only).
+        let mut sat_left = base.clone();
+        sat_left.samples[(5 * 16 + 4) * 3] = 156; // raw red 0
+        let idxs = (5 * 16 + 5) * 3;
+        sat_left.samples[idxs] = 153;
+        sat_left.samples[idxs + 1] = 102;
+        let mut v8s = flat_top5_v9_model(false, false);
+        let mut v9s = flat_top5_v9_model(true, false);
+        for m in [&mut v8s, &mut v9s] {
+            m.raw_prev = vec![0; 16];
+            m.raw_cur = vec![0; 16];
+            m.raw_prev[5] = pack_raw_rgb(255, 100, 120);
+            m.raw_prev[4] = pack_raw_rgb(0, 100, 120);
+            m.start_byte(&sat_left, 5, 5, 0, 0);
+            m.start_byte(&sat_left, 5, 5, 1, 0);
+        }
+        assert_eq!(v8s.preds[3].pred, 103);
+        assert_eq!(v9s.preds[3].pred, 103);
+
+        // Top/left borders and planar streams retain V8 behavior.
+        for &(x, y) in &[(0usize, 5usize), (5, 0)] {
+            let mut a = flat_top5_v9_model(false, false);
+            let mut b = flat_top5_v9_model(true, false);
+            for m in [&mut a, &mut b] {
+                m.start_byte(&base, x, y, 0, 0);
+                m.start_byte(&base, x, y, 1, 0);
+            }
+            assert_eq!(a.preds[3].pred, b.preds[3].pred);
+            assert_eq!(a.preds[3].conf_lo, b.preds[3].conf_lo);
+        }
+        let mut a = flat_top5_v9_model(false, true);
+        let mut b = flat_top5_v9_model(true, true);
+        for m in [&mut a, &mut b] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 1, 0);
+        }
+        assert_eq!(a.preds[3].pred, b.preds[3].pred);
+        assert_eq!(a.preds[3].conf_lo, b.preds[3].conf_lo);
+    }
+
+    #[test]
+    fn flat_v9_route_blue_copy_evidence_and_v8_compat() {
+        let mut a = flat_top5_v9_model(false, false);
+        let mut b = flat_top5_v9_model(true, false);
+        for m in [&mut a, &mut b] {
+            m.cur_c = 0;
+            assert_eq!(m.n_active_ctx, 4);
+        }
+        // Green route absent (m bit 2 clear), blue route constrained copy
+        // (m/copies bit 4 set).
+        for &(old, new, base_expect) in &[
+            (0u8, 7u8, 4168usize),
+            (1, 1, 3968),
+            (2, 3, 3976),
+            (3, 3, 3968),
+            (4, 5, 3976),
+            (5, 5, 3968),
+            (6, 7, 3976),
+            (7, 7, 3968),
+        ] {
+            for m in [&mut a, &mut b] {
+                m.flat_sel2_code = old;
+                m.sel2_base = 4000;
+                m.flat_orient = 2;
+                m.dense_hashes[3] = 0x1234_5678;
+                m.set_flat_route(4, 4);
+            }
+            assert_eq!(a.flat_sel2_code, old, "v8 code {old}");
+            assert_eq!(a.sel2_base, 4000, "v8 base {old}");
+            assert_eq!(a.dense_hashes[3], 0x1234_5678);
+            assert_eq!(b.flat_sel2_code, new, "v9 code {old}");
+            assert_eq!(b.sel2_base, base_expect, "v9 base {old}");
+            assert_eq!(b.dense_hashes[3], 0x1234_5678);
+        }
+        // Green-copy route still uses the historical V7/V8 mapping for both.
+        for m in [&mut a, &mut b] {
+            m.flat_sel2_code = 0;
+            m.sel2_base = 4000;
+            m.flat_orient = 2;
+            m.set_flat_route(6, 6);
+        }
+        assert_eq!(a.flat_sel2_code, 7);
+        assert_eq!(b.flat_sel2_code, 7);
+        assert_eq!(a.sel2_base, 4200);
+        assert_eq!(b.sel2_base, 4200);
+        // Blue departure (blue route 2) does not trigger blue-copy evidence.
+        for m in [&mut a, &mut b] {
+            m.flat_sel2_code = 0;
+            m.sel2_base = 4000;
+            m.flat_orient = 2;
+            m.set_flat_route(4, 0);
+        }
+        assert_eq!(a.flat_sel2_code, 0);
+        assert_eq!(b.flat_sel2_code, 0);
+        assert_eq!(a.sel2_base, 4000);
+        assert_eq!(b.sel2_base, 4000);
+    }
+
+    #[test]
+    fn flat_v9_blue_departure_red_only_orientation() {
+        let mut im = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 3;
+                im.samples[idx] = 10; // R-G
+                im.samples[idx + 1] = 100; // G
+                im.samples[idx + 2] = 20; // B-G
+            }
+        }
+        // Activity 0 (code 1), green innovation 0, red innovation +2.
+        let idx = (5 * 16 + 5) * 3;
+        im.samples[idx] = 12;
+        let mut v8 = flat_top5_v9_model(false, false);
+        let mut v9 = flat_top5_v9_model(true, false);
+        for m in [&mut v8, &mut v9] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(v8.flat_sel2_code, 1);
+        assert_eq!(v9.flat_sel2_code, 1);
+        assert_eq!(v8.flat_orient, 2);
+        assert_eq!(v9.sel2_base, v8.sel2_base + 16);
+        // Zero red innovation keeps the V8 orientation.
+        let mut zero = im.clone();
+        zero.samples[idx] = 10;
+        let mut v8z = flat_top5_v9_model(false, false);
+        let mut v9z = flat_top5_v9_model(true, false);
+        for m in [&mut v8z, &mut v9z] {
+            m.start_byte(&zero, 5, 5, 0, 0);
+            m.start_byte(&zero, 5, 5, 2, 0);
+        }
+        assert_eq!(v9z.sel2_base, v8z.sel2_base);
+        // Nonzero green innovation keeps the V8 orientation.
+        let mut eg = im.clone();
+        eg.samples[idx + 1] = 104;
+        let mut v8e = flat_top5_v9_model(false, false);
+        let mut v9e = flat_top5_v9_model(true, false);
+        for m in [&mut v8e, &mut v9e] {
+            m.start_byte(&eg, 5, 5, 0, 0);
+            m.start_byte(&eg, 5, 5, 2, 0);
+        }
+        assert_eq!(v9e.sel2_base, v8e.sel2_base);
+        // Planar streams bypass the V9 blue interior change.
+        let mut p8 = flat_top5_v9_model(false, true);
+        let mut p9 = flat_top5_v9_model(true, true);
+        for m in [&mut p8, &mut p9] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(p9.sel2_base, p8.sel2_base);
+    }
+
+    #[test]
+    fn flat_v9_live_descriptor_update_matches_checked_update() {
+        for rescue_path in [false, true] {
+            for pred in [0x5Au32, 0xA5, 0x00, 0xff] {
+                for bitpos in 0..8u32 {
+                    let shift = 8 - bitpos;
+                    let matching = pred >> shift;
+                    let prefix_low = if rescue_path {
+                        matching ^ 1
+                    } else {
+                        matching
+                    };
+                    for bit in 0..=1u32 {
+                        let mut a = PredExpert::new();
+                        let mut b = PredExpert::new();
+                        for e in [&mut a, &mut b] {
+                            e.set_rel(pred);
+                        }
+                        let mid =
+                            ((prefix_low << shift) as i32) + (1 << (shift - 1));
+                        let pa = a.predict_rescue_rel_base(
+                            bitpos,
+                            prefix_low,
+                            shift,
+                            2 << 5,
+                            true,
+                            mid,
+                            1 << (shift - 1),
+                        );
+                        let pb = b.predict_rescue_rel_base(
+                            bitpos,
+                            prefix_low,
+                            shift,
+                            2 << 5,
+                            true,
+                            mid,
+                            1 << (shift - 1),
+                        );
+                        assert_eq!(pa, pb);
+                        assert_eq!(a.desc, b.desc);
+                        let d = a.desc;
+                        assert_eq!(d & DESC_SKIP, 0);
+                        let target = bit as i32 * 65535;
+                        a.update_live_desc(bit, target);
+                        b.update_desc(bit, target);
+                        let idx = (d & 0x0fff) as usize;
+                        if d & DESC_CONF != 0 {
+                            assert_eq!(
+                                a.conf.p_premasked(idx),
+                                b.conf.p_premasked(idx),
+                                "conf pred={pred} bitpos={bitpos} bit={bit}"
+                            );
+                        } else {
+                            assert_eq!(
+                                a.rescue.p_premasked(idx),
+                                b.rescue.p_premasked(idx),
+                                "rescue pred={pred} bitpos={bitpos} bit={bit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn feed_model_byte(
