@@ -300,7 +300,7 @@ const TABLE_BITS_V11: [u32; N_MODELS_V11] = [
 ];
 
 #[inline]
-fn mix2(a: u32, b: u32) -> u32 {
+const fn mix2(a: u32, b: u32) -> u32 {
     let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
     h ^= h >> 15;
     h = h.wrapping_mul(0x2545_F491);
@@ -319,6 +319,20 @@ fn mix2_prehashed(a: u32, b_mul: u32) -> u32 {
 /// (`mix2((c + 1) * 0x9E37_79B1, 0x5EED_1234)`). Exact fallback remains for
 /// other aux/channel combinations.
 const FLAT_BYTE_SALTS: [u32; 3] = [0x9B07_4E84, 0xA8A9_C259, 0x1001_4C61];
+
+/// Exact precomputed `mix2(hi4, lo4)` for the two inner 4-bit pairs of the
+/// slot-8 2x2 quantised context hash (`(hi4 << 4) | lo4`, each nibble 0..15).
+const fn q4_pair_mix_lut() -> [u32; 256] {
+    let mut out = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        out[i] = mix2((i >> 4) as u32, (i & 15) as u32);
+        i += 1;
+    }
+    out
+}
+
+const Q4_PAIR_MIX: [u32; 256] = q4_pair_mix_lut();
 
 /// Number of differing bytes between two equal-length slices. Every lane
 /// accumulates a mismatch bit; the sum is independent of the evaluation
@@ -2229,6 +2243,7 @@ pub struct Model<
     flat_v11: bool,
     flat_v12: bool,
     flat_v13: bool,
+    flat_v14: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3111,6 +3126,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V12_FEATURE != 0;
         let flat_v13 = flat_v12
             && config.feature_mask & crate::codec::FLAT_TOP5_V13_FEATURE != 0;
+        let flat_v14 = flat_v13
+            && config.feature_mask & crate::codec::FLAT_TOP5_V14_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3212,6 +3229,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v11,
             flat_v12,
             flat_v13,
+            flat_v14,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7137,6 +7155,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (l, ul)
         };
+        let green_dd = if c == 1 && !self.channel_planar {
+            flat_s(pc_cur as i32 - pc_left as i32)
+        } else {
+            0
+        };
         let (pc2_cur, pc2_left) = if !self.channel_planar && c > 1 {
             if interior {
                 (
@@ -7159,6 +7182,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v11 = self.flat_v11;
         let v12 = self.flat_v12;
         let v13 = self.flat_v13;
+        let v14 = self.flat_v14;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7310,7 +7334,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let qu4 = u >> 4;
         let qul4 = ul >> 4;
         let qur4 = ur >> 4;
-        self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
+        let pair_a = Q4_PAIR_MIX[((ql4 << 4) | qu4) as usize];
+        let pair_b = Q4_PAIR_MIX[((qul4 << 4) | qur4) as usize];
+        self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
         self.hashes[12] = if !self.channel_planar && c > 0 {
             if v7_blue_interior && activity != 0 {
                 let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
@@ -7386,8 +7412,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else if !self.channel_planar && c == 1 {
             if v3 {
-                let qd = grad8(flat_s(pc_cur as i32 - pc_left as i32));
-                mix2(mix2(salt, l), mix2(u, qd))
+                if v14
+                    && x > 0
+                    && y > 0
+                    && x + 1 < img.width as usize
+                    && activity == 0
+                    && !sat_r
+                {
+                    let du = ur as i32 - l as i32;
+                    let q = (green_dd.clamp(-2, 2) + 2) as u32;
+                    let rel = if du == 0 {
+                        0
+                    } else if (du ^ green_dd) < 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    let key = (l << 5) | (q << 2) | rel;
+                    mix2(salt ^ 0x6D2B_79F5, key)
+                } else {
+                    let qd = grad8(green_dd);
+                    mix2(mix2(salt, l), mix2(u, qd))
+                }
             } else {
                 mix2(mix2(salt, pc_cur), mix2(l, u))
             }
@@ -7603,9 +7649,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && activity == 0
             && p16 == l
         {
-            let dd = flat_s(pc_cur as i32 - pc_left as i32);
-            if dd.abs() >= 2 {
-                p16 = c8(l32 + dd.signum()) as u32;
+            if green_dd.abs() >= 2 {
+                p16 = c8(l32 + green_dd.signum()) as u32;
             }
         }
         if v3 {
@@ -7825,6 +7870,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && self.flat_blue_route != 0
             {
                 orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
+            }
+            if v14
+                && c == 1
+                && !self.channel_planar
+                && x > 0
+                && y > 0
+                && ((code == 0 && self.flat_blue_route == 0) || code == 3)
+            {
+                let sc = &self.src_cache;
+                let flat3 = ((sc.l ^ sc.u) | (sc.l ^ sc.ul)) & 255 == 0;
+                let flat4 = flat3 && x + 1 < img.width as usize && (sc.l ^ sc.ur) & 255 == 0;
+                orient_sel = if flat4 { 0 } else if flat3 { 3 } else { 1 + (dgrad <= 0) as usize };
+            }
+            if v14
+                && c == 1
+                && !self.channel_planar
+                && x > 0
+                && y > 0
+                && x + 1 < img.width as usize
+                && code == 1
+                && !sat_r
+            {
+                let du = ur as i32 - l as i32;
+                orient_sel = if green_dd == 0 {
+                    0
+                } else if du == 0 {
+                    1
+                } else if (du ^ green_dd) < 0 {
+                    2
+                } else {
+                    3
+                };
             }
             if v8 && v7_blue_interior && code == 0 && best_cost_out == 0 {
                 orient_sel = if left_exact { 0 } else { 3 };
@@ -9755,7 +9832,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let qur4 = ur >> 4;
             let qll4 = ll >> 4;
             let quu4 = uu >> 4;
-            self.hashes[8] = mix2(mix2(mix2(ql4, qu4), mix2(qul4, qur4)), salt);
+            let pair_a = Q4_PAIR_MIX[((ql4 << 4) | qu4) as usize];
+            let pair_b = Q4_PAIR_MIX[((qul4 << 4) | qur4) as usize];
+            self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
             self.hashes[9] = mix2(mix2(mix2(ql4, qll4), mix2(qu4, quu4)), salt);
         } else {
             self.hashes[8] = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
@@ -17125,6 +17204,53 @@ mod tests {
         m
     }
 
+    fn flat_top5_v14_model(
+        with_v14: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE
+            | crate::codec::FLAT_TOP5_V9_FEATURE
+            | crate::codec::FLAT_TOP5_V10_FEATURE
+            | crate::codec::FLAT_TOP5_V11_FEATURE
+            | crate::codec::FLAT_TOP5_V12_FEATURE
+            | crate::codec::FLAT_TOP5_V13_FEATURE;
+        if with_v14 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V14_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
+    fn flat_v14_base_image() -> ImageData {
+        let mut im = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 3;
+                im.samples[idx] = 10; // R-G, raw R = 110 with G = 100
+                im.samples[idx + 1] = 100; // G
+                im.samples[idx + 2] = 20; // B-G
+            }
+        }
+        im
+    }
+
     type FlatV13TestModel =
         Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>;
 
@@ -18454,6 +18580,198 @@ mod tests {
         // V13 orientation 0 (four-neighbour plateau) vs orientation 3
         // (three-neighbour plateau): one orientation step is 16.
         assert_eq!(f13.sel2_base + 48, t13.sel2_base);
+    }
+
+    #[test]
+    fn flat_v14_q4_pair_mix_table_and_slot8_hash_differential() {
+        for i in 0..256usize {
+            let expected = mix2((i >> 4) as u32, (i & 15) as u32);
+            assert_eq!(Q4_PAIR_MIX[i], expected, "entry {i}");
+        }
+        let salts = [
+            0u32,
+            1,
+            FLAT_BYTE_SALTS[0],
+            FLAT_BYTE_SALTS[1],
+            FLAT_BYTE_SALTS[2],
+            0xDEAD_BEEF,
+        ];
+        for &salt in &salts {
+            for ql in 0..16u32 {
+                for qu in 0..16u32 {
+                    for qul in 0..16u32 {
+                        for qur in 0..16u32 {
+                            let direct = mix2(mix2(mix2(ql, qu), mix2(qul, qur)), salt);
+                            let a = Q4_PAIR_MIX[((ql << 4) | qu) as usize];
+                            let b = Q4_PAIR_MIX[((qul << 4) | qur) as usize];
+                            let table = mix2(mix2(a, b), salt);
+                            assert_eq!(
+                                table, direct,
+                                "salt={salt:#x} q=({ql},{qu},{qul},{qur})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_v14_green_plateau_departure_context_predictor_and_routes() {
+        let idx_at = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+        // Base green low-activity pattern around (5,5): green activity 2
+        // (code 0), raw-red L/U/UL/UR all 110, dgrad = -1 (old orient 2).
+        let mut low = flat_v14_base_image();
+        low.samples[idx_at(5, 4, 0)] = 9; // keep raw R 110 while G = 101
+        low.samples[idx_at(5, 4, 1)] = 101;
+        low.samples[idx_at(5, 5, 0)] = 10;
+        low.samples[idx_at(4, 5, 0)] = 10;
+
+        let mut v13 = flat_top5_v14_model(false, false);
+        let mut v14 = flat_top5_v14_model(true, false);
+        assert!(!v13.flat_v14 && v14.flat_v14);
+        for m in [&mut v13, &mut v14] {
+            prime_flat_v13(m, &low, 5, 5);
+            m.start_byte(&low, 5, 5, 0, 0);
+            m.start_byte(&low, 5, 5, 1, 0);
+        }
+        assert_eq!(v13.flat_sel2_code, 0);
+        assert_eq!(v14.flat_sel2_code, 0);
+        let old_orient = v13.flat_orient as usize;
+        assert_eq!(old_orient, 2);
+        // M14a full: four-neighbour raw-red plateau routes orientation 0.
+        assert_eq!(v14.sel2_base, v13.sel2_base - old_orient * 16);
+
+        // Three-neighbour raw-red plateau (UR raw red differs): orientation 3.
+        let mut three = low.clone();
+        three.samples[idx_at(6, 4, 0)] = 11; // raw R 111, stored G stays 100
+        let mut t13 = flat_top5_v14_model(false, false);
+        let mut t14 = flat_top5_v14_model(true, false);
+        for m in [&mut t13, &mut t14] {
+            prime_flat_v13(m, &three, 5, 5);
+            m.start_byte(&three, 5, 5, 0, 0);
+            m.start_byte(&three, 5, 5, 1, 0);
+        }
+        assert_eq!(t13.flat_sel2_code, 0);
+        assert_eq!(t14.flat_sel2_code, 0);
+        assert_eq!(t14.sel2_base, t13.sel2_base + (3 - t13.flat_orient as usize) * 16);
+
+        // Non-plateau raw red with dgrad = -101 (old orient 3): full M14a
+        // routes orientation 1 + (dgrad <= 0) = 2.
+        let mut non = low.clone();
+        non.samples[idx_at(5, 4, 0)] = 10; // raw red 111 (non-plateau)
+        non.samples[idx_at(3, 5, 1)] = 200; // LL green -> dgrad -101
+        let mut n13 = flat_top5_v14_model(false, false);
+        let mut n14 = flat_top5_v14_model(true, false);
+        for m in [&mut n13, &mut n14] {
+            prime_flat_v13(m, &non, 5, 5);
+            m.start_byte(&non, 5, 5, 0, 0);
+            m.start_byte(&non, 5, 5, 1, 0);
+        }
+        assert_eq!(n13.flat_sel2_code, 0);
+        assert_eq!(n14.flat_sel2_code, 0);
+        assert_eq!(n13.flat_orient, 3);
+        assert_eq!(n14.sel2_base as isize, n13.sel2_base as isize - 16);
+
+        // Planar streams keep the exact V13 mixer route.
+        let mut p13 = flat_top5_v14_model(false, true);
+        let mut p14 = flat_top5_v14_model(true, true);
+        for m in [&mut p13, &mut p14] {
+            prime_flat_v13(m, &low, 5, 5);
+            m.start_byte(&low, 5, 5, 0, 0);
+            m.start_byte(&low, 5, 5, 1, 0);
+        }
+        assert_eq!(p13.sel2_base, p14.sel2_base);
+
+        // M14b + C14a: flat green plateau (activity 0, code 1) with chroma
+        // departure dd and UR green du covering rel=0/1/2 and dd=0.
+        let flat = flat_v14_base_image();
+        let mut flat_dd = flat.clone();
+        flat_dd.samples[idx_at(5, 5, 0)] = 11; // dd = +1 vs left
+        let salt1 = FLAT_BYTE_SALTS[1];
+        for &(ur_g, dd_off, want_rel, want_q, sel_delta) in &[
+            (100u16, 0i32, 0u32, 2u32, -2isize),
+            (100, 1, 0, 3, -1),
+            (101, 1, 2, 3, 1),
+            (99, 1, 1, 3, 0),
+        ] {
+            let mut im = flat.clone();
+            im.samples[idx_at(6, 4, 1)] = ur_g;
+            if dd_off != 0 {
+                im.samples[idx_at(5, 5, 0)] = 10 + dd_off as u16;
+            }
+            let mut a = flat_top5_v14_model(false, false);
+            let mut b = flat_top5_v14_model(true, false);
+            for m in [&mut a, &mut b] {
+                prime_flat_v13(m, &im, 5, 5);
+                m.start_byte(&im, 5, 5, 0, 0);
+                m.start_byte(&im, 5, 5, 1, 0);
+            }
+            assert_eq!(a.flat_sel2_code, 1);
+            assert_eq!(b.flat_sel2_code, 1);
+            assert_eq!(
+                b.sel2_base as isize,
+                a.sel2_base as isize + sel_delta * 16,
+                "ur_g={ur_g} dd_off={dd_off}"
+            );
+            let du = ur_g as i32 - 100;
+            let dd = dd_off;
+            let rel = if du == 0 {
+                0
+            } else if (du ^ dd) < 0 {
+                1
+            } else {
+                2
+            };
+            assert_eq!(rel, want_rel);
+            let key = (100u32 << 5) | (want_q << 2) | rel;
+            assert_eq!(
+                b.hashes[13],
+                mix2(salt1 ^ 0x6D2B_79F5, key),
+                "ur_g={ur_g} dd_off={dd_off}"
+            );
+        }
+
+        // C14a border, saturation and activity guards preserve V13 slot 13.
+        let mut border = flat.clone();
+        border.samples[idx_at(15, 5, 0)] = 11;
+        let mut b13 = flat_top5_v14_model(false, false);
+        let mut b14 = flat_top5_v14_model(true, false);
+        for m in [&mut b13, &mut b14] {
+            prime_flat_v13(m, &border, 15, 5);
+            m.start_byte(&border, 15, 5, 0, 0);
+            m.start_byte(&border, 15, 5, 1, 0);
+        }
+        assert_eq!(b13.hashes[13], b14.hashes[13]);
+
+        let mut sat = flat.clone();
+        sat.samples[idx_at(4, 5, 0)] = 155; // left raw R 255
+        sat.samples[idx_at(5, 5, 0)] = 156; // dd = +1, sat_r guards
+        let mut s13 = flat_top5_v14_model(false, false);
+        let mut s14 = flat_top5_v14_model(true, false);
+        for m in [&mut s13, &mut s14] {
+            prime_flat_v13(m, &sat, 5, 5);
+            m.start_byte(&sat, 5, 5, 0, 0);
+            m.start_byte(&sat, 5, 5, 1, 0);
+        }
+        assert_eq!(s13.flat_sel2_code, 1);
+        assert_eq!(s14.flat_sel2_code, 1);
+        assert_eq!(s13.hashes[13], s14.hashes[13]);
+        assert_eq!(s13.sel2_base, s14.sel2_base);
+
+        let mut active = flat.clone();
+        active.samples[idx_at(5, 4, 1)] = 101; // activity 2, guard
+        active.samples[idx_at(5, 5, 0)] = 11;
+        let mut a13 = flat_top5_v14_model(false, false);
+        let mut a14 = flat_top5_v14_model(true, false);
+        for m in [&mut a13, &mut a14] {
+            prime_flat_v13(m, &active, 5, 5);
+            m.start_byte(&active, 5, 5, 0, 0);
+            m.start_byte(&active, 5, 5, 1, 0);
+        }
+        assert_eq!(a13.flat_sel2_code, 0);
+        assert_eq!(a14.flat_sel2_code, 0);
+        assert_eq!(a13.hashes[13], a14.hashes[13]);
     }
 
 }
