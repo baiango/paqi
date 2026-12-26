@@ -2249,6 +2249,7 @@ pub struct Model<
     flat_v17: bool,
     flat_v18: bool,
     flat_v19: bool,
+    flat_v20: bool,
     flat_ctx1_byte: u8,
     flat_transfer_act: u8,
     flat_blue_route: u8,
@@ -3144,6 +3145,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V18_FEATURE != 0;
         let flat_v19 = flat_v18
             && config.feature_mask & crate::codec::FLAT_TOP5_V19_FEATURE != 0;
+        let flat_v20 = flat_v19
+            && config.feature_mask & crate::codec::FLAT_TOP5_V20_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3251,6 +3254,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v17,
             flat_v18,
             flat_v19,
+            flat_v20,
             flat_ctx1_byte: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
@@ -7364,8 +7368,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if c > 0 {
                 let rsh = c.min(3) as u32 * 8;
                 let raw_l = (self.src_cache.l >> rsh) & 0xff;
-                let q = (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8)
-                    as u32;
+                let q = if self.flat_v20 && c == 2 {
+                    (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4)
+                        as u32
+                } else {
+                    (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8)
+                        as u32
+                };
                 self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
             } else {
                 self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, base_spatial);

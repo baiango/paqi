@@ -40,7 +40,7 @@ const HEADER_FIXED: usize = 31;
 /// replaced by the v19 kind/mask area).
 const V10_HEADER_LEN: usize = 16;
 /// Feature bits defined by the low-contrast recommendations (R06..R25).
-const V19_FEATURE_MASK_ALL: u32 = (1 << 29) - 1;
+const V19_FEATURE_MASK_ALL: u32 = (1 << 30) - 1;
 /// Feature bits implemented by this build (R06..R10 alpha routes).
 const V19_IMPLEMENTED_FEATURES: u32 = 0x1f;
 /// Safety limit so a corrupt or hostile header cannot request an enormous
@@ -410,6 +410,9 @@ pub(crate) const FLAT_TOP5_V18_FEATURE: u32 = 1 << 27;
 /// Revision-7 flat-top5 V19: slot-8 context uses quantized previous-channel
 /// delta plus the raw source left byte on chroma lanes.
 pub(crate) const FLAT_TOP5_V19_FEATURE: u32 = 1 << 28;
+/// Revision-7 flat-top5 V20: blue channel slot-8 context uses a coarser
+/// delta against the second previous channel plus the raw left byte.
+pub(crate) const FLAT_TOP5_V20_FEATURE: u32 = 1 << 29;
 /// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
 pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
     (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 24);
@@ -441,7 +444,8 @@ pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
     | FLAT_TOP5_V16_FEATURE
     | FLAT_TOP5_V17_FEATURE
     | FLAT_TOP5_V18_FEATURE
-    | FLAT_TOP5_V19_FEATURE;
+    | FLAT_TOP5_V19_FEATURE
+    | FLAT_TOP5_V20_FEATURE;
 
 #[inline]
 pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
@@ -1688,7 +1692,8 @@ pub fn encode_with_profile(
                                 | FLAT_TOP5_V16_FEATURE
                                 | FLAT_TOP5_V17_FEATURE
                                 | FLAT_TOP5_V18_FEATURE
-                                | FLAT_TOP5_V19_FEATURE;
+                                | FLAT_TOP5_V19_FEATURE
+                                | FLAT_TOP5_V20_FEATURE;
                         }
                         return encode_flat_v2(img, suggest_ext, tuning, fm);
                     }
@@ -4214,7 +4219,7 @@ mod tests {
                     | FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let old = encode_flat_v2(img, "png", Tuning::level(2), old_mask).unwrap();
             let oh = read_header(&old).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V3_FEATURE, 0);
@@ -4254,7 +4259,7 @@ mod tests {
                     | FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v3 = encode_flat_v2(img, "png", Tuning::level(2), v3_mask).unwrap();
             let vh = read_header(&v3).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V4_FEATURE, 0);
@@ -4278,7 +4283,7 @@ mod tests {
                         | FLAT_TOP5_V7_FEATURE
                         | FLAT_TOP5_V8_FEATURE
                         | FLAT_TOP5_V9_FEATURE
-                        | (1 << 29)
+                        | (1 << 30)
                 )
                 .is_err());
             }
@@ -4311,7 +4316,7 @@ mod tests {
                     | FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v4 = encode_flat_v2(img, "png", Tuning::level(2), v4_mask).unwrap();
             let vh = read_header(&v4).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V5_FEATURE, 0);
@@ -4360,7 +4365,7 @@ mod tests {
                 | FLAT_TOP5_V7_FEATURE
                 | FLAT_TOP5_V8_FEATURE
                 | FLAT_TOP5_V9_FEATURE
-                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v4_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -4413,7 +4418,7 @@ mod tests {
                 | FLAT_TOP5_V7_FEATURE
                 | FLAT_TOP5_V8_FEATURE
                 | FLAT_TOP5_V9_FEATURE
-                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v5_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -4447,7 +4452,7 @@ mod tests {
             & !(FLAT_TOP5_V7_FEATURE
                 | FLAT_TOP5_V8_FEATURE
                 | FLAT_TOP5_V9_FEATURE
-                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v6_mask).unwrap();
         assert_eq!(old, bytes);
         assert_ne!(now.as_slice(), bytes);
@@ -4478,7 +4483,7 @@ mod tests {
                 & !(FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v6 = encode_flat_v2(img, "png", Tuning::level(2), v6_mask).unwrap();
             let vh = read_header(&v6).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V7_FEATURE, 0);
@@ -4504,7 +4509,7 @@ mod tests {
                 | FLAT_TOP5_V7_FEATURE
                 | FLAT_TOP5_V8_FEATURE
                 | FLAT_TOP5_V9_FEATURE
-                | (1 << 29)
+                | (1 << 30)
         )
         .is_err());
     }
@@ -4534,7 +4539,7 @@ mod tests {
             let v7_mask = hdr.feature_mask
                 & !(FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v7 = encode_flat_v2(img, "png", Tuning::level(2), v7_mask).unwrap();
             let vh = read_header(&v7).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V8_FEATURE, 0);
@@ -4573,7 +4578,7 @@ mod tests {
         let v7_mask = nh.feature_mask
             & !(FLAT_TOP5_V8_FEATURE
                 | FLAT_TOP5_V9_FEATURE
-                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v7_mask).unwrap();
         assert_eq!(old, bytes);
         assert_ne!(now.as_slice(), bytes);
@@ -4605,7 +4610,7 @@ mod tests {
                     | FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v5 = encode_flat_v2(img, "png", Tuning::level(2), v5_mask).unwrap();
             let vh = read_header(&v5).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V6_FEATURE, 0);
@@ -4756,7 +4761,7 @@ mod tests {
                     | FLAT_TOP5_V7_FEATURE
                     | FLAT_TOP5_V8_FEATURE
                     | FLAT_TOP5_V9_FEATURE
-                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+                    | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
         )
         .unwrap();
         assert_ne!(bracket, fast);
@@ -5008,7 +5013,7 @@ mod tests {
         assert_ne!(nh.feature_mask & FLAT_TOP5_V8_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V9_FEATURE, 0);
         let v8_mask = nh.feature_mask
-            & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v8_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -5033,7 +5038,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V9 selects the exact V8 path.
-            let v8_mask = hdr.feature_mask & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v8_mask = hdr.feature_mask & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v8 = encode_flat_v2(img, "png", Tuning::level(2), v8_mask).unwrap();
             let vh = read_header(&v8).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V9_FEATURE, 0);
@@ -5145,13 +5150,13 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V9_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V10_FEATURE, 0);
-        let v9_mask = nh.feature_mask & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v9_mask = nh.feature_mask & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v9_mask).unwrap();
         assert_eq!(old, bytes);
         assert_ne!(now.as_slice(), bytes);
         // Older masks clear V10 as well as V9.
         let v8_mask = nh.feature_mask
-            & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V9_FEATURE | FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let v8 = encode_flat_v2(&back, "ppm", Tuning::level(2), v8_mask).unwrap();
         let vh = read_header(&v8).unwrap();
         assert_eq!(vh.feature_mask & FLAT_TOP5_V9_FEATURE, 0);
@@ -5178,7 +5183,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V10 selects the exact V9 path.
-            let v9_mask = hdr.feature_mask & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v9_mask = hdr.feature_mask & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v9 = encode_flat_v2(img, "png", Tuning::level(2), v9_mask).unwrap();
             let vh = read_header(&v9).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V10_FEATURE, 0);
@@ -5192,7 +5197,7 @@ mod tests {
                 img,
                 "png",
                 Tuning::level(2),
-                hdr.feature_mask | (1 << 29)
+                hdr.feature_mask | (1 << 30)
             )
             .is_err());
         }
@@ -5313,13 +5318,13 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V10_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V11_FEATURE, 0);
-        let v10_mask = nh.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v10_mask = nh.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v10_mask).unwrap();
         assert_eq!(old, bytes);
         assert_ne!(now.as_slice(), bytes);
         // Older masks clear V11 as well as V10.
         let v9_mask = nh.feature_mask
-            & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let v9 = encode_flat_v2(&back, "ppm", Tuning::level(2), v9_mask).unwrap();
         let vh = read_header(&v9).unwrap();
         assert_eq!(vh.feature_mask & FLAT_TOP5_V10_FEATURE, 0);
@@ -5347,7 +5352,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V11 selects the exact V10 path.
-            let v10_mask = hdr.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v10_mask = hdr.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v10 = encode_flat_v2(img, "png", Tuning::level(2), v10_mask).unwrap();
             let vh = read_header(&v10).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V11_FEATURE, 0);
@@ -5358,7 +5363,7 @@ mod tests {
             }
             // Older masks clear V11 too.
             let v9_mask = hdr.feature_mask
-                & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                & !(FLAT_TOP5_V10_FEATURE | FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v9 = encode_flat_v2(img, "png", Tuning::level(2), v9_mask).unwrap();
             let oh = read_header(&v9).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V10_FEATURE, 0);
@@ -5370,7 +5375,7 @@ mod tests {
                 img,
                 "png",
                 Tuning::level(2),
-                hdr.feature_mask | (1 << 29)
+                hdr.feature_mask | (1 << 30)
             )
             .is_err());
         }
@@ -5505,7 +5510,7 @@ mod tests {
             &im,
             "ppm",
             Tuning::level(2),
-            hdr.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+            hdr.feature_mask & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
         )
         .unwrap();
         assert_ne!(v11, v10);
@@ -5545,12 +5550,12 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V11_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V12_FEATURE, 0);
-        let v11_mask = nh.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v11_mask = nh.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v11_mask).unwrap();
         assert_eq!(old, bytes);
         // Older masks clear V12 as well as V11 and select the frozen V10 path.
         let v10_mask = nh.feature_mask
-            & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let v10 = encode_flat_v2(&back, "ppm", Tuning::level(2), v10_mask).unwrap();
         let v10_frozen: &[u8] =
             include_bytes!("../tests/data/fixtures/flat_top5_v10_rgb.paq.bin");
@@ -5577,7 +5582,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V12 selects the exact V11 path.
-            let v11_mask = hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v11_mask = hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v11 = encode_flat_v2(img, "png", Tuning::level(2), v11_mask).unwrap();
             let vh = read_header(&v11).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V12_FEATURE, 0);
@@ -5586,7 +5591,7 @@ mod tests {
 
             // Older masks clear V12 too.
             let v10_mask = hdr.feature_mask
-                & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                & !(FLAT_TOP5_V11_FEATURE | FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v10 = encode_flat_v2(img, "png", Tuning::level(2), v10_mask).unwrap();
             let oh = read_header(&v10).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V11_FEATURE, 0);
@@ -5599,7 +5604,7 @@ mod tests {
                     img,
                     "png",
                     Tuning::level(2),
-                    hdr.feature_mask | (1 << 29)
+                    hdr.feature_mask | (1 << 30)
                 )
                 .is_err());
             }
@@ -5694,7 +5699,7 @@ mod tests {
                 &img,
                 "ppm",
                 Tuning::level(2),
-                hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+                hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
             )
             .unwrap();
             assert_eq!(decode(&v11).unwrap().0, img, "{w}x{h} ch{ch} v11");
@@ -5750,7 +5755,7 @@ mod tests {
             &im,
             "ppm",
             Tuning::level(2),
-            hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+            hdr.feature_mask & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
         )
         .unwrap();
         assert_eq!(decode(&v11).unwrap().0, im);
@@ -5789,12 +5794,12 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V12_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V13_FEATURE, 0);
-        let v12_mask = nh.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v12_mask = nh.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v12_mask).unwrap();
         assert_eq!(old, bytes);
         // Older masks clear V13 as well as V12 and select the frozen V11 path.
         let v11_mask = nh.feature_mask
-            & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let v11 = encode_flat_v2(&back, "ppm", Tuning::level(2), v11_mask).unwrap();
         let v11_frozen: &[u8] =
             include_bytes!("../tests/data/fixtures/flat_top5_v11_rgb.paq.bin");
@@ -5822,7 +5827,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V13 selects the exact V12 path.
-            let v12_mask = hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v12_mask = hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v12 = encode_flat_v2(img, "png", Tuning::level(2), v12_mask).unwrap();
             let vh = read_header(&v12).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V13_FEATURE, 0);
@@ -5837,7 +5842,7 @@ mod tests {
 
             // Older masks clear V13 too.
             let v11_mask = hdr.feature_mask
-                & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                & !(FLAT_TOP5_V12_FEATURE | FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v11 = encode_flat_v2(img, "png", Tuning::level(2), v11_mask).unwrap();
             let oh = read_header(&v11).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V12_FEATURE, 0);
@@ -5850,7 +5855,7 @@ mod tests {
                     img,
                     "png",
                     Tuning::level(2),
-                    hdr.feature_mask | (1 << 29)
+                    hdr.feature_mask | (1 << 30)
                 )
                 .is_err());
             }
@@ -5937,7 +5942,7 @@ mod tests {
                 &img,
                 "ppm",
                 Tuning::level(2),
-                hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+                hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
             )
             .unwrap();
             let vh = read_header(&v12).unwrap();
@@ -6000,7 +6005,7 @@ mod tests {
             &im,
             "ppm",
             Tuning::level(2),
-            hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+            hdr.feature_mask & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
         )
         .unwrap();
         assert_eq!(decode(&v12).unwrap().0, im);
@@ -6041,12 +6046,12 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V13_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V14_FEATURE, 0);
-        let v13_mask = nh.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v13_mask = nh.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v13_mask).unwrap();
         assert_eq!(old, bytes);
         // Older masks clear V14 as well as V13 and select the frozen V12 path.
         let v12_mask = nh.feature_mask
-            & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let v12 = encode_flat_v2(&back, "ppm", Tuning::level(2), v12_mask).unwrap();
         let v12_frozen: &[u8] =
             include_bytes!("../tests/data/fixtures/flat_top5_v12_rgb.paq.bin");
@@ -6077,7 +6082,7 @@ mod tests {
         assert_ne!(nh.feature_mask & FLAT_TOP5_V14_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V15_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V16_FEATURE, 0);
-        let v14_mask = nh.feature_mask & !(FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v14_mask = nh.feature_mask & !(FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v14_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -6105,7 +6110,7 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V15_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V16_FEATURE, 0);
-        let v15_mask = nh.feature_mask & !(FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v15_mask = nh.feature_mask & !(FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v15_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -6133,7 +6138,7 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V16_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V17_FEATURE, 0);
-        let v16_mask = nh.feature_mask & !(FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v16_mask = nh.feature_mask & !(FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v16_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -6161,7 +6166,7 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V17_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V18_FEATURE, 0);
-        let v17_mask = nh.feature_mask & !(FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+        let v17_mask = nh.feature_mask & !(FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v17_mask).unwrap();
         assert_eq!(old, bytes);
     }
@@ -6189,9 +6194,71 @@ mod tests {
         let nh = read_header(&now).unwrap();
         assert_ne!(nh.feature_mask & FLAT_TOP5_V18_FEATURE, 0);
         assert_ne!(nh.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
-        let v18_mask = nh.feature_mask & !FLAT_TOP5_V19_FEATURE;
+        let v18_mask = nh.feature_mask & !(FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
         let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v18_mask).unwrap();
         assert_eq!(old, bytes);
+    }
+
+    #[test]
+    fn flat_top5_v19_frozen_stream_decodes_and_reencodes() {
+        let bytes: &[u8] =
+            include_bytes!("../tests/data/fixtures/flat_top5_v19_rgb.paq.bin");
+        let (back, hdr) = decode(bytes).unwrap();
+        assert_eq!(back, fixture_rgb(24, 20));
+        assert_eq!(hdr.kind, KIND_FLAT_V2);
+        assert_ne!(hdr.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
+        assert_eq!(hdr.feature_mask & FLAT_TOP5_V20_FEATURE, 0);
+        let re = encode_flat_v2(&back, "ppm", Tuning::level(2), hdr.feature_mask).unwrap();
+        assert_eq!(re, bytes);
+        // Current FlatTop5 adds V20; clearing V20 reproduces V19 exactly.
+        let now = encode_with_profile(
+            &back,
+            EncodeOptions::default(),
+            "ppm",
+            Tuning::level(2),
+            ImageProfile::FlatTop5,
+        )
+        .unwrap();
+        let nh = read_header(&now).unwrap();
+        assert_ne!(nh.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
+        assert_ne!(nh.feature_mask & FLAT_TOP5_V20_FEATURE, 0);
+        let v19_mask = nh.feature_mask & !FLAT_TOP5_V20_FEATURE;
+        let old = encode_flat_v2(&back, "ppm", Tuning::level(2), v19_mask).unwrap();
+        assert_eq!(old, bytes);
+    }
+
+    #[test]
+    fn flat_top5_v20_roundtrip_and_v19_compat() {
+        let rgb = fixture_rgb(24, 20);
+        let rgba = v19_route_image(24, 16, false);
+        for img in [&rgb, &rgba] {
+            let coded = encode_with_profile(
+                img,
+                EncodeOptions::default(),
+                "png",
+                Tuning::level(2),
+                ImageProfile::FlatTop5,
+            )
+            .unwrap();
+            let hdr = read_header(&coded).unwrap();
+            assert_eq!(hdr.kind, KIND_FLAT_V2);
+            assert_ne!(hdr.feature_mask & FLAT_TOP5_V20_FEATURE, 0);
+            assert_eq!(decode(&coded).unwrap().0, *img);
+            let v19_mask = hdr.feature_mask & !FLAT_TOP5_V20_FEATURE;
+            let v19 = encode_flat_v2(img, "png", Tuning::level(2), v19_mask).unwrap();
+            let vh = read_header(&v19).unwrap();
+            assert_eq!(vh.feature_mask & FLAT_TOP5_V20_FEATURE, 0);
+            assert_ne!(vh.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
+            assert_eq!(decode(&v19).unwrap().0, *img);
+            if *img == rgb {
+                let v19_ppm =
+                    encode_flat_v2(img, "ppm", Tuning::level(2), v19_mask).unwrap();
+                let frozen: &[u8] =
+                    include_bytes!("../tests/data/fixtures/flat_top5_v19_rgb.paq.bin");
+                assert_eq!(v19_ppm, frozen);
+                assert_ne!(coded, v19);
+            }
+        }
     }
 
     #[test]
@@ -6211,7 +6278,7 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
-            let v18_mask = hdr.feature_mask & !FLAT_TOP5_V19_FEATURE;
+            let v18_mask = hdr.feature_mask & !(FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v18 = encode_flat_v2(img, "png", Tuning::level(2), v18_mask).unwrap();
             let vh = read_header(&v18).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V19_FEATURE, 0);
@@ -6245,7 +6312,7 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V18_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
-            let v17_mask = hdr.feature_mask & !(FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v17_mask = hdr.feature_mask & !(FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v17 = encode_flat_v2(img, "png", Tuning::level(2), v17_mask).unwrap();
             let vh = read_header(&v17).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V18_FEATURE, 0);
@@ -6279,7 +6346,7 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V17_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
-            let v16_mask = hdr.feature_mask & !(FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v16_mask = hdr.feature_mask & !(FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v16 = encode_flat_v2(img, "png", Tuning::level(2), v16_mask).unwrap();
             let vh = read_header(&v16).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V17_FEATURE, 0);
@@ -6313,7 +6380,7 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V16_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
-            let v15_mask = hdr.feature_mask & !(FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v15_mask = hdr.feature_mask & !(FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v15 = encode_flat_v2(img, "png", Tuning::level(2), v15_mask).unwrap();
             let vh = read_header(&v15).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V16_FEATURE, 0);
@@ -6347,7 +6414,7 @@ mod tests {
             assert_eq!(hdr.kind, KIND_FLAT_V2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V15_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
-            let v14_mask = hdr.feature_mask & !(FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v14_mask = hdr.feature_mask & !(FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v14 = encode_flat_v2(img, "png", Tuning::level(2), v14_mask).unwrap();
             let vh = read_header(&v14).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V15_FEATURE, 0);
@@ -6385,7 +6452,7 @@ mod tests {
             assert_eq!(decode(&coded).unwrap().0, *img);
 
             // Clearing V14 selects the exact V13 path.
-            let v13_mask = hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+            let v13_mask = hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v13 = encode_flat_v2(img, "png", Tuning::level(2), v13_mask).unwrap();
             let vh = read_header(&v13).unwrap();
             assert_eq!(vh.feature_mask & FLAT_TOP5_V14_FEATURE, 0);
@@ -6401,7 +6468,7 @@ mod tests {
 
             // Older masks clear V14 as well as V13.
             let v12_mask = hdr.feature_mask
-                & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE);
+                & !(FLAT_TOP5_V13_FEATURE | FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE);
             let v12 = encode_flat_v2(img, "png", Tuning::level(2), v12_mask).unwrap();
             let oh = read_header(&v12).unwrap();
             assert_eq!(oh.feature_mask & FLAT_TOP5_V13_FEATURE, 0);
@@ -6414,7 +6481,7 @@ mod tests {
                     img,
                     "png",
                     Tuning::level(2),
-                    hdr.feature_mask | (1 << 29)
+                    hdr.feature_mask | (1 << 30)
                 )
                 .is_err());
             }
@@ -6503,7 +6570,7 @@ mod tests {
                 &img,
                 "ppm",
                 Tuning::level(2),
-                hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+                hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
             )
             .unwrap();
             let vh = read_header(&v13).unwrap();
@@ -6574,7 +6641,7 @@ mod tests {
             &im,
             "ppm",
             Tuning::level(2),
-            hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE),
+            hdr.feature_mask & !(FLAT_TOP5_V14_FEATURE | FLAT_TOP5_V15_FEATURE | FLAT_TOP5_V16_FEATURE | FLAT_TOP5_V17_FEATURE | FLAT_TOP5_V18_FEATURE | FLAT_TOP5_V19_FEATURE | FLAT_TOP5_V20_FEATURE),
         )
         .unwrap();
         assert_eq!(decode(&v13).unwrap().0, im);
