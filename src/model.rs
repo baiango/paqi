@@ -2247,6 +2247,8 @@ pub struct Model<
     flat_v15: bool,
     flat_v16: bool,
     flat_v17: bool,
+    flat_v18: bool,
+    flat_ctx1_byte: u8,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3137,6 +3139,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V16_FEATURE != 0;
         let flat_v17 = flat_v16
             && config.feature_mask & crate::codec::FLAT_TOP5_V17_FEATURE != 0;
+        let flat_v18 = flat_v17
+            && config.feature_mask & crate::codec::FLAT_TOP5_V18_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3242,6 +3246,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v15,
             flat_v16,
             flat_v17,
+            flat_v18,
+            flat_ctx1_byte: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7356,6 +7362,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pair_b = Q4_PAIR_MIX[(((ul >> 4) << 4) | (ur >> 4)) as usize];
             self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
         }
+        self.flat_ctx1_byte = if self.flat_v18 && c > 0 {
+            pc_cur as u8
+        } else {
+            l as u8
+        };
         self.hashes[12] = if !self.channel_planar && c > 0 {
             if v7_blue_interior && activity != 0 {
                 let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
@@ -12694,7 +12705,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tbl = self.stretch_tbl;
         let tblp = self.stretch_padded;
         let ch = self.ch as u32;
-        let left_byte = self.left_byte as u32;
+        let left_byte = if self.flat_v18 {
+            self.flat_ctx1_byte as u32
+        } else {
+            self.left_byte as u32
+        };
         let direct = self.direct_index;
         if direct && self.n_direct_ctx == 1 && self.n_active_ctx == 4 {
             // Common flat-top5 layout: slot 1 direct-indexed plus slots
