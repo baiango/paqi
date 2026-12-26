@@ -2245,6 +2245,7 @@ pub struct Model<
     flat_v13: bool,
     flat_v14: bool,
     flat_v15: bool,
+    flat_v16: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3131,6 +3132,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V14_FEATURE != 0;
         let flat_v15 = flat_v14
             && config.feature_mask & crate::codec::FLAT_TOP5_V15_FEATURE != 0;
+        let flat_v16 = flat_v15
+            && config.feature_mask & crate::codec::FLAT_TOP5_V16_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3234,6 +3237,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v13,
             flat_v14,
             flat_v15,
+            flat_v16,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7480,12 +7484,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 raw as i32
             }
         };
-        let p0 = if u == uu { u } else { med };
+        let (p0, p1) = if self.flat_v16 {
+            let lw = l32;
+            let uw = unwrap(u);
+            let ulw = unwrap(ul);
+            let urw = unwrap(ur);
+            let llw = unwrap(ll);
+            let uuw = unwrap(uu);
+            let h = 2 * lw - llw;
+            let v = 2 * uw - uuw;
+            let d = urw - ulw;
+            let p0 = out((31 * h + v) / 32 + 11 * d / 32);
+            let mut q = [lw, uw, ulw, urw];
+            q.sort_unstable();
+            let p1 = out((q[1] + q[2]) / 2 + d / 2);
+            (p0, p1)
+        } else {
+            (if u == uu { u } else { med }, gap)
+        };
         self.preds[0].set(p0);
         if v3 {
-            self.preds[1].set_rel(gap);
+            self.preds[1].set_rel(p1);
         } else {
-            self.preds[1].set(gap);
+            self.preds[1].set(p1);
         }
         let old_edge = if all_eq {
             l
