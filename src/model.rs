@@ -2248,6 +2248,7 @@ pub struct Model<
     flat_v16: bool,
     flat_v17: bool,
     flat_v18: bool,
+    flat_v19: bool,
     flat_ctx1_byte: u8,
     flat_transfer_act: u8,
     flat_blue_route: u8,
@@ -3141,6 +3142,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V17_FEATURE != 0;
         let flat_v18 = flat_v17
             && config.feature_mask & crate::codec::FLAT_TOP5_V18_FEATURE != 0;
+        let flat_v19 = flat_v18
+            && config.feature_mask & crate::codec::FLAT_TOP5_V19_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3247,6 +3250,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v16,
             flat_v17,
             flat_v18,
+            flat_v19,
             flat_ctx1_byte: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
@@ -7348,7 +7352,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             mix2(mix2(salt, l), 0x02)
         };
-        if self.flat_v15 {
+        if self.flat_v19 {
+            let sh = c.min(3) as u32 * 8 + 4;
+            let rl = (self.src_cache.l >> sh) & 15;
+            let ru = (self.src_cache.u >> sh) & 15;
+            let rul = (self.src_cache.ul >> sh) & 15;
+            let rur = (self.src_cache.ur >> sh) & 15;
+            let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
+            let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
+            let base_spatial = mix2(mix2(pair_a, pair_b), salt);
+            if c > 0 {
+                let rsh = c.min(3) as u32 * 8;
+                let raw_l = (self.src_cache.l >> rsh) & 0xff;
+                let q = (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8)
+                    as u32;
+                self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
+            } else {
+                self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
+            }
+        } else if self.flat_v15 {
             let sh = c.min(3) as u32 * 8 + 4;
             let rl = (self.src_cache.l >> sh) & 15;
             let ru = (self.src_cache.u >> sh) & 15;
