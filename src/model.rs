@@ -940,7 +940,7 @@ fn flat_b(v: i32) -> i32 {
 }
 
 #[inline(always)]
-fn flat_s(v: i32) -> i32 {
+const fn flat_s(v: i32) -> i32 {
     (v.wrapping_add(128) & 255) - 128
 }
 
@@ -962,6 +962,25 @@ const fn flat_res_mag_lut() -> [u8; 256] {
 }
 
 const FLAT_RES_MAG: [u8; 256] = flat_res_mag_lut();
+
+const fn flat_res_bin_lut(chroma: bool) -> [u8; 512] {
+    let mut out = [0u8; 512];
+    let mut i = 0usize;
+    while i < 512 {
+        let delta = if i <= 510 { i as i32 - 255 } else { 255 };
+        let d = if chroma {
+            -flat_s(-delta)
+        } else {
+            delta
+        };
+        out[i] = FLAT_RES_MAG[d.unsigned_abs() as usize] | (((d < 0) as u8) << 4);
+        i += 1;
+    }
+    out
+}
+
+const FLAT_RES_BIN_CHROMA: [u8; 512] = flat_res_bin_lut(true);
+const FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 
 #[inline]
 fn flat_c(v: i32) -> i32 {
@@ -1328,20 +1347,15 @@ impl PredExpert {
         prefix_low: u32,
         shift: u32,
         base: usize,
-        chroma: bool,
+        bin_table: &[u8; 512],
         mid: i32,
         _half: i32,
         stretch: &[i16; 4097],
     ) -> i32 {
         let above = (self.pred as u32) >> (shift - 1);
         if above >> 1 != prefix_low {
-            let d = if chroma {
-                -flat_s(self.pred as i32 - mid)
-            } else {
-                mid - self.pred as i32
-            };
-            let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as usize;
-            let bin = mag | (((d < 0) as usize) << 4);
+            let delta_idx = (mid + 255 - self.pred as i32) as usize;
+            let bin = unsafe { *bin_table.get_unchecked(delta_idx) as usize };
             let idx = base | ((bitpos as usize) << 7) | bin;
             self.desc = idx as u16;
             let raw = self.rescue.raw_premasked(idx);
@@ -2214,6 +2228,7 @@ pub struct Model<
     flat_v10: bool,
     flat_v11: bool,
     flat_v12: bool,
+    flat_v13: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3094,6 +3109,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V11_FEATURE != 0;
         let flat_v12 = flat_v11
             && config.feature_mask & crate::codec::FLAT_TOP5_V12_FEATURE != 0;
+        let flat_v13 = flat_v12
+            && config.feature_mask & crate::codec::FLAT_TOP5_V13_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3194,6 +3211,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v10,
             flat_v11,
             flat_v12,
+            flat_v13,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7140,6 +7158,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v10 = self.flat_v10;
         let v11 = self.flat_v11;
         let v12 = self.flat_v12;
+        let v13 = self.flat_v13;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7251,6 +7270,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (0, 0, 0)
         };
+        let v13_blue_flat3 = v13
+            && v7_blue_interior
+            && (((self.src_cache.l ^ self.src_cache.u)
+                | (self.src_cache.l ^ self.src_cache.ul))
+                & 0x00ff_0000)
+                == 0;
+        let v13_blue_flat4 = v13_blue_flat3
+            && x + 1 < img.width as usize
+            && (self.src_cache.l ^ self.src_cache.ur) & 0x00ff_0000 == 0;
         let v11_blue_eg0 = v11
             && v7_blue_interior
             && activity != 0
@@ -7501,6 +7529,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         && eg_v6 == 0
                         && er != 0
                         && activity != 0;
+                }
+                if v13_blue_flat3 && activity != 0 {
+                    e = 0;
                 }
                 let blue = flat_c(blue_med + e.clamp(-16, 16));
                 flat_b(blue - g0) as u32
@@ -7817,6 +7848,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 orient_sel = if best_cost_out == 0 {
                     0
                 } else if best_cost_out == 1 {
+                    3
+                } else {
+                    1 + (dgrad <= 0) as usize
+                };
+            }
+            if v13 && v7_blue_interior && code == 3 {
+                orient_sel = if v13_blue_flat4 {
+                    0
+                } else if v13_blue_flat3 {
                     3
                 } else {
                     1 + (dgrad <= 0) as usize
@@ -12577,6 +12617,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pred_base = self.pred_base;
         if self.pred_compact && self.n_live_preds == 5 {
             let rel_chroma = self.cur_c & 1 == 0;
+            let rel_bin_table = if rel_chroma {
+                &FLAT_RES_BIN_CHROMA
+            } else {
+                &FLAT_RES_BIN_GREEN
+            };
             let rel_base = self.flat_rescue_base;
             let rel_base_transfer = self.flat_rescue_base_transfer;
             macro_rules! pred_input {
@@ -12588,7 +12633,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 prefix_low,
                                 shift,
                                 $base,
-                                rel_chroma,
+                                rel_bin_table,
                                 res_mid,
                                 res_half,
                                 tblp,
@@ -12627,13 +12672,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mid = res_mid;
             let pbyte = self.flat_med_ref as i32;
             let chroma = self.cur_c & 1 == 0;
-            let d = if chroma {
-                -flat_s(pbyte - mid)
+            let bin_table = if chroma {
+                &FLAT_RES_BIN_CHROMA
             } else {
-                mid - pbyte
+                &FLAT_RES_BIN_GREEN
             };
-            let mag = FLAT_RES_MAG[d.unsigned_abs() as usize] as u32;
-            let bin = (mag + 16 * (d < 0) as u32) as usize;
+            let delta_idx = (mid + 255 - pbyte) as usize;
+            let bin = unsafe { *bin_table.get_unchecked(delta_idx) as usize };
             let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
             let raw = self.flat_res.as_ref().unwrap().raw_premasked(idx);
             self.flat_res_idx = idx;
@@ -17053,6 +17098,48 @@ mod tests {
         m
     }
 
+    fn flat_top5_v13_model(
+        with_v13: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE
+            | crate::codec::FLAT_TOP5_V8_FEATURE
+            | crate::codec::FLAT_TOP5_V9_FEATURE
+            | crate::codec::FLAT_TOP5_V10_FEATURE
+            | crate::codec::FLAT_TOP5_V11_FEATURE
+            | crate::codec::FLAT_TOP5_V12_FEATURE;
+        if with_v13 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V13_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
+    type FlatV13TestModel =
+        Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>;
+
+    fn prime_flat_v13(m: &mut FlatV13TestModel, im: &ImageData, tx: usize, ty: usize) {
+        let w = im.width as usize;
+        for y in 0..ty {
+            for x in 0..w.min(tx + 3) {
+                m.start_byte(im, x, y, 0, 0);
+            }
+        }
+        for x in 0..=tx {
+            m.start_byte(im, x, ty, 0, 0);
+        }
+    }
+
     #[inline]
     fn pack_raw_rgb(r: u32, g: u32, b: u32) -> u32 {
         (r & 0xff) | ((g & 0xff) << 8) | ((b & 0xff) << 16)
@@ -18209,4 +18296,164 @@ mod tests {
         assert_eq!(r11.flat_orient, 2);
         assert_eq!(r12.sel2_base + 32, r11.sel2_base);
     }
+
+    #[test]
+    fn flat_v13_residual_bin_tables_and_stretch_differential() {
+        for &chroma in &[false, true] {
+            let table = if chroma {
+                &FLAT_RES_BIN_CHROMA
+            } else {
+                &FLAT_RES_BIN_GREEN
+            };
+            for pred in 0..=255i32 {
+                for mid in 0..=255i32 {
+                    let delta = mid - pred;
+                    let d = if chroma {
+                        -flat_s(-delta)
+                    } else {
+                        delta
+                    };
+                    let expected =
+                        FLAT_RES_MAG[d.unsigned_abs() as usize] | (((d < 0) as u8) << 4);
+                    assert_eq!(
+                        table[(mid + 255 - pred) as usize],
+                        expected,
+                        "chroma={chroma} pred={pred} mid={mid}"
+                    );
+                }
+            }
+        }
+        let stretch = &crate::tables::STRETCH_PADDED;
+        for &chroma in &[false, true] {
+            let table = if chroma {
+                &FLAT_RES_BIN_CHROMA
+            } else {
+                &FLAT_RES_BIN_GREEN
+            };
+            for pred in 0..=255u32 {
+                for bitpos in 0..=7u32 {
+                    let shift = 8 - bitpos;
+                    let half = 1i32 << (shift - 1);
+                    for prefix_low in 0..(1u32 << bitpos) {
+                        let mid = ((prefix_low << shift) as i32) + half;
+                        let mut old = PredExpert::new();
+                        let mut new = PredExpert::new();
+                        old.set_rel(pred);
+                        new.set_rel(pred);
+                        let p_old = old.predict_rescue_rel_base(
+                            bitpos, prefix_low, shift, 0, chroma, mid, half,
+                        );
+                        let p_new = new.predict_rescue_rel_base_stretch(
+                            bitpos, prefix_low, shift, 0, table, mid, half, stretch,
+                        );
+                        assert_eq!(new.desc, old.desc);
+                        assert_eq!(
+                            p_new, stretch[p_old as usize] as i32,
+                            "chroma={chroma} pred={pred} bitpos={bitpos} prefix={prefix_low}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_v13_raw_blue_plateau_and_code3_reliability_route() {
+        let idx_at = |x: usize, y: usize, c: usize| (y * 16 + x) * 3 + c;
+        let mut im = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                im.samples[idx_at(x, y, 0)] = 10;
+                im.samples[idx_at(x, y, 1)] = 100;
+                im.samples[idx_at(x, y, 2)] = 20;
+            }
+        }
+        // P13a: raw-blue neighbours L/U/UL all agree (raw B=120) while the
+        // current red/green residuals and stored-blue activity are nonzero.
+        im.samples[idx_at(4, 5, 1)] = 100;
+        im.samples[idx_at(4, 5, 2)] = 20;
+        im.samples[idx_at(5, 4, 1)] = 96;
+        im.samples[idx_at(5, 4, 2)] = 24;
+        im.samples[idx_at(4, 4, 1)] = 98;
+        im.samples[idx_at(4, 4, 2)] = 22;
+        im.samples[idx_at(5, 5, 0)] = 12;
+        im.samples[idx_at(5, 5, 1)] = 104;
+        im.samples[idx_at(5, 5, 2)] = 24;
+        let mut v12 = flat_top5_v13_model(false, false);
+        let mut v13 = flat_top5_v13_model(true, false);
+        assert!(!v12.flat_v13 && v13.flat_v13);
+        for m in [&mut v12, &mut v13] {
+            prime_flat_v13(m, &im, 5, 5);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_ne!(v12.preds[3].pred, v13.preds[3].pred);
+        assert_eq!(v13.preds[3].pred, 16); // flat_b(med raw blue 120 - G 104)
+        // Planar streams bypass P13a.
+        let mut p12 = flat_top5_v13_model(false, true);
+        let mut p13 = flat_top5_v13_model(true, true);
+        for m in [&mut p12, &mut p13] {
+            prime_flat_v13(m, &im, 5, 5);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(p12.preds[3].pred, p13.preds[3].pred);
+
+        // M13a: low-activity blue red-only route (code 3) with raw-blue
+        // four-neighbour plateau picks orientation 0, while a three-neighbour
+        // plateau (UR disagreeing) picks orientation 3.
+        let mut four = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                four.samples[idx_at(x, y, 0)] = 10;
+                four.samples[idx_at(x, y, 1)] = 100;
+                four.samples[idx_at(x, y, 2)] = 20;
+            }
+        }
+        four.samples[idx_at(4, 5, 1)] = 100;
+        four.samples[idx_at(4, 5, 2)] = 20; // raw B 120
+        four.samples[idx_at(5, 4, 1)] = 99;
+        four.samples[idx_at(5, 4, 2)] = 21; // raw B 120
+        four.samples[idx_at(4, 4, 1)] = 98;
+        four.samples[idx_at(4, 4, 2)] = 22; // raw B 120
+        four.samples[idx_at(6, 4, 1)] = 100;
+        four.samples[idx_at(6, 4, 2)] = 20; // raw B 120
+        four.samples[idx_at(5, 5, 0)] = 11;
+        four.samples[idx_at(5, 5, 1)] = 100;
+        four.samples[idx_at(5, 5, 2)] = 20;
+        let mut f12 = flat_top5_v13_model(false, false);
+        let mut f13 = flat_top5_v13_model(true, false);
+        for m in [&mut f12, &mut f13] {
+            prime_flat_v13(m, &four, 5, 5);
+            m.start_byte(&four, 5, 5, 2, 0);
+        }
+        assert_eq!(f12.flat_sel2_code, 3);
+        assert_eq!(f13.flat_sel2_code, 3);
+        assert_ne!(f12.sel2_base, f13.sel2_base);
+
+        let mut three = four.clone();
+        three.samples[idx_at(6, 4, 1)] = 101; // UR raw B 121 != 120
+        let mut t12 = flat_top5_v13_model(false, false);
+        let mut t13 = flat_top5_v13_model(true, false);
+        for m in [&mut t12, &mut t13] {
+            prime_flat_v13(m, &three, 5, 5);
+            m.start_byte(&three, 5, 5, 2, 0);
+        }
+        assert_eq!(t13.flat_sel2_code, 3);
+        assert_ne!(t12.sel2_base, t13.sel2_base);
+        // V13 orientation 0 (four-neighbour plateau) vs orientation 3
+        // (three-neighbour plateau): one orientation step is 16.
+        assert_eq!(f13.sel2_base + 48, t13.sel2_base);
+    }
+
 }
