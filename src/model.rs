@@ -2246,6 +2246,7 @@ pub struct Model<
     flat_v14: bool,
     flat_v15: bool,
     flat_v16: bool,
+    flat_v17: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3134,6 +3135,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V15_FEATURE != 0;
         let flat_v16 = flat_v15
             && config.feature_mask & crate::codec::FLAT_TOP5_V16_FEATURE != 0;
+        let flat_v17 = flat_v16
+            && config.feature_mask & crate::codec::FLAT_TOP5_V17_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3238,6 +3241,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v14,
             flat_v15,
             flat_v16,
+            flat_v17,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7685,10 +7689,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p16 = c8(l32 + green_dd.signum()) as u32;
             }
         }
-        if v3 {
-            self.preds[2].set_rel(p16);
+        let p2_value = if self.flat_v17 && c == 2 {
+            let lw = l32;
+            let uw = unwrap(u);
+            let ulw = unwrap(ul);
+            let urw = unwrap(ur);
+            let uuw = unwrap(uu);
+            let v = 2 * uw - uuw;
+            let mut q4 = [lw, uw, ulw, urw];
+            q4.sort_unstable();
+            let med4 = (q4[1] + q4[2]) / 2;
+            out((unwrap(p16) + (v + med4) / 2) / 2)
         } else {
-            self.preds[2].set(p16);
+            p16
+        };
+        if v3 {
+            self.preds[2].set_rel(p2_value);
+        } else {
+            self.preds[2].set(p2_value);
         }
         if v3 {
             self.preds[3].set_rel(p21);
@@ -7782,10 +7800,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let blue_exact = left_exact || best_cost_out <= 1;
         self.flat_blue_exact = blue_exact;
-        if v3 {
-            self.preds[4].set_rel(p23);
+        let p4_value = if self.flat_v17 && c < 2 {
+            let lw = l32;
+            let uw = unwrap(u);
+            let ulw = unwrap(ul);
+            let urw = unwrap(ur);
+            let llw = unwrap(ll);
+            let uuw = unwrap(uu);
+            let h = 2 * lw - llw;
+            let v = 2 * uw - uuw;
+            let d = urw - ulw;
+            let ph = 3 * lw - 3 * llw + unwrap(lll);
+            let pv = 3 * uw - 3 * uuw + unwrap(uuu);
+            let hv = (h + v) / 2;
+            let so = (ph + pv) / 2;
+            let (w, wd) = if c == 0 { (8, 4) } else { (14, 2) };
+            out(((32 - w) * hv + w * so) / 32 + wd * d / 32)
         } else {
-            self.preds[4].set(p23);
+            p23
+        };
+        if v3 {
+            self.preds[4].set_rel(p4_value);
+        } else {
+            self.preds[4].set(p4_value);
         }
         let mut lane3_off = 0usize;
         let mut lane3_mask = 0i32;
