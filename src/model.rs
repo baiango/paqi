@@ -2244,6 +2244,7 @@ pub struct Model<
     flat_v12: bool,
     flat_v13: bool,
     flat_v14: bool,
+    flat_v15: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -3128,6 +3129,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V13_FEATURE != 0;
         let flat_v14 = flat_v13
             && config.feature_mask & crate::codec::FLAT_TOP5_V14_FEATURE != 0;
+        let flat_v15 = flat_v14
+            && config.feature_mask & crate::codec::FLAT_TOP5_V15_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3230,6 +3233,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v12,
             flat_v13,
             flat_v14,
+            flat_v15,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7330,13 +7334,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             mix2(mix2(salt, l), 0x02)
         };
-        let ql4 = l >> 4;
-        let qu4 = u >> 4;
-        let qul4 = ul >> 4;
-        let qur4 = ur >> 4;
-        let pair_a = Q4_PAIR_MIX[((ql4 << 4) | qu4) as usize];
-        let pair_b = Q4_PAIR_MIX[((qul4 << 4) | qur4) as usize];
-        self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
+        if self.flat_v15 {
+            let sh = c.min(3) as u32 * 8 + 4;
+            let rl = (self.src_cache.l >> sh) & 15;
+            let ru = (self.src_cache.u >> sh) & 15;
+            let rul = (self.src_cache.ul >> sh) & 15;
+            let rur = (self.src_cache.ur >> sh) & 15;
+            let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
+            let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
+            self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
+        } else {
+            let pair_a = Q4_PAIR_MIX[(((l >> 4) << 4) | (u >> 4)) as usize];
+            let pair_b = Q4_PAIR_MIX[(((ul >> 4) << 4) | (ur >> 4)) as usize];
+            self.hashes[8] = mix2(mix2(pair_a, pair_b), salt);
+        }
         self.hashes[12] = if !self.channel_planar && c > 0 {
             if v7_blue_interior && activity != 0 {
                 let qg = (b7_eg.clamp(-3, 3) + 3) as u32;
