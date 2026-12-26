@@ -2111,6 +2111,7 @@ pub struct Model<
     flat_v5: bool,
     flat_v6: bool,
     flat_v7: bool,
+    flat_v8: bool,
     flat_transfer_act: u8,
     flat_blue_route: u8,
     flat_green_sat: bool,
@@ -2980,6 +2981,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V6_FEATURE != 0;
         let flat_v7 = flat_v6
             && config.feature_mask & crate::codec::FLAT_TOP5_V7_FEATURE != 0;
+        let flat_v8 = flat_v7
+            && config.feature_mask & crate::codec::FLAT_TOP5_V8_FEATURE != 0;
         let pred_mask = if pred_compact {
             (1u64 << 5) - 1
         } else if flat_top5_legacy {
@@ -3075,6 +3078,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v5,
             flat_v6,
             flat_v7,
+            flat_v8,
             flat_transfer_act: 0,
             flat_blue_route: 0,
             flat_green_sat: false,
@@ -7016,6 +7020,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let v4 = self.flat_v4;
         let v6 = self.flat_v6;
         let v7 = self.flat_v7;
+        let v8 = self.flat_v8;
         let sat_r = self.flat_v5
             && c == 1
             && !self.channel_planar
@@ -7152,9 +7157,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let key = (med << 4) | (qg << 1) | provenance;
                 mix2(salt ^ 0xA24B_AED5, key)
             } else if v6 && c == 2 && x > 0 && y > 0 && activity == 0 {
-                let eg = pc_cur as i32 - ((self.src_cache.med >> 8) & 255) as i32;
-                let q = (eg.clamp(-3, 3) + 3) as u32;
-                mix2(salt ^ 0xD1B5_4A35, (l << 3) | q)
+                if v8 && v7_blue_interior && b7_eg == 0 && b7_er != 0 {
+                    let key = 0x800 | (l << 1) | (b7_er > 0) as u32;
+                    mix2(salt ^ 0xD1B5_4A35, key)
+                } else {
+                    let eg = pc_cur as i32 - ((self.src_cache.med >> 8) & 255) as i32;
+                    let q = (eg.clamp(-3, 3) + 3) as u32;
+                    mix2(salt ^ 0xD1B5_4A35, (l << 3) | q)
+                }
             } else {
                 mix2(mix2(salt, pc_cur), mix2(pc_left, 0x0d))
             }
@@ -7554,6 +7564,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && self.flat_blue_route != 0
             {
                 orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
+            }
+            if v8 && v7_blue_interior && code == 0 && best_cost_out == 0 {
+                orient_sel = if left_exact { 0 } else { 3 };
             }
             self.sel2_base =
                 ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
@@ -16651,6 +16664,28 @@ mod tests {
         m
     }
 
+    fn flat_top5_v8_model(
+        with_v8: bool,
+        planar: bool,
+    ) -> Model<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14> {
+        let mut cfg = flat_top5_v5_config(true);
+        cfg.channel_planar = planar;
+        cfg.feature_mask |= crate::codec::FLAT_TOP5_V6_FEATURE
+            | crate::codec::FLAT_TOP5_V7_FEATURE;
+        if with_v8 {
+            cfg.feature_mask |= crate::codec::FLAT_TOP5_V8_FEATURE;
+        }
+        let mut tuning = Tuning::level(2);
+        tuning.format_version = 18;
+        let mut m = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with(
+            4096,
+            tuning,
+            cfg,
+        );
+        m.configure_layout(16, 3, planar);
+        m
+    }
+
     fn blue_departure_image(w: usize, h: usize) -> ImageData {
         let mut samples = vec![0u16; w * h * 3];
         // Uniform plateau around (5,5) with raw green 100 and blue delta 20.
@@ -16771,6 +16806,163 @@ mod tests {
         v6.start_byte(&im, 5, 5, 0, 0);
         v6.start_byte(&im, 5, 5, 2, 0);
         assert_eq!(v6.flat_sel2_code, 0);
+    }
+
+    #[test]
+    fn flat_v8_blue_departure_red_sign_context() {
+        let mut im = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 3;
+                im.samples[idx] = 10; // R-G
+                im.samples[idx + 1] = 100; // G
+                im.samples[idx + 2] = 20; // B-G
+            }
+        }
+        // Activity 0, green innovation 0, red innovation +2 at (5,5).
+        let idx = (5 * 16 + 5) * 3;
+        im.samples[idx] = 12;
+        let mut v7 = flat_top5_v8_model(false, false);
+        let mut v8 = flat_top5_v8_model(true, false);
+        assert!(!v7.flat_v8 && v8.flat_v8);
+        for m in [&mut v7, &mut v8] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        let salt = mix2(3u32.wrapping_mul(0x9E37_79B1), 0x5EED_1234);
+        assert_eq!(
+            v8.hashes[12],
+            mix2(salt ^ 0xD1B5_4A35, 0x800 | (20 << 1) | 1)
+        );
+        assert_eq!(
+            v7.hashes[12],
+            mix2(salt ^ 0xD1B5_4A35, (20 << 3) | 3)
+        );
+        assert_ne!(v8.hashes[12], v7.hashes[12]);
+        assert_eq!(v8.hashes[13], v7.hashes[13]);
+        assert_eq!(v8.preds[2].pred, v7.preds[2].pred);
+        assert_eq!(v8.preds[3].pred, v7.preds[3].pred);
+        assert_eq!(v8.flat_sel2_code, v7.flat_sel2_code);
+        // Negative red error uses sign bit 0 and stays disjoint.
+        let mut neg = im.clone();
+        neg.samples[idx] = 8;
+        let mut v8n = flat_top5_v8_model(true, false);
+        v8n.start_byte(&neg, 5, 5, 0, 0);
+        v8n.start_byte(&neg, 5, 5, 2, 0);
+        assert_eq!(
+            v8n.hashes[12],
+            mix2(salt ^ 0xD1B5_4A35, 0x800 | (20 << 1))
+        );
+        assert_ne!(v8n.hashes[12], v8.hashes[12]);
+        // Zero red error retains the V7/V6 key exactly.
+        let mut zero = im.clone();
+        zero.samples[idx] = 10;
+        let mut v7z = flat_top5_v8_model(false, false);
+        let mut v8z = flat_top5_v8_model(true, false);
+        for m in [&mut v7z, &mut v8z] {
+            m.start_byte(&zero, 5, 5, 0, 0);
+            m.start_byte(&zero, 5, 5, 2, 0);
+        }
+        assert_eq!(v8z.hashes[12], v7z.hashes[12]);
+        // Nonzero green innovation keeps the historical key.
+        let mut eg = im.clone();
+        eg.samples[idx + 1] = 104;
+        let mut v7e = flat_top5_v8_model(false, false);
+        let mut v8e = flat_top5_v8_model(true, false);
+        for m in [&mut v7e, &mut v8e] {
+            m.start_byte(&eg, 5, 5, 0, 0);
+            m.start_byte(&eg, 5, 5, 2, 0);
+        }
+        assert_eq!(v8e.hashes[12], v7e.hashes[12]);
+        // Active-blue V7 modeling stays unchanged.
+        let mut active = im.clone();
+        active.samples[((4 * 16 + 5) * 3) + 2] = 21;
+        let mut v7a = flat_top5_v8_model(false, false);
+        let mut v8a = flat_top5_v8_model(true, false);
+        for m in [&mut v7a, &mut v8a] {
+            m.start_byte(&active, 5, 5, 0, 0);
+            m.start_byte(&active, 5, 5, 2, 0);
+        }
+        assert_eq!(v8a.hashes[12], v7a.hashes[12]);
+        // Planar streams bypass the V8 blue interior context.
+        let mut p7 = flat_top5_v8_model(false, true);
+        let mut p8 = flat_top5_v8_model(true, true);
+        for m in [&mut p7, &mut p8] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(p8.hashes[12], p7.hashes[12]);
+    }
+
+    #[test]
+    fn flat_v8_blue_exact_route_orientation() {
+        let mut im = ImageData {
+            width: 16,
+            height: 8,
+            channels: 3,
+            bits: 8,
+            samples: vec![0u16; 16 * 8 * 3],
+        };
+        for y in 0..8 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 3;
+                im.samples[idx] = 10;
+                im.samples[idx + 1] = 100;
+                im.samples[idx + 2] = 20;
+            }
+        }
+        // Blue activity 2 (act 0, departure 0) with left-exact p23.
+        im.samples[(4 * 16 + 5) * 3 + 2] = 21;
+        let mut v7 = flat_top5_v8_model(false, false);
+        let mut v8 = flat_top5_v8_model(true, false);
+        for m in [&mut v7, &mut v8] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(v7.flat_sel2_code, 0);
+        assert_eq!(v8.flat_sel2_code, 0);
+        assert_eq!(v7.flat_orient, 2);
+        assert_eq!(v8.sel2_base + 32, v7.sel2_base);
+
+        // Cost-0 guide from the up neighbour with left_exact == false:
+        // V8 selects orientation row 3 instead.
+        let mut im2 = im.clone();
+        im2.samples[((5 * 16) + 4) * 3] = 11; // left R-G
+        im2.samples[((5 * 16) + 4) * 3 + 1] = 99; // left G
+        let mut v7b = flat_top5_v8_model(false, false);
+        let mut v8b = flat_top5_v8_model(true, false);
+        for m in [&mut v7b, &mut v8b] {
+            m.start_byte(&im2, 5, 5, 0, 0);
+            m.start_byte(&im2, 5, 5, 2, 0);
+        }
+        assert_eq!(v7b.flat_sel2_code, 0);
+        assert_eq!(v8b.flat_sel2_code, 0);
+        assert_eq!(v7b.flat_orient, 2);
+        assert_eq!(v8b.sel2_base, v7b.sel2_base + 16);
+
+        // Borders and planar streams retain the V7 orientation choice.
+        for &(x, y) in &[(0usize, 5usize), (5, 0)] {
+            let mut a = flat_top5_v8_model(false, false);
+            let mut b = flat_top5_v8_model(true, false);
+            for m in [&mut a, &mut b] {
+                m.start_byte(&im, x, y, 0, 0);
+                m.start_byte(&im, x, y, 2, 0);
+            }
+            assert_eq!(a.sel2_base, b.sel2_base);
+        }
+        let mut a = flat_top5_v8_model(false, true);
+        let mut b = flat_top5_v8_model(true, true);
+        for m in [&mut a, &mut b] {
+            m.start_byte(&im, 5, 5, 0, 0);
+            m.start_byte(&im, 5, 5, 2, 0);
+        }
+        assert_eq!(a.sel2_base, b.sel2_base);
     }
 
     fn feed_model_byte(
