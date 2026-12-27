@@ -79,8 +79,9 @@ pub struct Header {
     /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
     /// 9 = mode 8 with channel-0/1 raw-source context refinements and
     ///     reduced channel-0 predictor-expert work,
-    /// 10 = mode 9 with a three-group channel-0 mixer gate and exact
-    ///      four-neighbour channel-0 slot-13 context).
+    /// 10 = mode 9 with a three-group channel-0 mixer gate, exact
+    ///      four-neighbour channel-0 slot-13 context, a sixth residual map,
+    ///      4-bin cross-channel RM history, and tuned blue predictor rows).
     pub flat_mode: u8,
 }
 
@@ -6765,6 +6766,7 @@ mod tests {
         .unwrap();
         assert_eq!(read_header(&m8).unwrap().flat_mode, 8);
         assert_eq!(decode(&m8).unwrap().0, tall);
+        assert_ne!(m8, coded);
         // Historical mode 9 remains decodable with its original semantics.
         let m9 = encode_workspace_with_kind(
             &tall,

@@ -170,8 +170,9 @@ pub struct ModelConfig {
     /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
     /// 9 = mode 8 with channel-0/1 raw-source context refinements and
     ///     reduced channel-0 predictor-expert work,
-    /// 10 = mode 9 with a three-group channel-0 mixer gate and exact
-    ///      four-neighbour channel-0 slot-13 context).
+    /// 10 = mode 9 with a three-group channel-0 mixer gate, exact
+    ///      four-neighbour channel-0 slot-13 context, a sixth residual map,
+    ///      4-bin cross-channel RM history, and tuned blue predictor rows).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1042,6 +1043,7 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 /// V21 per-predictor causal residual CDF map geometry.
 const FLAT_RM_PREDS: usize = 5;
 const FLAT_RM_HIST: usize = 64;
+const FLAT_RM_HIST_V10: usize = 256;
 const FLAT_RM_ROW: usize = 257;
 /// Companded local-error quantisation for the V21 residual map context.
 const FLAT_RM_Q: [u8; 256] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
@@ -2482,13 +2484,13 @@ pub struct Model<
     flat_ctx5_hash: u32,
     flat_ctx5_idx: usize,
     flat_rm_maps: usize,
-    flat_rm_sel: [u8; 5],
+    flat_rm_sel: [u8; 6],
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
-    flat_rm_base: [usize; 5],
-    flat_rm_mass: [u32; 5],
-    flat_rm_upper: [u32; 5],
-    flat_rm_preds: [i32; 5],
+    flat_rm_base: [usize; 6],
+    flat_rm_mass: [u32; 6],
+    flat_rm_upper: [u32; 6],
+    flat_rm_preds: [i32; 6],
     flat_rm_err_cur: Vec<u8>,
     flat_rm_err_prev: Vec<u8>,
     flat_rm_err_prev2: Vec<u8>,
@@ -3296,11 +3298,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v10 = flat_compact_on && config.flat_mode >= 10;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
-        let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
-        let flat_rm_sel: [u8; 5] = if flat_rm_maps == 3 {
-            [1, 3, 4, 0, 0]
+        let flat_rm_maps = if flat_uni && !flat_model_v24 {
+            3
+        } else if flat_model_v10 {
+            6
         } else {
-            [0, 1, 2, 3, 4]
+            5
+        };
+        let flat_rm_sel: [u8; 6] = if flat_rm_maps == 3 {
+            [1, 3, 4, 0, 0, 0]
+        } else if flat_rm_maps == 6 {
+            [0, 1, 2, 3, 4, 5]
+        } else {
+            [0, 1, 2, 3, 4, 0]
         };
         let flat_row_limit: u32 = 31;
         let flat_rm_half: u32 = 65536;
@@ -3767,10 +3777,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_sel,
             flat_rm_half,
             flat_rm_cdf: Vec::new(),
-            flat_rm_base: [0; 5],
-            flat_rm_mass: [0; 5],
-            flat_rm_upper: [0; 5],
-            flat_rm_preds: [0; 5],
+            flat_rm_base: [0; 6],
+            flat_rm_mass: [0; 6],
+            flat_rm_upper: [0; 6],
+            flat_rm_preds: [0; 6],
             flat_rm_err_cur: Vec::new(),
             flat_rm_err_prev: Vec::new(),
             flat_rm_err_prev2: Vec::new(),
@@ -7199,9 +7209,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.layout_width = width;
         if self.flat_uni {
             let maps = self.flat_rm_maps;
+            let hist = if self.flat_model_v10 {
+                FLAT_RM_HIST_V10
+            } else {
+                FLAT_RM_HIST
+            };
             self.flat_rm_cdf.clear();
-            self.flat_rm_cdf
-                .resize(maps * FLAT_RM_HIST * FLAT_RM_ROW, 0);
+            self.flat_rm_cdf.resize(maps * hist * FLAT_RM_ROW, 0);
             let cap = width.saturating_mul(channels).saturating_mul(maps);
             self.flat_rm_err_cur.clear();
             self.flat_rm_err_cur.resize(cap, 0);
@@ -7698,7 +7712,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let k = self.flat_rm_maps;
         let step = lanes * k;
         let idx = (x * lanes + c) * k;
-        const ZERO: [u8; 5] = [0; 5];
+        const ZERO: [u8; 6] = [0; 6];
         let cur = self.flat_rm_err_cur.as_ptr();
         let prev = self.flat_rm_err_prev.as_ptr();
         let prev2 = self.flat_rm_err_prev2.as_ptr();
@@ -7714,10 +7728,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 zero
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
-            let mut bases = [0usize; 5];
-            let mut masses = [0u32; 5];
-            let mut preds = [0i32; 5];
+            let prev_ch = if c > 0 && idx >= k { cur.add(idx - k) } else { zero };
+            let mut bases = [0usize; 6];
+            let mut masses = [0u32; 6];
+            let mut preds = [0i32; 6];
             let cq = c & 3;
+            let v10 = self.flat_model_v10;
+            let hist_stride = if v10 { FLAT_RM_HIST_V10 } else { FLAT_RM_HIST };
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             macro_rules! rm_setup {
                 ($a:expr) => {{
@@ -7729,12 +7746,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         + *left2.add(a) as u32
                         + *up2.add(a) as u32)
                         >> 3) as usize;
-                    let h = ((*FLAT_RM_Q.get_unchecked(eavg.min(255)) as usize) << 2) | cq;
-                    let base = (a * FLAT_RM_HIST + h) * FLAT_RM_ROW;
+                    let q = *FLAT_RM_Q.get_unchecked(eavg.min(255)) as usize;
+                    let h = if v10 {
+                        let p = *prev_ch.add(a) as usize;
+                        let bin = if p > eavg + 8 {
+                            3
+                        } else if p > eavg {
+                            2
+                        } else if p * 2 > eavg {
+                            1
+                        } else {
+                            0
+                        };
+                        (q << 4) | (bin << 2) | (cq & 3)
+                    } else {
+                        (q << 2) | (cq & 3)
+                    };
+                    let base = (a * hist_stride + h) * FLAT_RM_ROW;
                     *bases.get_unchecked_mut(a) = base;
                     *masses.get_unchecked_mut(a) = *cdf_ptr.add(base + 256) as u32;
                     let e = *self.flat_rm_sel.get_unchecked(a) as usize;
-                    let pbyte = self.preds.get_unchecked(e).pred as i32;
+                    let pbyte = if v10 && e == 5 {
+                        self.flat_med_ref as i32
+                    } else {
+                        self.preds.get_unchecked(e).pred as i32
+                    };
                     *preds.get_unchecked_mut(a) = pbyte;
                 }};
             }
@@ -7744,6 +7780,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(2);
                 rm_setup!(3);
                 rm_setup!(4);
+            } else if k == 6 {
+                rm_setup!(0);
+                rm_setup!(1);
+                rm_setup!(2);
+                rm_setup!(3);
+                rm_setup!(4);
+                rm_setup!(5);
             } else {
                 for a in 0..k {
                     rm_setup!(a);
@@ -7751,7 +7794,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.flat_rm_base = bases;
             self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 5];
+            self.flat_rm_upper = [0; 6];
             self.flat_rm_preds = preds;
         }
     }
@@ -8705,7 +8748,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pdh = pc_cur as i32 - pc_left as i32;
             let vpred = l32 + flat_s(u32 - l32) - pdv;
             let hpred = l32 - pdh;
-            out((vpred + 4 * hpred + 3 * l32) / 8)
+            if self.flat_model_v10 {
+                out((vpred + 7 * hpred + 4 * l32) / 12)
+            } else {
+                out((vpred + 4 * hpred + 3 * l32) / 8)
+            }
         } else if self.flat_v23 && c == 2 && !self.channel_planar {
             let pch = c - 1;
             let pc_up = up_prev(pch);
@@ -8811,19 +8858,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         f.get(xi - 1, yi - 1, 0) as i32,
                     )
                 };
+                let (wg, wd) = if self.flat_model_v10 { (1, 1) } else { (2, 1) };
                 let mut best = l;
-                let mut best_cost = 2 * (g0 - g_l).abs() + flat_s(d0 - d_l).abs();
-                let cost = 2 * (g0 - g_u).abs() + flat_s(d0 - d_u).abs();
+                let mut best_cost =
+                    wg * (g0 - g_l).abs() + wd * flat_s(d0 - d_l).abs();
+                let cost = wg * (g0 - g_u).abs() + wd * flat_s(d0 - d_u).abs();
                 if cost < best_cost {
                     best_cost = cost;
                     best = u;
                 }
-                let cost = 2 * (g0 - g_ur).abs() + flat_s(d0 - d_ur).abs();
+                let cost = wg * (g0 - g_ur).abs() + wd * flat_s(d0 - d_ur).abs();
                 if cost < best_cost {
                     best_cost = cost;
                     best = ur;
                 }
-                let cost = 2 * (g0 - g_ul).abs() + flat_s(d0 - d_ul).abs();
+                let cost = wg * (g0 - g_ul).abs() + wd * flat_s(d0 - d_ul).abs();
                 if cost < best_cost {
                     best_cost = cost;
                     best = ul;
@@ -8838,7 +8887,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             old23
         };
-        let blue_exact = left_exact || best_cost_out <= 1;
+        let blue_exact =
+            left_exact || best_cost_out <= if self.flat_model_v10 { 2 } else { 1 };
         self.flat_blue_exact = blue_exact;
         let p4_value = if self.flat_v24 && c == 1 && !self.channel_planar {
             let pch = c - 1;
@@ -14202,8 +14252,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     };
                     let mass = unsafe { *self.flat_rm_mass.get_unchecked($a) };
-                    let lower = mass.saturating_sub(upper);
-                    let p1 = (((upper + 1) * 4096) / (lower + upper + 2))
+                    let p1 = (((upper + 1) * 4096) / (mass + 2))
                         .clamp(1, 4095) as i32;
                     unsafe {
                         *self.flat_rm_upper.get_unchecked_mut($a) = upper;
@@ -14217,6 +14266,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_lane!(2);
                 rm_lane!(3);
                 rm_lane!(4);
+            } else if rm_maps == 6 {
+                rm_lane!(0);
+                rm_lane!(1);
+                rm_lane!(2);
+                rm_lane!(3);
+                rm_lane!(4);
+                rm_lane!(5);
             } else {
                 for a in 0..rm_maps {
                     rm_lane!(a);
@@ -14286,6 +14342,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let view = unsafe { self.inputs.get_unchecked(..n) };
         let (pr_a, pr_b, pr_c) = if n == 19 {
             Mixer::predict_three_const::<19>(&mut self.mixer, mixer_pred, mixer3, view)
+        } else if n == 20 {
+            Mixer::predict_three_const::<20>(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 16 {
             Mixer::predict_three_const::<16>(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 18 {
@@ -14721,6 +14779,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     Mixer::update_three_n12_shift(m1, m2, m3, bit, view, s1, s2, s3);
                 }
+            } else if n_mix == 20 {
+                Mixer::update_three_const_shift::<20>(m1, m2, m3, bit, view, s1, s2, s3);
             } else {
                 Mixer::update_three_arbitrary_shift(
                     m1, m2, m3, bit, view, s1, s2, s3,
@@ -14869,7 +14929,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let lanes = self.layout_channels.max(1) as usize;
             let x = self.cur_x as usize;
             let c = self.cur_c as usize;
-            let mut errs = [0u8; 5];
+            let mut errs = [0u8; 6];
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let cdf_ptr = self.flat_rm_cdf.as_mut_ptr();
