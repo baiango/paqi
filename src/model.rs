@@ -164,7 +164,9 @@ pub struct ModelConfig {
     /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics,
     /// 2 = unified tuned V21 semantics, 3 = unified tuned V24 predictors,
     /// 4 = model-style V24 context/RM profile with tuned rows/tables,
-    /// 5 = mode 4 with compact 16-bit context and ext counters).
+    /// 5 = mode 4 with compact 16-bit context and ext counters,
+    /// 6 = mode 5 with sixth context (slot 13),
+    /// 7 = mode 6 with tuned compact schedule, ctx5 compact counter, LR and rows).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1169,6 +1171,8 @@ static PRED_CONF_UPDATE_ROW: [u32; 256] = build_pred_update_row(PRED_CONF_LIMIT)
 static PRED_RESCUE_UPDATE_ROW: [u32; 256] = build_pred_update_row(31);
 static PRED_CONF_UPDATE_ROW_V21: [u32; 256] = build_pred_update_row_cap(255, 9);
 static PRED_RESCUE_UPDATE_ROW_V21: [u32; 256] = build_pred_update_row_cap(127, 8);
+static PRED_CONF_UPDATE_ROW_V7: [u32; 256] = build_pred_update_row_cap(255, 8);
+static PRED_RESCUE_UPDATE_ROW_V7: [u32; 256] = build_pred_update_row_cap(255, 9);
 
 /// Fixed-size expert counter table. Keeping the boxed fixed array as a thin
 /// pointer (and the update row in static storage) shrinks each expert to one
@@ -2409,8 +2413,10 @@ pub struct Model<
     flat_v23: bool,
     flat_v24: bool,
     flat_compact_on: bool,
+    flat_model_v7: bool,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
+    flat_c5_16: Option<Compact16>,
     flat_all: bool,
     flat_fast: bool,
     /// Full historical V20 flat-top5 profile (no V21 mode bit). Enables the
@@ -3259,6 +3265,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v24 = flat_uni && config.flat_mode >= 4;
         let flat_compact_on = flat_uni && config.flat_mode >= 5;
         let flat_extra_ctx = flat_model_v24 && config.flat_mode >= 6;
+        let flat_model_v7 = flat_compact_on && config.flat_mode >= 7;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
@@ -3306,6 +3313,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             table_bits[8] = 19;
             if flat_extra_ctx {
                 table_bits[13] = 19;
+            }
+            if flat_model_v7 {
+                table_bits[1] = 17;
+                table_bits[13] = 20;
             }
         } else if flat_uni {
             table_bits[4] = exp_ctxbits;
@@ -3577,9 +3588,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 flat_ext_masks[e] = ext16[e].mask();
             }
         }
-        let flat_ctx5 = if flat_v21 {
+        let flat_ctx5 = if flat_v21 && !flat_model_v7 {
             let bits = if flat_uni { cap.min(exp_c5bits) } else { cap.min(23) };
             Some(CounterTable::with_limit(bits, 63))
+        } else {
+            None
+        };
+        let flat_c5_16 = if flat_v21 && flat_model_v7 {
+            Some(Compact16::new((cap.min(19) + 1).min(24)))
         } else {
             None
         };
@@ -3649,8 +3665,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v23,
             flat_v24,
             flat_compact_on,
+            flat_model_v7,
             flat_ct,
             flat_ext16,
+            flat_c5_16,
             flat_all,
             flat_fast: flat_all && flat_v21 && flat_uni,
             flat_full,
@@ -13882,13 +13900,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.matchm.predict_bit(bitpos, prefix);
             }
         } else if uni_flag {
-            let c5 = unsafe { self.flat_ctx5.as_ref().unwrap_unchecked() };
-            let idx5 = (self.flat_ctx5_hash ^ ps) as usize & self.flat_ctx5_mask;
-            let raw5 = c5.raw_premasked(idx5);
-            self.flat_ctx5_idx = idx5;
-            unsafe {
-                *self.inputs.get_unchecked_mut(self.match_pos) =
-                    *tblp.get_unchecked(raw5) as i32;
+            if let Some(c5) = self.flat_ctx5.as_ref() {
+                let idx5 = (self.flat_ctx5_hash ^ ps) as usize & self.flat_ctx5_mask;
+                let raw5 = c5.raw_premasked(idx5);
+                self.flat_ctx5_idx = idx5;
+                unsafe {
+                    *self.inputs.get_unchecked_mut(self.match_pos) =
+                        *tblp.get_unchecked(raw5) as i32;
+                }
+            } else {
+                let c5 = unsafe { self.flat_c5_16.as_ref().unwrap_unchecked() };
+                let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+                let raw5 = c5.raw_premasked(idx5);
+                self.flat_ctx5_idx = idx5;
+                unsafe {
+                    *self.inputs.get_unchecked_mut(self.match_pos) =
+                        *tblp.get_unchecked(raw5) as i32;
+                }
             }
         } else if v21_flag {
             let c5 = unsafe { self.flat_ctx5.as_ref().unwrap_unchecked() };
@@ -14186,9 +14214,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
                 if v21_flag {
-                    let c5 = self.flat_ctx5.as_ref().unwrap_unchecked();
-                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize & self.flat_ctx5_mask;
-                    c5.prefetch_premasked(idx5);
+                    if let Some(c5) = self.flat_ctx5.as_ref() {
+                        let idx5 = (self.flat_ctx5_hash ^ ps) as usize & self.flat_ctx5_mask;
+                        c5.prefetch_premasked(idx5);
+                    } else if let Some(c5) = self.flat_c5_16.as_ref() {
+                        let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+                        c5.prefetch_premasked(idx5);
+                    }
                 }
                 if V21 && UNI && next_bit >= 4 {
                     if self.flat_compact_on {
@@ -14229,13 +14261,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if self.flat_compact_on && n == 6 {
             let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
             let idx = self.idx;
-            unsafe {
-                (*ct.add(0)).update(idx[0], bit);
-                (*ct.add(1)).update(idx[1], bit);
-                (*ct.add(2)).update(idx[2], bit);
-                (*ct.add(3)).update(idx[3], bit);
-                (*ct.add(4)).update(idx[4], bit);
-                (*ct.add(5)).update(idx[5], bit);
+            if self.flat_model_v7 {
+                unsafe {
+                    (*ct.add(0)).update_alt(idx[0], bit);
+                    (*ct.add(1)).update_alt(idx[1], bit);
+                    (*ct.add(2)).update_alt(idx[2], bit);
+                    (*ct.add(3)).update_alt(idx[3], bit);
+                    (*ct.add(4)).update_alt(idx[4], bit);
+                    (*ct.add(5)).update_alt(idx[5], bit);
+                }
+            } else {
+                unsafe {
+                    (*ct.add(0)).update(idx[0], bit);
+                    (*ct.add(1)).update(idx[1], bit);
+                    (*ct.add(2)).update(idx[2], bit);
+                    (*ct.add(3)).update(idx[3], bit);
+                    (*ct.add(4)).update(idx[4], bit);
+                    (*ct.add(5)).update(idx[5], bit);
+                }
             }
         } else if self.flat_compact_on && n == 4 {
             let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
@@ -14294,54 +14337,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let row5 = self.flat_c5_row;
         if v21_flag {
-            if ALL {
-                let c5 = unsafe { self.flat_ctx5.as_mut().unwrap_unchecked() };
+            if let Some(c5) = self.flat_ctx5.as_mut() {
                 c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
-            } else if let Some(c5) = self.flat_ctx5.as_mut() {
-                c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
+            } else if let Some(c5) = self.flat_c5_16.as_mut() {
+                c5.update_alt(self.flat_ctx5_idx, bit);
             }
         }
         if !opt_flag || (uni_flag && !nomatch_flag) {
             self.matchm.update_bit(bit);
         }
         if v21_flag {
+            let (pconf, presc) = if self.flat_model_v7 {
+                (&PRED_CONF_UPDATE_ROW_V7, &PRED_RESCUE_UPDATE_ROW_V7)
+            } else {
+                (&PRED_CONF_UPDATE_ROW_V21, &PRED_RESCUE_UPDATE_ROW_V21)
+            };
             if self.n_live_preds == 5 {
                 let preds = self.preds.as_mut_ptr();
                 unsafe {
-                    (*preds.add(0)).update_live_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
-                    );
-                    (*preds.add(1)).update_live_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
-                    );
-                    (*preds.add(2)).update_live_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
-                    );
-                    (*preds.add(3)).update_live_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
-                    );
-                    (*preds.add(4)).update_live_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
-                    );
+                    (*preds.add(0)).update_live_desc_rows(target, pconf, presc);
+                    (*preds.add(1)).update_live_desc_rows(target, pconf, presc);
+                    (*preds.add(2)).update_live_desc_rows(target, pconf, presc);
+                    (*preds.add(3)).update_live_desc_rows(target, pconf, presc);
+                    (*preds.add(4)).update_live_desc_rows(target, pconf, presc);
                 }
             } else {
                 let mut k = 0usize;
                 while k < self.n_live_preds {
                     let e = self.live_preds[k] as usize;
                     unsafe { self.preds.get_unchecked_mut(e) }.update_desc_rows(
-                        target,
-                        &PRED_CONF_UPDATE_ROW_V21,
-                        &PRED_RESCUE_UPDATE_ROW_V21,
+                        target, pconf, presc,
                     );
                     k += 1;
                 }
@@ -14385,8 +14410,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ext_flag && self.bitpos >= 4 {
             if let Some(ext16) = self.flat_ext16.as_mut() {
-                for e in 0..3 {
-                    ext16[e].update(self.flat_ext_idx[e], bit);
+                if self.flat_model_v7 {
+                    for e in 0..3 {
+                        ext16[e].update_alt(self.flat_ext_idx[e], bit);
+                    }
+                } else {
+                    for e in 0..3 {
+                        ext16[e].update(self.flat_ext_idx[e], bit);
+                    }
                 }
             } else {
                 let row = self.flat_ext_row;
@@ -14416,7 +14447,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m2_uses = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }
                 .bump_use_count_sel();
             let s2 = if ALL || self.flat_v3 {
-                lr_profile(m2_uses, 2048, 4096)
+                if self.flat_model_v7 {
+                    lr_profile(m2_uses, 2560, 8192) + 1
+                } else {
+                    lr_profile(m2_uses, 2048, 4096)
+                }
             } else {
                 flat_top5_lr_shift(m2_uses)
             };
@@ -14465,7 +14500,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let nlog = if self.bitpos >= 4 { 8 } else { 4 };
             if self.flat_mix_v3 {
                 let uses = mout.bump_use_count_sel();
-                let sh = if uses <= 4096 { 12 } else { 13 };
+                let threshold = if self.flat_model_v7 { 1536 } else { 4096 };
+                let sh = if uses <= threshold { 12 } else { 13 };
                 mout.update_with_shift(bit, &logits[..nlog], sh);
             } else {
                 mout.update_with(bit, &logits[..nlog]);
@@ -14473,7 +14509,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if self.flat_mix_v3 {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let uses = mout.bump_use_count_sel();
-            let sh = if uses <= 4096 { 12 } else { 13 };
+            let threshold = if self.flat_model_v7 { 1536 } else { 4096 };
+            let sh = if uses <= threshold { 12 } else { 13 };
             mout.update_n4_shift(bit, &logits[..4], sh);
         } else {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };

@@ -43,10 +43,24 @@ impl Compact16 {
 
     #[inline(always)]
     pub fn update(&mut self, idx: usize, bit: u32) {
+        self.update_with_table(idx, bit, &SHIFT);
+    }
+
+    /// Mode-7 schedule: slightly slower adaptation at counts 3 and 8.
+    #[inline(always)]
+    pub fn update_alt(&mut self, idx: usize, bit: u32) {
+        const SHIFT_ALT: [u32; 16] = [
+            1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5,
+        ];
+        self.update_with_table(idx, bit, &SHIFT_ALT);
+    }
+
+    #[inline(always)]
+    fn update_with_table(&mut self, idx: usize, bit: u32, shift_table: &[u32; 16]) {
         let s = unsafe { *self.slots.get_unchecked(idx) };
         let p = (s & 0x0fff) as i32;
         let n = ((s >> 12) & 15) as usize;
-        let shift = unsafe { *SHIFT.get_unchecked(n) };
+        let shift = unsafe { *shift_table.get_unchecked(n) };
         let target = (bit as i32) * 4095;
         let round = 1 << (shift - 1);
         let np = (p + ((target - p + round) >> shift)) as u16;
