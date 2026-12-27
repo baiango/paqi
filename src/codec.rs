@@ -1925,10 +1925,9 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    // The route-free combined mode-11 profile dominates mode 2 on both ratio
-    // and throughput across the benchmark corpus; keep explicit mode-2
-    // encoding available through `encode_flat_v2`/header modes without paying
-    // for two trial encodes on every image.
+    // Direct mode 11 dominates mode 2 across the benchmark corpus on both
+    // ratio and speed; keep explicit mode-2 encoding available through
+    // `encode_flat_v2`/header modes without paying for gate trials.
     let chosen_mode = 11u8;
     encode_workspace_with_kind(
         img,
@@ -2847,6 +2846,33 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     } else if flat_full_fast && !config.channel_planar && ch == 3 {
         let st = rgb_flat.as_mut().unwrap();
         let route_on = st.route_on;
+        if !route_on {
+            for y in 0..h {
+                let row_off = y * w * 3;
+                for x in 0..w {
+                    let px = row_off + x * 3;
+                    let byte0 = img.samples[px] as u8;
+                    model.start_byte_flat_full_c(img, x, y, 0, 0);
+                    model.set_flat_route(0, 0);
+                    if !model.encode_flat_full_byte(&mut enc, byte0, false, 0) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                    model.end_byte_fast(byte0);
+                    let byte1 = img.samples[px + 1] as u8;
+                    model.start_byte_flat_full_c(img, x, y, 1, 0);
+                    if !model.encode_flat_full_byte(&mut enc, byte1, false, 0) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                    model.end_byte_fast(byte1);
+                    let byte2 = img.samples[px + 2] as u8;
+                    model.start_byte_flat_full_c(img, x, y, 2, 0);
+                    if !model.encode_flat_full_byte(&mut enc, byte2, false, 0) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                    model.end_byte_fast(byte2);
+                }
+            }
+        } else {
         for y in 0..h {
             let row_off = y * w * 3;
             for x in 0..w {
@@ -2938,6 +2964,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                 }
                 model.end_byte_fast(byte2);
             }
+        }
         }
     } else {
         for y in 0..h {

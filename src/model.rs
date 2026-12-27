@@ -14842,6 +14842,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     Mixer::update_three_n12_shift(m1, m2, m3, bit, view, s1, s2, s3);
                 }
+
             } else {
                 Mixer::update_three_arbitrary_shift(
                     m1, m2, m3, bit, view, s1, s2, s3,
