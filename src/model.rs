@@ -8,6 +8,7 @@
 //! by channel, bit position, local activity and match state, then refined by
 //! two SSE/APM stages.
 
+use crate::compact::Compact16;
 use crate::counter::CounterTable;
 use crate::image::ImageData;
 use crate::indirect::IndirectModel;
@@ -162,7 +163,8 @@ pub struct ModelConfig {
     /// Version-19 flat-top5 V21 optimization mode from the header reserved
     /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics,
     /// 2 = unified tuned V21 semantics, 3 = unified tuned V24 predictors,
-    /// 4 = model-style V24 context/RM profile with tuned rows/tables).
+    /// 4 = model-style V24 context/RM profile with tuned rows/tables,
+    /// 5 = mode 4 with compact 16-bit context and ext counters).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2406,6 +2408,9 @@ pub struct Model<
     flat_uni: bool,
     flat_v23: bool,
     flat_v24: bool,
+    flat_compact_on: bool,
+    flat_ct: Option<Vec<Compact16>>,
+    flat_ext16: Option<Vec<Compact16>>,
     flat_all: bool,
     flat_fast: bool,
     flat_ctx1_byte: u8,
@@ -3241,6 +3246,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_v22 = flat_v21 && config.flat_mode >= 1;
         let flat_uni = flat_v21 && config.flat_mode >= 2;
         let flat_model_v24 = flat_uni && config.flat_mode >= 4;
+        let flat_compact_on = flat_uni && config.flat_mode >= 5;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
@@ -3309,9 +3315,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut n_active_ctx = 0usize;
         let mut n_direct_ctx = 0usize;
         let mut counters = Vec::with_capacity(NM);
+        let mut compact_tables: Vec<Compact16> = Vec::new();
         for (i, &b) in table_bits.iter().enumerate().take(NM) {
             if tuning.is_enabled(i) {
-                counters.push(CounterTable::with_limit(b.min(cap), tuning.limit));
+                if flat_compact_on {
+                    compact_tables.push(Compact16::new((b.min(cap) + 1).min(24)));
+                } else {
+                    counters.push(CounterTable::with_limit(b.min(cap), tuning.limit));
+                }
                 active_ctx[n_active_ctx] = i as u8;
                 n_active_ctx += 1;
                 if i < 2 && tuning.format_version >= 9 {
@@ -3470,11 +3481,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             None
         };
-        let flat_ext = if flat_uni {
+        let flat_ext = if flat_uni && !flat_compact_on {
             let bits = cap.min(exp_extbits);
             Some(
                 (0..3)
                     .map(|_| CounterTable::with_limit(bits, 63))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let flat_ext16 = if flat_compact_on {
+            let bits = (cap.min(exp_extbits) + 1).min(24);
+            Some(
+                (0..3)
+                    .map(|_| Compact16::new(bits))
                     .collect::<Vec<_>>(),
             )
         } else {
@@ -3544,6 +3565,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_uni,
             flat_v23,
             flat_v24,
+            flat_compact_on,
+            flat_ct: if flat_compact_on { Some(compact_tables) } else { None },
+            flat_ext16,
             flat_all,
             flat_fast: flat_all && flat_v21 && flat_uni,
             flat_ctx1_byte: 0,
@@ -13428,7 +13452,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.left_byte as u32
         };
         let direct = self.direct_index;
-        if direct && self.n_direct_ctx == 1 && self.n_active_ctx == 4 {
+        if self.flat_compact_on
+            && direct
+            && self.n_direct_ctx == 1
+            && self.n_active_ctx == 5
+        {
+            let ct = self.flat_ct.as_ref().unwrap();
+            let raw = (ch << 16) | (prefix_byte << 8) | left_byte;
+            let idx0 = (raw as usize) & ct[0].mask();
+            self.idx[0] = idx0;
+            self.inputs[0] = unsafe { *tblp.get_unchecked(ct[0].raw_premasked(idx0)) as i32 };
+            for a in 1..5usize {
+                let idx = (self.dense_hashes[a] ^ ps) as usize & ct[a].mask();
+                self.idx[a] = idx;
+                self.inputs[a] =
+                    unsafe { *tblp.get_unchecked(ct[a].raw_premasked(idx)) as i32 };
+            }
+        } else if self.flat_compact_on
+            && direct
+            && self.n_direct_ctx == 1
+            && self.n_active_ctx == 4
+        {
+            let ct = self.flat_ct.as_ref().unwrap();
+            let raw = (ch << 16) | (prefix_byte << 8) | left_byte;
+            let idx0 = (raw as usize) & ct[0].mask();
+            self.idx[0] = idx0;
+            self.inputs[0] = unsafe { *tblp.get_unchecked(ct[0].raw_premasked(idx0)) as i32 };
+            for a in 1..4usize {
+                let idx = (self.dense_hashes[a] ^ ps) as usize & ct[a].mask();
+                self.idx[a] = idx;
+                self.inputs[a] =
+                    unsafe { *tblp.get_unchecked(ct[a].raw_premasked(idx)) as i32 };
+            }
+        } else if direct && self.n_direct_ctx == 1 && self.n_active_ctx == 4 {
             // Common flat-top5 layout: slot 1 direct-indexed plus slots
             // 8/12/13 hashed. Unrolled to avoid loop bookkeeping per byte.
             let raw = (ch << 16) | (prefix_byte << 8) | left_byte;
@@ -13499,7 +13555,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if ext_flag && bitpos >= 4 {
-            if let Some(ext) = self.flat_ext.as_ref() {
+            if let Some(ext16) = self.flat_ext16.as_ref() {
+                for e in 0..3 {
+                    let idx = (self.flat_ext_hashes[e] ^ ps) as usize & ext16[e].mask();
+                    let raw = ext16[e].raw_premasked(idx);
+                    self.flat_ext_idx[e] = idx;
+                    self.flat_ext_logits[e] = unsafe { *tblp.get_unchecked(raw) as i32 };
+                }
+            } else if let Some(ext) = self.flat_ext.as_ref() {
                 for e in 0..3 {
                     let idx = (self.flat_ext_hashes[e] ^ ps) as usize & ext[e].mask();
                     let raw = ext[e].raw_premasked(idx);
@@ -13786,7 +13849,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let target = bit as i32 * 65535;
         let n = self.n_active_ctx;
         let rows = self.flat_rows;
-        if n == 4 {
+        if self.flat_compact_on && n == 5 {
+            let ct = self.flat_ct.as_mut().unwrap();
+            let idx = self.idx;
+            for a in 0..5usize {
+                ct[a].update(idx[a], bit);
+            }
+        } else if self.flat_compact_on && n == 4 {
+            let ct = self.flat_ct.as_mut().unwrap();
+            let idx = self.idx;
+            for a in 0..4usize {
+                ct[a].update(idx[a], bit);
+            }
+        } else if n == 4 {
             let idx = self.idx.as_ptr();
             let counters = self.counters.as_mut_ptr();
             unsafe {
@@ -13904,7 +13979,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if ext_flag && self.bitpos >= 4 {
-            if let Some(ext) = self.flat_ext.as_mut() {
+            if let Some(ext16) = self.flat_ext16.as_mut() {
+                for e in 0..3 {
+                    ext16[e].update(self.flat_ext_idx[e], bit);
+                }
+            } else if let Some(ext) = self.flat_ext.as_mut() {
                 let row = self.flat_ext_row;
                 for e in 0..3 {
                     ext[e].update_premasked_target_row(self.flat_ext_idx[e], target, row);
