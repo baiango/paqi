@@ -159,6 +159,9 @@ pub struct ModelConfig {
     /// Version-19 recommendation feature mask; kept separate from `features`
     /// so legacy feature-bit meanings never change.
     pub feature_mask: u32,
+    /// Version-19 flat-top5 V21 optimization mode from the header reserved
+    /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics).
+    pub flat_mode: u8,
 }
 
 impl ModelConfig {
@@ -2340,6 +2343,7 @@ pub struct Model<
     flat_v19: bool,
     flat_v20: bool,
     flat_v21: bool,
+    flat_v22: bool,
     flat_ctx1_byte: u8,
     flat_transfer_act: u8,
     flat_blue_route: u8,
@@ -3145,6 +3149,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_v21 = config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask & crate::codec::FLAT_TOP5_V20_FEATURE != 0
             && config.feature_mask & crate::codec::FLAT_TOP5_V21_FEATURE != 0;
+        let flat_v22 = flat_v21 && config.flat_mode >= 1;
 
         if config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask
@@ -3270,7 +3275,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_inputs
         };
         let lr1 = tuning.lr_shift;
-        let mix1_sets = if flat_v21 {
+        let mix1_sets = if flat_v21 && !flat_v22 {
             8192
         } else if flat_mix_v3 {
             512
@@ -3368,6 +3373,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v19,
             flat_v20,
             flat_v21,
+            flat_v22,
             flat_ctx1_byte: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
@@ -7268,7 +7274,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_x = x as u32;
         self.cur_y = y as u32;
         self.cur_c = c as u8;
-        self.matchm.begin_byte();
+        if !self.flat_v22 {
+            self.matchm.begin_byte();
+        }
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);
         let interior = f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize;
@@ -8074,9 +8082,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.left_byte = l as u8;
         self.direct_index = aux == 0;
         self.med_q = med >> 4;
-        self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
+        self.pred_state = if self.flat_v22 {
+            (med >> 6) as usize & 3
+        } else {
+            self.matchm.len_bucket().max(self.indirect.len_bucket())
+        };
         self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
-        self.mix_gate = if self.tuning.mix_med || self.flat_v21 {
+        self.mix_gate = if self.tuning.mix_med || (self.flat_v21 && !self.flat_v22) {
             (self.sel_base * 16 + self.med_q as usize) * 8
         } else {
             self.sel_base * 8
@@ -8241,7 +8253,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_x = x as u32;
         self.cur_y = y as u32;
         self.cur_c = c as u8;
-        self.matchm.begin_byte();
+        if !self.flat_v22 {
+            self.matchm.begin_byte();
+        }
     }
 
     /// Lightweight start for a bypassed red byte: preserve the match-model
@@ -8252,7 +8266,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_x = x as u32;
         self.cur_y = y as u32;
         self.cur_c = c as u8;
-        self.matchm.begin_byte();
+        if !self.flat_v22 {
+            self.matchm.begin_byte();
+        }
         let f = Frame::new(img);
         let xi = x as isize;
         let yi = y as isize;
@@ -12943,7 +12959,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let raw5 = c5.raw_premasked(idx5);
             self.flat_ctx5_idx = idx5;
             self.inputs[self.match_pos] = unsafe { *tblp.get_unchecked(raw5) as i32 };
-            self.matchm.predict_bit(bitpos, prefix);
+            if !self.flat_v22 {
+                self.matchm.predict_bit(bitpos, prefix);
+            }
         } else if self.tuning.use_match {
             let p = self.matchm.predict_bit(bitpos, prefix);
             self.inputs[self.match_pos] = p.map_or(0, |v| self.stretch_p(v));
@@ -13145,7 +13163,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let row5 = CounterTable::row_for_limit(63);
             c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
         }
-        self.matchm.update_bit(bit);
+        if !self.flat_v22 {
+            self.matchm.update_bit(bit);
+        }
         if self.flat_v21 {
             if self.n_live_preds == 5 {
                 let preds = self.preds.as_mut_ptr();
@@ -13259,7 +13279,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline]
     fn end_byte_flat_top5(&mut self, byte: u8) {
-        self.matchm.end_byte(byte);
+        if !self.flat_v22 {
+            self.matchm.end_byte(byte);
+        }
     }
 
     /// Probability (12 bit) that the next bit is 1.
@@ -14530,7 +14552,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Bypass all eight bits of a recovered byte.
     #[inline]
     pub fn bypass_byte(&mut self, byte: u8) {
-        self.matchm.bypass_byte_bits(byte);
+        if !self.flat_v22 {
+            self.matchm.bypass_byte_bits(byte);
+        }
         self.r19_upd = 0x20;
         self.raw_low_upd = 0x20;
         self.prefix = 0x100 | byte as u32;

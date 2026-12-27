@@ -71,6 +71,8 @@ pub struct Header {
     pub kind: u8,
     /// Version-19 recommendation feature mask (zero for v8..v18 containers).
     pub feature_mask: u32,
+    /// Version-19 flat-top5 V21 optimization mode reserved byte.
+    pub flat_mode: u8,
 }
 
 /// Self-describing feature header shared by version 10 and version 11. The
@@ -1070,6 +1072,7 @@ fn encode_structural(
         v10: V10Header::default(),
         kind,
         feature_mask: 0,
+        flat_mode: 0,
     };
     let mut out = write_header(&header);
     // 30 fixed bytes + 16-byte v19 kind/mask area + one extension byte.
@@ -1361,7 +1364,8 @@ fn write_header(h: &Header) -> Vec<u8> {
     if version >= 19 {
         out.push(h.kind);
         out.extend_from_slice(&h.feature_mask.to_le_bytes());
-        out.extend_from_slice(&[0u8; 11]);
+        out.push(h.flat_mode);
+        out.extend_from_slice(&[0u8; 10]);
     } else if version >= 10 {
         out.extend_from_slice(&h.v10.to_bytes());
     }
@@ -1484,7 +1488,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     // kind 6 keeps v18 model semantics; the shortcut mask travels separately.
     tuning.format_version = if is_v19 { 18 } else { version };
     let mut pos = 30usize;
-    let (v10, kind, feature_mask) = if is_v19 {
+    let (v10, kind, feature_mask, flat_mode) = if is_v19 {
         if data.len() < pos + V10_HEADER_LEN {
             return Err("truncated v19 header".into());
         }
@@ -1492,19 +1496,27 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         pos += V10_HEADER_LEN;
         let kind = area[0];
         let feature_mask = u32::from_le_bytes(area[1..5].try_into().unwrap());
-        if area[5..].iter().any(|&v| v != 0) {
+        let flat_mode = area[5];
+        if area[6..].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in v19 header".into());
         }
-        (V10Header::default(), kind, feature_mask)
+        if flat_mode != 0
+            && (flat_mode != 1
+                || kind != KIND_FLAT_V2
+                || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
+        {
+            return Err("invalid flat V21 mode in v19 header".into());
+        }
+        (V10Header::default(), kind, feature_mask, flat_mode)
     } else if version >= 10 {
         if data.len() < pos + V10_HEADER_LEN {
             return Err("truncated v10 header".into());
         }
         let bytes: [u8; V10_HEADER_LEN] = data[pos..pos + V10_HEADER_LEN].try_into().unwrap();
         pos += V10_HEADER_LEN;
-        (V10Header::from_bytes(&bytes, version)?, 0, 0)
+        (V10Header::from_bytes(&bytes, version)?, 0, 0, 0)
     } else {
-        (V10Header::default(), 0, 0)
+        (V10Header::default(), 0, 0, 0)
     };
     let align = if !is_v19 && color == ColorMode::AlignedYCoCg {
         if data.len() < pos + 2 {
@@ -1598,6 +1610,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             v10,
             kind,
             feature_mask,
+            flat_mode,
         },
         end,
     ))
@@ -1976,6 +1989,14 @@ fn encode_workspace_with_kind(
         && v10.variant & 1 == 0;
 
     let lifted_rgb = work.bits == 8 && color == ColorMode::Diff && work.channels >= 3;
+    let flat_mode = if emitted_version == 19
+        && kind == KIND_FLAT_V2
+        && feature_mask & FLAT_TOP5_V21_FEATURE != 0
+    {
+        1
+    } else {
+        0
+    };
     let (planar, split_len, payload) = if work.bits == 8 {
         (
             false,
@@ -1988,6 +2009,7 @@ fn encode_workspace_with_kind(
                 &v10,
                 kind,
                 feature_mask,
+                flat_mode,
             )?,
         )
     } else {
@@ -1996,9 +2018,9 @@ fn encode_workspace_with_kind(
         let hi = byte_plane(work, 8);
         let lo = byte_plane(work, 0);
         let hi_payload =
-            encode_payload(&hi, eff_tuning, false, false, &V10Header::default(), 0, 0)?;
+            encode_payload(&hi, eff_tuning, false, false, &V10Header::default(), 0, 0, 0)?;
         let lo_payload =
-            encode_payload(&lo, eff_tuning, false, false, &V10Header::default(), 0, 0)?;
+            encode_payload(&lo, eff_tuning, false, false, &V10Header::default(), 0, 0, 0)?;
         let split = hi_payload.len() as u32;
         let mut payload = hi_payload;
         payload.extend_from_slice(&lo_payload);
@@ -2021,6 +2043,7 @@ fn encode_workspace_with_kind(
         v10,
         kind,
         feature_mask,
+        flat_mode,
     };
     let mut out = write_header(&header);
     out.extend_from_slice(&payload);
@@ -2043,6 +2066,7 @@ fn model_config(
     lifted_rgb: bool,
     kind: u8,
     feature_mask: u32,
+    flat_mode: u8,
 ) -> ModelConfig {
     ModelConfig {
         features: v10.features,
@@ -2061,6 +2085,7 @@ fn model_config(
         lifted_rgb,
         kind,
         feature_mask,
+        flat_mode,
     }
 }
 
@@ -2072,11 +2097,19 @@ fn encode_payload(
     v10: &V10Header,
     kind: u8,
     feature_mask: u32,
+    flat_mode: u8,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let config = model_config(v10, channel_planar, lifted_rgb, kind, feature_mask);
+    let config = model_config(
+        v10,
+        channel_planar,
+        lifted_rgb,
+        kind,
+        feature_mask,
+        flat_mode,
+    );
     if tuning.format_version >= 14 {
         encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(img, tuning, config)
     } else if tuning.format_version >= 11 {
@@ -2846,6 +2879,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             &V10Header::default(),
             0,
             0,
+            0,
         )?;
         let lo = decode_payload(
             header.width,
@@ -2856,6 +2890,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             false,
             false,
             &V10Header::default(),
+            0,
             0,
             0,
         )?;
@@ -2879,6 +2914,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             &header.v10,
             header.kind,
             header.feature_mask,
+            header.flat_mode,
         )?
     };
     let mut img = ImageData {
@@ -2930,6 +2966,7 @@ fn decode_payload(
     v10: &V10Header,
     kind: u8,
     feature_mask: u32,
+    flat_mode: u8,
 ) -> Result<Vec<u16>, String> {
     let w = width as usize;
     let h = height as usize;
@@ -2945,7 +2982,14 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let config = model_config(v10, channel_planar, lifted_rgb, kind, feature_mask);
+    let config = model_config(
+        v10,
+        channel_planar,
+        lifted_rgb,
+        kind,
+        feature_mask,
+        flat_mode,
+    );
     if tuning.format_version >= 14 {
         decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
             &mut img, payload, tuning, config,
@@ -6294,6 +6338,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
+            assert_eq!(hdr.flat_mode, 1);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
