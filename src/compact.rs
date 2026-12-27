@@ -5,10 +5,6 @@
 //! with round-to-nearest steps so the smaller field does not stall in a
 //! truncation dead zone.
 
-const SHIFT: [u32; 16] = [
-    1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5,
-];
-
 pub struct Compact16 {
     slots: Vec<u16>,
     mask: usize,
@@ -55,6 +51,23 @@ impl Compact16 {
             *self.slots.get_unchecked_mut(idx) = np | (nn << 12);
         }
     }
+
+    /// Mode-7 schedule: slightly slower adaptation at counts 3 and 8.
+    #[inline(always)]
+    pub fn update_alt(&mut self, idx: usize, bit: u32) {
+        const SHIFT_ALT_PACKED: u64 = 0x5444_4443_3333_2221;
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p = (s & 0x0fff) as i32;
+        let n = (s >> 12) as u32;
+        let shift = ((SHIFT_ALT_PACKED >> (n * 4)) & 0x0f) as u32;
+        let target = (bit as i32) * 4095;
+        let round = 1 << (shift - 1);
+        let np = (p + ((target - p + round) >> shift)) as u16;
+        let nn = (n + 1).min(15) as u16;
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = np | (nn << 12);
+        }
+    }
 }
 
 
@@ -67,19 +80,33 @@ mod tests {
         const REF_SHIFT: [u32; 16] = [
             1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5,
         ];
+        const REF_SHIFT_ALT: [u32; 16] = [
+            1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5,
+        ];
         let mut t = Compact16::new(8);
         for n in 0..16u32 {
             for p in 0..4096u32 {
                 for bit in 0..=1u32 {
                     let s = ((n as u16) << 12) | p as u16;
-                    t.slots[0] = s;
-                    t.update(0, bit);
-                    let shift = REF_SHIFT[n as usize];
-                    let round = 1 << (shift - 1);
-                    let target = (bit as i32) * 4095;
-                    let np = (p as i32 + ((target - p as i32 + round) >> shift)) as u16;
-                    let nn = (n as u16 + 1).min(15);
-                    assert_eq!(t.slots[0], np | (nn << 12), "n={n} p={p} bit={bit}");
+                    for (alt, table) in [(false, &REF_SHIFT), (true, &REF_SHIFT_ALT)] {
+                        t.slots[0] = s;
+                        if alt {
+                            t.update_alt(0, bit);
+                        } else {
+                            t.update(0, bit);
+                        }
+                        let shift = table[n as usize];
+                        let round = 1 << (shift - 1);
+                        let target = (bit as i32) * 4095;
+                        let np =
+                            (p as i32 + ((target - p as i32 + round) >> shift)) as u16;
+                        let nn = (n as u16 + 1).min(15);
+                        assert_eq!(
+                            t.slots[0],
+                            (np & 0x0fff) | (nn << 12),
+                            "alt={alt} n={n} p={p} bit={bit}"
+                        );
+                    }
                 }
             }
         }
