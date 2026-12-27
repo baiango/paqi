@@ -409,12 +409,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
-                    ahi = vmlal_high_s32(ahi, wa, x);
-                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
-                    bhi = vmlal_high_s32(bhi, wb, x);
-                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
-                    chi = vmlal_high_s32(chi, wc, x);
+                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
                 }};
             }
             dot_step!(0);
