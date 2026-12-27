@@ -170,9 +170,10 @@ pub struct ModelConfig {
     /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
     /// 9 = mode 8 with channel-0/1 raw-source context refinements and
     ///     reduced channel-0 predictor-expert work,
-    /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
-    ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
-    ///      an exact four-neighbour channel-0 slot-13 context).
+    /// 10 = mode 9 with a three-group channel-0 mixer gate, exact
+    ///      four-neighbour channel-0 slot-13 context, a sixth residual map,
+    ///      4-bin cross-channel RM history, and tuned blue predictor rows,
+    /// 11 = mode 10 with the RGB plateau/route shortcut disabled).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
