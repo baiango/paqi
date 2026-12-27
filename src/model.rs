@@ -161,7 +161,8 @@ pub struct ModelConfig {
     pub feature_mask: u32,
     /// Version-19 flat-top5 V21 optimization mode from the header reserved
     /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics,
-    /// 2 = unified tuned V21 semantics, 3 = unified tuned V24 predictors).
+    /// 2 = unified tuned V21 semantics, 3 = unified tuned V24 predictors,
+    /// 4 = model-style V24 context/RM profile with tuned rows/tables).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2416,6 +2417,8 @@ pub struct Model<
     flat_lane3_mask: i32,
     flat_sel2_code: u8,
     flat_rows: [&'static [u32; 256]; 4],
+    flat_ext_row: &'static [u32; 256],
+    flat_c5_row: &'static [u32; 256],
     /// Cached per-byte mixer gate bases for flat-v3 streams.
     sel2_base: usize,
     sel3_base: usize,
@@ -3237,9 +3240,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V21_FEATURE != 0;
         let flat_v22 = flat_v21 && config.flat_mode >= 1;
         let flat_uni = flat_v21 && config.flat_mode >= 2;
+        let flat_model_v24 = flat_uni && config.flat_mode >= 4;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
-        let flat_rm_maps = if flat_uni { 3 } else { 5 };
+        let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
         let flat_rm_sel: [u8; 5] = if flat_rm_maps == 3 {
             [1, 3, 4, 0, 0]
         } else {
@@ -3257,7 +3261,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 & (crate::codec::FLAT_TOP5_DEDICATED_FEATURE | crate::codec::FLAT_TOP5_V2_FEATURE)
                 != 0
         {
-            tuning.model_mask = if flat_uni {
+            tuning.model_mask = if flat_model_v24 {
+                crate::codec::FLAT_TOP5_V24_CONTEXT_MASK
+            } else if flat_uni {
                 crate::codec::FLAT_TOP5_UNIFIED_CONTEXT_MASK
             } else {
                 crate::codec::FLAT_TOP5_CONTEXT_MASK
@@ -3273,7 +3279,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // streams reproduce their original collisions.
             table_bits[1] = 13;
         }
-        if flat_uni {
+        if flat_model_v24 {
+            table_bits[4] = 20;
+            table_bits[5] = 20;
+            table_bits[7] = 19;
+            table_bits[8] = 19;
+        } else if flat_uni {
             table_bits[4] = exp_ctxbits;
             table_bits[5] = exp_ctxbits;
             table_bits[7] = exp_ctxbits;
@@ -3566,6 +3577,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rows
                 }
             },
+            flat_ext_row: CounterTable::row_for_limit(if flat_model_v24 { 27 } else { 63 }),
+            flat_c5_row: CounterTable::row_for_limit(if flat_model_v24 { 27 } else { 63 }),
             sel2_base: 0,
             sel3_base: 0,
             out_fine_base: 0,
@@ -13808,8 +13821,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 a += 1;
             }
         }
+        let row5 = self.flat_c5_row;
         if let Some(c5) = self.flat_ctx5.as_mut() {
-            let row5 = CounterTable::row_for_limit(63);
             c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
         }
         if !opt_flag || (uni_flag && !nomatch_flag) {
@@ -13892,7 +13905,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ext_flag && self.bitpos >= 4 {
             if let Some(ext) = self.flat_ext.as_mut() {
-                let row = CounterTable::row_for_limit(63);
+                let row = self.flat_ext_row;
                 for e in 0..3 {
                     ext[e].update_premasked_target_row(self.flat_ext_idx[e], target, row);
                 }

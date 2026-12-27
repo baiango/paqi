@@ -72,7 +72,8 @@ pub struct Header {
     /// Version-19 recommendation feature mask (zero for v8..v18 containers).
     pub feature_mask: u32,
     /// Version-19 flat-top5 model mode (0 original V21, 1 speed-trimmed V21,
-    /// 2 unified tuned V21/V22, 3 unified tuned V24 predictors).
+    /// 2 unified tuned V21/V22, 3 unified tuned V24 predictors, 4 model-style
+    /// V24 context/RM profile with tuned rows and table budget).
     pub flat_mode: u8,
 }
 
@@ -431,6 +432,10 @@ pub(crate) const FLAT_TOP5_CONTEXT_MASK: u32 =
 /// contexts, 2x2 quantised, and the two-channel pair context.
 pub(crate) const FLAT_TOP5_UNIFIED_CONTEXT_MASK: u32 =
     (1 << 1) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 13);
+/// Model-branch V24 context set used by flat mode 4: left, three directional
+/// cross-channel delta contexts, and the 2x2 quantised context.
+pub(crate) const FLAT_TOP5_V24_CONTEXT_MASK: u32 =
+    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
@@ -1506,7 +1511,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (!(1..=3).contains(&flat_mode)
+            && (!(1..=4).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1907,12 +1912,12 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    let mut chosen_mode = 3u8;
-    // Per-image profile gate: compare the tuned V24 predictor profile
-    // (mode 3) against the tuned unified V21/V22 profile (mode 2) on a 32-row
-    // uniformly sampled row mosaic with full-image table capacity. Require a
-    // clear relative win before selecting mode 3 so natural-photo mosaics
-    // keep the proven mode-2 path.
+    let mut chosen_mode = 4u8;
+    // Per-image profile gate: compare the model-style V24 profile (mode 4)
+    // against the tuned unified V21/V22 profile (mode 2) on a 32-row uniformly
+    // sampled row mosaic with full-image table capacity. Require a clear
+    // relative win before selecting mode 4 so natural-photo mosaics keep the
+    // proven mode-2 path.
     if img.height >= 64 && feature_mask & FLAT_TOP5_V21_FEATURE != 0 {
         let rows = (img.height as usize).min(32);
         let stride = img.width as usize * img.channels as usize;
@@ -1945,22 +1950,22 @@ fn encode_flat_top5_profile(
             2,
         );
         cfg_m2.capacity_bytes = work.samples.len();
-        let mut cfg_m3 = cfg_m2;
-        cfg_m3.flat_mode = 3;
+        let mut cfg_m4 = cfg_m2;
+        cfg_m4.flat_mode = 4;
         let len_m2 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
             &trial_work,
             trial_tuning,
             cfg_m2,
         )?
         .len();
-        let len_m3 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
+        let len_m4 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
             &trial_work,
             trial_tuning,
-            cfg_m3,
+            cfg_m4,
         )?
         .len();
-        let enough = len_m3 < len_m2
-            && (len_m2 as u64 - len_m3 as u64) * 10_000
+        let enough = len_m4 < len_m2
+            && (len_m2 as u64 - len_m4 as u64) * 10_000
                 >= (len_m2 as u64) * 14;
         if !enough {
             chosen_mode = 2;
@@ -6538,7 +6543,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 3);
+            assert_eq!(hdr.flat_mode, 4);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
@@ -6577,17 +6582,35 @@ mod tests {
         .unwrap();
         let hdr = read_header(&coded).unwrap();
         assert_eq!(hdr.kind, KIND_FLAT_V2);
-        assert!((2..=3).contains(&hdr.flat_mode));
+        assert!(matches!(hdr.flat_mode, 2 | 4));
         assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
         assert_eq!(decode(&coded).unwrap().0, tall);
         let mut bad = coded.clone();
-        bad[35] = 4;
+        bad[35] = 5;
         assert!(parse_header(&bad).is_err());
         // Explicit V21-mask encoding still produces the tuned mode-2 stream.
         let m2 = encode_flat_v2(&tall, "png", Tuning::level(2), hdr.feature_mask).unwrap();
         let m2h = read_header(&m2).unwrap();
         assert_eq!(m2h.flat_mode, 2);
         assert_eq!(decode(&m2).unwrap().0, tall);
+        // Historical mode 3 remains decodable with its original semantics.
+        let mut work = tall.clone();
+        color_forward(&mut work, ColorMode::Diff);
+        let m3 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            3,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m3).unwrap().flat_mode, 3);
+        assert_eq!(decode(&m3).unwrap().0, tall);
     }
 
     #[test]
