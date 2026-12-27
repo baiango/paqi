@@ -160,8 +160,11 @@ pub struct ModelConfig {
     /// so legacy feature-bit meanings never change.
     pub feature_mask: u32,
     /// Version-19 flat-top5 V21 optimization mode from the header reserved
-    /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics).
+    /// byte (0 = original V21 semantics, 1 = speed-trimmed V21 semantics,
+    /// 2 = unified tuned V21 semantics, 3 = unified tuned V24 predictors).
     pub flat_mode: u8,
+    /// Optional table-capacity hint in samples (zero uses image size).
+    pub capacity_bytes: usize,
 }
 
 impl ModelConfig {
@@ -2400,6 +2403,8 @@ pub struct Model<
     flat_v21: bool,
     flat_v22: bool,
     flat_uni: bool,
+    flat_v23: bool,
+    flat_v24: bool,
     flat_all: bool,
     flat_fast: bool,
     flat_ctx1_byte: u8,
@@ -3211,6 +3216,11 @@ impl Model<20, 17, N_INPUTS> {
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn new_with(total_bytes: usize, tuning: Tuning, config: ModelConfig) -> Self {
+        let total_bytes = if config.capacity_bytes != 0 {
+            config.capacity_bytes
+        } else {
+            total_bytes
+        };
         let cap =
             (((usize::BITS - total_bytes.max(1).leading_zeros()) as i32) + 1 + tuning.table_delta)
                 .clamp(10, 24) as u32;
@@ -3227,6 +3237,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && config.feature_mask & crate::codec::FLAT_TOP5_V21_FEATURE != 0;
         let flat_v22 = flat_v21 && config.flat_mode >= 1;
         let flat_uni = flat_v21 && config.flat_mode >= 2;
+        let flat_v23 = flat_uni && config.flat_mode >= 3;
+        let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni { 3 } else { 5 };
         let flat_rm_sel: [u8; 5] = if flat_rm_maps == 3 {
             [1, 3, 4, 0, 0]
@@ -3519,6 +3531,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v21,
             flat_v22,
             flat_uni,
+            flat_v23,
+            flat_v24,
             flat_all,
             flat_fast: flat_all && flat_v21 && flat_uni,
             flat_ctx1_byte: 0,
@@ -3597,7 +3611,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mixer3,
             mixer_out,
             matchm: MatchModel::new_with_level(
-                total_bytes,
+                if flat_uni && pred_compact { 16 } else { total_bytes },
                 tuning.format_version,
                 if flat_uni {
                     4
@@ -8329,7 +8343,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p16 = c8(l32 + green_dd.signum()) as u32;
             }
         }
-        let p2_value = if (ALL || self.flat_v17) && c == 2 {
+        let p2_value = if self.flat_v24 && c == 2 && !self.channel_planar {
+            let pch = c - 1;
+            let pc_up = f.get(xi, yi - 1, pch) as i32;
+            let pdv = pc_cur as i32 - pc_up;
+            let pdh = pc_cur as i32 - pc_left as i32;
+            let vpred = l32 + flat_s(u32 - l32) - pdv;
+            let hpred = l32 - pdh;
+            out((vpred + 4 * hpred + 3 * l32) / 8)
+        } else if self.flat_v23 && c == 2 && !self.channel_planar {
+            let pch = c - 1;
+            let pc_up = f.get(xi, yi - 1, pch) as i32;
+            let pdv = pc_cur as i32 - pc_up;
+            let pdh = pc_cur as i32 - pc_left as i32;
+            let vpred = l32 + flat_s(u32 - l32) - pdv;
+            let hpred = l32 - pdh;
+            out((vpred + hpred + l32) / 3)
+        } else if (ALL || self.flat_v17) && c == 2 {
             let lw = l32;
             let uw = unwrap(u);
             let ulw = unwrap(ul);
@@ -8440,7 +8470,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let blue_exact = left_exact || best_cost_out <= 1;
         self.flat_blue_exact = blue_exact;
-        let p4_value = if (ALL || self.flat_v17) && c < 2 {
+        let p4_value = if self.flat_v24 && c == 1 && !self.channel_planar {
+            let pch = c - 1;
+            let pc_up = f.get(xi, yi - 1, pch) as i32;
+            let pdv = flat_s(pc_cur as i32 - pc_up);
+            out(l32 + flat_s(u32 - l32) - pdv)
+        } else if self.flat_v23 && c == 1 && !self.channel_planar {
+            let pch = c - 1;
+            let pc_up = f.get(xi, yi - 1, pch) as i32;
+            let pdv = flat_s(pc_cur as i32 - pc_up);
+            let pdh = flat_s(pc_cur as i32 - pc_left as i32);
+            let vpred = l32 + flat_s(u32 - l32) - pdv;
+            let hpred = l32 - pdh;
+            out((vpred + hpred) / 2)
+        } else if (ALL || self.flat_v17) && c < 2 {
             let lw = l32;
             let uw = unwrap(u);
             let ulw = unwrap(ul);
