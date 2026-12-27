@@ -93,7 +93,9 @@ pub struct Header {
     /// 17 = mode 16 with vectorized full-row Gram accumulation,
     /// 18 = mode 17 with tile-centered residual map and channel weight scales,
     /// 19 = mode 18 with vectorized tile Gram ring updates,
-    /// 20 = mode 19 with tile-prediction high bits in mixer gate state).
+    /// 20 = mode 19 with tile-prediction high bits in mixer gate state,
+    /// 21 = mode 20 with chroma neighbour-tile Gram pooling and tile-prediction
+    ///      high bits in the tile residual-map context).
     pub flat_mode: u8,
 }
 
@@ -1535,7 +1537,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (!(1..=20).contains(&flat_mode)
+            && (!(1..=21).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1936,11 +1938,11 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    // The combined route-free mode-20 profile dominates mode 2 on both ratio
+    // The combined route-free mode-21 profile dominates mode 2 on both ratio
     // and throughput across the benchmark corpus; keep explicit mode-2
     // encoding available through `encode_flat_v2`/header modes without paying
     // for two trial encodes on every image.
-    let chosen_mode = 20u8;
+    let chosen_mode = 21u8;
     encode_workspace_with_kind(
         img,
         &work,
@@ -6649,7 +6651,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 20);
+            assert_eq!(hdr.flat_mode, 21);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
@@ -6688,11 +6690,11 @@ mod tests {
         .unwrap();
         let hdr = read_header(&coded).unwrap();
         assert_eq!(hdr.kind, KIND_FLAT_V2);
-        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20));
+        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21));
         assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
         assert_eq!(decode(&coded).unwrap().0, tall);
         let mut bad = coded.clone();
-        bad[35] = 21;
+        bad[35] = 22;
         assert!(parse_header(&bad).is_err());
         // Explicit V21-mask encoding still produces the tuned mode-2 stream.
         let m2 = encode_flat_v2(&tall, "png", Tuning::level(2), hdr.feature_mask).unwrap();
@@ -6985,6 +6987,23 @@ mod tests {
         assert_eq!(read_header(&m19).unwrap().flat_mode, 19);
         assert_eq!(decode(&m19).unwrap().0, tall);
         assert_ne!(m19, coded);
+        // Historical mode 20 remains decodable with its original semantics.
+        let m20 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            20,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m20).unwrap().flat_mode, 20);
+        assert_eq!(decode(&m20).unwrap().0, tall);
+        assert_ne!(m20, coded);
     }
 
     #[test]
