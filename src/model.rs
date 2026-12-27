@@ -183,7 +183,8 @@ pub struct ModelConfig {
     ///      cross-channel tile features for channels 0 and 1,
     /// 16 = mode 15 with extra source-domain and second-channel tile features,
     /// 17 = mode 16 with vectorized full-row Gram accumulation,
-    /// 18 = mode 17 with tile-centered residual map and channel weight scales).
+    /// 18 = mode 17 with tile-centered residual map and channel weight scales,
+    /// 19 = mode 18 with vectorized tile Gram ring updates).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2503,6 +2504,7 @@ pub struct Model<
     tile16_on: bool,
     tile17_on: bool,
     tile18_on: bool,
+    tile19_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -3381,6 +3383,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile16_on = flat_compact_on && config.flat_mode >= 16;
         let tile17_on = flat_compact_on && config.flat_mode >= 17;
         let tile18_on = flat_compact_on && config.flat_mode >= 18;
+        let tile19_on = flat_compact_on && config.flat_mode >= 19;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3828,6 +3831,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile16_on,
             tile17_on,
             tile18_on,
+            tile19_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
             t17_shift: if tile18_on {
@@ -8056,6 +8060,97 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
+    #[inline(always)]
+    fn tile19_solve_slot<const N: usize>(
+        &mut self,
+        slot: usize,
+        off_a: usize,
+        off_b: usize,
+    ) {
+        let asz = TILE14_MAXF * TILE14_MAXF;
+        let ring_slot_a = &self.tile14_ring_a[off_a..off_a + asz];
+        let ring_slot_b = &self.tile14_ring_b[off_b..off_b + N];
+        let tot_a = &self.tile14_tot_a[slot];
+        let tot_b = &self.tile14_tot_b[slot];
+        let mut chol = std::mem::MaybeUninit::<[[f64; N]; N]>::uninit();
+        let cp = chol.as_mut_ptr() as *mut f64;
+        unsafe {
+            for i in 0..N {
+                for j in 0..=i {
+                    let idx = j * TILE14_MAXF + i;
+                    let mut sum = tot_a[idx].wrapping_add(ring_slot_a[idx]) as f64;
+                    if i == j { sum += 0.5; }
+                    let rowa = cp.add(i * N);
+                    let rowb = cp.add(j * N);
+                    let mut k = 0usize;
+                    while k + 4 <= j {
+                        sum -= *rowa.add(k) * *rowb.add(k);
+                        sum -= *rowa.add(k + 1) * *rowb.add(k + 1);
+                        sum -= *rowa.add(k + 2) * *rowb.add(k + 2);
+                        sum -= *rowa.add(k + 3) * *rowb.add(k + 3);
+                        k += 4;
+                    }
+                    while k < j {
+                        sum -= *rowa.add(k) * *rowb.add(k);
+                        k += 1;
+                    }
+                    if i == j {
+                        *cp.add(i * N + j) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
+                    } else {
+                        *cp.add(i * N + j) = sum / *cp.add(j * N + j);
+                    }
+                }
+            }
+            let mut y_un = std::mem::MaybeUninit::<[f64; N]>::uninit();
+            let yp = y_un.as_mut_ptr() as *mut f64;
+            for i in 0..N {
+                let mut sum = tot_b[i].wrapping_add(ring_slot_b[i]) as f64;
+                let rowi = cp.add(i * N);
+                let mut k = 0usize;
+                while k + 4 <= i {
+                    sum -= *rowi.add(k) * *yp.add(k);
+                    sum -= *rowi.add(k + 1) * *yp.add(k + 1);
+                    sum -= *rowi.add(k + 2) * *yp.add(k + 2);
+                    sum -= *rowi.add(k + 3) * *yp.add(k + 3);
+                    k += 4;
+                }
+                while k < i {
+                    sum -= *rowi.add(k) * *yp.add(k);
+                    k += 1;
+                }
+                *yp.add(i) = sum / *rowi.add(i);
+            }
+            let mut wv_un = std::mem::MaybeUninit::<[f64; N]>::uninit();
+            let wp = wv_un.as_mut_ptr() as *mut f64;
+            for i in (0..N).rev() {
+                let mut sum = *yp.add(i);
+                let mut k = i + 1;
+                while k + 4 <= N {
+                    sum -= *cp.add(k * N + i) * *wp.add(k);
+                    sum -= *cp.add((k + 1) * N + i) * *wp.add(k + 1);
+                    sum -= *cp.add((k + 2) * N + i) * *wp.add(k + 2);
+                    sum -= *cp.add((k + 3) * N + i) * *wp.add(k + 3);
+                    k += 4;
+                }
+                while k < N {
+                    sum -= *cp.add(k * N + i) * *wp.add(k);
+                    k += 1;
+                }
+                *wp.add(i) = sum / *cp.add(i * N + i);
+            }
+            let ci = slot % 3;
+            let sh = self.t17_shift[ci];
+            let scale = (1i64 << sh) as f64;
+            let base = slot * TILE14_MAXF;
+            for k in 0..N {
+                self.tile14_w[base + k] = (*wp.add(k) * scale)
+                    .round()
+                    .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64)
+                    as i32;
+            }
+        }
+    }
+
     fn tile15_solve_slot<const N: usize>(
         &mut self,
         slot: usize,
@@ -8139,6 +8234,82 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    #[inline(always)]
+    unsafe fn tile19_roll_slot<const N: usize>(
+        row_a: *mut i32,
+        row_b: *mut i32,
+        tot_a: *mut i32,
+        tot_b: *mut i32,
+        ring_a: *mut i32,
+        ring_b: *mut i32,
+        have_old: bool,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let zero = vdupq_n_s32(0);
+            if have_old {
+                for i in 0..N {
+                    let base = i * TILE14_MAXF;
+                    let mut j = 0usize;
+                    while j + 4 <= N {
+                        let v = vld1q_s32(row_a.add(base + j));
+                        let old = vld1q_s32(ring_a.add(base + j));
+                        let t = vld1q_s32(tot_a.add(base + j));
+                        let nt = vsubq_s32(vaddq_s32(t, v), old);
+                        vst1q_s32(tot_a.add(base + j), nt);
+                        vst1q_s32(ring_a.add(base + j), v);
+                        vst1q_s32(row_a.add(base + j), zero);
+                        j += 4;
+                    }
+                    while j < N {
+                        let k = base + j;
+                        let v = *row_a.add(k);
+                        let old = *ring_a.add(k);
+                        *tot_a.add(k) = (*tot_a.add(k)).wrapping_add(v).wrapping_sub(old);
+                        *ring_a.add(k) = v;
+                        *row_a.add(k) = 0;
+                        j += 1;
+                    }
+                    let v = *row_b.add(i);
+                    let old = *ring_b.add(i);
+                    *tot_b.add(i) = (*tot_b.add(i)).wrapping_add(v).wrapping_sub(old);
+                    *ring_b.add(i) = v;
+                    *row_b.add(i) = 0;
+                }
+            } else {
+                for i in 0..N {
+                    let base = i * TILE14_MAXF;
+                    let mut j = 0usize;
+                    while j + 4 <= N {
+                        let v = vld1q_s32(row_a.add(base + j));
+                        let t = vld1q_s32(tot_a.add(base + j));
+                        vst1q_s32(tot_a.add(base + j), vaddq_s32(t, v));
+                        vst1q_s32(ring_a.add(base + j), v);
+                        vst1q_s32(row_a.add(base + j), zero);
+                        j += 4;
+                    }
+                    while j < N {
+                        let k = base + j;
+                        let v = *row_a.add(k);
+                        *tot_a.add(k) = (*tot_a.add(k)).wrapping_add(v);
+                        *ring_a.add(k) = v;
+                        *row_a.add(k) = 0;
+                        j += 1;
+                    }
+                    let v = *row_b.add(i);
+                    *tot_b.add(i) = (*tot_b.add(i)).wrapping_add(v);
+                    *ring_b.add(i) = v;
+                    *row_b.add(i) = 0;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::tile15_roll_slot::<N>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old);
+        }
+    }
+
     fn tile15_begin_row(&mut self, y: usize) {
         let slots = self.tile14_w.len() / TILE14_MAXF;
         if slots == 0 { return; }
@@ -8182,7 +8353,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tot_b = self.tile14_tot_b[slot].as_mut_ptr();
                 let ring_a = self.tile14_ring_a.as_mut_ptr().add(off_a);
                 let ring_b = self.tile14_ring_b.as_mut_ptr().add(off_b);
-                if self.tile16_on {
+                if self.tile19_on {
+                    match slot % 3 {
+                        0 => Self::tile19_roll_slot::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => Self::tile19_roll_slot::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => Self::tile19_roll_slot::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
+                } else if self.tile16_on {
                     match slot % 3 {
                         0 => Self::tile15_roll_slot::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
                         1 => Self::tile15_roll_slot::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
@@ -8200,7 +8377,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for slot in 0..slots {
             let off_a = ring_base_a + slot * asz;
             let off_b = ring_base_b + slot * TILE14_MAXF;
-            if self.tile16_on {
+            if self.tile19_on {
+                match slot % 3 {
+                    0 => self.tile19_solve_slot::<21>(slot, off_a, off_b),
+                    1 => self.tile19_solve_slot::<22>(slot, off_a, off_b),
+                    _ => self.tile19_solve_slot::<28>(slot, off_a, off_b),
+                }
+            } else if self.tile16_on {
                 match slot % 3 {
                     0 => self.tile15_solve_slot::<21>(slot, off_a, off_b),
                     1 => self.tile15_solve_slot::<22>(slot, off_a, off_b),
