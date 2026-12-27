@@ -6320,7 +6320,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// R40: fill the source-domain neighbourhood cache once for pixel (x,y).
     /// Neighbours are fully decoded; the current pixel's unknown bytes are
     /// never read. Raw rows are accumulated as pixels finish.
-    #[inline]
+    #[inline(always)]
     fn fill_source_cache(
         &mut self,
         f: &Frame,
@@ -6335,6 +6335,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_cur.resize(w, 0);
         }
         let ch = f.ch;
+        if interior && x >= 5 && ch >= 3 {
+            let idx = (y * w + x - 1) * ch;
+            let ptr = f.img.samples.as_ptr();
+            let l = unsafe {
+                let s0 = l_stored & 0xff;
+                let s1 = *ptr.add(idx + 1) as u32;
+                let s2 = *ptr.add(idx + 2) as u32;
+                let a = if ch >= 4 { *ptr.add(idx + 3) as u32 } else { 0 };
+                ((s0.wrapping_add(s1)) & 0xff)
+                    | ((s1 & 0xff) << 8)
+                    | (((s2.wrapping_add(s1)) & 0xff) << 16)
+                    | ((a & 0xff) << 24)
+            };
+            self.raw_cur[x - 1] = l;
+            let u = self.raw_prev[x];
+            let ul = self.raw_prev[x - 1];
+            let ur = self.raw_prev[x + 1];
+            let raw_high = raw_activity_high(l, u, ul);
+            let med = med_packed(l, u, ul, ch);
+            self.phase_xm = if self.phase_xm == 2 { 0 } else { self.phase_xm + 1 };
+            let phase = self.phase_xm + 3 * self.phase_ym;
+            self.src_cache = SourceCache {
+                valid: true,
+                x,
+                y,
+                l,
+                u,
+                ul,
+                ur,
+                med,
+                raw_high,
+                phase,
+            };
+            return;
+        }
         let pack = |raw: [u32; 4]| -> u32 {
             (raw[0] & 0xff)
                 | ((raw[1] & 0xff) << 8)
@@ -7775,35 +7810,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let d0 = pc2_cur as i32;
             if v3 {
                 let med_raw = self.src_cache.med;
-                let er = if v7_blue_interior {
-                    b7_er
+                let (er, blue_med, eg) = if v7_blue_interior {
+                    (b7_er, b7_med, b7_eg)
                 } else {
-                    flat_b(d0 + g0) - (med_raw & 0xff) as i32
-                };
-                let blue_med = if v7_blue_interior {
-                    b7_med
-                } else {
-                    ((med_raw >> 16) & 0xff) as i32
+                    (
+                        flat_b(d0 + g0) - (med_raw & 0xff) as i32,
+                        ((med_raw >> 16) & 0xff) as i32,
+                        g0 - ((med_raw >> 8) & 0xff) as i32,
+                    )
                 };
                 let mut e = er;
                 let mut eg_v6 = 0i32;
                 if v4 {
-                    let eg = if v7_blue_interior {
-                        b7_eg
-                    } else {
-                        g0 - ((med_raw >> 8) & 0xff) as i32
-                    };
                     blue_ev_m1b = (er - eg).abs() > 3;
                     e = eg + (er - eg).clamp(-3, 3);
                     if v6 {
                         eg_v6 = eg;
                     }
                 } else if v6 {
-                    eg_v6 = if v7_blue_interior {
-                        b7_eg
-                    } else {
-                        g0 - ((med_raw >> 8) & 0xff) as i32
-                    };
+                    eg_v6 = eg;
                 }
                 if v6 {
                     blue_eg = eg_v6;
@@ -7986,17 +8011,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         f.get(xi - 1, yi - 1, 0) as i32,
                     )
                 };
-                let eps = [l, u, ur, ul];
-                let gs = [g_l, g_u, g_ur, g_ul];
-                let ds = [d_l, d_u, d_ur, d_ul];
-                let mut best = eps[0];
-                let mut best_cost = 2 * (g0 - gs[0]).abs() + flat_s(d0 - ds[0]).abs();
-                for k in 1..4 {
-                    let cost = 2 * (g0 - gs[k]).abs() + flat_s(d0 - ds[k]).abs();
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best = eps[k];
-                    }
+                let mut best = l;
+                let mut best_cost = 2 * (g0 - g_l).abs() + flat_s(d0 - d_l).abs();
+                let cost = 2 * (g0 - g_u).abs() + flat_s(d0 - d_u).abs();
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = u;
+                }
+                let cost = 2 * (g0 - g_ur).abs() + flat_s(d0 - d_ur).abs();
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = ur;
+                }
+                let cost = 2 * (g0 - g_ul).abs() + flat_s(d0 - d_ul).abs();
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = ul;
                 }
                 best_cost_out = best_cost;
                 best

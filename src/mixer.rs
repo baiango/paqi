@@ -35,17 +35,17 @@ fn dot_i64(ws: &[i32], xs: &[i32]) -> i64 {
             let x0 = vld1q_s32(xp.add(i));
             let w1 = vld1q_s32(wp.add(i + 4));
             let x1 = vld1q_s32(xp.add(i + 4));
-            acc0 = vaddq_s64(acc0, vmull_s32(vget_low_s32(w0), vget_low_s32(x0)));
-            acc1 = vaddq_s64(acc1, vmull_high_s32(w0, x0));
-            acc2 = vaddq_s64(acc2, vmull_s32(vget_low_s32(w1), vget_low_s32(x1)));
-            acc3 = vaddq_s64(acc3, vmull_high_s32(w1, x1));
+            acc0 = vmlal_s32(acc0, vget_low_s32(w0), vget_low_s32(x0));
+            acc1 = vmlal_high_s32(acc1, w0, x0);
+            acc2 = vmlal_s32(acc2, vget_low_s32(w1), vget_low_s32(x1));
+            acc3 = vmlal_high_s32(acc3, w1, x1);
             i += 8;
         }
         while i + 4 <= n {
             let w = vld1q_s32(wp.add(i));
             let x = vld1q_s32(xp.add(i));
-            acc0 = vaddq_s64(acc0, vmull_s32(vget_low_s32(w), vget_low_s32(x)));
-            acc1 = vaddq_s64(acc1, vmull_high_s32(w, x));
+            acc0 = vmlal_s32(acc0, vget_low_s32(w), vget_low_s32(x));
+            acc1 = vmlal_high_s32(acc1, w, x);
             i += 4;
         }
         let acc01 = vaddq_s64(acc0, acc1);
@@ -185,6 +185,49 @@ fn update_weights(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
             }
             _ => {}
         }
+        if (8..=24).contains(&lr_shift) {
+            // Adaptive/general learning-rate shifts: NEON has a single
+            // variable arithmetic-shift instruction (negative count = right
+            // shift), so arbitrary shifts stay vectorised and match the
+            // scalar `(err * x) >> lr_shift` result bit for bit.
+            unsafe {
+                use std::arch::aarch64::*;
+                let verr = vdupq_n_s32(err);
+                let vsh = vdupq_n_s32(-(lr_shift as i32));
+                let vlo = vdupq_n_s32(-(1 << 22));
+                let vhi = vdupq_n_s32(1 << 22);
+                let wp = ws.as_mut_ptr();
+                let xp = xs.as_ptr();
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    let w0 = vld1q_s32(wp.add(i));
+                    let x0 = vld1q_s32(xp.add(i));
+                    let w1 = vld1q_s32(wp.add(i + 4));
+                    let x1 = vld1q_s32(xp.add(i + 4));
+                    let d0 = vshlq_s32(vmulq_s32(verr, x0), vsh);
+                    let d1 = vshlq_s32(vmulq_s32(verr, x1), vsh);
+                    let n0 = vminq_s32(vmaxq_s32(vaddq_s32(w0, d0), vlo), vhi);
+                    let n1 = vminq_s32(vmaxq_s32(vaddq_s32(w1, d1), vlo), vhi);
+                    vst1q_s32(wp.add(i), n0);
+                    vst1q_s32(wp.add(i + 4), n1);
+                    i += 8;
+                }
+                while i + 4 <= n {
+                    let w = vld1q_s32(wp.add(i));
+                    let x = vld1q_s32(xp.add(i));
+                    let d = vshlq_s32(vmulq_s32(verr, x), vsh);
+                    let nw = vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi);
+                    vst1q_s32(wp.add(i), nw);
+                    i += 4;
+                }
+                while i < n {
+                    let d = (err * *xp.add(i)) >> lr_shift;
+                    *wp.add(i) = (*wp.add(i) + d).clamp(-(1 << 22), 1 << 22);
+                    i += 1;
+                }
+                return;
+            }
+        }
     }
     for i in 0..n {
         let d = (err * xs[i]) >> lr_shift;
@@ -288,9 +331,11 @@ impl Mixer {
         if threshold == 0 || fine == coarse || coarse >= self.n_sets {
             return fine;
         }
-        let c = self.use_count[fine];
+        let c = unsafe { *self.use_count.get_unchecked(fine) };
         if c < threshold {
-            self.use_count[fine] = c + 1;
+            unsafe {
+                *self.use_count.get_unchecked_mut(fine) = c + 1;
+            }
             let n = self.n;
             let fb = fine * n;
             let cb = coarse * n;
@@ -364,12 +409,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
                 }};
             }
             dot_step!(0);
@@ -678,7 +723,7 @@ impl Mixer {
     /// range, using a single variable-shift vector path.
     #[inline(always)]
     pub fn update_n4_lr(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
-        debug_assert!(self.n == 4 && inputs.len() >= 4 && lr_shift == 12 || lr_shift == 13);
+        debug_assert!(self.n == 4 && inputs.len() >= 4 && (lr_shift == 12 || lr_shift == 13));
         let err = bit as i32 * 4096 - self.pr;
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -898,6 +943,79 @@ mod tests {
             b.update_with(bit, &inputs);
             assert_eq!(a.pr, b.pr);
             assert_eq!(a.w, b.w, "weights diverge at step {step}");
+        }
+    }
+
+    #[test]
+    fn generic_simd_dot_and_update_match_scalar_all_n_and_shifts() {
+        let mut seed = 0x51A7_3C2Du64;
+        let mut next = |limit: u64| -> u64 {
+            seed = seed
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (seed >> 32) % limit
+        };
+        for n in [
+            1usize, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 23, 24, 31, 32, 33, 47,
+            48, 64, 65,
+        ] {
+            let mut m = Mixer::with_lr(n, 3, 12);
+            m.sel = 2;
+            let inputs: Vec<i32> = (0..n)
+                .map(|_| (next(4097) as i32) - 2048)
+                .collect();
+            // Test positions across the full clamp boundary, including
+            // values that exercise saturation and negative rounding.
+            for lane in 0..n {
+                m.w[2 * n + lane] = match lane % 5 {
+                    0 => (1 << 22) - (next(3) as i32),
+                    1 => -(1 << 22) + (next(3) as i32),
+                    2 => 0,
+                    _ => (next(4097) as i32) - 2048,
+                };
+            }
+            let extra = (next(4097) as i32) - 2048;
+            let dot: i64 = (0..n)
+                .map(|i| (m.w[2 * n + i] as i64) * (inputs[i] as i64))
+                .sum();
+            let want_p = m.squash_logit((dot >> 16) as i32 + extra);
+            assert_eq!(m.predict_with_logit(&inputs, extra), want_p, "n={n}");
+            assert_eq!(m.pr, want_p);
+            for shift in 8..=24u32 {
+                let bit = (next(2) as u32) & 1;
+                let err = bit as i32 * 4096 - m.pr;
+                let mut expect: Vec<i32> = (0..n)
+                    .map(|i| {
+                        let d = (err * inputs[i]) >> shift;
+                        (m.w[2 * n + i] + d).clamp(-(1 << 22), 1 << 22)
+                    })
+                    .collect();
+                m.update_with_shift(bit, &inputs, shift);
+                for i in 0..n {
+                    assert_eq!(m.w[2 * n + i], expect[i], "n={n} shift={shift} i={i}");
+                }
+                // Also verify the default-lr_shift update path for shifts in
+                // the constructor's allowed range.
+                m.lr_shift = shift;
+                let err2 = bit as i32 * 4096 - m.pr;
+                expect = (0..n)
+                    .map(|i| {
+                        let d = (err2 * inputs[i]) >> shift;
+                        (m.w[2 * n + i] + d).clamp(-(1 << 22), 1 << 22)
+                    })
+                    .collect();
+                m.update_with(bit, &inputs);
+                for i in 0..n {
+                    assert_eq!(m.w[2 * n + i], expect[i], "default n={n} shift={shift} i={i}");
+                }
+            }
+            // All-zero inputs and extreme scales remain exact.
+            let zeros = vec![0i32; n];
+            let dot0: i64 = (0..n).map(|i| m.w[2 * n + i] as i64 * zeros[i] as i64).sum();
+            assert_eq!(
+                m.predict_with_logit(&zeros, -17),
+                m.squash_logit((dot0 >> 16) as i32 - 17)
+            );
         }
     }
 

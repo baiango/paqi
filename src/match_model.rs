@@ -497,7 +497,7 @@ impl MatchModel {
     /// and all vertical/probe domains are structurally absent. Produces the
     /// exact same state and predictions as the general path with
     /// `match_lite == 3`.
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn begin_byte_lite(&mut self) {
         let pos = self.buf.len();
         debug_assert_eq!(self.dbuf.len(), pos);
