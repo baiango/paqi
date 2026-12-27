@@ -174,7 +174,18 @@ pub struct ModelConfig {
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
     ///      an exact four-neighbour channel-0 slot-13 context,
     /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
-    ///      per-tile linear predictor residual map).
+    ///      per-tile linear predictor residual map,
+    /// 12 = mode 11 with per-row causal tile weight refits from decoded rows,
+    /// 13 = mode 12 with row-weighted local tile Gram forgetting,
+    /// 14 = mode 13 with a 26-feature sliding-window tile predictor, wider
+    ///      tile stride, per-row weight-2 recency and tuned precision,
+    /// 15 = mode 14 with specialized tile Gram update/solve and added
+    ///      cross-channel tile features for channels 0 and 1,
+    /// 16 = mode 15 with extra source-domain and second-channel tile features,
+    /// 17 = mode 16 with vectorized full-row Gram accumulation,
+    /// 18 = mode 17 with tile-centered residual map and channel weight scales,
+    /// 19 = mode 18 with vectorized tile Gram ring updates,
+    /// 20 = mode 19 with tile-prediction high bits in mixer gate state).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1045,6 +1056,1541 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 /// V21 per-predictor causal residual CDF map geometry.
 const FLAT_RM_PREDS: usize = 5;
 const FLAT_TILE_SIZE: usize = 16;
+const TILE14_MAXF: usize = 30;
+const TILE14_FIT_ROWS: usize = 9;
+const TILE14_STRIDE: usize = 32;
+const TILE14_SHIFT: i32 = 10;
+const TILE14_CLAMP: i32 = 8192;
+const TILE14_F0: [u8; 14] = [0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 16, 18, 19, 20];
+const TILE14_F1: [u8; 17] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 5, 6, 7, 26, 27, 28, 29,
+];
+const TILE14_F0_V15: [u8; 18] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 16, 18, 19, 20, 17, 21, 22, 23,
+];
+const TILE14_F1_V15: [u8; 21] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 5, 6, 7, 26, 27, 28, 29, 17, 21, 22, 23,
+];
+const TILE14_F2: [u8; 26] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 5, 6, 7, 10, 11, 12,
+    16, 18, 19, 20, 26, 27, 28, 29, 30, 31,
+];
+const TILE14_DEFAULT: [i32; 8] = [88, -48, 44, -4, 0, -40, 0, -18];
+const TILE14_GA_LEN: usize = 448;
+const TILE14_B_LEN: usize = 28;
+const TILE14_GA_OFF: [usize; 28] = [
+    0, 28, 56, 84, 112, 136, 160, 184, 208, 228, 248, 268, 288, 304, 320, 336,
+    352, 364, 376, 388, 400, 408, 416, 424, 432, 436, 440, 444,
+];
+const TILE14_CHOL_OFF: [usize; 28] = [
+    0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78, 91, 105, 120, 136, 153,
+    171, 190, 210, 231, 253, 276, 300, 325, 351, 378,
+];
+
+/// Vector integer dot product for a padded 14/17/26-feature tile row.
+#[inline(always)]
+fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let fp = f.as_ptr();
+        let mut acc = vdupq_n_s32(0);
+        for c in 0..((NF + 3) / 4) {
+            let off = c * 4;
+            acc = vaddq_s32(acc, vmulq_s32(vld1q_s32(w.add(off)), vld1q_s32(fp.add(off))));
+        }
+        vgetq_lane_s32::<0>(acc)
+            + vgetq_lane_s32::<1>(acc)
+            + vgetq_lane_s32::<2>(acc)
+            + vgetq_lane_s32::<3>(acc)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unsafe {
+            let mut d = 0i32;
+            for k in 0..NF {
+                d += *w.add(k) * f[k];
+            }
+            d
+        }
+    }
+}
+
+#[inline(always)]
+fn flat_tile14_add_14(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..14 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..14 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_17(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..17 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..17 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_18(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..18 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..18 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_21(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..21 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..21 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_22(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+            aadd!(48, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+            aadd!(152, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+            aadd!(240, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+            aadd!(312, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+            aadd!(368, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(408, 21, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..22 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..22 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_26(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        badd!(24);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+            aadd!(24, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+            aadd!(48, 21, fi);
+            aadd!(52, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+            aadd!(76, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+            aadd!(104, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+            aadd!(132, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+            aadd!(152, 21, fi);
+            aadd!(156, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+            aadd!(176, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+            aadd!(200, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+            aadd!(224, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+            aadd!(240, 21, fi);
+            aadd!(244, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+            aadd!(260, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+            aadd!(280, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+            aadd!(300, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+            aadd!(312, 21, fi);
+            aadd!(316, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+            aadd!(328, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+            aadd!(344, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+            aadd!(360, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+            aadd!(368, 21, fi);
+            aadd!(372, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+            aadd!(380, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+            aadd!(392, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+            aadd!(404, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(408, 21, fi);
+            aadd!(412, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(22));
+            aadd!(416, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(23));
+            aadd!(424, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(24));
+            aadd!(432, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(25));
+            aadd!(436, 25, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..26 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..26 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_28(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        badd!(24);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+            aadd!(24, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+            aadd!(48, 21, fi);
+            aadd!(52, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+            aadd!(76, 22, fi);
+            aadd!(80, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+            aadd!(104, 23, fi);
+            aadd!(108, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+            aadd!(132, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+            aadd!(152, 21, fi);
+            aadd!(156, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+            aadd!(176, 22, fi);
+            aadd!(180, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+            aadd!(200, 23, fi);
+            aadd!(204, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+            aadd!(224, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+            aadd!(240, 21, fi);
+            aadd!(244, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+            aadd!(260, 22, fi);
+            aadd!(264, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+            aadd!(280, 23, fi);
+            aadd!(284, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+            aadd!(300, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+            aadd!(312, 21, fi);
+            aadd!(316, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+            aadd!(328, 22, fi);
+            aadd!(332, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+            aadd!(344, 23, fi);
+            aadd!(348, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+            aadd!(360, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+            aadd!(368, 21, fi);
+            aadd!(372, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+            aadd!(380, 22, fi);
+            aadd!(384, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+            aadd!(392, 23, fi);
+            aadd!(396, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+            aadd!(404, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(408, 21, fi);
+            aadd!(412, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(22));
+            aadd!(416, 22, fi);
+            aadd!(420, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(23));
+            aadd!(424, 23, fi);
+            aadd!(428, 27, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(24));
+            aadd!(432, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(25));
+            aadd!(436, 25, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(26));
+            aadd!(440, 26, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(27));
+            aadd!(444, 27, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..28 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..28 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+/// Roll one slot's completed row into the 9-row ring/sliding totals, then
+/// solve its packed Cholesky system with the newest row weighted twice.
+#[inline(always)]
+fn tile14_roll_solve<const NF: usize>(
+    row_a: &mut [i32; TILE14_GA_LEN],
+    row_b: &mut [i32; TILE14_B_LEN],
+    tot_a: &mut [i32; TILE14_GA_LEN],
+    tot_b: &mut [i32; TILE14_B_LEN],
+    ring_a: &mut [i32],
+    ring_b: &mut [i32],
+    w_out: &mut [i32],
+    have_old: bool,
+    shift: i32,
+) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let zero = vdupq_n_s32(0);
+        let rap = row_a.as_mut_ptr();
+        let tap = tot_a.as_mut_ptr();
+        let rga = ring_a.as_mut_ptr();
+        for i in 0..NF {
+            let off = *TILE14_GA_OFF.get_unchecked(i);
+            for c in 0..((NF - i + 3) / 4) {
+                let idx = off + c * 4;
+                let v = vld1q_s32(rap.add(idx));
+                let tot = vld1q_s32(tap.add(idx));
+                let nt = if have_old {
+                    let old = vld1q_s32(rga.add(idx));
+                    vsubq_s32(vaddq_s32(tot, v), old)
+                } else {
+                    vaddq_s32(tot, v)
+                };
+                vst1q_s32(tap.add(idx), nt);
+                vst1q_s32(rga.add(idx), v);
+                vst1q_s32(rap.add(idx), zero);
+            }
+        }
+        let rbp = row_b.as_mut_ptr();
+        let tbp = tot_b.as_mut_ptr();
+        let rgb = ring_b.as_mut_ptr();
+        for c in 0..((NF + 3) / 4) {
+            let idx = c * 4;
+            let v = vld1q_s32(rbp.add(idx));
+            let tot = vld1q_s32(tbp.add(idx));
+            let nt = if have_old {
+                let old = vld1q_s32(rgb.add(idx));
+                vsubq_s32(vaddq_s32(tot, v), old)
+            } else {
+                vaddq_s32(tot, v)
+            };
+            vst1q_s32(tbp.add(idx), nt);
+            vst1q_s32(rgb.add(idx), v);
+            vst1q_s32(rbp.add(idx), zero);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..NF {
+            let off = TILE14_GA_OFF[i];
+            for j in i..NF {
+                let k = off + j - i;
+                let v = row_a[k];
+                let old = if have_old { ring_a[k] } else { 0 };
+                tot_a[k] = tot_a[k].wrapping_add(v).wrapping_sub(old);
+                ring_a[k] = v;
+                row_a[k] = 0;
+            }
+            let v = row_b[i];
+            let old = if have_old { ring_b[i] } else { 0 };
+            tot_b[i] = tot_b[i].wrapping_add(v).wrapping_sub(old);
+            ring_b[i] = v;
+            row_b[i] = 0;
+        }
+    }
+    let mut aug = [0f64; TILE14_GA_LEN];
+    let mut chol = [0f64; 406];
+    let mut rhs = [0f64; TILE14_MAXF];
+    let mut y = [0f64; TILE14_MAXF];
+    let mut wv = [0f64; TILE14_MAXF];
+    unsafe {
+        let augp = aug.as_mut_ptr();
+        let rhsp = rhs.as_mut_ptr();
+        for i in 0..NF {
+            let off = *TILE14_GA_OFF.get_unchecked(i);
+            let mut j = i;
+            while j < NF {
+                let idx = off + (j - i);
+                *augp.add(idx) = (*tot_a.get_unchecked(idx))
+                    .wrapping_add(*ring_a.get_unchecked(idx)) as f64;
+                j += 1;
+            }
+            *augp.add(off) += 0.5;
+            *rhsp.add(i) = (*tot_b.get_unchecked(i))
+                .wrapping_add(*ring_b.get_unchecked(i)) as f64;
+        }
+        let cp = chol.as_mut_ptr();
+        for i in 0..NF {
+            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
+            let mut j = 0;
+            while j <= i {
+                let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
+                let mut sum = *augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j));
+                let mut k = 0;
+                while k + 4 <= j {
+                    sum -= *cp.add(lioff + k) * *cp.add(ljoff + k);
+                    sum -= *cp.add(lioff + k + 1) * *cp.add(ljoff + k + 1);
+                    sum -= *cp.add(lioff + k + 2) * *cp.add(ljoff + k + 2);
+                    sum -= *cp.add(lioff + k + 3) * *cp.add(ljoff + k + 3);
+                    k += 4;
+                }
+                while k < j {
+                    sum -= *cp.add(lioff + k) * *cp.add(ljoff + k);
+                    k += 1;
+                }
+                if i == j {
+                    *cp.add(lioff + i) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
+                } else {
+                    *cp.add(lioff + j) = sum / *cp.add(ljoff + j);
+                }
+                j += 1;
+            }
+        }
+        let yp = y.as_mut_ptr();
+        for i in 0..NF {
+            let mut sum = *rhsp.add(i);
+            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
+            let mut k = 0;
+            while k + 4 <= i {
+                sum -= *cp.add(lioff + k) * *yp.add(k);
+                sum -= *cp.add(lioff + k + 1) * *yp.add(k + 1);
+                sum -= *cp.add(lioff + k + 2) * *yp.add(k + 2);
+                sum -= *cp.add(lioff + k + 3) * *yp.add(k + 3);
+                k += 4;
+            }
+            while k < i {
+                sum -= *cp.add(lioff + k) * *yp.add(k);
+                k += 1;
+            }
+            *yp.add(i) = sum / *cp.add(lioff + i);
+        }
+        let wvp = wv.as_mut_ptr();
+        let mut i = NF;
+        while i > 0 {
+            i -= 1;
+            let mut sum = *yp.add(i);
+            let mut k = i + 1;
+            while k + 4 <= NF {
+                sum -= *cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) * *wvp.add(k);
+                sum -= *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) * *wvp.add(k + 1);
+                sum -= *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) * *wvp.add(k + 2);
+                sum -= *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) * *wvp.add(k + 3);
+                k += 4;
+            }
+            while k < NF {
+                sum -= *cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) * *wvp.add(k);
+                k += 1;
+            }
+            *wvp.add(i) = sum / *cp.add(*TILE14_CHOL_OFF.get_unchecked(i) + i);
+        }
+        let scale = (1i64 << shift) as f64;
+        let lo = -(TILE14_CLAMP as f64);
+        let hi = TILE14_CLAMP as f64;
+        let wp = w_out.as_mut_ptr();
+        for k in 0..NF {
+            *wp.add(k) = (*wvp.add(k) * scale).round().clamp(lo, hi) as i32;
+        }
+    }
+}
+const FLAT_TILE_GA_LEN: usize = 40;
+const FLAT_TILE_GA_OFF: [usize; 8] = [0, 8, 15, 21, 26, 30, 33, 35];
+const FLAT_TILE_GA_MAP: [[u8; 8]; 8] = [
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [1, 8, 9, 10, 11, 12, 13, 14],
+    [2, 9, 15, 16, 17, 18, 19, 20],
+    [3, 10, 16, 21, 22, 23, 24, 25],
+    [4, 11, 17, 22, 26, 27, 28, 29],
+    [5, 12, 18, 23, 27, 30, 31, 32],
+    [6, 13, 19, 24, 28, 31, 33, 34],
+    [7, 14, 20, 25, 29, 32, 34, 35],
+];
+
+/// Accumulate one decoded byte's outer product into a packed upper-triangular
+/// 8x8 Gram matrix and RHS vector. Features 5..8 are identically zero for
+/// planar streams and channel 0, so only the 5x5 leading block is updated.
+#[inline(always)]
+fn flat_tile_gram_add<const CW: i32>(
+    ga: &mut [i32; FLAT_TILE_GA_LEN],
+    gb: &mut [i32; 8],
+    f: &[i32; 12],
+    t: i32,
+    nfeat: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let fp = f.as_ptr();
+        let tv = vdupq_n_s32(t);
+        let vcw = vdupq_n_s32(CW);
+        let gbp = gb.as_mut_ptr();
+        let fv0 = vld1q_s32(fp);
+        let p0 = vmulq_s32(fv0, tv);
+        let p0 = if CW == 1 { p0 } else { vmulq_s32(p0, vcw) };
+        vst1q_s32(gbp, vaddq_s32(vld1q_s32(gbp), p0));
+        if nfeat == 8 {
+            let fv1 = vld1q_s32(fp.add(4));
+            let p1 = vmulq_s32(fv1, tv);
+            let p1 = if CW == 1 { p1 } else { vmulq_s32(p1, vcw) };
+            vst1q_s32(gbp.add(4), vaddq_s32(vld1q_s32(gbp.add(4)), p1));
+        } else {
+            *gbp.add(4) += *fp.add(4) * t * CW;
+        }
+        let gp = ga.as_mut_ptr();
+        macro_rules! add_chunk {
+            ($dst:expr, $jstart:expr, $fi:expr) => {{
+                let fav = vld1q_s32(fp.add($jstart));
+                let fi = vdupq_n_s32(*fp.add($fi));
+                let prod = vmulq_s32(fav, fi);
+                let prod = if CW == 1 { prod } else { vmulq_s32(prod, vcw) };
+                let cur = vld1q_s32(gp.add($dst));
+                vst1q_s32(gp.add($dst), vaddq_s32(cur, prod));
+            }};
+        }
+        if nfeat == 8 {
+            add_chunk!(0, 0, 0);
+            add_chunk!(4, 4, 0);
+            add_chunk!(8, 1, 1);
+            add_chunk!(12, 5, 1);
+            add_chunk!(15, 2, 2);
+            add_chunk!(19, 6, 2);
+            add_chunk!(21, 3, 3);
+            add_chunk!(25, 7, 3);
+            add_chunk!(26, 4, 4);
+            add_chunk!(30, 5, 5);
+            add_chunk!(33, 6, 6);
+            add_chunk!(35, 7, 7);
+        } else {
+            add_chunk!(0, 0, 0);
+            *gp.add(4) += *fp.add(0) * *fp.add(4) * CW;
+            add_chunk!(8, 1, 1);
+            add_chunk!(15, 2, 2);
+            add_chunk!(21, 3, 3);
+            add_chunk!(26, 4, 4);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..nfeat {
+            let fi = f[i];
+            gb[i] += fi * t * CW;
+            for j in i..nfeat {
+                ga[FLAT_TILE_GA_OFF[i] + j - i] += fi * f[j] * CW;
+            }
+        }
+    }
+}
+
+/// Apply the exact rounded 3/4 forgetting decay used by mode 13.
+#[inline(always)]
+fn flat_tile_decay_i32<const N: usize>(data: &mut [i32; N], count: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ptr = data.as_mut_ptr();
+        let vhalf = vdupq_n_s32(2);
+        let mut i = 0usize;
+        while i + 4 <= count {
+            let x = vld1q_s32(ptr.add(i));
+            let sign = vshrq_n_s32::<31>(x);
+            let ax = vsubq_s32(veorq_s32(x, sign), sign);
+            let d = vshrq_n_s32::<2>(vaddq_s32(ax, vhalf));
+            let ds = vsubq_s32(veorq_s32(d, sign), sign);
+            vst1q_s32(ptr.add(i), vsubq_s32(x, ds));
+            i += 4;
+        }
+        while i < count {
+            let x = *ptr.add(i) as i64;
+            let d = if x >= 0 { (x + 2) >> 2 } else { -((-x + 2) >> 2) };
+            *ptr.add(i) = (x - d) as i32;
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for v in data[..count].iter_mut() {
+            let x = *v as i64;
+            let d = if x >= 0 { (x + 2) >> 2 } else { -((-x + 2) >> 2) };
+            *v = (x - d) as i32;
+        }
+    }
+}
 const FLAT_RM_HIST: usize = 64;
 const FLAT_RM_HIST_V10: usize = 256;
 const FLAT_RM_ROW: usize = 257;
@@ -2459,6 +4005,35 @@ pub struct Model<
     flat_tile_w: Vec<i32>,
     flat_tile_cols: usize,
     flat_tile_pred: i32,
+    tile_row_ols: bool,
+    tile_ga: Vec<[i32; FLAT_TILE_GA_LEN]>,
+    tile_gb: Vec<[i32; 8]>,
+    tile_cur_feat: [i32; 12],
+    tile_cur_t: i32,
+    tile_cur_idx: usize,
+    tile_cw: i32,
+    tile_aw: i32,
+    tile_ridge: f64,
+    tile_dec: u32,
+    tile14_on: bool,
+    tile15_on: bool,
+    tile16_on: bool,
+    tile18_on: bool,
+    tile20_on: bool,
+    rescenter: bool,
+    flat_res_pbyte: u8,
+    t17_shift: [i32; 3],
+    tile14_w: Vec<i32>,
+    tile14_tot_a: Vec<[i32; TILE14_GA_LEN]>,
+    tile14_tot_b: Vec<[i32; TILE14_B_LEN]>,
+    tile14_row_a: Vec<[i32; TILE14_GA_LEN]>,
+    tile14_row_b: Vec<[i32; TILE14_B_LEN]>,
+    tile14_ring_a: Vec<i32>,
+    tile14_ring_b: Vec<i32>,
+    tile14_cur_feat: [i32; TILE14_B_LEN],
+    tile14_cur_t: i32,
+    tile14_cur_slot: usize,
+    tile14_cur_nf: usize,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3316,6 +4891,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v9 = flat_compact_on && config.flat_mode >= 9;
         let flat_model_v10 = flat_compact_on && config.flat_mode >= 10;
         let flat_tile_on = flat_compact_on && config.flat_mode >= 11;
+        let tile_row_ols = flat_compact_on && config.flat_mode >= 12;
+        let tile_row_local = flat_compact_on && config.flat_mode >= 13;
+        let tile14_on = flat_compact_on && config.flat_mode >= 14;
+        let tile15_on = flat_compact_on && config.flat_mode >= 15;
+        let tile16_on = flat_compact_on && config.flat_mode >= 16;
+        let tile18_on = flat_compact_on && config.flat_mode >= 18;
+        let tile20_on = flat_compact_on && config.flat_mode >= 20;
+        let tile_cw = if tile_row_local { 4 } else { 1 };
+        let tile_aw = 1;
+        let tile_ridge = 0.5;
+        let tile_dec = if tile_row_local { 2 } else { 0 };
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 {
@@ -3744,6 +5330,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_tile_w: Vec::new(),
             flat_tile_cols: 0,
             flat_tile_pred: 0,
+            tile_row_ols,
+            tile_ga: Vec::new(),
+            tile_gb: Vec::new(),
+            tile_cur_feat: [0; 12],
+            tile_cur_t: 0,
+            tile_cur_idx: 0,
+            tile_cw,
+            tile_aw,
+            tile_ridge,
+            tile_dec,
+            tile14_on,
+            tile15_on,
+            tile16_on,
+            tile18_on,
+            tile20_on,
+            rescenter: tile18_on,
+            flat_res_pbyte: 0,
+            t17_shift: if tile18_on {
+                [10, 9, 12]
+            } else {
+                [TILE14_SHIFT; 3]
+            },
+            tile14_w: Vec::new(),
+            tile14_tot_a: Vec::new(),
+            tile14_tot_b: Vec::new(),
+            tile14_row_a: Vec::new(),
+            tile14_row_b: Vec::new(),
+            tile14_ring_a: Vec::new(),
+            tile14_ring_b: Vec::new(),
+            tile14_cur_feat: [0; TILE14_B_LEN],
+            tile14_cur_t: 0,
+            tile14_cur_slot: 0,
+            tile14_cur_nf: 0,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -7235,9 +8854,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
-        if self.flat_tile_on {
+        if self.flat_tile_on && !self.tile14_on {
             self.flat_tile_cols = (width + FLAT_TILE_SIZE - 1) / FLAT_TILE_SIZE;
             self.flat_tile_w = vec![0i32; self.flat_tile_cols * 24];
+            if self.tile_row_ols {
+                self.tile_ga = vec![[0i32; FLAT_TILE_GA_LEN]; self.flat_tile_cols * 3];
+                self.tile_gb = vec![[0i32; 8]; self.flat_tile_cols * 3];
+            }
+        }
+        if self.tile14_on {
+            let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
+            self.flat_tile_cols = cols;
+            let slots = cols * 3;
+            self.tile14_w = vec![0i32; slots * TILE14_B_LEN];
+            self.tile14_tot_a = vec![[0i32; TILE14_GA_LEN]; slots];
+            self.tile14_tot_b = vec![[0i32; TILE14_B_LEN]; slots];
+            self.tile14_row_a = vec![[0i32; TILE14_GA_LEN]; slots];
+            self.tile14_row_b = vec![[0i32; TILE14_B_LEN]; slots];
+            self.tile14_ring_a = vec![0i32; TILE14_FIT_ROWS * slots * TILE14_GA_LEN];
+            self.tile14_ring_b = vec![0i32; TILE14_FIT_ROWS * slots * TILE14_B_LEN];
         }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
@@ -7727,6 +9362,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Fit per-tile linear predictor weights from the already decoded tile
     /// row above. Deterministic and identical on encoder and decoder.
     fn fit_flat_tile_row(&mut self, img: &ImageData, y: usize) {
+        debug_assert_eq!(self.tile_aw, 1);
         let w = img.width as usize;
         let ch = img.channels as usize;
         let ntx = self.flat_tile_cols;
@@ -7734,9 +9370,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if y == 0 || ch < 3 || w == 0 {
             for tx in 0..ntx {
                 for ci in 0..3 {
-                    let base = (tx * 3 + ci) * 8;
+                    let slot = tx * 3 + ci;
+                    let base = slot * 8;
                     for i in 0..8 {
                         self.flat_tile_w[base + i] = default[i];
+                    }
+                    if self.tile_row_ols {
+                        self.tile_ga[slot] = [0; FLAT_TILE_GA_LEN];
+                        self.tile_gb[slot] = [0; 8];
                     }
                 }
             }
@@ -7752,25 +9393,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let tile_w = x1 - x0;
             let interior = y0 >= 2 && x0 >= 2 && x1 < w;
             for ci in 0..3usize {
-                let mut a = [[0i32; 8]; 8];
+                let mut packed = [0i32; FLAT_TILE_GA_LEN];
                 let mut b = [0i32; 8];
-                macro_rules! accum {
-                    ($f:expr, $t:expr) => {{
-                        let f = $f;
-                        let t = $t;
-                        for i in 0..8usize {
-                            let fi = f[i];
-                            b[i] += fi * t;
-                            for j in i..8usize {
-                                let v = fi * f[j];
-                                a[i][j] += v;
-                                if j != i {
-                                    a[j][i] += v;
-                                }
-                            }
-                        }
-                    }};
-                }
+                let nfeat = if ci == 0 { 5 } else { 8 };
                 if interior {
                     unsafe {
                         for yy in y0..y {
@@ -7784,7 +9409,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 let urv = *sp.add(idx - row_stride + ch) as i32;
                                 let llv = *sp.add(idx - 2 * ch) as i32;
                                 let uuv = *sp.add(idx - 2 * row_stride) as i32;
-                                let mut f = [0i32; 8];
+                                let mut f = [0i32; 12];
                                 f[0] = flat_s(uv - lv);
                                 f[1] = flat_s(ulv - lv);
                                 f[2] = flat_s(urv - lv);
@@ -7798,7 +9423,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     f[6] = flat_s(pcl - lv);
                                     f[7] = flat_s(pc - pcu);
                                 }
-                                accum!(f, flat_s(xv - lv));
+                                flat_tile_gram_add::<1>(&mut packed, &mut b, &f, flat_s(xv - lv), nfeat);
                             }
                         }
                     }
@@ -7815,7 +9440,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let urv = if yy > 0 && xx + 1 < w { get(xx + 1, yy - 1, ci) } else { 0 };
                             let llv = if xx >= 2 { get(xx - 2, yy, ci) } else { 0 };
                             let uuv = if yy >= 2 { get(xx, yy - 2, ci) } else { 0 };
-                            let mut f = [0i32; 8];
+                            let mut f = [0i32; 12];
                             f[0] = flat_s(uv - lv);
                             f[1] = flat_s(ulv - lv);
                             f[2] = flat_s(urv - lv);
@@ -7829,16 +9454,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 f[6] = flat_s(pcl - lv);
                                 f[7] = flat_s(pc - pcu);
                             }
-                            accum!(f, flat_s(xv - lv));
+                            flat_tile_gram_add::<1>(&mut packed, &mut b, &f, flat_s(xv - lv), nfeat);
                         }
                     }
+                }
+                let slot = tx * 3 + ci;
+                if self.tile_row_ols {
+                    self.tile_ga[slot] = packed;
+                    self.tile_gb[slot] = b;
                 }
                 let mut aug = [[0f64; 9]; 8];
                 for i in 0..8 {
                     for j in 0..8 {
-                        aug[i][j] = a[i][j] as f64;
+                        aug[i][j] = packed[FLAT_TILE_GA_MAP[i][j] as usize] as f64;
                     }
-                    aug[i][i] += 0.5;
+                    aug[i][i] += self.tile_ridge;
                     aug[i][8] = b[i] as f64;
                 }
                 for col in 0..8 {
@@ -7881,6 +9511,165 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for i in 0..8 {
                     self.flat_tile_w[base + i] =
                         (wv[i] * 256.0).round().clamp(-2048.0, 2047.0) as i32;
+                }
+            }
+        }
+    }
+
+    fn solve_flat_tile_weights(&mut self) {
+        let ntx = self.flat_tile_cols;
+        let decay = self.tile_dec > 0;
+        for slot in 0..(ntx * 3) {
+            if decay {
+                flat_tile_decay_i32(&mut self.tile_ga[slot], FLAT_TILE_GA_LEN - 4);
+                flat_tile_decay_i32(&mut self.tile_gb[slot], 8);
+            }
+            let mut aug = [[0f64; 9]; 8];
+            {
+                let ga = &self.tile_ga[slot];
+                let gb = &self.tile_gb[slot];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        aug[i][j] = ga[FLAT_TILE_GA_MAP[i][j] as usize] as f64;
+                    }
+                    aug[i][i] += self.tile_ridge;
+                    aug[i][8] = gb[i] as f64;
+                }
+            }
+            for col in 0..8 {
+                let mut piv = col;
+                for r in (col + 1)..8 {
+                    if aug[r][col].abs() > aug[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                if piv != col {
+                    aug.swap(piv, col);
+                }
+                let diag = aug[col][col];
+                if diag.abs() < 1e-12 {
+                    continue;
+                }
+                for r in (col + 1)..8 {
+                    let fac = aug[r][col] / diag;
+                    if fac != 0.0 {
+                        for c in col..9 {
+                            aug[r][c] -= fac * aug[col][c];
+                        }
+                    }
+                }
+            }
+            let mut wv = [0f64; 8];
+            for i in (0..8).rev() {
+                let diag = aug[i][i];
+                if diag.abs() < 1e-12 {
+                    wv[i] = 0.0;
+                    continue;
+                }
+                let mut sum = aug[i][8];
+                for j in (i + 1)..8 {
+                    sum -= aug[i][j] * wv[j];
+                }
+                wv[i] = sum / diag;
+            }
+            let base = slot * 8;
+            for i in 0..8 {
+                self.flat_tile_w[base + i] =
+                    (wv[i] * 256.0).round().clamp(-2048.0, 2047.0) as i32;
+            }
+        }
+    }
+
+    #[inline]
+    fn tile14_nf(tile15_on: bool, ci: usize) -> (usize, &'static [u8]) {
+        if tile15_on {
+            match ci {
+                0 => (TILE14_F0_V15.len(), &TILE14_F0_V15),
+                1 => (TILE14_F1_V15.len(), &TILE14_F1_V15),
+                _ => (TILE14_F2.len(), &TILE14_F2),
+            }
+        } else {
+            match ci {
+                0 => (TILE14_F0.len(), &TILE14_F0),
+                1 => (TILE14_F1.len(), &TILE14_F1),
+                _ => (TILE14_F2.len(), &TILE14_F2),
+            }
+        }
+    }
+
+    fn tile14_begin_row(&mut self, y: usize) {
+        let slots = self.tile14_w.len() / TILE14_B_LEN;
+        if slots == 0 {
+            return;
+        }
+        if y == 0 {
+            self.tile14_w.fill(0);
+            for a in self.tile14_tot_a.iter_mut() {
+                a.fill(0);
+            }
+            for b in self.tile14_tot_b.iter_mut() {
+                b.fill(0);
+            }
+            for a in self.tile14_row_a.iter_mut() {
+                a.fill(0);
+            }
+            for b in self.tile14_row_b.iter_mut() {
+                b.fill(0);
+            }
+            self.tile14_ring_a.fill(0);
+            self.tile14_ring_b.fill(0);
+            for slot in 0..slots {
+                let ci = slot % 3;
+                let (nf, list) = Self::tile14_nf(self.tile15_on, ci);
+                let base = slot * TILE14_B_LEN;
+                let scale = (1i64 << self.t17_shift[ci]) as f64;
+                for k in 0..nf {
+                    let id = list[k] as usize;
+                    let dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
+                    self.tile14_w[base + k] = ((dv as f64) * scale / 256.0)
+                        .round()
+                        .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64)
+                        as i32;
+                }
+            }
+            return;
+        }
+        let prev = y - 1;
+        let ring_idx = prev % TILE14_FIT_ROWS;
+        let have_old = prev >= TILE14_FIT_ROWS;
+        let ring_base_a = ring_idx * slots * TILE14_GA_LEN;
+        let ring_base_b = ring_idx * slots * TILE14_B_LEN;
+        let t15 = self.tile15_on;
+        let t16 = self.tile16_on;
+        for slot in 0..slots {
+            let base = slot * TILE14_B_LEN;
+            let sh = self.t17_shift[slot % 3];
+            let off_a = ring_base_a + slot * TILE14_GA_LEN;
+            let off_b = ring_base_b + slot * TILE14_B_LEN;
+            let row_a = &mut self.tile14_row_a[slot];
+            let row_b = &mut self.tile14_row_b[slot];
+            let tot_a = &mut self.tile14_tot_a[slot];
+            let tot_b = &mut self.tile14_tot_b[slot];
+            let ring_a = &mut self.tile14_ring_a[off_a..off_a + TILE14_GA_LEN];
+            let ring_b = &mut self.tile14_ring_b[off_b..off_b + TILE14_B_LEN];
+            let w_out = &mut self.tile14_w[base..base + TILE14_B_LEN];
+            if t16 {
+                match slot % 3 {
+                    0 => tile14_roll_solve::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    1 => tile14_roll_solve::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    _ => tile14_roll_solve::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                }
+            } else if t15 {
+                match slot % 3 {
+                    0 => tile14_roll_solve::<18>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    1 => tile14_roll_solve::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    _ => tile14_roll_solve::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                }
+            } else {
+                match slot % 3 {
+                    0 => tile14_roll_solve::<14>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    1 => tile14_roll_solve::<17>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
+                    _ => tile14_roll_solve::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, w_out, have_old, sh),
                 }
             }
         }
@@ -8115,8 +9904,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_y = y as u32;
         self.cur_c = c as u8;
         self.flat_rm_bypass = false;
-        if self.flat_tile_on && x == 0 && c == 0 && y % FLAT_TILE_SIZE == 0 {
-            self.fit_flat_tile_row(img, y);
+        if self.tile14_on {
+            if x == 0 && c == 0 {
+                self.tile14_begin_row(y);
+            }
+        } else if self.flat_tile_on && x == 0 && c == 0 {
+            if y % FLAT_TILE_SIZE == 0 {
+                self.fit_flat_tile_row(img, y);
+            } else if self.tile_row_ols {
+                self.solve_flat_tile_weights();
+            }
         }
         if !opt_flag || (uni_flag && !nomatch_flag) {
             if ALL && !V21 {
@@ -8182,7 +9979,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let v2 = ALL || (ALL || self.flat_v2);
         let v3 = ALL || (ALL || self.flat_v3);
-        let v4 = ALL || (ALL || self.flat_v4);
+        let v4 = (ALL || self.flat_v4) && self.config.flat_mode < 14;
         let v6 = ALL || (ALL || self.flat_v6);
         let v7 = ALL || (ALL || self.flat_v7);
         let v8 = ALL || (ALL || self.flat_v8);
@@ -9205,11 +11002,338 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             act
         };
+        if self.tile14_on {
+            let ch_t = c.min(2);
+            let tx = x / TILE14_STRIDE;
+            let slot = tx * 3 + ch_t;
+            let nf = if self.tile15_on {
+                match ch_t {
+                    0 => 18,
+                    1 => 21,
+                    _ => 26,
+                }
+            } else {
+                match ch_t {
+                    0 => 14,
+                    1 => 17,
+                    _ => 26,
+                }
+            };
+            let mut allf = [0i32; 32];
+            allf[0] = flat_s(u as i32 - l32);
+            allf[1] = flat_s(ul as i32 - l32);
+            allf[2] = flat_s(ur as i32 - l32);
+            allf[3] = flat_s(ll as i32 - l32);
+            allf[4] = flat_s(uu as i32 - l32);
+            allf[8] = flat_s(uuu as i32 - l32);
+            allf[9] = flat_s(lll as i32 - l32);
+            allf[13] = flat_s(nne as i32 - l32);
+            allf[14] = flat_s(uur as i32 - l32);
+            allf[15] = flat_s(lul as i32 - l32);
+            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
+            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
+            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
+            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+            allf[16] = flat_s(raw_gu - raw_gl);
+            allf[18] = flat_s(raw_gul - raw_gl);
+            allf[19] = flat_s(raw_gur - raw_gl);
+            allf[20] = flat_s(raw_guu - raw_gl);
+            if !self.channel_planar && c > 0 {
+                let pc_up = up_prev(c - 1);
+                allf[5] = flat_s(pc_cur as i32 - pc_left as i32);
+                allf[6] = flat_s(pc_left as i32 - l32);
+                allf[7] = flat_s(pc_cur as i32 - pc_up);
+                let pch = c - 1;
+                let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, pch) as i32 } else { 0 };
+                let pc_ll = if x >= 2 { f.get(xi - 2, yi, pch) as i32 } else { 0 };
+                let pc_uu = if y >= 2 { f.get(xi, yi - 2, pch) as i32 } else { 0 };
+                allf[26] = flat_s(pc_left as i32 - pc_ul);
+                allf[27] = flat_s(pc_up - pc_ul);
+                allf[28] = flat_s(pc_left as i32 - pc_ll);
+                allf[29] = flat_s(pc_up - pc_uu);
+            }
+            if !self.channel_planar && c > 1 {
+                let pc2_up = up_prev(c - 2);
+                allf[10] = flat_s(pc2_cur as i32 - pc2_left as i32);
+                allf[11] = flat_s(pc2_left as i32 - l32);
+                allf[12] = flat_s(pc2_cur as i32 - pc2_up);
+                let p2 = c - 2;
+                let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, p2) as i32 } else { 0 };
+                let p2_up = if y > 0 { f.get(xi, yi - 1, p2) as i32 } else { 0 };
+                allf[30] = flat_s(pc2_left as i32 - p2_ul);
+                allf[31] = flat_s(p2_up - p2_ul);
+            }
+            if !self.channel_planar && c < 2 && self.tile15_on {
+                let c2l = ((((self.src_cache.l >> 16) & 255)
+                    - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                let c2u = ((((self.src_cache.u >> 16) & 255)
+                    - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                let c2ul = ((((self.src_cache.ul >> 16) & 255)
+                    - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                let c2ur = ((((self.src_cache.ur >> 16) & 255)
+                    - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
+                allf[17] = flat_s(c2l - c2u);
+                allf[21] = flat_s(c2ul - c2l);
+                allf[22] = flat_s(c2ur - c2l);
+                allf[23] = flat_s(c2ll - c2l);
+            }
+            if c < 3 {
+                unsafe {
+                    let fp = self.tile14_cur_feat.as_mut_ptr();
+                    if self.tile15_on {
+                        match ch_t {
+                            0 => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[16];
+                                *fp.add(11) = allf[18];
+                                *fp.add(12) = allf[19];
+                                *fp.add(13) = allf[20];
+                                *fp.add(14) = allf[17];
+                                *fp.add(15) = allf[21];
+                                *fp.add(16) = allf[22];
+                                *fp.add(17) = allf[23];
+                                *fp.add(18) = 0;
+                                *fp.add(19) = 0;
+                                *fp.add(20) = 0;
+                                *fp.add(21) = 0;
+                                *fp.add(22) = 0;
+                                *fp.add(23) = 0;
+                                *fp.add(24) = 0;
+                                *fp.add(25) = 0;
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                            1 => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[5];
+                                *fp.add(11) = allf[6];
+                                *fp.add(12) = allf[7];
+                                *fp.add(13) = allf[26];
+                                *fp.add(14) = allf[27];
+                                *fp.add(15) = allf[28];
+                                *fp.add(16) = allf[29];
+                                *fp.add(17) = allf[17];
+                                *fp.add(18) = allf[21];
+                                *fp.add(19) = allf[22];
+                                *fp.add(20) = allf[23];
+                                *fp.add(21) = 0;
+                                *fp.add(22) = 0;
+                                *fp.add(23) = 0;
+                                *fp.add(24) = 0;
+                                *fp.add(25) = 0;
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                            _ => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[5];
+                                *fp.add(11) = allf[6];
+                                *fp.add(12) = allf[7];
+                                *fp.add(13) = allf[10];
+                                *fp.add(14) = allf[11];
+                                *fp.add(15) = allf[12];
+                                *fp.add(16) = allf[16];
+                                *fp.add(17) = allf[18];
+                                *fp.add(18) = allf[19];
+                                *fp.add(19) = allf[20];
+                                *fp.add(20) = allf[26];
+                                *fp.add(21) = allf[27];
+                                *fp.add(22) = allf[28];
+                                *fp.add(23) = allf[29];
+                                *fp.add(24) = allf[30];
+                                *fp.add(25) = allf[31];
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                        }
+                    } else {
+                        match ch_t {
+                            0 => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[16];
+                                *fp.add(11) = allf[18];
+                                *fp.add(12) = allf[19];
+                                *fp.add(13) = allf[20];
+                                *fp.add(14) = 0;
+                                *fp.add(15) = 0;
+                                *fp.add(16) = 0;
+                                *fp.add(17) = 0;
+                                *fp.add(18) = 0;
+                                *fp.add(19) = 0;
+                                *fp.add(20) = 0;
+                                *fp.add(21) = 0;
+                                *fp.add(22) = 0;
+                                *fp.add(23) = 0;
+                                *fp.add(24) = 0;
+                                *fp.add(25) = 0;
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                            1 => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[5];
+                                *fp.add(11) = allf[6];
+                                *fp.add(12) = allf[7];
+                                *fp.add(13) = allf[26];
+                                *fp.add(14) = allf[27];
+                                *fp.add(15) = allf[28];
+                                *fp.add(16) = allf[29];
+                                *fp.add(17) = 0;
+                                *fp.add(18) = 0;
+                                *fp.add(19) = 0;
+                                *fp.add(20) = 0;
+                                *fp.add(21) = 0;
+                                *fp.add(22) = 0;
+                                *fp.add(23) = 0;
+                                *fp.add(24) = 0;
+                                *fp.add(25) = 0;
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                            _ => {
+                                *fp.add(0) = allf[0];
+                                *fp.add(1) = allf[1];
+                                *fp.add(2) = allf[2];
+                                *fp.add(3) = allf[3];
+                                *fp.add(4) = allf[4];
+                                *fp.add(5) = allf[8];
+                                *fp.add(6) = allf[9];
+                                *fp.add(7) = allf[13];
+                                *fp.add(8) = allf[14];
+                                *fp.add(9) = allf[15];
+                                *fp.add(10) = allf[5];
+                                *fp.add(11) = allf[6];
+                                *fp.add(12) = allf[7];
+                                *fp.add(13) = allf[10];
+                                *fp.add(14) = allf[11];
+                                *fp.add(15) = allf[12];
+                                *fp.add(16) = allf[16];
+                                *fp.add(17) = allf[18];
+                                *fp.add(18) = allf[19];
+                                *fp.add(19) = allf[20];
+                                *fp.add(20) = allf[26];
+                                *fp.add(21) = allf[27];
+                                *fp.add(22) = allf[28];
+                                *fp.add(23) = allf[29];
+                                *fp.add(24) = allf[30];
+                                *fp.add(25) = allf[31];
+                                *fp.add(26) = 0;
+                                *fp.add(27) = 0;
+                            }
+                        }
+                    }
+                }
+                let mut nfe = nf;
+                if self.tile16_on {
+                    if ch_t == 0 {
+                        let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
+                        let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
+                        let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
+                        self.tile14_cur_feat[nf] = flat_s(raw_gll - raw_gl);
+                        self.tile14_cur_feat[nf + 1] = flat_s(raw_glul - raw_gl);
+                        self.tile14_cur_feat[nf + 2] = flat_s(raw_guul - raw_gl);
+                        nfe = nf + 3;
+                    } else if ch_t == 1 {
+                        self.tile14_cur_feat[nf] = flat_s(uul as i32 - l32);
+                        nfe = nf + 1;
+                    } else {
+                        let p2 = c - 2;
+                        let p2_up = up_prev(p2);
+                        let p2_ll = if x >= 2 { f.get(xi - 2, yi, p2) as i32 } else { 0 };
+                        let p2_uu = if y >= 2 { f.get(xi, yi - 2, p2) as i32 } else { 0 };
+                        self.tile14_cur_feat[nf] = flat_s(pc2_left as i32 - p2_ll);
+                        self.tile14_cur_feat[nf + 1] = flat_s(p2_up - p2_uu);
+                        nfe = nf + 2;
+                    }
+                }
+                let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
+                let dot = if self.tile16_on {
+                    match ch_t {
+                        0 => tile14_dot::<21>(wp, &self.tile14_cur_feat),
+                        1 => tile14_dot::<22>(wp, &self.tile14_cur_feat),
+                        _ => tile14_dot::<28>(wp, &self.tile14_cur_feat),
+                    }
+                } else if self.tile15_on {
+                    match ch_t {
+                        0 => tile14_dot::<18>(wp, &self.tile14_cur_feat),
+                        1 => tile14_dot::<21>(wp, &self.tile14_cur_feat),
+                        _ => tile14_dot::<26>(wp, &self.tile14_cur_feat),
+                    }
+                } else {
+                    match ch_t {
+                        0 => tile14_dot::<14>(wp, &self.tile14_cur_feat),
+                        1 => tile14_dot::<17>(wp, &self.tile14_cur_feat),
+                        _ => tile14_dot::<26>(wp, &self.tile14_cur_feat),
+                    }
+                };
+                let sh = self.t17_shift[ch_t];
+                self.flat_tile_pred =
+                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
+                self.tile14_cur_t = l32;
+                self.tile14_cur_slot = slot;
+                self.tile14_cur_nf = nfe;
+            } else {
+                self.flat_tile_pred = l32;
+                self.tile14_cur_nf = 0;
+            }
+        }
         self.left_byte = l as u8;
         self.direct_index = aux == 0;
         self.med_q = med >> 4;
+        let gate_ps = if self.tile20_on {
+            ((self.flat_tile_pred as u32 >> 6) & 3) as usize
+        } else {
+            ((med >> 6) & 3) as usize
+        };
         self.pred_state = if (opt_flag && !uni_flag) || nomatch_flag {
-            (med >> 6) as usize & 3
+            gate_ps
         } else {
             self.matchm.len_bucket().max(self.indirect.len_bucket())
         };
@@ -9387,7 +11511,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.flat_tile_on {
+        if !self.tile14_on && self.flat_tile_on {
             let ch_t = c.min(3);
             let tx = x / FLAT_TILE_SIZE;
             let base = (tx * 3 + ch_t) * 8;
@@ -9406,6 +11530,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 (0, 0, 0)
             };
+            let feat = [f0, f1, f2, f3, f4, f5, f6, f7];
             let dot = if self.layout_channels == 3 {
                 unsafe {
                     let wp = self.flat_tile_w.as_ptr().add(base);
@@ -9419,7 +11544,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         + *wp.add(7) * f7
                 }
             } else {
-                let feat = [f0, f1, f2, f3, f4, f5, f6, f7];
                 let mut dot = 0i32;
                 for i in 0..8 {
                     let wv = if base + i < self.flat_tile_w.len() {
@@ -9432,6 +11556,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 dot
             };
             self.flat_tile_pred = out(l32 + ((dot + 128) >> 8)) as i32;
+            if self.tile_row_ols {
+                self.tile_cur_feat = [f0, f1, f2, f3, f4, f5, f6, f7, 0, 0, 0, 0];
+                self.tile_cur_t = l32;
+                self.tile_cur_idx = tx * 3 + ch_t;
+            }
         }
         if uni_flag {
             self.flat_rm_begin_byte(x, y, c);
@@ -9462,6 +11591,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.n_live_preds = 5;
         self.live_preds[..5].copy_from_slice(&[0, 1, 2, 3, 4]);
         self.mix_end = self.pred_base + 5;
+        self.flat_res_pbyte = if self.rescenter && self.tile14_on {
+            self.flat_tile_pred as u8
+        } else {
+            self.flat_med_ref
+        };
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -14482,7 +16616,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ALL || self.flat_v2 {
             let mid = res_mid;
-            let pbyte = self.flat_med_ref as i32;
+            let pbyte = self.flat_res_pbyte as i32;
             let delta_idx = (mid + 255 - pbyte) as usize;
             let bin = unsafe { *self.flat_bin_table.get_unchecked(delta_idx) as usize };
             let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
@@ -15285,6 +17419,52 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_rm_bytes = 0;
                 for v in self.flat_rm_cdf.iter_mut() {
                     *v >>= 1;
+                }
+            }
+        }
+        if self.tile_row_ols && !self.tile14_on {
+            let slot = self.tile_cur_idx;
+            // The next 16-row boundary refits the Gram matrix directly from
+            // decoded pixels, so the final row's accumulation is discarded.
+            if slot < self.tile_ga.len() && (self.cur_y as usize & (FLAT_TILE_SIZE - 1)) != FLAT_TILE_SIZE - 1 {
+                let feats = self.tile_cur_feat;
+                let t = flat_s(byte as i32 - self.tile_cur_t);
+                let nfeat = if self.channel_planar || self.cur_c == 0 { 5 } else { 8 };
+                if self.tile_cw == 1 {
+                    flat_tile_gram_add::<1>(
+                        &mut self.tile_ga[slot],
+                        &mut self.tile_gb[slot],
+                        &feats,
+                        t,
+                        nfeat,
+                    );
+                } else {
+                    flat_tile_gram_add::<4>(
+                        &mut self.tile_ga[slot],
+                        &mut self.tile_gb[slot],
+                        &feats,
+                        t,
+                        nfeat,
+                    );
+                }
+            }
+        }
+        if self.tile14_on && self.tile14_cur_nf > 0 {
+            let slot = self.tile14_cur_slot;
+            if slot < self.tile14_row_a.len() {
+                let nf = self.tile14_cur_nf;
+                let t = flat_s(byte as i32 - self.tile14_cur_t);
+                let fp = self.tile14_cur_feat.as_ptr();
+                let row_a = &mut self.tile14_row_a[slot];
+                let row_b = &mut self.tile14_row_b[slot];
+                match nf {
+                    14 => flat_tile14_add_14(row_a, row_b, fp, t),
+                    17 => flat_tile14_add_17(row_a, row_b, fp, t),
+                    18 => flat_tile14_add_18(row_a, row_b, fp, t),
+                    21 => flat_tile14_add_21(row_a, row_b, fp, t),
+                    22 => flat_tile14_add_22(row_a, row_b, fp, t),
+                    26 => flat_tile14_add_26(row_a, row_b, fp, t),
+                    _ => flat_tile14_add_28(row_a, row_b, fp, t),
                 }
             }
         }

@@ -83,7 +83,17 @@ pub struct Header {
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
     ///      an exact four-neighbour channel-0 slot-13 context,
     /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
-    ///      per-tile linear predictor residual map).
+    ///      per-tile linear predictor residual map,
+    /// 12 = mode 11 with per-row causal tile weight refits from decoded rows,
+    /// 13 = mode 12 with row-weighted local tile Gram forgetting,
+    /// 14 = mode 13 with a 26-feature sliding-window tile predictor,
+    /// 15 = mode 14 with specialized tile Gram update/solve and added
+    ///      cross-channel tile features for channels 0 and 1,
+    /// 16 = mode 15 with extra source-domain and second-channel tile features,
+    /// 17 = mode 16 with vectorized full-row Gram accumulation,
+    /// 18 = mode 17 with tile-centered residual map and channel weight scales,
+    /// 19 = mode 18 with vectorized tile Gram ring updates,
+    /// 20 = mode 19 with tile-prediction high bits in mixer gate state).
     pub flat_mode: u8,
 }
 
@@ -1525,7 +1535,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (!(1..=11).contains(&flat_mode)
+            && (!(1..=20).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1926,10 +1936,11 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    // Direct mode 11 dominates mode 2 across the benchmark corpus on both
-    // ratio and speed; keep explicit mode-2 encoding available through
-    // `encode_flat_v2`/header modes without paying for gate trials.
-    let chosen_mode = 11u8;
+    // The combined route-free mode-20 profile dominates mode 2 on both ratio
+    // and throughput across the benchmark corpus; keep explicit mode-2
+    // encoding available through `encode_flat_v2`/header modes without paying
+    // for two trial encodes on every image.
+    let chosen_mode = 20u8;
     encode_workspace_with_kind(
         img,
         &work,
@@ -2814,7 +2825,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         Some(RgbFlatState::new(
             config.kind == KIND_FLAT_V2 && config.feature_mask & FLAT_JOINT_FEATURE != 0,
             config.feature_mask & FLAT_TOP5_V21_FEATURE != 0,
-            config.flat_mode != 11,
+            config.flat_mode < 11,
         ))
     } else {
         None
@@ -2854,7 +2865,6 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let px = row_off + x * 3;
                     let byte0 = img.samples[px] as u8;
                     model.start_byte_flat_full_c(img, x, y, 0, 0);
-                    model.set_flat_route(0, 0);
                     if !model.encode_flat_full_byte(&mut enc, byte0, false, 0) {
                         return Err("internal error: forced terminal bit mismatch".into());
                     }
@@ -3307,7 +3317,7 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         Some(RgbFlatState::new(
             config.kind == KIND_FLAT_V2 && config.feature_mask & FLAT_JOINT_FEATURE != 0,
             config.feature_mask & FLAT_TOP5_V21_FEATURE != 0,
-            config.flat_mode != 11,
+            config.flat_mode < 11,
         ))
     } else {
         None
@@ -3318,7 +3328,31 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         && config.feature_mask & FLAT_TOP5_V5_FEATURE != 0
         && !config.channel_planar
         && !force_slow_flat_bypass();
-    if config.channel_planar {
+    if config.kind == KIND_FLAT_V2
+        && config.flat_mode >= 11
+        && !config.channel_planar
+        && ch == 3
+        && config.feature_mask & FLAT_TOP5_V21_FEATURE != 0
+    {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                for c in 0..3usize {
+                    model.start_byte_flat_full_c(img, x, y, c, 0);
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        let p = model.predict() as u32;
+                        let bit = dec.decode(p);
+                        model.update(bit);
+                        byte = (byte << 1) | bit as u8;
+                    }
+                    model.end_byte(byte);
+                    img.samples[px + c] = byte as u16;
+                }
+            }
+        }
+    } else if config.channel_planar {
         for c in 0..ch {
             idx = c;
             for y in 0..h {
@@ -6615,7 +6649,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 11);
+            assert_eq!(hdr.flat_mode, 20);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
@@ -6654,11 +6688,11 @@ mod tests {
         .unwrap();
         let hdr = read_header(&coded).unwrap();
         assert_eq!(hdr.kind, KIND_FLAT_V2);
-        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11));
+        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20));
         assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
         assert_eq!(decode(&coded).unwrap().0, tall);
         let mut bad = coded.clone();
-        bad[35] = 12;
+        bad[35] = 21;
         assert!(parse_header(&bad).is_err());
         // Explicit V21-mask encoding still produces the tuned mode-2 stream.
         let m2 = encode_flat_v2(&tall, "png", Tuning::level(2), hdr.feature_mask).unwrap();
@@ -6798,6 +6832,159 @@ mod tests {
         assert_eq!(read_header(&m10).unwrap().flat_mode, 10);
         assert_eq!(decode(&m10).unwrap().0, tall);
         assert_ne!(m10, coded);
+        // Historical mode 11 remains decodable with its original semantics.
+        let m11 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            11,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m11).unwrap().flat_mode, 11);
+        assert_eq!(decode(&m11).unwrap().0, tall);
+        assert_ne!(m11, coded);
+        // Historical mode 12 remains decodable with its original semantics.
+        let m12 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            12,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m12).unwrap().flat_mode, 12);
+        assert_eq!(decode(&m12).unwrap().0, tall);
+        assert_ne!(m12, coded);
+        // Historical mode 13 remains decodable with its original semantics.
+        let m13 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            13,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m13).unwrap().flat_mode, 13);
+        assert_eq!(decode(&m13).unwrap().0, tall);
+        assert_ne!(m13, coded);
+        // Historical mode 14 remains decodable with its original semantics.
+        let m14 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            14,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m14).unwrap().flat_mode, 14);
+        assert_eq!(decode(&m14).unwrap().0, tall);
+        assert_ne!(m14, coded);
+        // Historical mode 15 remains decodable with its original semantics.
+        let m15 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            15,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m15).unwrap().flat_mode, 15);
+        assert_eq!(decode(&m15).unwrap().0, tall);
+        assert_ne!(m15, coded);
+        // Historical mode 16 remains decodable with its original semantics.
+        let m16 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            16,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m16).unwrap().flat_mode, 16);
+        assert_eq!(decode(&m16).unwrap().0, tall);
+        assert_ne!(m16, coded);
+        // Historical mode 17 remains decodable with its original semantics.
+        let m17 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            17,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m17).unwrap().flat_mode, 17);
+        assert_eq!(decode(&m17).unwrap().0, tall);
+        assert_ne!(m17, coded);
+        // Historical mode 18 remains decodable with its original semantics.
+        let m18 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            18,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m18).unwrap().flat_mode, 18);
+        assert_eq!(decode(&m18).unwrap().0, tall);
+        assert_ne!(m18, coded);
+        // Historical mode 19 remains decodable with its original semantics.
+        let m19 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            19,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m19).unwrap().flat_mode, 19);
+        assert_eq!(decode(&m19).unwrap().0, tall);
+        assert_ne!(m19, coded);
     }
 
     #[test]
