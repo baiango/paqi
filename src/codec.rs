@@ -81,7 +81,8 @@ pub struct Header {
     ///     reduced channel-0 predictor-expert work,
     /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
-    ///      an exact four-neighbour channel-0 slot-13 context).
+    ///      an exact four-neighbour channel-0 slot-13 context,
+    /// 11 = mode 10 with the RGB plateau/route shortcut disabled).
     pub flat_mode: u8,
 }
 
@@ -1523,7 +1524,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (!(1..=10).contains(&flat_mode)
+            && (!(1..=11).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1924,11 +1925,11 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    // The combined mode-10 profile dominates mode 2 on both ratio and
-    // throughput across the benchmark corpus; keep explicit mode-2 encoding
-    // available through `encode_flat_v2`/header modes without paying for two
-    // trial encodes on every image.
-    let chosen_mode = 10u8;
+    // The route-free combined mode-11 profile dominates mode 2 on both ratio
+    // and throughput across the benchmark corpus; keep explicit mode-2
+    // encoding available through `encode_flat_v2`/header modes without paying
+    // for two trial encodes on every image.
+    let chosen_mode = 11u8;
     encode_workspace_with_kind(
         img,
         &work,
@@ -2274,6 +2275,7 @@ impl AlphaRouteState {
 struct RgbFlatState {
     plateau: [BinCounter; 6],
     joint: bool,
+    route_on: bool,
     route: Vec<BinCounter>,
     m: u8,
     copies: u8,
@@ -2281,13 +2283,14 @@ struct RgbFlatState {
 
 impl RgbFlatState {
     fn explicit_departure(&self, c: usize) -> bool {
-        self.joint
+        self.route_on
+            && self.joint
             && c < 3
             && (self.m & (1 << c)) != 0
             && (self.copies & (1 << c)) == 0
     }
 
-    fn new(joint: bool, v21: bool) -> Self {
+    fn new(joint: bool, v21: bool, route_on: bool) -> Self {
         let route_counter = if v21 {
             BinCounter::with_limit(128)
         } else {
@@ -2296,7 +2299,8 @@ impl RgbFlatState {
         Self {
             plateau: [BinCounter::new(); 6],
             joint,
-            route: if joint {
+            route_on,
+            route: if joint && route_on {
                 vec![route_counter; 16384]
             } else {
                 Vec::new()
@@ -2452,6 +2456,9 @@ fn code_rgb_flat_byte<IO: BitIo>(
     actual: Option<u8>,
     st: &mut RgbFlatState,
 ) -> Result<Option<u8>, String> {
+    if !st.route_on {
+        return Ok(None);
+    }
     if c >= 3 {
         return Ok(None);
     }
@@ -2807,6 +2814,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         Some(RgbFlatState::new(
             config.kind == KIND_FLAT_V2 && config.feature_mask & FLAT_JOINT_FEATURE != 0,
             config.feature_mask & FLAT_TOP5_V21_FEATURE != 0,
+            config.flat_mode != 11,
         ))
     } else {
         None
@@ -2838,14 +2846,19 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         }
     } else if flat_full_fast && !config.channel_planar && ch == 3 {
         let st = rgb_flat.as_mut().unwrap();
+        let route_on = st.route_on;
         for y in 0..h {
             let row_off = y * w * 3;
             for x in 0..w {
                 let px = row_off + x * 3;
                 let byte0 = img.samples[px] as u8;
-                let h0 = {
+                let h0 = if route_on {
                     let mut io = EncIo { enc: &mut enc };
                     code_rgb_flat_byte(&mut io, img, x, y, 0, Some(byte0), st)?
+                } else {
+                    st.m = 0;
+                    st.copies = 0;
+                    None
                 };
                 let (m, copies) = (st.m, st.copies);
                 if h0.is_some() {
@@ -2939,16 +2952,21 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let mut joint_rgb = false;
                     if red_fast {
                         if let Some(st) = rgb_flat.as_mut() {
-                            let mut io = EncIo { enc: &mut enc };
-                            handled =
-                                code_rgb_flat_byte(&mut io, img, x, y, c, Some(byte), st)?;
-                            let (rm, rc) = (st.m, st.copies);
-                            if handled.is_some() {
-                                model.start_bypass_red_byte(img, x, y, c);
-                                model.set_flat_blue_route(rm, rc);
+                            if st.route_on {
+                                let mut io = EncIo { enc: &mut enc };
+                                handled =
+                                    code_rgb_flat_byte(&mut io, img, x, y, c, Some(byte), st)?;
+                                let (rm, rc) = (st.m, st.copies);
+                                if handled.is_some() {
+                                    model.start_bypass_red_byte(img, x, y, c);
+                                    model.set_flat_blue_route(rm, rc);
+                                } else {
+                                    model.start_byte(img, x, y, c, 0);
+                                    model.set_flat_route(rm, rc);
+                                }
                             } else {
                                 model.start_byte(img, x, y, c, 0);
-                                model.set_flat_route(rm, rc);
+                                model.set_flat_route(0, 0);
                             }
                         } else {
                             model.start_byte(img, x, y, c, 0);
@@ -3261,6 +3279,7 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         Some(RgbFlatState::new(
             config.kind == KIND_FLAT_V2 && config.feature_mask & FLAT_JOINT_FEATURE != 0,
             config.feature_mask & FLAT_TOP5_V21_FEATURE != 0,
+            config.flat_mode != 11,
         ))
     } else {
         None
@@ -3302,16 +3321,21 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let mut joint_rgb = false;
                     if red_fast {
                         if let Some(st) = rgb_flat.as_mut() {
-                            let mut io = DecIo { dec: &mut dec };
-                            handled =
-                                code_rgb_flat_byte(&mut io, &*img, x, y, c, None, st)?;
-                            let (rm, rc) = (st.m, st.copies);
-                            if handled.is_some() {
-                                model.start_bypass_red_byte(img, x, y, c);
-                                model.set_flat_blue_route(rm, rc);
+                            if st.route_on {
+                                let mut io = DecIo { dec: &mut dec };
+                                handled =
+                                    code_rgb_flat_byte(&mut io, &*img, x, y, c, None, st)?;
+                                let (rm, rc) = (st.m, st.copies);
+                                if handled.is_some() {
+                                    model.start_bypass_red_byte(img, x, y, c);
+                                    model.set_flat_blue_route(rm, rc);
+                                } else {
+                                    model.start_byte(img, x, y, c, 0);
+                                    model.set_flat_route(rm, rc);
+                                }
                             } else {
                                 model.start_byte(img, x, y, c, 0);
-                                model.set_flat_route(rm, rc);
+                                model.set_flat_route(0, 0);
                             }
                         } else {
                             model.start_byte(img, x, y, c, 0);
@@ -6563,7 +6587,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 10);
+            assert_eq!(hdr.flat_mode, 11);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
@@ -6602,11 +6626,11 @@ mod tests {
         .unwrap();
         let hdr = read_header(&coded).unwrap();
         assert_eq!(hdr.kind, KIND_FLAT_V2);
-        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10));
+        assert!(matches!(hdr.flat_mode, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11));
         assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
         assert_eq!(decode(&coded).unwrap().0, tall);
         let mut bad = coded.clone();
-        bad[35] = 11;
+        bad[35] = 12;
         assert!(parse_header(&bad).is_err());
         // Explicit V21-mask encoding still produces the tuned mode-2 stream.
         let m2 = encode_flat_v2(&tall, "png", Tuning::level(2), hdr.feature_mask).unwrap();
@@ -6729,7 +6753,23 @@ mod tests {
         .unwrap();
         assert_eq!(read_header(&m9).unwrap().flat_mode, 9);
         assert_eq!(decode(&m9).unwrap().0, tall);
-        assert_ne!(m9, coded);
+        // Historical mode 10 remains decodable with its original semantics.
+        let m10 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            10,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m10).unwrap().flat_mode, 10);
+        assert_eq!(decode(&m10).unwrap().0, tall);
+        assert_ne!(m10, coded);
     }
 
     #[test]
