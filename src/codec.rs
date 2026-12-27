@@ -437,6 +437,10 @@ pub(crate) const FLAT_TOP5_UNIFIED_CONTEXT_MASK: u32 =
 /// cross-channel delta contexts, and the 2x2 quantised context.
 pub(crate) const FLAT_TOP5_V24_CONTEXT_MASK: u32 =
     (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8);
+/// Mode-6 V24 compact context set adds the two-channel pair context (slot 13)
+/// as a sixth first-level compact context.
+pub(crate) const FLAT_TOP5_V24_MODE6_CONTEXT_MASK: u32 =
+    FLAT_TOP5_V24_CONTEXT_MASK | (1 << 13);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
@@ -1512,7 +1516,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (!(1..=5).contains(&flat_mode)
+            && (!(1..=6).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1913,12 +1917,13 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    let mut chosen_mode = 5u8;
+    let mut chosen_mode = 6u8;
     // Per-image profile gate: compare the compact model-style V24 profile
-    // (mode 5) against the tuned unified V21/V22 profile (mode 2) on a 32-row
-    // uniformly sampled row mosaic with full-image table capacity. Require a
-    // clear relative win before selecting mode 5 so natural-photo mosaics
-    // keep the proven mode-2 path.
+    // (mode 5/6) against the tuned unified V21/V22 profile (mode 2) on a
+    // 32-row uniformly sampled row mosaic with full-image table capacity.
+    // Require a clear relative win before selecting the compact path so
+    // natural-photo mosaics keep the proven mode-2 path; only upgrade 5->6
+    // when the extra compact context wins the same trial.
     if img.height >= 64 && feature_mask & FLAT_TOP5_V21_FEATURE != 0 {
         let rows = (img.height as usize).min(32);
         let stride = img.width as usize * img.channels as usize;
@@ -1968,7 +1973,17 @@ fn encode_flat_top5_profile(
         let enough = len_m5 < len_m2
             && (len_m2 as u64 - len_m5 as u64) * 10_000
                 >= (len_m2 as u64) * 14;
-        if !enough {
+        if enough {
+            let mut cfg_m6 = cfg_m2;
+            cfg_m6.flat_mode = 6;
+            let len_m6 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
+                &trial_work,
+                trial_tuning,
+                cfg_m6,
+            )?
+            .len();
+            chosen_mode = if len_m6 < len_m5 { 6 } else { 5 };
+        } else {
             chosen_mode = 2;
         }
     }
@@ -6606,7 +6621,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 5);
+            assert_eq!(hdr.flat_mode, 6);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;
@@ -6645,11 +6660,11 @@ mod tests {
         .unwrap();
         let hdr = read_header(&coded).unwrap();
         assert_eq!(hdr.kind, KIND_FLAT_V2);
-        assert!(matches!(hdr.flat_mode, 2 | 5));
+        assert!(matches!(hdr.flat_mode, 2 | 6));
         assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
         assert_eq!(decode(&coded).unwrap().0, tall);
         let mut bad = coded.clone();
-        bad[35] = 6;
+        bad[35] = 7;
         assert!(parse_header(&bad).is_err());
         // Explicit V21-mask encoding still produces the tuned mode-2 stream.
         let m2 = encode_flat_v2(&tall, "png", Tuning::level(2), hdr.feature_mask).unwrap();
@@ -6690,6 +6705,23 @@ mod tests {
         .unwrap();
         assert_eq!(read_header(&m4).unwrap().flat_mode, 4);
         assert_eq!(decode(&m4).unwrap().0, tall);
+        // Historical mode 5 (compact V24 without the extra context) remains
+        // decodable with its original semantics.
+        let m5 = encode_workspace_with_kind(
+            &tall,
+            &work,
+            ColorMode::Diff,
+            None,
+            "png",
+            Tuning::level(2),
+            V10Header::default(),
+            KIND_FLAT_V2,
+            hdr.feature_mask,
+            5,
+        )
+        .unwrap();
+        assert_eq!(read_header(&m5).unwrap().flat_mode, 5);
+        assert_eq!(decode(&m5).unwrap().0, tall);
     }
 
     #[test]

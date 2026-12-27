@@ -3258,6 +3258,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_uni = flat_v21 && config.flat_mode >= 2;
         let flat_model_v24 = flat_uni && config.flat_mode >= 4;
         let flat_compact_on = flat_uni && config.flat_mode >= 5;
+        let flat_extra_ctx = flat_model_v24 && config.flat_mode >= 6;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
@@ -3278,7 +3279,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 & (crate::codec::FLAT_TOP5_DEDICATED_FEATURE | crate::codec::FLAT_TOP5_V2_FEATURE)
                 != 0
         {
-            tuning.model_mask = if flat_model_v24 {
+            tuning.model_mask = if flat_extra_ctx {
+                crate::codec::FLAT_TOP5_V24_MODE6_CONTEXT_MASK
+            } else if flat_model_v24 {
                 crate::codec::FLAT_TOP5_V24_CONTEXT_MASK
             } else if flat_uni {
                 crate::codec::FLAT_TOP5_UNIFIED_CONTEXT_MASK
@@ -3301,6 +3304,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             table_bits[5] = 20;
             table_bits[7] = 19;
             table_bits[8] = 19;
+            if flat_extra_ctx {
+                table_bits[13] = 19;
+            }
         } else if flat_uni {
             table_bits[4] = exp_ctxbits;
             table_bits[5] = exp_ctxbits;
@@ -13691,6 +13697,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if self.flat_compact_on
             && direct
             && self.n_direct_ctx == 1
+            && self.n_active_ctx == 6
+        {
+            let ct = if ALL {
+                unsafe { self.flat_ct.as_ref().unwrap_unchecked() }
+            } else {
+                self.flat_ct.as_ref().unwrap()
+            };
+            let raw = (ch << 16) | (prefix_byte << 8) | left_byte;
+            unsafe {
+                let idx0 = (raw as usize) & *masks.get_unchecked(0);
+                *self.idx.get_unchecked_mut(0) = idx0;
+                *self.inputs.get_unchecked_mut(0) =
+                    *tblp.get_unchecked(ct.get_unchecked(0).raw_premasked(idx0)) as i32;
+                macro_rules! ct_lane6 {
+                    ($a:expr) => {{
+                        let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize
+                            & *masks.get_unchecked($a);
+                        *self.idx.get_unchecked_mut($a) = idx;
+                        *self.inputs.get_unchecked_mut($a) =
+                            *tblp.get_unchecked(ct.get_unchecked($a).raw_premasked(idx)) as i32;
+                    }};
+                }
+                ct_lane6!(1);
+                ct_lane6!(2);
+                ct_lane6!(3);
+                ct_lane6!(4);
+                ct_lane6!(5);
+            }
+        } else if self.flat_compact_on
+            && direct
+            && self.n_direct_ctx == 1
             && self.n_active_ctx == 4
         {
             let ct = if ALL {
@@ -14040,6 +14077,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             Mixer::predict_three_n12(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 18 {
             Mixer::predict_three_const::<18>(&mut self.mixer, mixer_pred, mixer3, view)
+        } else if n == 19 {
+            Mixer::predict_three_const::<19>(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 16 {
             Mixer::predict_three_const::<16>(&mut self.mixer, mixer_pred, mixer3, view)
         } else {
@@ -14186,6 +14225,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 (*ct.add(2)).update(idx[2], bit);
                 (*ct.add(3)).update(idx[3], bit);
                 (*ct.add(4)).update(idx[4], bit);
+            }
+        } else if self.flat_compact_on && n == 6 {
+            let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
+            let idx = self.idx;
+            unsafe {
+                (*ct.add(0)).update(idx[0], bit);
+                (*ct.add(1)).update(idx[1], bit);
+                (*ct.add(2)).update(idx[2], bit);
+                (*ct.add(3)).update(idx[3], bit);
+                (*ct.add(4)).update(idx[4], bit);
+                (*ct.add(5)).update(idx[5], bit);
             }
         } else if self.flat_compact_on && n == 4 {
             let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
@@ -14390,6 +14440,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if n_mix == 18 {
                 Mixer::update_three_const_shift::<18>(m1, m2, m3, bit, view, s1, s2, s3);
+            } else if n_mix == 19 {
+                Mixer::update_three_const_shift::<19>(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 16 {
                 Mixer::update_three_const_shift::<16>(m1, m2, m3, bit, view, s1, s2, s3);
             } else {
