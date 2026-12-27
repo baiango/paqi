@@ -69,6 +69,28 @@ pub fn quant(v: u32) -> u32 {
     }
 }
 
+/// Hint a cache line into L1 for a soon-to-be-accessed 32-bit slot.
+#[inline(always)]
+pub(crate) fn prefetch_l1_ptr(ptr: *const u32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) ptr,
+            options(nostack, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(
+            ptr as *const i8,
+            core::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = ptr;
+}
+
 /// A 256 entry table version of [`quant`], cheaper in inner loops.
 pub static QUANT8: LazyLock<[u8; 256]> = LazyLock::new(|| {
     let mut t = [0u8; 256];

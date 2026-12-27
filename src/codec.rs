@@ -426,6 +426,10 @@ pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
 /// 12 (cross-channel), 1 (left), 8 (2x2 quantised), 13 (two-channel).
 pub(crate) const FLAT_TOP5_CONTEXT_MASK: u32 =
     (1 << 1) | (1 << 8) | (1 << 12) | (1 << 13);
+/// Unified V21 mode-2 context set: left, two directional cross-channel delta
+/// contexts, 2x2 quantised, and the two-channel pair context.
+pub(crate) const FLAT_TOP5_UNIFIED_CONTEXT_MASK: u32 =
+    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 13);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 pub(crate) const FLAT_FEATURES_IMPLEMENTED: u32 = 0x1f | RGB_FLAT_FEATURE;
 pub(crate) const FLAT_V2_FEATURES_IMPLEMENTED: u32 = ALPHA_FEATURES_IMPLEMENTED
@@ -1501,7 +1505,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             return Err("nonzero reserved bytes in v19 header".into());
         }
         if flat_mode != 0
-            && (flat_mode != 1
+            && (!(1..=2).contains(&flat_mode)
                 || kind != KIND_FLAT_V2
                 || feature_mask & FLAT_TOP5_V21_FEATURE == 0)
         {
@@ -1993,7 +1997,7 @@ fn encode_workspace_with_kind(
         && kind == KIND_FLAT_V2
         && feature_mask & FLAT_TOP5_V21_FEATURE != 0
     {
-        1
+        2
     } else {
         0
     };
@@ -2652,6 +2656,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         img.channels as usize,
         config.channel_planar,
     );
+    let flat_full_fast = model.flat_full_fast();
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
@@ -2699,6 +2704,96 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     }
                     model.end_byte(byte);
                 }
+            }
+        }
+    } else if flat_full_fast && !config.channel_planar && ch == 3 {
+        let st = rgb_flat.as_mut().unwrap();
+        for y in 0..h {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                let byte0 = img.samples[px] as u8;
+                let h0 = {
+                    let mut io = EncIo { enc: &mut enc };
+                    code_rgb_flat_byte(&mut io, img, x, y, 0, Some(byte0), st)?
+                };
+                let (m, copies) = (st.m, st.copies);
+                if h0.is_some() {
+                    model.start_bypass_red_byte(img, x, y, 0);
+                    model.set_flat_blue_route(m, copies);
+                } else {
+                    model.start_byte(img, x, y, 0, 0);
+                    model.set_flat_route(m, copies);
+                }
+                if let Some(rec) = h0 {
+                    if rec != byte0 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 1 != 0 && copies & 1 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 3] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte0, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte(byte0);
+
+                let byte1 = img.samples[px + 1] as u8;
+                let handled1 = if m != 0 && copies & 2 != 0 {
+                    model.start_bypass_byte(x, y, 1);
+                    Some(img.samples[px - 2] as u8)
+                } else {
+                    model.start_byte(img, x, y, 1, 0);
+                    None
+                };
+                if let Some(rec) = handled1 {
+                    if rec != byte1 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 2 != 0 && copies & 2 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 2] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte1, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte(byte1);
+
+                let byte2 = img.samples[px + 2] as u8;
+                let handled2 = if m != 0 && copies & 4 != 0 {
+                    model.start_bypass_byte(x, y, 2);
+                    Some(img.samples[px - 1] as u8)
+                } else {
+                    model.start_byte(img, x, y, 2, 0);
+                    None
+                };
+                if let Some(rec) = handled2 {
+                    if rec != byte2 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 4 != 0 && copies & 4 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 1] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte2, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte(byte2);
             }
         }
     } else {
@@ -6338,7 +6433,7 @@ mod tests {
             .unwrap();
             let hdr = read_header(&coded).unwrap();
             assert_eq!(hdr.kind, KIND_FLAT_V2);
-            assert_eq!(hdr.flat_mode, 1);
+            assert_eq!(hdr.flat_mode, 2);
             assert_ne!(hdr.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
             assert_eq!(decode(&coded).unwrap().0, *img);
             let v20_mask = hdr.feature_mask & !FLAT_TOP5_V21_FEATURE;

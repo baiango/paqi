@@ -75,6 +75,13 @@ impl CounterTable {
         &rows[limit.clamp(4, 255) as usize]
     }
 
+    #[inline(always)]
+    pub fn prefetch_premasked(&self, idx: usize) {
+        debug_assert!(idx < self.slots.len());
+        let ptr = unsafe { self.slots.as_ptr().add(idx) };
+        crate::tables::prefetch_l1_ptr(ptr);
+    }
+
     /// 12 bit probability for slot `idx`.
     #[inline(always)]
     pub fn p(&self, idx: usize) -> i32 {
