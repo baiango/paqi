@@ -2098,7 +2098,7 @@ impl BinCounter {
 
     #[inline]
     fn p(&self) -> u32 {
-        let p = (4096u64 * self.yes as u64 / (self.yes as u64 + self.no as u64)) as u32;
+        let p = (4096u32 * self.yes) / (self.yes + self.no);
         p.clamp(1, 4095)
     }
 
@@ -2289,6 +2289,21 @@ fn code_alpha_residual<IO: BitIo>(
     Ok(((t as i32 + r).rem_euclid(256)) as u8)
 }
 
+/// Three-channel comparison mask for the joint plateau path. `off` points
+/// at the candidate pixel; `l0..l2` are the left pixel's raw channel bytes.
+#[inline(always)]
+unsafe fn rgb_diff3(
+    ptr: *const u16,
+    off: usize,
+    l0: u16,
+    l1: u16,
+    l2: u16,
+) -> u8 {
+    ((*ptr.add(off) != l0) as u8)
+        | (((*ptr.add(off + 1) != l1) as u8) << 1)
+        | (((*ptr.add(off + 2) != l2) as u8) << 2)
+}
+
 /// Test and code one RGB byte with the flat-region plateau predictor. Returns
 /// the recovered byte on a hit (the caller bypasses the eight model bits), or
 /// None when ordinary model bits must code it.
@@ -2348,31 +2363,89 @@ fn code_rgb_flat_byte<IO: BitIo>(
                 }
                 mask
             };
-            let m = 7u8 & !(diff_at(0, -1) | diff_at(-1, -1));
-            st.m = m;
-            st.copies = 0;
-            if m == 0 {
-                return Ok(None);
-            }
-            let a = diff_at(-2, 0);
-            let b = diff_at(1, -1);
-            let c = diff_at(0, -2);
+            let (m, a, b, c2, n, dcur) = if ch == 3
+                && x >= 3
+                && y >= 3
+                && x + 2 < w
+            {
+                unsafe {
+                    let sp = img.samples.as_ptr();
+                    let l0 = *sp.add(left_px);
+                    let l1 = *sp.add(left_px + 1);
+                    let l2 = *sp.add(left_px + 2);
+                    let dm = |off: usize| rgb_diff3(sp, off, l0, l1, l2);
+                    let stride = w * 3;
+                    let base = cur_px;
+                    let up = base - stride;
+                    let m = 7u8 & !(dm(up) | dm(up - 3));
+                    st.m = m;
+                    st.copies = 0;
+                    if m == 0 {
+                        return Ok(None);
+                    }
+                    let a = dm(base - 6);
+                    let b = dm(up + 3);
+                    let c2 = dm(base - 2 * stride);
+                    let offsets = [
+                        up - 6,
+                        base - 2 * stride - 3,
+                        base - 2 * stride + 3,
+                        up + 6,
+                        base - 9,
+                        base - 3 * stride,
+                    ];
+                    let mut n = 0usize;
+                    for &off in &offsets {
+                        if dm(off) & m != 0 {
+                            n += 1;
+                        }
+                    }
+                    let dcur = if actual.is_some() {
+                        Some(dm(base) & m)
+                    } else {
+                        None
+                    };
+                    (m, a, b, c2, n, dcur)
+                }
+            } else {
+                let m = 7u8 & !(diff_at(0, -1) | diff_at(-1, -1));
+                st.m = m;
+                st.copies = 0;
+                if m == 0 {
+                    return Ok(None);
+                }
+                let a = diff_at(-2, 0);
+                let b = diff_at(1, -1);
+                let c2 = diff_at(0, -2);
+                let n = [
+                    (-2isize, -1isize),
+                    (-1, -2),
+                    (1, -2),
+                    (2, -1),
+                    (-3, 0),
+                    (0, -3),
+                ]
+                .iter()
+                .filter(|&&(dx, dy)| diff_at(dx, dy) & m != 0)
+                .count();
+                let dcur = if actual.is_some() {
+                    let mut mask = 0u8;
+                    for k in 0..3usize {
+                        if img.samples[cur_px + k] != img.samples[left_px + k] {
+                            mask |= 1 << k;
+                        }
+                    }
+                    Some(mask & m)
+                } else {
+                    None
+                };
+                (m, a, b, c2, n, dcur)
+            };
             let near = |mask: u8| -> usize {
                 ((a & mask != 0) as usize)
                     | (((b & mask != 0) as usize) << 1)
-                    | (((c & mask != 0) as usize) << 2)
+                    | (((c2 & mask != 0) as usize) << 2)
             };
-            let n = [
-                (-2isize, -1isize),
-                (-1, -2),
-                (1, -2),
-                (2, -1),
-                (-3, 0),
-                (0, -3),
-            ]
-            .iter()
-            .filter(|&&(dx, dy)| diff_at(dx, dy) & m != 0)
-            .count();
             let k = match n {
                 0 => 0,
                 1 => 1,
@@ -2380,17 +2453,6 @@ fn code_rgb_flat_byte<IO: BitIo>(
                 _ => 3,
             };
             let near7 = near(7);
-            let dcur = if actual.is_some() {
-                let mut mask = 0u8;
-                for k in 0..3usize {
-                    if img.samples[cur_px + k] != img.samples[left_px + k] {
-                        mask |= 1 << k;
-                    }
-                }
-                Some(mask & m)
-            } else {
-                None
-            };
             let any_actual = dcur.map(|d| d != 0);
             let any = t01_ask(io, st, m, 0, m, near(m), near7, k, any_actual);
             let mut e = 0u8;
@@ -2603,6 +2665,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
         img.channels as usize,
         config.channel_planar,
     );
+    let flat_full_fast = model.flat_full_fast();
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
@@ -2649,6 +2712,99 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     }
                     model.end_byte(byte);
                 }
+            }
+        }
+    } else if flat_full_fast && !config.channel_planar && ch == 3 {
+        let st = rgb_flat.as_mut().unwrap();
+        for y in 0..h {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                // Red (channel 0): joint plateau mask coding plus route setup.
+                let byte0 = img.samples[px] as u8;
+                let h0 = {
+                    let mut io = EncIo { enc: &mut enc };
+                    code_rgb_flat_byte(&mut io, img, x, y, 0, Some(byte0), st)?
+                };
+                let (m, copies) = (st.m, st.copies);
+                if h0.is_some() {
+                    model.start_bypass_red_byte(img, x, y, 0);
+                    model.set_flat_blue_route(m, copies);
+                } else {
+                    model.start_byte(img, x, y, 0, 0);
+                    model.set_flat_route(m, copies);
+                }
+                if let Some(rec) = h0 {
+                    if rec != byte0 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 1 != 0 && copies & 1 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 3] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte0, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte_flat_full(byte0);
+
+                // Green (channel 1).
+                let byte1 = img.samples[px + 1] as u8;
+                let handled1 = if m != 0 && copies & 2 != 0 {
+                    model.start_bypass_byte(x, y, 1);
+                    Some(img.samples[px - 2] as u8)
+                } else {
+                    model.start_byte(img, x, y, 1, 0);
+                    None
+                };
+                if let Some(rec) = handled1 {
+                    if rec != byte1 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 2 != 0 && copies & 2 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 2] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte1, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte_flat_full(byte1);
+
+                // Blue (channel 2).
+                let byte2 = img.samples[px + 2] as u8;
+                let handled2 = if m != 0 && copies & 4 != 0 {
+                    model.start_bypass_byte(x, y, 2);
+                    Some(img.samples[px - 1] as u8)
+                } else {
+                    model.start_byte(img, x, y, 2, 0);
+                    None
+                };
+                if let Some(rec) = handled2 {
+                    if rec != byte2 {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    let dep = m & 4 != 0 && copies & 4 == 0;
+                    let left_byte = if dep && x > 0 {
+                        img.samples[px - 1] as u32
+                    } else {
+                        0
+                    };
+                    if !model.encode_flat_full_byte(&mut enc, byte2, dep, left_byte) {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                }
+                model.end_byte_flat_full(byte2);
             }
         }
     } else {
@@ -2749,21 +2905,31 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                         } else {
                             0
                         };
-                        for k in 0..8 {
-                            let bit = ((byte >> (7 - k)) & 1) as u32;
-                            if k == 7 && dep && (byte >> 1) as u32 == (left_byte >> 1) {
-                                let implied = 1 - (left_byte & 1);
-                                if bit != implied {
-                                    return Err(
-                                        "internal error: forced terminal bit mismatch".into(),
-                                    );
+                        if flat_full_fast {
+                            if !model.encode_flat_full_byte(
+                                &mut enc, byte, dep, left_byte,
+                            ) {
+                                return Err(
+                                    "internal error: forced terminal bit mismatch".into(),
+                                );
+                            }
+                        } else {
+                            for k in 0..8 {
+                                let bit = ((byte >> (7 - k)) & 1) as u32;
+                                if k == 7 && dep && (byte >> 1) as u32 == (left_byte >> 1) {
+                                    let implied = 1 - (left_byte & 1);
+                                    if bit != implied {
+                                        return Err(
+                                            "internal error: forced terminal bit mismatch".into(),
+                                        );
+                                    }
+                                    let _ = model.predict();
+                                    model.update(bit);
+                                } else {
+                                    let p = model.predict() as u32;
+                                    enc.encode(bit, p);
+                                    model.update(bit);
                                 }
-                                let _ = model.predict();
-                                model.update(bit);
-                            } else {
-                                let p = model.predict() as u32;
-                                enc.encode(bit, p);
-                                model.update(bit);
                             }
                         }
                     }

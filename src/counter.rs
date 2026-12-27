@@ -98,6 +98,14 @@ impl CounterTable {
         }
     }
 
+    /// Hint the cache line for a counter slot that will be read next bit.
+    #[inline(always)]
+    pub fn prefetch_premasked(&self, idx: usize) {
+        debug_assert!(idx < self.slots.len());
+        let ptr = unsafe { self.slots.as_ptr().add(idx) };
+        crate::tables::prefetch_l1_ptr(ptr);
+    }
+
     /// Unclamped 0..=4096 quantised probability for flat-top5 padded stretch
     /// lookups.
     #[inline(always)]

@@ -36,6 +36,9 @@ pub struct MatchModel {
     mask: usize,
     min_match: usize,
     hash_len: usize,
+    /// Right shift applied to the byte-reversed rolling window to obtain the
+    /// hash word for `hash_len` (0 for 8, 16 for 6, 32 for 4).
+    hash_shift: u32,
     /// Version-13 normalized (horizontal modular delta) match table and state.
     norm_table: Vec<u32>,
     norm_mask: usize,
@@ -149,6 +152,15 @@ pub struct MatchModel {
     match_base: usize,
     /// Rolling last-eight-byte window; newest byte in the low 8 bits.
     window: u64,
+    /// Flat-top5 match-lite profile (match_lite >= 3): only the raw and
+    /// horizontal-normalized candidate paths are active, with no vertical
+    /// domains or probe state. Enables a dedicated fast byte boundary and a
+    /// contiguous horizontal-delta buffer for exact candidate confirmation.
+    lite: bool,
+    /// Set when the match-lite path already issued the next-byte table
+    /// prefetch during the preceding final-bit update, so end_byte does not
+    /// repeat the hash computation.
+    prefetch_done: bool,
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
@@ -195,6 +207,7 @@ impl MatchModel {
         };
         let v15 = format_version >= 15 && v14 && match_lite < 2;
         let v16 = format_version >= 16 && v15 && match_lite < 1;
+        let lite = match_lite >= 3 && norm_enabled && !v14 && !v15 && !v16;
         let rec_tag = if v16 { vec![0u64; 65536] } else { Vec::new() };
         let rec_y = if v16 { vec![0u32; 65536] } else { Vec::new() };
         let tri_table = if v15 {
@@ -218,9 +231,14 @@ impl MatchModel {
             mask: size - 1,
             min_match,
             hash_len,
+            hash_shift: match hash_len {
+                6 => 16,
+                4 => 32,
+                _ => 0,
+            },
             norm_table,
             norm_mask: if norm_enabled { (1usize << norm_bits) - 1 } else { 0 },
-            dbuf: Vec::with_capacity(if v14 { total_bytes.max(16) } else { 0 }),
+            dbuf: Vec::with_capacity(if v14 || lite { total_bytes.max(16) } else { 0 }),
             nlen: 0,
             nptr: 0,
             nptr_off: 0,
@@ -296,6 +314,8 @@ impl MatchModel {
             bit_valid: false,
             match_base: 0,
             window: 0,
+            lite,
+            prefetch_done: false,
             v9: format_version >= 9,
             v16,
             rec_tag,
@@ -352,6 +372,7 @@ impl MatchModel {
         h = h.wrapping_mul(0x9E37_79B1);
         (h ^ (h >> 15)) as usize
     }
+
 
     /// Configure the raster layout used by the version-13 normalized match
     /// domain. Called once from the model on the first byte.
@@ -465,9 +486,230 @@ impl MatchModel {
         }
     }
 
-    /// Prepare to code the next byte at position `buf.len()`.
+    /// Dedicated byte boundary for the match-lite profile (flat-top5):
+    /// horizontal-normalized confirmation uses the contiguous delta buffer,
+    /// and all vertical/probe domains are structurally absent. Produces the
+    /// exact same state and predictions as the general path with
+    /// `match_lite == 3`.
     #[inline(never)]
+    pub(crate) fn begin_byte_lite(&mut self) {
+        let pos = self.buf.len();
+        debug_assert_eq!(self.dbuf.len(), pos);
+        if self.hlen > 0 {
+            // SAFETY: hlen > 0 guarantees ptr < pos and pos > 0.
+            if self.ptr < pos
+                && unsafe { *self.buf.get_unchecked(self.ptr) }
+                    == unsafe { *self.buf.get_unchecked(pos - 1) }
+            {
+                self.hlen += 1;
+                self.ptr += 1;
+            } else {
+                self.hlen = 0;
+            }
+        }
+        if self.row_bytes != 0 {
+            self.cur_row_start = self.is_row_start_off(self.row_off);
+            self.cur_left = if self.cur_row_start {
+                0
+            } else {
+                unsafe { *self.buf.get_unchecked(pos - self.row_stride) }
+            };
+            if self.nlen > 0 {
+                let next_d = if self.nptr < pos {
+                    unsafe { *self.dbuf.get_unchecked(self.nptr) }
+                } else {
+                    0xff
+                };
+                if self.nptr < pos && next_d == self.last_d {
+                    self.nlen += 1;
+                    self.nptr += 1;
+                    self.nptr_off += 1;
+                    if self.nptr_off == self.row_bytes {
+                        self.nptr_off = 0;
+                    }
+                } else {
+                    self.nlen = 0;
+                }
+            }
+        }
+        // Fetch both hash-table entries before testing either candidate so
+        // the two independent random loads can overlap.
+        let raw_cand = if pos >= self.hash_len {
+            let w = self.window.swap_bytes() >> self.hash_shift;
+            let mut h = (w ^ (w >> 32)) as u32;
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x9E37_79B1);
+            let idx = ((h ^ (h >> 15)) as usize) & self.mask;
+            let cand = unsafe { *self.table.get_unchecked(idx) } as usize;
+            unsafe {
+                *self.table.get_unchecked_mut(idx) = pos as u32;
+            }
+            cand
+        } else {
+            0
+        };
+        let norm_cand_raw = if self.row_bytes != 0 && pos >= self.hash_len {
+            let w = self.dwindow.swap_bytes() >> self.hash_shift;
+            let mut h = (w ^ (w >> 32)) as u32;
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x9E37_79B1);
+            let idx = ((h ^ (h >> 15)) as usize) & self.norm_mask;
+            let cand = unsafe { *self.norm_table.get_unchecked(idx) } as usize;
+            unsafe {
+                *self.norm_table.get_unchecked_mut(idx) = pos as u32;
+            }
+            cand
+        } else {
+            0
+        };
+        if self.hlen == 0 && raw_cand > 0 && raw_cand < pos {
+            let max_back = raw_cand.min(64);
+            let mut k = 0usize;
+            let bp = self.buf.as_ptr();
+            unsafe {
+                while k + 8 <= max_back {
+                    let a = (bp.add(pos - 8 - k) as *const u64).read_unaligned();
+                    let b = (bp.add(raw_cand - 8 - k) as *const u64).read_unaligned();
+                    let diff = u64::from_le(a) ^ u64::from_le(b);
+                    if diff == 0 {
+                        k += 8;
+                    } else {
+                        k += (diff.leading_zeros() >> 3) as usize;
+                        break;
+                    }
+                }
+                while k < max_back
+                    && *bp.add(raw_cand - 1 - k) == *bp.add(pos - 1 - k)
+                {
+                    k += 1;
+                }
+            }
+            if k >= self.min_match {
+                self.hlen = k as u32;
+                self.ptr = raw_cand;
+            }
+        }
+        let mut best_len = if self.hlen > 0 && self.ptr < pos {
+            self.hlen
+        } else {
+            0
+        };
+        let mut best_ptr = self.ptr;
+        let mut origin = 0u8;
+        if self.lag > 0 && pos >= self.lag {
+            let cand = pos - self.lag;
+            if self.plen > 0 && cand > 0 && self.buf[cand - 1] == self.buf[pos - 1] {
+                self.plen = (self.plen + 1).min(255);
+            } else {
+                self.plen = 0;
+            }
+            if self.plen == 0 {
+                let max_back = cand.min(64);
+                let mut k = 0usize;
+                let bp = self.buf.as_ptr();
+                unsafe {
+                    while k + 8 <= max_back {
+                        let a = (bp.add(pos - 8 - k) as *const u64).read_unaligned();
+                        let b = (bp.add(cand - 8 - k) as *const u64).read_unaligned();
+                        let diff = u64::from_le(a) ^ u64::from_le(b);
+                        if diff == 0 {
+                            k += 8;
+                        } else {
+                            k += (diff.leading_zeros() >> 3) as usize;
+                            break;
+                        }
+                    }
+                    while k < max_back
+                        && *bp.add(cand - 1 - k) == *bp.add(pos - 1 - k)
+                    {
+                        k += 1;
+                    }
+                }
+                if k >= self.min_match {
+                    self.plen = (k as u32).min(255);
+                }
+            }
+            if self.plen > 0 {
+                let p_len = self.plen;
+                if best_len == 0 || p_len >= best_len {
+                    best_len = p_len;
+                    best_ptr = cand;
+                    origin = 1;
+                }
+            }
+        }
+        let mut norm_cand: Option<(u32, u8)> = None;
+        if self.row_bytes != 0 {
+            if self.nlen == 0 && norm_cand_raw > 0 && norm_cand_raw < pos {
+                let max_back = norm_cand_raw.min(64);
+                let cand_off = norm_cand_raw % self.row_bytes;
+                let mut k = 0usize;
+                let dp = self.dbuf.as_ptr();
+                unsafe {
+                    while k + 8 <= max_back {
+                        let a = (dp.add(pos - 8 - k) as *const u64).read_unaligned();
+                        let b = (dp.add(norm_cand_raw - 8 - k) as *const u64)
+                            .read_unaligned();
+                        let diff = u64::from_le(a) ^ u64::from_le(b);
+                        if diff == 0 {
+                            k += 8;
+                        } else {
+                            k += (diff.leading_zeros() >> 3) as usize;
+                            break;
+                        }
+                    }
+                    while k < max_back
+                        && *dp.add(pos - 1 - k)
+                            == *dp.add(norm_cand_raw - 1 - k)
+                    {
+                        k += 1;
+                    }
+                }
+                if k >= NORM_MIN_MATCH {
+                    self.nlen = k as u32;
+                    self.nptr = norm_cand_raw;
+                    self.nptr_off = cand_off;
+                }
+            }
+            if self.nlen > 0 && self.nptr < pos {
+                let d_pred = unsafe { *self.dbuf.get_unchecked(self.nptr) };
+                let pred = d_pred.wrapping_add(self.cur_left);
+                let nl = self.nlen;
+                if nl > best_len {
+                    norm_cand = Some((nl, pred));
+                }
+            }
+        }
+        if let Some((nl, pred)) = norm_cand {
+            self.valid = true;
+            self.len = nl;
+            self.pred = pred;
+            self.origin = 2;
+        } else if best_len > 0 && best_ptr < pos {
+            self.valid = true;
+            self.len = best_len;
+            self.pred = unsafe { *self.buf.get_unchecked(best_ptr) };
+            self.origin = origin;
+        } else {
+            self.valid = false;
+            self.len = 0;
+            self.origin = 0;
+        }
+        self.match_base = (self.len.min(15) as usize) * 8;
+    }
+
+    /// Prepare to code the next byte at position `buf.len()`.
+    #[inline(always)]
     pub fn begin_byte(&mut self) {
+        if self.lite {
+            self.begin_byte_lite();
+        } else {
+            self.begin_byte_general();
+        }
+    }
+
+    #[inline(never)]
+    fn begin_byte_general(&mut self) {
         let pos = self.buf.len();
         if self.v14 && self.row_bytes != 0 {
             debug_assert_eq!(self.dbuf.len(), self.buf.len());
@@ -1215,6 +1457,34 @@ impl MatchModel {
         Some(if pbit == 1 { pc } else { 4096 - pc })
     }
 
+    /// Match-lite equivalent of `predict_bit` followed by a clamped stretch
+    /// lookup: reads the raw counter value and indexes the padded stretch
+    /// table directly, avoiding the clamp branch.
+    #[inline(always)]
+    pub fn predict_bit_stretch(
+        &mut self,
+        bitpos: u32,
+        prefix: u32,
+        stretch: &[i16; 4097],
+    ) -> Option<i32> {
+        self.bit_valid = false;
+        if !self.valid {
+            return None;
+        }
+        let expected = (1u32 << bitpos) | ((self.pred as u32) >> (8 - bitpos));
+        if prefix != expected {
+            return None;
+        }
+        let pbit = ((self.pred as u32) >> (7 - bitpos)) & 1;
+        let idx = self.match_base + bitpos as usize;
+        let raw = self.sm.raw_premasked(idx);
+        self.sm_idx = idx;
+        self.pbit = pbit as u8;
+        self.bit_valid = true;
+        let pos = if pbit == 1 { raw } else { 4096 - raw };
+        Some(unsafe { *stretch.get_unchecked(pos) as i32 })
+    }
+
     #[inline(always)]
     pub fn update_bit(&mut self, bit: u32) {
         if self.bit_valid {
@@ -1247,8 +1517,87 @@ impl MatchModel {
     }
 
     /// Record the byte that was just coded.
+    /// Issue the next-byte hash-table prefetch early (called at the final
+    /// bit update, before the expensive model updates that follow). Reads the
+    /// incoming byte without mutating byte-boundary state.
+    #[inline]
+    pub fn prefetch_after_byte(&mut self, byte: u8) {
+        if !self.lite || self.row_bytes == 0 {
+            return;
+        }
+        let raw_pos = self.buf.len() + 1;
+        if raw_pos >= self.hash_len {
+            let window = (self.window << 8) | byte as u64;
+            let h = Self::hash_window(window, self.hash_len) & self.mask;
+            crate::tables::prefetch_l1_ptr(unsafe { self.table.as_ptr().add(h) });
+            let d = if self.cur_row_start {
+                byte
+            } else {
+                byte.wrapping_sub(self.cur_left)
+            };
+            let dwindow = (self.dwindow << 8) | d as u64;
+            let hn = Self::hash_window(dwindow, self.hash_len) & self.norm_mask;
+            crate::tables::prefetch_l1_ptr(unsafe { self.norm_table.as_ptr().add(hn) });
+            self.prefetch_done = true;
+        }
+    }
+
+    /// Dedicated end-of-byte path for the match-lite profile.
+    #[inline(always)]
+    pub(crate) fn end_byte_lite(&mut self, byte: u8) {
+        self.window = (self.window << 8) | byte as u64;
+        if self.row_bytes != 0 {
+            let d = if self.cur_row_start {
+                byte
+            } else {
+                byte.wrapping_sub(self.cur_left)
+            };
+            self.dwindow = (self.dwindow << 8) | d as u64;
+            self.last_d = d;
+            if !self.prefetch_done {
+                let next_pos = self.buf.len() + 1;
+                if next_pos >= self.hash_len {
+                    let h = Self::hash_window(self.window, self.hash_len) & self.mask;
+                    crate::tables::prefetch_l1_ptr(unsafe {
+                        self.table.as_ptr().add(h)
+                    });
+                    if self.norm_enabled {
+                        let hn =
+                            Self::hash_window(self.dwindow, self.hash_len) & self.norm_mask;
+                        crate::tables::prefetch_l1_ptr(unsafe {
+                            self.norm_table.as_ptr().add(hn)
+                        });
+                    }
+                }
+            }
+            self.prefetch_done = false;
+            self.dbuf.push(d);
+            self.row_off += 1;
+            if self.row_off == self.row_bytes {
+                self.row_off = 0;
+                self.ch_tag = 0;
+                self.rec_row = self.rec_row.wrapping_add(1);
+            } else {
+                self.ch_tag += 1;
+                if self.ch_tag >= self.row_stride {
+                    self.ch_tag = 0;
+                }
+            }
+        }
+        self.buf.push(byte);
+    }
+
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
+        if self.lite {
+            self.end_byte_lite(byte);
+        } else {
+            self.end_byte_general(byte);
+        }
+    }
+
+    #[inline(never)]
+    fn end_byte_general(&mut self, byte: u8) {
         self.window = (self.window << 8) | byte as u64;
         if self.norm_enabled && self.row_bytes != 0 {
             let d = if self.cur_row_start {
