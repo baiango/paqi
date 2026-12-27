@@ -96,7 +96,37 @@ impl Compact16 {
         }
     }
 
-    /// Vectorised mode-8 update of six first-level compact context tables.
+    /// Shared NEON arithmetic for the mode-8/9/10 compact schedule.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn update_alt2_vec(
+        s: std::arch::aarch64::uint16x8_t,
+        target: u16,
+    ) -> std::arch::aarch64::uint16x8_t {
+        use std::arch::aarch64::*;
+        let one = vdupq_n_u16(1);
+        let p = vandq_u16(s, vdupq_n_u16(0x0fff));
+        let n = vshrq_n_u16::<12>(s);
+        let ge5 = vcgeq_u16(n, vdupq_n_u16(5));
+        let ge15 = vcgeq_u16(n, vdupq_n_u16(15));
+        let s5 = vandq_u16(ge5, one);
+        let s15 = vandq_u16(ge15, one);
+        let shift_u = vaddq_u16(
+            vdupq_n_u16(2),
+            vaddq_u16(s5, vshlq_n_u16::<1>(s15)),
+        );
+        let shift_i = vreinterpretq_s16_u16(shift_u);
+        let round = vshlq_u16(one, vsubq_s16(shift_i, vreinterpretq_s16_u16(one)));
+        let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
+        let pi = vreinterpretq_s16_u16(p);
+        let diff = vaddq_s16(vsubq_s16(ti, pi), vreinterpretq_s16_u16(round));
+        let delta = vshlq_s16(diff, vnegq_s16(shift_i));
+        let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
+        let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
+        vorrq_u16(np, vshlq_n_u16::<12>(nn))
+    }
+
+    /// Vectorised mode-8/9/10 update of six first-level compact context tables.
     /// Exact per-lane equivalent of `update_alt2`; target is `bit * 4095`.
     #[inline(always)]
     pub unsafe fn update_alt2_six(ct: &mut [Compact16], idx: *const usize, target: u16) {
@@ -124,26 +154,7 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
-            let one = vdupq_n_u16(1);
-            let p = vandq_u16(s, vdupq_n_u16(0x0fff));
-            let n = vshrq_n_u16::<12>(s);
-            let ge5 = vcgeq_u16(n, vdupq_n_u16(5));
-            let ge15 = vcgeq_u16(n, vdupq_n_u16(15));
-            let s5 = vandq_u16(ge5, one);
-            let s15 = vandq_u16(ge15, one);
-            let shift_u = vaddq_u16(
-                vdupq_n_u16(2),
-                vaddq_u16(s5, vshlq_n_u16::<1>(s15)),
-            );
-            let shift_i = vreinterpretq_s16_u16(shift_u);
-            let round = vshlq_u16(one, vsubq_s16(shift_i, vreinterpretq_s16_u16(one)));
-            let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
-            let pi = vreinterpretq_s16_u16(p);
-            let diff = vaddq_s16(vsubq_s16(ti, pi), vreinterpretq_s16_u16(round));
-            let delta = vshlq_s16(diff, vnegq_s16(shift_i));
-            let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
-            let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
-            let out = vorrq_u16(np, vshlq_n_u16::<12>(nn));
+            let out = Self::update_alt2_vec(s, target);
             vst1q_lane_u16::<0>(p0.add(i0), out);
             vst1q_lane_u16::<1>(p1.add(i1), out);
             vst1q_lane_u16::<2>(p2.add(i2), out);
@@ -156,14 +167,101 @@ impl Compact16 {
             for a in 0..6 {
                 let i = *idx.add(a);
                 let s = *ct[a].slots.get_unchecked(i);
-                let p = (s & 0x0fff) as i32;
-                let n = (s >> 12) as u32;
-                let shift = 2 + (n >= 5) as u32 + ((n >= 15) as u32) * 2;
-                let round = 1 << (shift - 1);
-                let np = (p + ((target as i32 - p + round) >> shift)) as u16;
-                let nn = (n + 1).min(15) as u16;
-                *ct[a].slots.get_unchecked_mut(i) = np | (nn << 12);
+                *ct[a].slots.get_unchecked_mut(i) =
+                    Compact16::update_alt2_value(s, target == 4095);
             }
+        }
+    }
+
+    /// Vectorised mode-8/9/10 update of the three extended compact contexts.
+    #[inline(always)]
+    pub unsafe fn update_alt2_three(ext: &mut [Compact16], idx: *const usize, target: u16) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            debug_assert!(ext.len() >= 3);
+            let base = ext.as_mut_ptr();
+            let p0 = (*base).slots.as_mut_ptr();
+            let p1 = (*base.add(1)).slots.as_mut_ptr();
+            let p2 = (*base.add(2)).slots.as_mut_ptr();
+            let i0 = *idx.add(0);
+            let i1 = *idx.add(1);
+            let i2 = *idx.add(2);
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            let out = Self::update_alt2_vec(s, target);
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for a in 0..3 {
+                let i = *idx.add(a);
+                let s = *ext[a].slots.get_unchecked(i);
+                *ext[a].slots.get_unchecked_mut(i) =
+                    Compact16::update_alt2_value(s, target == 4095);
+            }
+        }
+    }
+
+    /// Vectorised mode-8/9/10 update of the six compact contexts plus ctx5.
+    #[inline(always)]
+    pub unsafe fn update_alt2_seven(
+        ct: &mut [Compact16],
+        c5: &mut Compact16,
+        idx: *const usize,
+        idx5: usize,
+        target: u16,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            debug_assert!(ct.len() >= 6);
+            let base = ct.as_mut_ptr();
+            let p0 = (*base).slots.as_mut_ptr();
+            let p1 = (*base.add(1)).slots.as_mut_ptr();
+            let p2 = (*base.add(2)).slots.as_mut_ptr();
+            let p3 = (*base.add(3)).slots.as_mut_ptr();
+            let p4 = (*base.add(4)).slots.as_mut_ptr();
+            let p5 = (*base.add(5)).slots.as_mut_ptr();
+            let p6 = c5.slots.as_mut_ptr();
+            let i0 = *idx.add(0);
+            let i1 = *idx.add(1);
+            let i2 = *idx.add(2);
+            let i3 = *idx.add(3);
+            let i4 = *idx.add(4);
+            let i5 = *idx.add(5);
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            s = vld1q_lane_u16::<3>(p3.add(i3), s);
+            s = vld1q_lane_u16::<4>(p4.add(i4), s);
+            s = vld1q_lane_u16::<5>(p5.add(i5), s);
+            s = vld1q_lane_u16::<6>(p6.add(idx5), s);
+            let out = Self::update_alt2_vec(s, target);
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+            vst1q_lane_u16::<3>(p3.add(i3), out);
+            vst1q_lane_u16::<4>(p4.add(i4), out);
+            vst1q_lane_u16::<5>(p5.add(i5), out);
+            vst1q_lane_u16::<6>(p6.add(idx5), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for a in 0..6 {
+                let i = *idx.add(a);
+                let s = *ct[a].slots.get_unchecked(i);
+                *ct[a].slots.get_unchecked_mut(i) =
+                    Compact16::update_alt2_value(s, target == 4095);
+            }
+            let s = *c5.slots.get_unchecked(idx5);
+            *c5.slots.get_unchecked_mut(idx5) =
+                Compact16::update_alt2_value(s, target == 4095);
         }
     }
 }
@@ -227,29 +325,72 @@ mod tests {
             Compact16::new(8),
             Compact16::new(8),
         ];
+        let mut extra = Compact16::new(8);
         let idx = [0usize; 6];
         for n in 0..16u32 {
             for p in 0..4096u32 {
                 for target in [0u16, 4095] {
                     let s = ((n as u16) << 12) | p as u16;
-                    let mut scalar = [0u16; 6];
                     for a in 0..6 {
                         tables[a].slots[0] = s;
-                        scalar[a] = Compact16::update_alt2_value(s, target == 4095);
+                    }
+                    unsafe {
+                        Compact16::update_alt2_six(&mut tables, idx.as_ptr(), target);
+                    }
+                    let expected = Compact16::update_alt2_value(s, target == 4095);
+                    for a in 0..6 {
+                        assert_eq!(
+                            tables[a].slots[0], expected,
+                            "six n={n} p={p} target={target} lane={a}"
+                        );
+                    }
+                    for a in 0..6 {
                         tables[a].slots[0] = s;
                     }
-                    #[cfg(target_arch = "aarch64")]
+                    extra.slots[0] = s;
                     unsafe {
-                        Compact16::update_alt2_six(&mut tables, idx.as_ptr(), target);
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    unsafe {
-                        Compact16::update_alt2_six(&mut tables, idx.as_ptr(), target);
+                        Compact16::update_alt2_seven(
+                            &mut tables,
+                            &mut extra,
+                            idx.as_ptr(),
+                            0,
+                            target,
+                        );
                     }
                     for a in 0..6 {
                         assert_eq!(
-                            tables[a].slots[0], scalar[a],
-                            "n={n} p={p} target={target} lane={a}"
+                            tables[a].slots[0], expected,
+                            "seven n={n} p={p} target={target} lane={a}"
+                        );
+                    }
+                    assert_eq!(
+                        extra.slots[0], expected,
+                        "seven n={n} p={p} target={target} ctx5"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_alt2_three_matches_scalar() {
+        let mut ext = [Compact16::new(8), Compact16::new(8), Compact16::new(8)];
+        let idx = [0usize; 3];
+        for n in 0..16u32 {
+            for p in 0..4096u32 {
+                for target in [0u16, 4095] {
+                    let s = ((n as u16) << 12) | p as u16;
+                    for a in 0..3 {
+                        ext[a].slots[0] = s;
+                    }
+                    unsafe {
+                        Compact16::update_alt2_three(&mut ext, idx.as_ptr(), target);
+                    }
+                    let expected = Compact16::update_alt2_value(s, target == 4095);
+                    for a in 0..3 {
+                        assert_eq!(
+                            ext[a].slots[0], expected,
+                            "three n={n} p={p} target={target} lane={a}"
                         );
                     }
                 }
