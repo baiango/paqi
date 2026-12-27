@@ -181,7 +181,8 @@ pub struct ModelConfig {
     ///      tile stride, per-row weight-2 recency and tuned precision,
     /// 15 = mode 14 with specialized tile Gram update/solve and added
     ///      cross-channel tile features for channels 0 and 1,
-    /// 16 = mode 15 with extra source-domain and second-channel tile features).
+    /// 16 = mode 15 with extra source-domain and second-channel tile features,
+    /// 17 = mode 16 with vectorized full-row Gram accumulation).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2499,6 +2500,7 @@ pub struct Model<
     tile14_on: bool,
     tile15_on: bool,
     tile16_on: bool,
+    tile17_on: bool,
     tile14_w: Vec<i32>,
     tile14_tot_a: Vec<[i32; TILE14_MAXF * TILE14_MAXF]>,
     tile14_tot_b: Vec<[i32; TILE14_MAXF]>,
@@ -3372,6 +3374,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile14_on = flat_compact_on && config.flat_mode >= 14;
         let tile15_on = flat_compact_on && config.flat_mode >= 15;
         let tile16_on = flat_compact_on && config.flat_mode >= 16;
+        let tile17_on = flat_compact_on && config.flat_mode >= 17;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3817,6 +3820,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_on,
             tile15_on,
             tile16_on,
+            tile17_on,
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
@@ -8209,6 +8213,59 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 *bp.add(i) += fi * t;
                 for j in i..N {
                     *ap.add(i * TILE14_MAXF + j) += fi * *fp.add(j);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn tile17_accum<const N: usize>(&mut self, slot: usize, t: i32) {
+        let feat = self.tile14_cur_feat;
+        let row_b = &mut self.tile14_row_b[slot];
+        let row_a = &mut self.tile14_row_a[slot];
+        unsafe {
+            let ap = row_a.as_mut_ptr();
+            let bp = row_b.as_mut_ptr();
+            let fp = feat.as_ptr();
+            #[cfg(target_arch = "aarch64")]
+            {
+                use core::arch::aarch64::*;
+                for i in 0..N {
+                    let fi = *fp.add(i);
+                    *bp.add(i) = (*bp.add(i)).wrapping_add(fi * t);
+                    let vf = vdupq_n_s32(fi);
+                    let base = ap.add(i * TILE14_MAXF);
+                    let mut j = 0usize;
+                    while j + 8 <= N {
+                        let x0 = vld1q_s32(fp.add(j));
+                        let w0 = vld1q_s32(base.add(j));
+                        vst1q_s32(base.add(j), vmlaq_s32(w0, vf, x0));
+                        let x1 = vld1q_s32(fp.add(j + 4));
+                        let w1 = vld1q_s32(base.add(j + 4));
+                        vst1q_s32(base.add(j + 4), vmlaq_s32(w1, vf, x1));
+                        j += 8;
+                    }
+                    while j + 4 <= N {
+                        let x = vld1q_s32(fp.add(j));
+                        let w = vld1q_s32(base.add(j));
+                        vst1q_s32(base.add(j), vmlaq_s32(w, vf, x));
+                        j += 4;
+                    }
+                    while j < N {
+                        *base.add(j) = (*base.add(j)).wrapping_add(fi * *fp.add(j));
+                        j += 1;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for i in 0..N {
+                    let fi = *fp.add(i);
+                    *bp.add(i) = (*bp.add(i)).wrapping_add(fi * t);
+                    let base = ap.add(i * TILE14_MAXF);
+                    for j in 0..N {
+                        *base.add(j) = (*base.add(j)).wrapping_add(fi * *fp.add(j));
+                    }
                 }
             }
         }
@@ -15884,10 +15941,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let t = flat_s(byte as i32 - self.tile14_cur_t);
                     match nf {
                         18 => self.tile15_accum::<18>(slot, t),
-                        21 => self.tile15_accum::<21>(slot, t),
-                        22 => self.tile15_accum::<22>(slot, t),
+                        21 => if self.tile17_on {
+                            self.tile17_accum::<21>(slot, t)
+                        } else {
+                            self.tile15_accum::<21>(slot, t)
+                        },
+                        22 => if self.tile17_on {
+                            self.tile17_accum::<22>(slot, t)
+                        } else {
+                            self.tile15_accum::<22>(slot, t)
+                        },
                         26 => self.tile15_accum::<26>(slot, t),
-                        28 => self.tile15_accum::<28>(slot, t),
+                        28 => if self.tile17_on {
+                            self.tile17_accum::<28>(slot, t)
+                        } else {
+                            self.tile15_accum::<28>(slot, t)
+                        },
                         _ => {
                             let feats = self.tile14_cur_feat;
                             let row_b = &mut self.tile14_tot_b[slot];
