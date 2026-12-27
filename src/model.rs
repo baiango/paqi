@@ -176,7 +176,9 @@ pub struct ModelConfig {
     /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
     ///      per-tile linear predictor residual map,
     /// 12 = mode 11 with per-row causal tile weight refits from decoded rows,
-    /// 13 = mode 12 with row-weighted local tile Gram forgetting).
+    /// 13 = mode 12 with row-weighted local tile Gram forgetting,
+    /// 14 = mode 13 with a 26-feature sliding-window tile predictor, wider
+    ///      tile stride, per-row weight-2 recency and tuned precision).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1047,6 +1049,20 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 /// V21 per-predictor causal residual CDF map geometry.
 const FLAT_RM_PREDS: usize = 5;
 const FLAT_TILE_SIZE: usize = 16;
+const TILE14_MAXF: usize = 26;
+const TILE14_FIT_ROWS: usize = 9;
+const TILE14_STRIDE: usize = 32;
+const TILE14_SHIFT: i32 = 10;
+const TILE14_CLAMP: i32 = 8192;
+const TILE14_F0: [u8; 14] = [0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 16, 18, 19, 20];
+const TILE14_F1: [u8; 17] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 5, 6, 7, 26, 27, 28, 29,
+];
+const TILE14_F2: [u8; 26] = [
+    0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 5, 6, 7, 10, 11, 12,
+    16, 18, 19, 20, 26, 27, 28, 29, 30, 31,
+];
+const TILE14_DEFAULT: [i32; 8] = [88, -48, 44, -4, 0, -40, 0, -18];
 const FLAT_RM_HIST: usize = 64;
 const FLAT_RM_HIST_V10: usize = 256;
 const FLAT_RM_ROW: usize = 257;
@@ -2471,6 +2487,18 @@ pub struct Model<
     tile_aw: i32,
     tile_ridge: f64,
     tile_dec: u32,
+    tile14_on: bool,
+    tile14_w: Vec<i32>,
+    tile14_tot_a: Vec<[i32; TILE14_MAXF * TILE14_MAXF]>,
+    tile14_tot_b: Vec<[i32; TILE14_MAXF]>,
+    tile14_row_a: Vec<[i32; TILE14_MAXF * TILE14_MAXF]>,
+    tile14_row_b: Vec<[i32; TILE14_MAXF]>,
+    tile14_ring_a: Vec<i32>,
+    tile14_ring_b: Vec<i32>,
+    tile14_cur_feat: [i32; TILE14_MAXF],
+    tile14_cur_t: i32,
+    tile14_cur_slot: usize,
+    tile14_cur_nf: usize,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3330,6 +3358,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_tile_on = flat_compact_on && config.flat_mode >= 11;
         let tile_row_ols = flat_compact_on && config.flat_mode >= 12;
         let tile_row_local = flat_compact_on && config.flat_mode >= 13;
+        let tile14_on = flat_compact_on && config.flat_mode >= 14;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3772,6 +3801,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile_aw,
             tile_ridge,
             tile_dec,
+            tile14_on,
+            tile14_w: Vec::new(),
+            tile14_tot_a: Vec::new(),
+            tile14_tot_b: Vec::new(),
+            tile14_row_a: Vec::new(),
+            tile14_row_b: Vec::new(),
+            tile14_ring_a: Vec::new(),
+            tile14_ring_b: Vec::new(),
+            tile14_cur_feat: [0; TILE14_MAXF],
+            tile14_cur_t: 0,
+            tile14_cur_slot: 0,
+            tile14_cur_nf: 0,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -7263,13 +7304,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
-        if self.flat_tile_on {
+        if self.flat_tile_on && !self.tile14_on {
             self.flat_tile_cols = (width + FLAT_TILE_SIZE - 1) / FLAT_TILE_SIZE;
             self.flat_tile_w = vec![0i32; self.flat_tile_cols * 24];
             if self.tile_row_ols {
                 self.tile_ga = vec![[0i32; 64]; self.flat_tile_cols * 3];
                 self.tile_gb = vec![[0i32; 8]; self.flat_tile_cols * 3];
             }
+        }
+        if self.tile14_on {
+            let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
+            self.flat_tile_cols = cols;
+            let slots = cols * 3;
+            let asz = TILE14_MAXF * TILE14_MAXF;
+            self.tile14_w = vec![0i32; slots * TILE14_MAXF];
+            self.tile14_tot_a = vec![[0i32; TILE14_MAXF * TILE14_MAXF]; slots];
+            self.tile14_tot_b = vec![[0i32; TILE14_MAXF]; slots];
+            self.tile14_row_a = vec![[0i32; TILE14_MAXF * TILE14_MAXF]; slots];
+            self.tile14_row_b = vec![[0i32; TILE14_MAXF]; slots];
+            self.tile14_ring_a = vec![0i32; TILE14_FIT_ROWS * slots * asz];
+            self.tile14_ring_b = vec![0i32; TILE14_FIT_ROWS * slots * TILE14_MAXF];
         }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
@@ -7952,6 +8006,136 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
+    fn tile14_nf(ci: usize) -> (usize, &'static [u8]) {
+        match ci {
+            0 => (TILE14_F0.len(), &TILE14_F0),
+            1 => (TILE14_F1.len(), &TILE14_F1),
+            _ => (TILE14_F2.len(), &TILE14_F2),
+        }
+    }
+
+    fn tile14_begin_row(&mut self, y: usize) {
+        let slots = self.tile14_w.len() / TILE14_MAXF;
+        if slots == 0 {
+            return;
+        }
+        let asz = TILE14_MAXF * TILE14_MAXF;
+        if y == 0 {
+            self.tile14_w.fill(0);
+            for a in self.tile14_tot_a.iter_mut() { a.fill(0); }
+            for b in self.tile14_tot_b.iter_mut() { b.fill(0); }
+            for a in self.tile14_row_a.iter_mut() { a.fill(0); }
+            for b in self.tile14_row_b.iter_mut() { b.fill(0); }
+            self.tile14_ring_a.fill(0);
+            self.tile14_ring_b.fill(0);
+            for slot in 0..slots {
+                let ci = slot % 3;
+                let (nf, list) = Self::tile14_nf(ci);
+                let base = slot * TILE14_MAXF;
+                for k in 0..nf {
+                    let id = list[k] as usize;
+                    let dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
+                    self.tile14_w[base + k] = ((dv as f64)
+                        * (1i64 << TILE14_SHIFT) as f64
+                        / 256.0)
+                        .round()
+                        .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64)
+                        as i32;
+                }
+            }
+            return;
+        }
+        let prev = y - 1;
+        let ring_idx = prev % TILE14_FIT_ROWS;
+        let have_old = prev >= TILE14_FIT_ROWS;
+        let ring_base_a = ring_idx * slots * asz;
+        let ring_base_b = ring_idx * slots * TILE14_MAXF;
+        for slot in 0..slots {
+            let row_a = &mut self.tile14_row_a[slot];
+            let row_b = &mut self.tile14_row_b[slot];
+            let tot_a = &mut self.tile14_tot_a[slot];
+            let tot_b = &mut self.tile14_tot_b[slot];
+            let off_a = ring_base_a + slot * asz;
+            let off_b = ring_base_b + slot * TILE14_MAXF;
+            let (nf, _) = Self::tile14_nf(slot % 3);
+            for i in 0..nf {
+                for j in i..nf {
+                    let k = i * TILE14_MAXF + j;
+                    let v = row_a[k];
+                    let old = if have_old { self.tile14_ring_a[off_a + k] } else { 0 };
+                    tot_a[k] = tot_a[k].wrapping_add(v).wrapping_sub(old);
+                    self.tile14_ring_a[off_a + k] = v;
+                    row_a[k] = 0;
+                }
+                let k = i;
+                let v = row_b[k];
+                let old = if have_old { self.tile14_ring_b[off_b + k] } else { 0 };
+                tot_b[k] = tot_b[k].wrapping_add(v).wrapping_sub(old);
+                self.tile14_ring_b[off_b + k] = v;
+                row_b[k] = 0;
+            }
+        }
+        // Solve per-tile/channel weights from the seven-row sliding Gram
+        // window, weighting the newest row twice.
+        for slot in 0..slots {
+            let ci = slot % 3;
+            let (nf, _) = Self::tile14_nf(ci);
+            let mut aug = [[0f64; TILE14_MAXF + 1]; TILE14_MAXF];
+            let off_a = ring_base_a + slot * asz;
+            let off_b = ring_base_b + slot * TILE14_MAXF;
+            let tot_a = &self.tile14_tot_a[slot];
+            let tot_b = &self.tile14_tot_b[slot];
+            for i in 0..nf {
+                for j in i..nf {
+                    let idx = i * TILE14_MAXF + j;
+                    let v = tot_a[idx].wrapping_add(self.tile14_ring_a[off_a + idx]) as f64;
+                    aug[i][j] = v;
+                    aug[j][i] = v;
+                }
+                aug[i][i] += 0.5;
+                aug[i][nf] = tot_b[i].wrapping_add(self.tile14_ring_b[off_b + i]) as f64;
+            }
+            let mut chol = [[0f64; TILE14_MAXF]; TILE14_MAXF];
+            for i in 0..nf {
+                for j in 0..=i {
+                    let mut sum = aug[i][j];
+                    for k in 0..j {
+                        sum -= chol[i][k] * chol[j][k];
+                    }
+                    if i == j {
+                        chol[i][i] = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
+                    } else {
+                        chol[i][j] = sum / chol[j][j];
+                    }
+                }
+            }
+            let mut y = [0f64; TILE14_MAXF];
+            for i in 0..nf {
+                let mut sum = aug[i][nf];
+                for k in 0..i {
+                    sum -= chol[i][k] * y[k];
+                }
+                y[i] = sum / chol[i][i];
+            }
+            let mut wv = [0f64; TILE14_MAXF];
+            for i in (0..nf).rev() {
+                let mut sum = y[i];
+                for k in (i + 1)..nf {
+                    sum -= chol[k][i] * wv[k];
+                }
+                wv[i] = sum / chol[i][i];
+            }
+            let base = slot * TILE14_MAXF;
+            for k in 0..nf {
+                self.tile14_w[base + k] = (wv[k] * (1i64 << TILE14_SHIFT) as f64)
+                    .round()
+                    .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64)
+                    as i32;
+            }
+        }
+    }
+
+    #[inline]
     fn flat_rm_begin_byte(&mut self, x: usize, y: usize, c: usize) {
         if self.flat_rm_err_cur.is_empty() {
             return;
@@ -8180,7 +8364,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_y = y as u32;
         self.cur_c = c as u8;
         self.flat_rm_bypass = false;
-        if self.flat_tile_on && x == 0 && c == 0 {
+        if self.tile14_on {
+            if x == 0 && c == 0 {
+                self.tile14_begin_row(y);
+            }
+        } else if self.flat_tile_on && x == 0 && c == 0 {
             if y % FLAT_TILE_SIZE == 0 {
                 self.fit_flat_tile_row(img, y);
             } else if self.tile_row_ols {
@@ -9480,7 +9668,79 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.flat_tile_on {
+        if self.tile14_on {
+            let ch_t = c.min(2);
+            let tx = x / TILE14_STRIDE;
+            let slot = tx * 3 + ch_t;
+            let (nf, list) = Self::tile14_nf(ch_t);
+            let mut allf = [0i32; 32];
+            allf[0] = flat_s(u as i32 - l32);
+            allf[1] = flat_s(ul as i32 - l32);
+            allf[2] = flat_s(ur as i32 - l32);
+            allf[3] = flat_s(ll as i32 - l32);
+            allf[4] = flat_s(uu as i32 - l32);
+            allf[8] = flat_s(uuu as i32 - l32);
+            allf[9] = flat_s(lll as i32 - l32);
+            allf[13] = flat_s(nne as i32 - l32);
+            allf[14] = flat_s(uur as i32 - l32);
+            allf[15] = flat_s(lul as i32 - l32);
+            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
+            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
+            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
+            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+            allf[16] = flat_s(raw_gu - raw_gl);
+            allf[18] = flat_s(raw_gul - raw_gl);
+            allf[19] = flat_s(raw_gur - raw_gl);
+            allf[20] = flat_s(raw_guu - raw_gl);
+            if !self.channel_planar && c > 0 {
+                let pc_up = up_prev(c - 1);
+                allf[5] = flat_s(pc_cur as i32 - pc_left as i32);
+                allf[6] = flat_s(pc_left as i32 - l32);
+                allf[7] = flat_s(pc_cur as i32 - pc_up);
+                let pch = c - 1;
+                let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, pch) as i32 } else { 0 };
+                let pc_ll = if x >= 2 { f.get(xi - 2, yi, pch) as i32 } else { 0 };
+                let pc_uu = if y >= 2 { f.get(xi, yi - 2, pch) as i32 } else { 0 };
+                allf[26] = flat_s(pc_left as i32 - pc_ul);
+                allf[27] = flat_s(pc_up - pc_ul);
+                allf[28] = flat_s(pc_left as i32 - pc_ll);
+                allf[29] = flat_s(pc_up - pc_uu);
+            }
+            if !self.channel_planar && c > 1 {
+                let pc2_up = up_prev(c - 2);
+                allf[10] = flat_s(pc2_cur as i32 - pc2_left as i32);
+                allf[11] = flat_s(pc2_left as i32 - l32);
+                allf[12] = flat_s(pc2_cur as i32 - pc2_up);
+                let p2 = c - 2;
+                let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, p2) as i32 } else { 0 };
+                let p2_up = if y > 0 { f.get(xi, yi - 1, p2) as i32 } else { 0 };
+                allf[30] = flat_s(pc2_left as i32 - p2_ul);
+                allf[31] = flat_s(p2_up - p2_ul);
+            }
+            if c < 3 {
+                let mut feat = [0i32; TILE14_MAXF];
+                for k in 0..nf {
+                    feat[k] = allf[list[k] as usize];
+                }
+                let base = slot * TILE14_MAXF;
+                let mut dot = 0i32;
+                if base + nf <= self.tile14_w.len() {
+                    for k in 0..nf {
+                        dot += self.tile14_w[base + k] * feat[k];
+                    }
+                }
+                self.flat_tile_pred =
+                    out(l32 + ((dot + (1 << (TILE14_SHIFT - 1))) >> TILE14_SHIFT)) as i32;
+                self.tile14_cur_feat = feat;
+                self.tile14_cur_t = l32;
+                self.tile14_cur_slot = slot;
+                self.tile14_cur_nf = nf;
+            } else {
+                self.flat_tile_pred = l32;
+                self.tile14_cur_nf = 0;
+            }
+        } else if self.flat_tile_on {
             let ch_t = c.min(3);
             let tx = x / FLAT_TILE_SIZE;
             let base = (tx * 3 + ch_t) * 8;
@@ -15359,7 +15619,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.tile_row_ols {
+        if self.tile_row_ols && !self.tile14_on {
             let slot = self.tile_cur_idx;
             if slot < self.tile_ga.len() {
                 let feats = self.tile_cur_feat;
@@ -15370,6 +15630,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.tile_gb[slot][i] += feats[i] * t * cw;
                     for j in 0..8 {
                         ga[i * 8 + j] += feats[i] * feats[j] * cw;
+                    }
+                }
+            }
+        }
+        if self.tile14_on && self.tile14_cur_nf > 0 {
+            let slot = self.tile14_cur_slot;
+            if slot < self.tile14_row_a.len() {
+                let nf = self.tile14_cur_nf;
+                let feats = self.tile14_cur_feat;
+                let t = flat_s(byte as i32 - self.tile14_cur_t);
+                let row_b = &mut self.tile14_row_b[slot];
+                let row_a = &mut self.tile14_row_a[slot];
+                for i in 0..nf {
+                    row_b[i] += feats[i] * t;
+                    for j in i..nf {
+                        row_a[i * TILE14_MAXF + j] += feats[i] * feats[j];
                     }
                 }
             }
