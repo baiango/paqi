@@ -170,8 +170,9 @@ pub struct ModelConfig {
     /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
     /// 9 = mode 8 with channel-0/1 raw-source context refinements and
     ///     reduced channel-0 predictor-expert work,
-    /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history
-    ///      and tuned blue predictor rows).
+    /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
+    ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
+    ///      an exact four-neighbour channel-0 slot-13 context).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -3554,13 +3555,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mix1_sets = if flat_v21 && !flat_v22 {
             8192
         } else if flat_mix_v3 {
-            512
+            if flat_model_v10 { 640 } else { 512 }
         } else {
             4 * 4 * 4 * 16 * 8
         };
         let mix2_sets = if flat_mix_v3 {
             if flat_v3 {
-                16384
+                if flat_model_v10 { 20480 } else { 16384 }
             } else {
                 32768
             }
@@ -3574,11 +3575,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             None
         };
         let mixer3 = if pred_compact {
-            Some(Mixer::with_lr_scaled(mixer_n, 10, 512, lr1))
+            Some(Mixer::with_lr_scaled(
+                mixer_n,
+                10,
+                if flat_model_v10 { 640 } else { 512 },
+                lr1,
+            ))
         } else {
             None
         };
-        let out_sets = 4 * 4 * 4 * 16 * 8;
+        let out_sets = if flat_model_v10 {
+            10240
+        } else {
+            4 * 4 * 4 * 16 * 8
+        };
         let lr_out = if flat_mix_v3 { 13 } else { tuning.lr_shift };
         let out_n = if flat_uni { 8 } else { 4 };
         let mixer_out = if pred_compact {
@@ -8412,6 +8422,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
         }
+        if self.flat_model_v10 && c == 0 {
+            let key13 = ((l as u32) << 24)
+                | ((u as u32) << 16)
+                | ((ul as u32) << 8)
+                | ur as u32;
+            self.hashes[13] = mix2(salt, key13);
+        }
         if v21_flag && (!uni_flag || nomatch_flag) {
             // V21 fifth context in the match input lane: previous channel's
             // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
@@ -9117,16 +9134,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
         }
         if self.flat_model_v9
-            && c == 0
             && !self.channel_planar
             && self.layout_channels == 3
         {
-            let raw_r_l = self.src_cache.l & 255;
-            if raw_r_l >= 128 {
-                self.mix_gate += 384;
-                self.sel2_base += 12288;
-                self.sel3_base += 384;
-                self.out_fine_base += 6144;
+            if self.flat_model_v10 {
+                let raw_r_l = self.src_cache.l & 255;
+                let gidx: usize = if raw_r_l == 0 {
+                    0
+                } else if raw_r_l >= 128 {
+                    1
+                } else {
+                    2
+                };
+                let (om, o2, o3, oo, oc) = if c == 0 {
+                    (
+                        gidx * 128,
+                        gidx * 4096,
+                        gidx * 128,
+                        gidx * 2048,
+                        0,
+                    )
+                } else {
+                    (256, 8192, 256, 4096, 4096)
+                };
+                self.mix_gate += om;
+                self.sel2_base += o2;
+                self.sel3_base += o3;
+                self.out_fine_base += oo;
+                self.out_coarse_base += oc;
+            } else if c == 0 {
+                let raw_r_l = self.src_cache.l & 255;
+                if raw_r_l >= 128 {
+                    self.mix_gate += 384;
+                    self.sel2_base += 12288;
+                    self.sel3_base += 384;
+                    self.out_fine_base += 6144;
+                }
             }
         }
         if uni_flag {

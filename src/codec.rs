@@ -79,8 +79,9 @@ pub struct Header {
     /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
     /// 9 = mode 8 with channel-0/1 raw-source context refinements and
     ///     reduced channel-0 predictor-expert work,
-    /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history
-    ///      and tuned blue predictor rows).
+    /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
+    ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
+    ///      an exact four-neighbour channel-0 slot-13 context).
     pub flat_mode: u8,
 }
 
@@ -1925,8 +1926,8 @@ fn encode_flat_top5_profile(
     color_forward(&mut work, ColorMode::Diff);
     let mut chosen_mode = 10u8;
     // Per-image profile gate: compare the tuned compact model-style V24
-    // profile (mode 10) against the tuned unified V21/V22 profile (mode 2) on a
-    // 32-row uniformly sampled row mosaic with full-image table capacity.
+    // profile (mode 10) against the tuned unified V21/V22 profile (mode 2) on
+    // a 32-row uniformly sampled row mosaic with full-image table capacity.
     // Require a clear relative win before selecting mode 10 so natural-photo
     // mosaics keep the proven mode-2 path.
     if img.height >= 64 && feature_mask & FLAT_TOP5_V21_FEATURE != 0 {
