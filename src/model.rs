@@ -996,8 +996,8 @@ const fn flat_res_bin_lut(chroma: bool) -> [u8; 512] {
     out
 }
 
-const FLAT_RES_BIN_CHROMA: [u8; 512] = flat_res_bin_lut(true);
-const FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
+static FLAT_RES_BIN_CHROMA: [u8; 512] = flat_res_bin_lut(true);
+static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 
 #[inline]
 fn flat_c(v: i32) -> i32 {
@@ -2275,6 +2275,8 @@ pub struct Model<
     flat_rows: [&'static [u32; 256]; 4],
     /// Cached masks of the first four active context counter tables.
     flat_masks: [usize; 4],
+    /// Precomputed residual-bin table for the current byte's chroma class.
+    flat_bin_table: &'static [u8; 512],
     /// Cached per-byte mixer gate bases for flat-v3 streams.
     sel2_base: usize,
     sel3_base: usize,
@@ -3171,6 +3173,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && flat_mix_v3
             && crate::codec::flat_revision(config.feature_mask) >= 7
             && config.feature_mask & crate::codec::FLAT_JOINT_FEATURE != 0
+            && tuning.format_version == 18
+            && tuning.use_match
+            && !tuning.use_indirect
+            && tuning.limit == 15
+            && tuning.lr_shift == 12
+            && tuning.table_delta == -1
+            && tuning.model_tier == 0
+            && !tuning.mix_med
+            && tuning.pred_experts
             && flat_v2
             && flat_v3
             && flat_v4
@@ -3320,6 +3331,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rows
             },
             flat_masks,
+            flat_bin_table: &FLAT_RES_BIN_GREEN,
             sel2_base: 0,
             sel3_base: 0,
             out_fine_base: 0,
@@ -7197,17 +7209,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         if self.flat_full {
-            match c {
-                0 => self.start_byte_flat_top5_impl::<true, 0>(img, x, y, c, aux),
-                1 => self.start_byte_flat_top5_impl::<true, 1>(img, x, y, c, aux),
-                2 => self.start_byte_flat_top5_impl::<true, 2>(img, x, y, c, aux),
-                _ => self.start_byte_flat_top5_impl::<true, 255>(img, x, y, c, aux),
-            }
+            self.start_byte_flat_full_c(img, x, y, c, aux);
         } else {
             self.start_byte_flat_top5_generic(img, x, y, c, aux);
         }
     }
 
+    /// Start a byte on the full flat-top5 profile with the channel known at
+    /// the call site, selecting the matching const-specialized path.
+    #[inline(always)]
+    pub fn start_byte_flat_full_c(
+        &mut self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        c: usize,
+        aux: u32,
+    ) {
+        match c {
+            0 => self.start_byte_flat_top5_impl::<true, 0>(img, x, y, 0, aux),
+            1 => self.start_byte_flat_top5_impl::<true, 1>(img, x, y, 1, aux),
+            2 => self.start_byte_flat_top5_impl::<true, 2>(img, x, y, 2, aux),
+            _ => self.start_byte_flat_top5_impl::<true, 255>(img, x, y, c, aux),
+        }
+    }
+
+    #[inline(never)]
     fn start_byte_flat_top5_impl<const ALL: bool, const C: usize>(
         &mut self,
         img: &ImageData,
@@ -7217,6 +7244,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         let c = if C < 3 { C } else { c };
+        self.flat_bin_table = if c & 1 == 0 {
+            &FLAT_RES_BIN_CHROMA
+        } else {
+            &FLAT_RES_BIN_GREEN
+        };
         self.cur_x = x as u32;
         self.cur_y = y as u32;
         self.cur_c = c as u8;
@@ -8052,7 +8084,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             res_act
         };
         self.flat_rescue_base_transfer = (self.ch * 32 + res_act_transfer) << 5;
-        let gate_state = if self.tuning.format_version >= 13 && aux == 0 {
+        let gate_state = if ALL || (self.tuning.format_version >= 13 && aux == 0) {
             let raw_high = if img.channels >= 3 && !self.channel_planar {
                 self.src_cache.raw_high
             } else {
@@ -8073,7 +8105,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
-        self.mix_gate = if self.tuning.mix_med {
+        self.mix_gate = if !ALL && self.tuning.mix_med {
             (self.sel_base * 16 + self.med_q as usize) * 8
         } else {
             self.sel_base * 8
@@ -12938,7 +12970,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bitpos = self.bitpos;
         let prefix = self.prefix;
         let prefix_byte = prefix & 255;
-        let ps = self.salts[prefix_byte as usize];
+        let ps = unsafe { *self.salts.get_unchecked(prefix_byte as usize) };
         let tbl = self.stretch_tbl;
         let tblp = self.stretch_padded;
         let ch = self.ch as u32;
@@ -13005,7 +13037,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 a += 1;
             }
         }
-        if self.tuning.use_match {
+        if ALL || self.tuning.use_match {
             let s = self
                 .matchm
                 .predict_bit_stretch(bitpos, prefix, tblp)
@@ -13024,12 +13056,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_half = 1i32 << (shift - 1);
         let res_mid = ((prefix_low << shift) as i32) + res_half;
         let pred_base = self.pred_base;
-        let rel_chroma = self.cur_c & 1 == 0;
-        let rel_bin_table = if rel_chroma {
-            &FLAT_RES_BIN_CHROMA
-        } else {
-            &FLAT_RES_BIN_GREEN
-        };
+        let rel_bin_table = self.flat_bin_table;
         if ALL || (self.pred_compact && self.n_live_preds == 5) {
             let rel_base = self.flat_rescue_base;
             let rel_base_transfer = self.flat_rescue_base_transfer;
@@ -13157,7 +13184,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         mixer_pred.sel = sel2;
         mixer3.sel = sel3;
         unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
-        let view = &self.inputs[..12];
+        let view = unsafe { self.inputs.get_unchecked(..12) };
         let (pr_a, pr_b, pr_c) =
             Mixer::predict_three_n12(&mut self.mixer, mixer_pred, mixer3, view);
         let l3 = self.stretch_p(pr_c);
@@ -13201,7 +13228,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ALL && self.bitpos < 7 {
             let pb = ((self.prefix << 1) | bit) & 255;
-            let ps = self.salts[pb as usize];
+            let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
             let left_byte = if ALL || self.flat_v18 {
                 self.flat_ctx1_byte as u32
             } else {
@@ -13277,7 +13304,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 res.update_premasked_target(self.flat_res_idx, target);
             }
         }
-        let view = &self.inputs[..12];
+        let view = unsafe { self.inputs.get_unchecked(..12) };
         if ALL || self.flat_mix_v3 {
             let s1 = flat_top5_lr_shift(self.mixer.bump_use_count_sel());
             let m2_uses = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }
@@ -13312,7 +13339,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let uses = mout.bump_use_count_sel();
             let sh = if uses <= 4096 { 12 } else { 13 };
-            mout.update_n4_shift(bit, &logits, sh);
+            if ALL {
+                mout.update_n4_lr(bit, &logits, sh);
+            } else {
+                mout.update_n4_shift(bit, &logits, sh);
+            }
         } else {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             mout.update_n4(bit, &logits);
@@ -14586,6 +14617,75 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_sel2_code = new;
             }
         }
+    }
+
+    /// Full-profile route recording (all flat-top5 revision-7 features and
+    /// active layout invariants hold; skips feature/layout checks).
+    #[inline(always)]
+    pub fn set_flat_route_full(&mut self, m: u8, copies: u8) {
+        self.flat_blue_route = if m & 4 == 0 {
+            0
+        } else if copies & 4 != 0 {
+            1
+        } else {
+            2
+        };
+        let route = if m & 2 == 0 {
+            0u8
+        } else if copies & 2 != 0 {
+            1
+        } else {
+            2
+        };
+        const ROUTE_SALT: [u32; 3] = [0, 0x9E37_79B1, 0x85EB_CA77];
+        self.dense_hashes[3] ^= ROUTE_SALT[route as usize];
+        if route == 0 && self.flat_blue_route == 1 {
+            let old = self.flat_sel2_code;
+            if self.flat_orient != 0 {
+                self.sel2_base -= self.flat_orient as usize * 16;
+            }
+            let new = match old {
+                0 | 6 => 7u8,
+                2 => 3u8,
+                4 => 5u8,
+                _ => old,
+            };
+            if new != old {
+                let contrib = |code: u8| {
+                    (((code >> 1) as usize * 8) + (code & 1) as usize) * 8
+                };
+                self.sel2_base = self.sel2_base - contrib(old) + contrib(new);
+                self.flat_sel2_code = new;
+            }
+        } else if route != 0 {
+            let old = self.flat_sel2_code;
+            let new = if old == 0 {
+                if route == 2 { 3u8 } else { 7u8 }
+            } else if old == 1 && route == 1 {
+                5u8
+            } else {
+                old
+            };
+            if new != old {
+                let contrib = |code: u8| {
+                    (((code >> 1) as usize * 8) + (code & 1) as usize) * 8
+                };
+                self.sel2_base = self.sel2_base - contrib(old) + contrib(new);
+                self.flat_sel2_code = new;
+            }
+        }
+    }
+
+    /// Full-profile blue route recording.
+    #[inline(always)]
+    pub fn set_flat_blue_route_full(&mut self, m: u8, copies: u8) {
+        self.flat_blue_route = if m & 4 == 0 {
+            0
+        } else if copies & 4 != 0 {
+            1
+        } else {
+            2
+        };
     }
 
     /// Account for one byte bit that was coded without model prediction

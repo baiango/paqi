@@ -161,6 +161,10 @@ pub struct MatchModel {
     /// prefetch during the preceding final-bit update, so end_byte does not
     /// repeat the hash computation.
     prefetch_done: bool,
+    /// Precomputed hash-table indices for the next byte (when prefetched a
+    /// byte early, the following begin can reuse them instead of rehashing).
+    next_raw_idx: usize,
+    next_norm_idx: usize,
     /// Version 9 streams use the word-at-a-time hash; version 8 streams must
     /// keep the original FNV hash so old files still decode.
     v9: bool,
@@ -316,6 +320,8 @@ impl MatchModel {
             window: 0,
             lite,
             prefetch_done: false,
+            next_raw_idx: 0,
+            next_norm_idx: 0,
             v9: format_version >= 9,
             v16,
             rec_tag,
@@ -533,13 +539,10 @@ impl MatchModel {
             }
         }
         // Fetch both hash-table entries before testing either candidate so
-        // the two independent random loads can overlap.
+        // the two independent random loads can overlap. The indices were
+        // computed one byte early by prefetch_after_byte/end_byte_lite.
         let raw_cand = if pos >= self.hash_len {
-            let w = self.window.swap_bytes() >> self.hash_shift;
-            let mut h = (w ^ (w >> 32)) as u32;
-            h ^= h >> 16;
-            h = h.wrapping_mul(0x9E37_79B1);
-            let idx = ((h ^ (h >> 15)) as usize) & self.mask;
+            let idx = self.next_raw_idx;
             let cand = unsafe { *self.table.get_unchecked(idx) } as usize;
             unsafe {
                 *self.table.get_unchecked_mut(idx) = pos as u32;
@@ -549,11 +552,7 @@ impl MatchModel {
             0
         };
         let norm_cand_raw = if self.row_bytes != 0 && pos >= self.hash_len {
-            let w = self.dwindow.swap_bytes() >> self.hash_shift;
-            let mut h = (w ^ (w >> 32)) as u32;
-            h ^= h >> 16;
-            h = h.wrapping_mul(0x9E37_79B1);
-            let idx = ((h ^ (h >> 15)) as usize) & self.norm_mask;
+            let idx = self.next_norm_idx;
             let cand = unsafe { *self.norm_table.get_unchecked(idx) } as usize;
             unsafe {
                 *self.norm_table.get_unchecked_mut(idx) = pos as u32;
@@ -1538,6 +1537,8 @@ impl MatchModel {
             let dwindow = (self.dwindow << 8) | d as u64;
             let hn = Self::hash_window(dwindow, self.hash_len) & self.norm_mask;
             crate::tables::prefetch_l1_ptr(unsafe { self.norm_table.as_ptr().add(hn) });
+            self.next_raw_idx = h;
+            self.next_norm_idx = hn;
             self.prefetch_done = true;
         }
     }
@@ -1561,12 +1562,14 @@ impl MatchModel {
                     crate::tables::prefetch_l1_ptr(unsafe {
                         self.table.as_ptr().add(h)
                     });
+                    self.next_raw_idx = h;
                     if self.norm_enabled {
                         let hn =
                             Self::hash_window(self.dwindow, self.hash_len) & self.norm_mask;
                         crate::tables::prefetch_l1_ptr(unsafe {
                             self.norm_table.as_ptr().add(hn)
                         });
+                        self.next_norm_idx = hn;
                     }
                 }
             }

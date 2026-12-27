@@ -2729,10 +2729,10 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                 let (m, copies) = (st.m, st.copies);
                 if h0.is_some() {
                     model.start_bypass_red_byte(img, x, y, 0);
-                    model.set_flat_blue_route(m, copies);
+                    model.set_flat_blue_route_full(m, copies);
                 } else {
-                    model.start_byte(img, x, y, 0, 0);
-                    model.set_flat_route(m, copies);
+                    model.start_byte_flat_full_c(img, x, y, 0, 0);
+                    model.set_flat_route_full(m, copies);
                 }
                 if let Some(rec) = h0 {
                     if rec != byte0 {
@@ -2758,7 +2758,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     model.start_bypass_byte(x, y, 1);
                     Some(img.samples[px - 2] as u8)
                 } else {
-                    model.start_byte(img, x, y, 1, 0);
+                    model.start_byte_flat_full_c(img, x, y, 1, 0);
                     None
                 };
                 if let Some(rec) = handled1 {
@@ -2785,7 +2785,7 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     model.start_bypass_byte(x, y, 2);
                     Some(img.samples[px - 1] as u8)
                 } else {
-                    model.start_byte(img, x, y, 2, 0);
+                    model.start_byte_flat_full_c(img, x, y, 2, 0);
                     None
                 };
                 if let Some(rec) = handled2 {

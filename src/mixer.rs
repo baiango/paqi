@@ -674,6 +674,37 @@ impl Mixer {
         }
     }
 
+    /// Flat-top5 output-mixer update for the 12/13 adaptive learning-rate
+    /// range, using a single variable-shift vector path.
+    #[inline(always)]
+    pub fn update_n4_lr(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
+        debug_assert!(self.n == 4 && inputs.len() >= 4 && lr_shift == 12 || lr_shift == 13);
+        let err = bit as i32 * 4096 - self.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let verr = vdupq_n_s32(err);
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let wp = self.w.as_mut_ptr().add(self.sel * 4);
+            let x = vld1q_s32(inputs.as_ptr());
+            let w = vld1q_s32(wp);
+            let d = vshlq_s32(
+                vmulq_s32(verr, x),
+                vdupq_n_s32(-(lr_shift as i32)),
+            );
+            vst1q_s32(wp, vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let base = self.sel * 4;
+            for i in 0..4 {
+                let d = (err * inputs[i]) >> lr_shift;
+                self.w[base + i] = (self.w[base + i] + d).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
     /// Fast update for the 4-input output mixer with an explicit LR shift.
     #[inline(always)]
     pub fn update_n4_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
