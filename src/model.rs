@@ -1655,15 +1655,27 @@ impl PredExpert {
         debug_assert!(self.desc & DESC_SKIP == 0);
         let d = self.desc;
         let idx = (d & 0x0fff) as usize;
-        if d & DESC_CONF != 0 {
-            let t = if d & DESC_INVERT != 0 {
-                65535 - target
-            } else {
-                target
-            };
-            self.conf.update_premasked_target_row(idx, t, conf_row);
+        let is_conf = d & DESC_CONF != 0;
+        let slots = if is_conf {
+            self.conf.slots.as_mut_ptr()
         } else {
-            self.rescue.update_premasked_target_row(idx, target, rescue_row);
+            self.rescue.slots.as_mut_ptr()
+        };
+        let row = if is_conf { conf_row.as_ptr() } else { rescue_row.as_ptr() };
+        let t = if d & DESC_INVERT != 0 {
+            65535 - target
+        } else {
+            target
+        };
+        unsafe {
+            let s = *slots.add(idx);
+            let p = (s & 0xffff) as i32;
+            let n = s >> 16;
+            let word = *row.add(n as usize);
+            let shift = (word & 0xff) as i32;
+            let delta = (t - p) >> shift;
+            let carry = word & 0x0001_0000;
+            *slots.add(idx) = s.wrapping_add(delta as u32).wrapping_add(carry);
         }
     }
 }
@@ -14341,7 +14353,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
         let (pr_a, pr_b, pr_c) = if n == 20 {
-            Mixer::predict_three_const::<20>(&mut self.mixer, mixer_pred, mixer3, view)
+            Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 19 {
             Mixer::predict_three_const::<19>(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 16 {
@@ -14687,14 +14699,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if uni_flag {
             let rm_maps = self.flat_rm_maps;
             unsafe {
-                for a in 0..rm_maps {
-                    let upper = *self.flat_rm_upper.get_unchecked(a);
-                    let old = *self.flat_rm_mass.get_unchecked(a);
-                    *self.flat_rm_mass.get_unchecked_mut(a) = if bit != 0 {
-                        upper
-                    } else {
-                        old.saturating_sub(upper)
-                    };
+                macro_rules! rm_mass_upd {
+                    ($a:expr) => {{
+                        let a = $a;
+                        let upper = *self.flat_rm_upper.get_unchecked(a);
+                        let old = *self.flat_rm_mass.get_unchecked(a);
+                        *self.flat_rm_mass.get_unchecked_mut(a) = if bit != 0 {
+                            upper
+                        } else {
+                            old.saturating_sub(upper)
+                        };
+                    }};
+                }
+                if rm_maps == 6 {
+                    rm_mass_upd!(0);
+                    rm_mass_upd!(1);
+                    rm_mass_upd!(2);
+                    rm_mass_upd!(3);
+                    rm_mass_upd!(4);
+                    rm_mass_upd!(5);
+                } else if rm_maps == 5 {
+                    rm_mass_upd!(0);
+                    rm_mass_upd!(1);
+                    rm_mass_upd!(2);
+                    rm_mass_upd!(3);
+                    rm_mass_upd!(4);
+                } else {
+                    for a in 0..rm_maps {
+                        rm_mass_upd!(a);
+                    }
                 }
             }
         }
@@ -14786,7 +14819,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             if n_mix == 20 {
-                Mixer::update_three_const_shift::<20>(m1, m2, m3, bit, view, s1, s2, s3);
+                Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 19 {
                 Mixer::update_three_const_shift::<19>(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 16 {

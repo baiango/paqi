@@ -636,6 +636,63 @@ impl Mixer {
         }
     }
 
+    /// Unrolled prediction of three width-20 mixers (mode 10).
+    #[inline(always)]
+    pub fn predict_three_n20(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
+        debug_assert!(a.n == 20 && b.n == 20 && c.n == 20 && inputs.len() >= 20);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * 20);
+            let pb = b.w.as_ptr().add(b.sel * 20);
+            let pc = c.w.as_ptr().add(c.sel * 20);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            macro_rules! dot_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let xlo = vget_low_s32(x);
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    let wc = vld1q_s32(pc.add($i));
+                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                }};
+            }
+            dot_step!(0);
+            dot_step!(4);
+            dot_step!(8);
+            dot_step!(12);
+            dot_step!(16);
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            let prc = c.squash_logit((dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (a.predict_with(inputs), b.predict_with(inputs), c.predict_with(inputs))
+        }
+    }
+
     /// Fused prediction of three same-width mixers for any runtime width
     /// `n` (including V21 mode-2 widths above 18). Falls back to scalar for
     /// the 0..3 lane tail; exact same integer dot product as `predict_with`.
@@ -1017,6 +1074,74 @@ impl Mixer {
             for i in 0..4 {
                 let d = (err * inputs[i]) >> lr_shift;
                 self.w[base + i] = (self.w[base + i] + d).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
+    /// Unrolled mode-10 update for three width-20 mixers; shifts are 10..=13.
+    #[inline(always)]
+    pub fn update_three_n20_shift(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        debug_assert!(
+            a.n == 20 && b.n == 20 && c.n == 20 && inputs.len() >= 20
+                && (10..=13).contains(&sa)
+                && (10..=13).contains(&sb)
+                && (10..=13).contains(&sc)
+        );
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * 20);
+            let pb = b.w.as_mut_ptr().add(b.sel * 20);
+            let pc = c.w.as_mut_ptr().add(c.sel * 20);
+            let va = vdupq_n_s32(ea << (13 - sa));
+            let vb = vdupq_n_s32(eb << (13 - sb));
+            let vc = vdupq_n_s32(ec << (13 - sc));
+            macro_rules! upd_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    let wc = vld1q_s32(pc.add($i));
+                    let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
+                    let nc = vsraq_n_s32::<13>(wc, vmulq_s32(vc, x));
+                    vst1q_s32(pa.add($i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                    vst1q_s32(pb.add($i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                    vst1q_s32(pc.add($i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                }};
+            }
+            upd_step!(0);
+            upd_step!(4);
+            upd_step!(8);
+            upd_step!(12);
+            upd_step!(16);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * 20;
+            let pb = b.sel * 20;
+            let pc = c.sel * 20;
+            for i in 0..20 {
+                let x = inputs[i];
+                a.w[pa + i] = (a.w[pa + i] + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
             }
         }
     }
@@ -1807,6 +1932,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn n20_specializations_match_generic() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for &(sa, sb, sc) in &[(10u32, 11u32, 12u32), (12, 13, 10), (13, 13, 13)] {
+            let weights: Vec<i32> = (0..20 * 4)
+                .map(|_| (next() % 60001) as i32 - 30000)
+                .collect();
+            let inputs: Vec<i32> = (0..20)
+                .map(|_| (next() % 4097) as i32 - 2048)
+                .collect();
+            let pr = (next() % 4095) as i32 + 1;
+            let init = |sel: usize| {
+                let mut m = Mixer::with_lr(20, 4, 12);
+                m.sel = sel;
+                m.w.copy_from_slice(&weights);
+                m.pr = pr;
+                m
+            };
+            let (mut a, mut b, mut c) = (init(2), init(2), init(2));
+            let (mut ga, mut gb, mut gc) = (init(2), init(2), init(2));
+            assert_eq!(
+                Mixer::predict_three_n20(&mut a, &mut b, &mut c, &inputs),
+                (
+                    ga.predict_with(&inputs),
+                    gb.predict_with(&inputs),
+                    gc.predict_with(&inputs)
+                )
+            );
+            let bit = (next() & 1) as u32;
+            Mixer::update_three_n20_shift(&mut a, &mut b, &mut c, bit, &inputs, sa, sb, sc);
+            ga.update_with_shift(bit, &inputs, sa);
+            gb.update_with_shift(bit, &inputs, sb);
+            gc.update_with_shift(bit, &inputs, sc);
+            assert_eq!(a.w, ga.w, "a shifts {sa}/{sb}/{sc}");
+            assert_eq!(b.w, gb.w, "b shifts {sa}/{sb}/{sc}");
+            assert_eq!(c.w, gc.w, "c shifts {sa}/{sb}/{sc}");
         }
     }
 }
