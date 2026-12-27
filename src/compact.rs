@@ -63,8 +63,22 @@ impl Compact16 {
     /// through count 14, with the final shift-5 step at saturation.
     #[inline(always)]
     pub fn update_alt2(&mut self, idx: usize, bit: u32) {
-        const SHIFT_ALT2_PACKED: u64 = 0x5333_3333_3332_2222;
-        self.update_packed(idx, bit, SHIFT_ALT2_PACKED);
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = Self::update_alt2_value(s, bit != 0);
+        }
+    }
+
+    #[inline(always)]
+    pub fn update_alt2_value(s: u16, bit: bool) -> u16 {
+        let p = (s & 0x0fff) as i32;
+        let n = (s >> 12) as u32;
+        let shift = if n < 5 { 2 } else if n < 15 { 3 } else { 5 };
+        let target = (bit as i32) * 4095;
+        let round = 1 << (shift - 1);
+        let np = (p + ((target - p + round) >> shift)) as u16;
+        let nn = (n + 1).min(15) as u16;
+        np | (nn << 12)
     }
 
     #[inline(always)]
@@ -79,6 +93,77 @@ impl Compact16 {
         let nn = (n + 1).min(15) as u16;
         unsafe {
             *self.slots.get_unchecked_mut(idx) = np | (nn << 12);
+        }
+    }
+
+    /// Vectorised mode-8 update of six first-level compact context tables.
+    /// Exact per-lane equivalent of `update_alt2`; target is `bit * 4095`.
+    #[inline(always)]
+    pub unsafe fn update_alt2_six(ct: &mut [Compact16], idx: *const usize, target: u16) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            debug_assert!(ct.len() >= 6);
+            let base = ct.as_mut_ptr();
+            let p0 = (*base).slots.as_mut_ptr();
+            let p1 = (*base.add(1)).slots.as_mut_ptr();
+            let p2 = (*base.add(2)).slots.as_mut_ptr();
+            let p3 = (*base.add(3)).slots.as_mut_ptr();
+            let p4 = (*base.add(4)).slots.as_mut_ptr();
+            let p5 = (*base.add(5)).slots.as_mut_ptr();
+            let i0 = *idx.add(0);
+            let i1 = *idx.add(1);
+            let i2 = *idx.add(2);
+            let i3 = *idx.add(3);
+            let i4 = *idx.add(4);
+            let i5 = *idx.add(5);
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            s = vld1q_lane_u16::<3>(p3.add(i3), s);
+            s = vld1q_lane_u16::<4>(p4.add(i4), s);
+            s = vld1q_lane_u16::<5>(p5.add(i5), s);
+            let one = vdupq_n_u16(1);
+            let p = vandq_u16(s, vdupq_n_u16(0x0fff));
+            let n = vshrq_n_u16::<12>(s);
+            let ge5 = vcgeq_u16(n, vdupq_n_u16(5));
+            let ge15 = vcgeq_u16(n, vdupq_n_u16(15));
+            let s5 = vandq_u16(ge5, one);
+            let s15 = vandq_u16(ge15, one);
+            let shift_u = vaddq_u16(
+                vdupq_n_u16(2),
+                vaddq_u16(s5, vshlq_n_u16::<1>(s15)),
+            );
+            let shift_i = vreinterpretq_s16_u16(shift_u);
+            let round = vshlq_u16(one, vsubq_s16(shift_i, vreinterpretq_s16_u16(one)));
+            let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
+            let pi = vreinterpretq_s16_u16(p);
+            let diff = vaddq_s16(vsubq_s16(ti, pi), vreinterpretq_s16_u16(round));
+            let delta = vshlq_s16(diff, vnegq_s16(shift_i));
+            let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
+            let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
+            let out = vorrq_u16(np, vshlq_n_u16::<12>(nn));
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+            vst1q_lane_u16::<3>(p3.add(i3), out);
+            vst1q_lane_u16::<4>(p4.add(i4), out);
+            vst1q_lane_u16::<5>(p5.add(i5), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for a in 0..6 {
+                let i = *idx.add(a);
+                let s = *ct[a].slots.get_unchecked(i);
+                let p = (s & 0x0fff) as i32;
+                let n = (s >> 12) as u32;
+                let shift = 2 + (n >= 5) as u32 + ((n >= 15) as u32) * 2;
+                let round = 1 << (shift - 1);
+                let np = (p + ((target as i32 - p + round) >> shift)) as u16;
+                let nn = (n + 1).min(15) as u16;
+                *ct[a].slots.get_unchecked_mut(i) = np | (nn << 12);
+            }
         }
     }
 }
@@ -125,6 +210,46 @@ mod tests {
                             t.slots[0],
                             (np & 0x0fff) | (nn << 12),
                             "alt={alt} n={n} p={p} bit={bit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_alt2_six_matches_scalar() {
+        let mut tables = [
+            Compact16::new(8),
+            Compact16::new(8),
+            Compact16::new(8),
+            Compact16::new(8),
+            Compact16::new(8),
+            Compact16::new(8),
+        ];
+        let idx = [0usize; 6];
+        for n in 0..16u32 {
+            for p in 0..4096u32 {
+                for target in [0u16, 4095] {
+                    let s = ((n as u16) << 12) | p as u16;
+                    let mut scalar = [0u16; 6];
+                    for a in 0..6 {
+                        tables[a].slots[0] = s;
+                        scalar[a] = Compact16::update_alt2_value(s, target == 4095);
+                        tables[a].slots[0] = s;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        Compact16::update_alt2_six(&mut tables, idx.as_ptr(), target);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    unsafe {
+                        Compact16::update_alt2_six(&mut tables, idx.as_ptr(), target);
+                    }
+                    for a in 0..6 {
+                        assert_eq!(
+                            tables[a].slots[0], scalar[a],
+                            "n={n} p={p} target={target} lane={a}"
                         );
                     }
                 }

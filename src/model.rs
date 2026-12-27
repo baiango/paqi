@@ -14359,34 +14359,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let n = self.n_active_ctx;
         let rows = self.flat_rows.as_ptr();
         if compact_flag && n == 6 {
-            let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
-            let idx = self.idx.as_ptr();
             if self.flat_model_v8 {
+                let idx = self.idx.as_ptr();
+                let ct = self.flat_ct.as_mut().unwrap();
                 unsafe {
-                    (*ct.add(0)).update_alt2(*idx, bit);
-                    (*ct.add(1)).update_alt2(*idx.add(1), bit);
-                    (*ct.add(2)).update_alt2(*idx.add(2), bit);
-                    (*ct.add(3)).update_alt2(*idx.add(3), bit);
-                    (*ct.add(4)).update_alt2(*idx.add(4), bit);
-                    (*ct.add(5)).update_alt2(*idx.add(5), bit);
-                }
-            } else if self.flat_model_v7 {
-                unsafe {
-                    (*ct.add(0)).update_alt(*idx, bit);
-                    (*ct.add(1)).update_alt(*idx.add(1), bit);
-                    (*ct.add(2)).update_alt(*idx.add(2), bit);
-                    (*ct.add(3)).update_alt(*idx.add(3), bit);
-                    (*ct.add(4)).update_alt(*idx.add(4), bit);
-                    (*ct.add(5)).update_alt(*idx.add(5), bit);
+                    Compact16::update_alt2_six(ct, idx, (bit * 4095) as u16);
                 }
             } else {
-                unsafe {
-                    (*ct.add(0)).update(*idx, bit);
-                    (*ct.add(1)).update(*idx.add(1), bit);
-                    (*ct.add(2)).update(*idx.add(2), bit);
-                    (*ct.add(3)).update(*idx.add(3), bit);
-                    (*ct.add(4)).update(*idx.add(4), bit);
-                    (*ct.add(5)).update(*idx.add(5), bit);
+                let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
+                let idx = self.idx.as_ptr();
+                if self.flat_model_v7 {
+                    unsafe {
+                        (*ct.add(0)).update_alt(*idx, bit);
+                        (*ct.add(1)).update_alt(*idx.add(1), bit);
+                        (*ct.add(2)).update_alt(*idx.add(2), bit);
+                        (*ct.add(3)).update_alt(*idx.add(3), bit);
+                        (*ct.add(4)).update_alt(*idx.add(4), bit);
+                        (*ct.add(5)).update_alt(*idx.add(5), bit);
+                    }
+                } else {
+                    unsafe {
+                        (*ct.add(0)).update(*idx, bit);
+                        (*ct.add(1)).update(*idx.add(1), bit);
+                        (*ct.add(2)).update(*idx.add(2), bit);
+                        (*ct.add(3)).update(*idx.add(3), bit);
+                        (*ct.add(4)).update(*idx.add(4), bit);
+                        (*ct.add(5)).update(*idx.add(5), bit);
+                    }
                 }
             }
         } else if compact_flag && n == 5 {
