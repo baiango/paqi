@@ -82,7 +82,8 @@ pub struct Header {
     /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
     ///      an exact four-neighbour channel-0 slot-13 context,
-    /// 11 = mode 10 with the RGB plateau/route shortcut disabled).
+    /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
+    ///      per-tile linear predictor residual map).
     pub flat_mode: u8,
 }
 

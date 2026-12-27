@@ -173,7 +173,8 @@ pub struct ModelConfig {
     /// 10 = mode 9 with a sixth residual map, 4-bin cross-channel RM history,
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
     ///      an exact four-neighbour channel-0 slot-13 context,
-    /// 11 = mode 10 with the RGB plateau/route shortcut disabled).
+    /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
+    ///      per-tile linear predictor residual map).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1043,6 +1044,7 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 
 /// V21 per-predictor causal residual CDF map geometry.
 const FLAT_RM_PREDS: usize = 5;
+const FLAT_TILE_SIZE: usize = 16;
 const FLAT_RM_HIST: usize = 64;
 const FLAT_RM_HIST_V10: usize = 256;
 const FLAT_RM_ROW: usize = 257;
@@ -2453,6 +2455,10 @@ pub struct Model<
     flat_model_v8: bool,
     flat_model_v9: bool,
     flat_model_v10: bool,
+    flat_tile_on: bool,
+    flat_tile_w: Vec<i32>,
+    flat_tile_cols: usize,
+    flat_tile_pred: i32,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -2497,13 +2503,13 @@ pub struct Model<
     flat_ctx5_hash: u32,
     flat_ctx5_idx: usize,
     flat_rm_maps: usize,
-    flat_rm_sel: [u8; 6],
+    flat_rm_sel: [u8; 7],
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
-    flat_rm_base: [usize; 6],
-    flat_rm_mass: [u32; 6],
-    flat_rm_upper: [u32; 6],
-    flat_rm_preds: [i32; 6],
+    flat_rm_base: [usize; 7],
+    flat_rm_mass: [u32; 7],
+    flat_rm_upper: [u32; 7],
+    flat_rm_preds: [i32; 7],
     flat_rm_err_cur: Vec<u8>,
     flat_rm_err_prev: Vec<u8>,
     flat_rm_err_prev2: Vec<u8>,
@@ -3309,21 +3315,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v8 = flat_compact_on && config.flat_mode >= 8;
         let flat_model_v9 = flat_compact_on && config.flat_mode >= 9;
         let flat_model_v10 = flat_compact_on && config.flat_mode >= 10;
+        let flat_tile_on = flat_compact_on && config.flat_mode >= 11;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 {
             3
+        } else if flat_tile_on {
+            7
         } else if flat_model_v10 {
             6
         } else {
             5
         };
-        let flat_rm_sel: [u8; 6] = if flat_rm_maps == 3 {
-            [1, 3, 4, 0, 0, 0]
+        let flat_rm_sel: [u8; 7] = if flat_rm_maps == 3 {
+            [1, 3, 4, 0, 0, 0, 0]
+        } else if flat_rm_maps == 7 {
+            [0, 1, 2, 3, 4, 5, 6]
         } else if flat_rm_maps == 6 {
-            [0, 1, 2, 3, 4, 5]
+            [0, 1, 2, 3, 4, 5, 0]
         } else {
-            [0, 1, 2, 3, 4, 0]
+            [0, 1, 2, 3, 4, 0, 0]
         };
         let flat_row_limit: u32 = 31;
         let flat_rm_half: u32 = 65536;
@@ -3729,6 +3740,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_model_v8,
             flat_model_v9,
             flat_model_v10,
+            flat_tile_on,
+            flat_tile_w: Vec::new(),
+            flat_tile_cols: 0,
+            flat_tile_pred: 0,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -3790,10 +3805,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_sel,
             flat_rm_half,
             flat_rm_cdf: Vec::new(),
-            flat_rm_base: [0; 6],
-            flat_rm_mass: [0; 6],
-            flat_rm_upper: [0; 6],
-            flat_rm_preds: [0; 6],
+            flat_rm_base: [0; 7],
+            flat_rm_mass: [0; 7],
+            flat_rm_upper: [0; 7],
+            flat_rm_preds: [0; 7],
             flat_rm_err_cur: Vec::new(),
             flat_rm_err_prev: Vec::new(),
             flat_rm_err_prev2: Vec::new(),
@@ -7220,6 +7235,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
+        if self.flat_tile_on {
+            self.flat_tile_cols = (width + FLAT_TILE_SIZE - 1) / FLAT_TILE_SIZE;
+            self.flat_tile_w = vec![0i32; self.flat_tile_cols * 24];
+        }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
             let hist = if self.flat_model_v10 {
@@ -7705,6 +7724,168 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.r23_last1 = y as i32;
     }
 
+    /// Fit per-tile linear predictor weights from the already decoded tile
+    /// row above. Deterministic and identical on encoder and decoder.
+    fn fit_flat_tile_row(&mut self, img: &ImageData, y: usize) {
+        let w = img.width as usize;
+        let ch = img.channels as usize;
+        let ntx = self.flat_tile_cols;
+        let default = [88i32, -48, 44, -4, 0, -40, 0, -18];
+        if y == 0 || ch < 3 || w == 0 {
+            for tx in 0..ntx {
+                for ci in 0..3 {
+                    let base = (tx * 3 + ci) * 8;
+                    for i in 0..8 {
+                        self.flat_tile_w[base + i] = default[i];
+                    }
+                }
+            }
+            return;
+        }
+        let y0 = y.saturating_sub(FLAT_TILE_SIZE);
+        let samples = img.samples.as_slice();
+        let sp = samples.as_ptr();
+        let row_stride = w * ch;
+        for tx in 0..ntx {
+            let x0 = tx * FLAT_TILE_SIZE;
+            let x1 = (x0 + FLAT_TILE_SIZE).min(w);
+            let tile_w = x1 - x0;
+            let interior = y0 >= 2 && x0 >= 2 && x1 < w;
+            for ci in 0..3usize {
+                let mut a = [[0i32; 8]; 8];
+                let mut b = [0i32; 8];
+                macro_rules! accum {
+                    ($f:expr, $t:expr) => {{
+                        let f = $f;
+                        let t = $t;
+                        for i in 0..8usize {
+                            let fi = f[i];
+                            b[i] += fi * t;
+                            for j in i..8usize {
+                                let v = fi * f[j];
+                                a[i][j] += v;
+                                if j != i {
+                                    a[j][i] += v;
+                                }
+                            }
+                        }
+                    }};
+                }
+                if interior {
+                    unsafe {
+                        for yy in y0..y {
+                            let base = yy * row_stride + x0 * ch + ci;
+                            for off in 0..tile_w {
+                                let idx = base + off * ch;
+                                let xv = *sp.add(idx) as i32;
+                                let lv = *sp.add(idx - ch) as i32;
+                                let uv = *sp.add(idx - row_stride) as i32;
+                                let ulv = *sp.add(idx - row_stride - ch) as i32;
+                                let urv = *sp.add(idx - row_stride + ch) as i32;
+                                let llv = *sp.add(idx - 2 * ch) as i32;
+                                let uuv = *sp.add(idx - 2 * row_stride) as i32;
+                                let mut f = [0i32; 8];
+                                f[0] = flat_s(uv - lv);
+                                f[1] = flat_s(ulv - lv);
+                                f[2] = flat_s(urv - lv);
+                                f[3] = flat_s(llv - lv);
+                                f[4] = flat_s(uuv - lv);
+                                if ci > 0 {
+                                    let pc = *sp.add(idx - 1) as i32;
+                                    let pcl = *sp.add(idx - 1 - ch) as i32;
+                                    let pcu = *sp.add(idx - 1 - row_stride) as i32;
+                                    f[5] = flat_s(pc - pcl);
+                                    f[6] = flat_s(pcl - lv);
+                                    f[7] = flat_s(pc - pcu);
+                                }
+                                accum!(f, flat_s(xv - lv));
+                            }
+                        }
+                    }
+                } else {
+                    let get = |xx: usize, yy: usize, cc: usize| -> i32 {
+                        samples[(yy * w + xx) * ch + cc] as i32
+                    };
+                    for yy in y0..y {
+                        for xx in x0..x1 {
+                            let xv = get(xx, yy, ci);
+                            let lv = if xx > 0 { get(xx - 1, yy, ci) } else { 0 };
+                            let uv = if yy > 0 { get(xx, yy - 1, ci) } else { 0 };
+                            let ulv = if xx > 0 && yy > 0 { get(xx - 1, yy - 1, ci) } else { 0 };
+                            let urv = if yy > 0 && xx + 1 < w { get(xx + 1, yy - 1, ci) } else { 0 };
+                            let llv = if xx >= 2 { get(xx - 2, yy, ci) } else { 0 };
+                            let uuv = if yy >= 2 { get(xx, yy - 2, ci) } else { 0 };
+                            let mut f = [0i32; 8];
+                            f[0] = flat_s(uv - lv);
+                            f[1] = flat_s(ulv - lv);
+                            f[2] = flat_s(urv - lv);
+                            f[3] = flat_s(llv - lv);
+                            f[4] = flat_s(uuv - lv);
+                            if ci > 0 {
+                                let pc = get(xx, yy, ci - 1);
+                                let pcl = if xx > 0 { get(xx - 1, yy, ci - 1) } else { 0 };
+                                let pcu = if yy > 0 { get(xx, yy - 1, ci - 1) } else { 0 };
+                                f[5] = flat_s(pc - pcl);
+                                f[6] = flat_s(pcl - lv);
+                                f[7] = flat_s(pc - pcu);
+                            }
+                            accum!(f, flat_s(xv - lv));
+                        }
+                    }
+                }
+                let mut aug = [[0f64; 9]; 8];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        aug[i][j] = a[i][j] as f64;
+                    }
+                    aug[i][i] += 0.5;
+                    aug[i][8] = b[i] as f64;
+                }
+                for col in 0..8 {
+                    let mut piv = col;
+                    for r in (col + 1)..8 {
+                        if aug[r][col].abs() > aug[piv][col].abs() {
+                            piv = r;
+                        }
+                    }
+                    if piv != col {
+                        aug.swap(piv, col);
+                    }
+                    let diag = aug[col][col];
+                    if diag.abs() < 1e-12 {
+                        continue;
+                    }
+                    for r in (col + 1)..8 {
+                        let fac = aug[r][col] / diag;
+                        if fac != 0.0 {
+                            for c in col..9 {
+                                aug[r][c] -= fac * aug[col][c];
+                            }
+                        }
+                    }
+                }
+                let mut wv = [0f64; 8];
+                for i in (0..8).rev() {
+                    let diag = aug[i][i];
+                    if diag.abs() < 1e-12 {
+                        wv[i] = 0.0;
+                        continue;
+                    }
+                    let mut sum = aug[i][8];
+                    for j in (i + 1)..8 {
+                        sum -= aug[i][j] * wv[j];
+                    }
+                    wv[i] = sum / diag;
+                }
+                let base = (tx * 3 + ci) * 8;
+                for i in 0..8 {
+                    self.flat_tile_w[base + i] =
+                        (wv[i] * 256.0).round().clamp(-2048.0, 2047.0) as i32;
+                }
+            }
+        }
+    }
+
     #[inline]
     fn flat_rm_begin_byte(&mut self, x: usize, y: usize, c: usize) {
         if self.flat_rm_err_cur.is_empty() {
@@ -7725,7 +7906,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let k = self.flat_rm_maps;
         let step = lanes * k;
         let idx = (x * lanes + c) * k;
-        const ZERO: [u8; 6] = [0; 6];
+        const ZERO: [u8; 7] = [0; 7];
         let cur = self.flat_rm_err_cur.as_ptr();
         let prev = self.flat_rm_err_prev.as_ptr();
         let prev2 = self.flat_rm_err_prev2.as_ptr();
@@ -7742,9 +7923,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 && idx >= k { cur.add(idx - k) } else { zero };
-            let mut bases = [0usize; 6];
-            let mut masses = [0u32; 6];
-            let mut preds = [0i32; 6];
+            let mut bases = [0usize; 7];
+            let mut masses = [0u32; 7];
+            let mut preds = [0i32; 7];
             let cq = c & 3;
             let v10 = self.flat_model_v10;
             let hist_stride = if v10 { FLAT_RM_HIST_V10 } else { FLAT_RM_HIST };
@@ -7779,7 +7960,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *bases.get_unchecked_mut(a) = base;
                     *masses.get_unchecked_mut(a) = *cdf_ptr.add(base + 256) as u32;
                     let e = *self.flat_rm_sel.get_unchecked(a) as usize;
-                    let pbyte = if v10 && e == 5 {
+                    let pbyte = if self.flat_tile_on && e == 6 {
+                        self.flat_tile_pred
+                    } else if v10 && e == 5 {
                         self.flat_med_ref as i32
                     } else {
                         self.preds.get_unchecked(e).pred as i32
@@ -7800,6 +7983,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(3);
                 rm_setup!(4);
                 rm_setup!(5);
+            } else if k == 7 {
+                rm_setup!(0);
+                rm_setup!(1);
+                rm_setup!(2);
+                rm_setup!(3);
+                rm_setup!(4);
+                rm_setup!(5);
+                rm_setup!(6);
             } else {
                 for a in 0..k {
                     rm_setup!(a);
@@ -7807,7 +7998,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.flat_rm_base = bases;
             self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 6];
+            self.flat_rm_upper = [0; 7];
             self.flat_rm_preds = preds;
         }
     }
@@ -7924,6 +8115,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_y = y as u32;
         self.cur_c = c as u8;
         self.flat_rm_bypass = false;
+        if self.flat_tile_on && x == 0 && c == 0 && y % FLAT_TILE_SIZE == 0 {
+            self.fit_flat_tile_row(img, y);
+        }
         if !opt_flag || (uni_flag && !nomatch_flag) {
             if ALL && !V21 {
                 self.matchm.begin_byte_lite();
@@ -9192,6 +9386,52 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.out_fine_base += 6144;
                 }
             }
+        }
+        if self.flat_tile_on {
+            let ch_t = c.min(3);
+            let tx = x / FLAT_TILE_SIZE;
+            let base = (tx * 3 + ch_t) * 8;
+            let f0 = flat_s(u as i32 - l32);
+            let f1 = flat_s(ul as i32 - l32);
+            let f2 = flat_s(ur as i32 - l32);
+            let f3 = flat_s(ll as i32 - l32);
+            let f4 = flat_s(uu as i32 - l32);
+            let (f5, f6, f7) = if !self.channel_planar && c > 0 {
+                let pc_up = up_prev(c - 1);
+                (
+                    flat_s(pc_cur as i32 - pc_left as i32),
+                    flat_s(pc_left as i32 - l32),
+                    flat_s(pc_cur as i32 - pc_up),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let dot = if self.layout_channels == 3 {
+                unsafe {
+                    let wp = self.flat_tile_w.as_ptr().add(base);
+                    *wp * f0
+                        + *wp.add(1) * f1
+                        + *wp.add(2) * f2
+                        + *wp.add(3) * f3
+                        + *wp.add(4) * f4
+                        + *wp.add(5) * f5
+                        + *wp.add(6) * f6
+                        + *wp.add(7) * f7
+                }
+            } else {
+                let feat = [f0, f1, f2, f3, f4, f5, f6, f7];
+                let mut dot = 0i32;
+                for i in 0..8 {
+                    let wv = if base + i < self.flat_tile_w.len() {
+                        self.flat_tile_w[base + i]
+                    } else {
+                        0
+                    };
+                    dot += wv * feat[i];
+                }
+                dot
+            };
+            self.flat_tile_pred = out(l32 + ((dot + 128) >> 8)) as i32;
         }
         if uni_flag {
             self.flat_rm_begin_byte(x, y, c);
@@ -14295,6 +14535,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_lane!(3);
                 rm_lane!(4);
                 rm_lane!(5);
+            } else if rm_maps == 7 {
+                rm_lane!(0);
+                rm_lane!(1);
+                rm_lane!(2);
+                rm_lane!(3);
+                rm_lane!(4);
+                rm_lane!(5);
+                rm_lane!(6);
             } else {
                 for a in 0..rm_maps {
                     rm_lane!(a);
@@ -14362,7 +14610,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
-        let (pr_a, pr_b, pr_c) = if n == 20 {
+        let (pr_a, pr_b, pr_c) = if n == 21 {
+            Mixer::predict_three_n21(&mut self.mixer, mixer_pred, mixer3, view)
+        } else if n == 20 {
             Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 19 {
             Mixer::predict_three_const::<19>(&mut self.mixer, mixer_pred, mixer3, view)
@@ -14721,7 +14971,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                     }};
                 }
-                if rm_maps == 6 {
+                if rm_maps == 7 {
+                    rm_mass_upd!(0);
+                    rm_mass_upd!(1);
+                    rm_mass_upd!(2);
+                    rm_mass_upd!(3);
+                    rm_mass_upd!(4);
+                    rm_mass_upd!(5);
+                    rm_mass_upd!(6);
+                } else if rm_maps == 6 {
                     rm_mass_upd!(0);
                     rm_mass_upd!(1);
                     rm_mass_upd!(2);
@@ -14828,7 +15086,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m1 = &mut self.mixer;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            if n_mix == 20 {
+            if n_mix == 21 {
+                Mixer::update_three_n21_shift(m1, m2, m3, bit, view, s1, s2, s3);
+            } else if n_mix == 20 {
                 Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 19 {
                 Mixer::update_three_const_shift::<19>(m1, m2, m3, bit, view, s1, s2, s3);
@@ -14991,7 +15251,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let lanes = self.layout_channels.max(1) as usize;
             let x = self.cur_x as usize;
             let c = self.cur_c as usize;
-            let mut errs = [0u8; 6];
+            let mut errs = [0u8; 7];
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let cdf_ptr = self.flat_rm_cdf.as_mut_ptr();
