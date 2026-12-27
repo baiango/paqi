@@ -182,7 +182,8 @@ pub struct ModelConfig {
     /// 15 = mode 14 with specialized tile Gram update/solve and added
     ///      cross-channel tile features for channels 0 and 1,
     /// 16 = mode 15 with extra source-domain and second-channel tile features,
-    /// 17 = mode 16 with vectorized full-row Gram accumulation).
+    /// 17 = mode 16 with vectorized full-row Gram accumulation,
+    /// 18 = mode 17 with tile-centered residual map and channel weight scales).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2501,6 +2502,10 @@ pub struct Model<
     tile15_on: bool,
     tile16_on: bool,
     tile17_on: bool,
+    tile18_on: bool,
+    rescenter: bool,
+    flat_res_pbyte: u8,
+    t17_shift: [i32; 3],
     tile14_w: Vec<i32>,
     tile14_tot_a: Vec<[i32; TILE14_MAXF * TILE14_MAXF]>,
     tile14_tot_b: Vec<[i32; TILE14_MAXF]>,
@@ -3375,6 +3380,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile15_on = flat_compact_on && config.flat_mode >= 15;
         let tile16_on = flat_compact_on && config.flat_mode >= 16;
         let tile17_on = flat_compact_on && config.flat_mode >= 17;
+        let tile18_on = flat_compact_on && config.flat_mode >= 18;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3821,6 +3827,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile15_on,
             tile16_on,
             tile17_on,
+            tile18_on,
+            rescenter: tile18_on,
+            flat_res_pbyte: 0,
+            t17_shift: if tile18_on {
+                [10, 9, 12]
+            } else {
+                [TILE14_SHIFT; 3]
+            },
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
@@ -8085,7 +8099,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for k in (i + 1)..N { sum -= *cp.add(k * N + i) * *wp.add(k); }
                 *wp.add(i) = sum / *cp.add(i * N + i);
             }
-            let scale = (1i64 << TILE14_SHIFT) as f64;
+            let ci = slot % 3;
+            let sh = self.t17_shift[ci];
+            let scale = (1i64 << sh) as f64;
             let base = slot * TILE14_MAXF;
             for k in 0..N {
                 self.tile14_w[base + k] = (*wp.add(k) * scale)
@@ -8135,9 +8151,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             for b in self.tile14_row_b.iter_mut() { b.fill(0); }
             self.tile14_ring_a.fill(0);
             self.tile14_ring_b.fill(0);
-            let scale = (1i64 << TILE14_SHIFT) as f64;
             for slot in 0..slots {
                 let ci = slot % 3;
+                let sh = self.t17_shift[ci];
+                let scale = (1i64 << sh) as f64;
                 let (nf, list) = Self::tile14_nf(self.tile15_on, ci);
                 let base = slot * TILE14_MAXF;
                 for k in 0..nf {
@@ -10029,8 +10046,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         dot += self.tile14_w[base + k] * feat[k];
                     }
                 }
+                let sh = self.t17_shift[ch_t];
                 self.flat_tile_pred =
-                    out(l32 + ((dot + (1 << (TILE14_SHIFT - 1))) >> TILE14_SHIFT)) as i32;
+                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
                 self.tile14_cur_feat = feat;
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
@@ -10100,6 +10118,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.n_live_preds = 5;
         self.live_preds[..5].copy_from_slice(&[0, 1, 2, 3, 4]);
         self.mix_end = self.pred_base + 5;
+        self.flat_res_pbyte = if self.rescenter && self.tile14_on {
+            self.flat_tile_pred as u8
+        } else {
+            self.flat_med_ref
+        };
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -15120,7 +15143,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ALL || self.flat_v2 {
             let mid = res_mid;
-            let pbyte = self.flat_med_ref as i32;
+            let pbyte = self.flat_res_pbyte as i32;
             let delta_idx = (mid + 255 - pbyte) as usize;
             let bin = unsafe { *self.flat_bin_table.get_unchecked(delta_idx) as usize };
             let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
