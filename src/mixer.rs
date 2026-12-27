@@ -636,6 +636,64 @@ impl Mixer {
         }
     }
 
+    /// Unrolled prediction of three width-21 mixers (mode 11/12).
+    #[inline(always)]
+    pub fn predict_three_n21(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
+        debug_assert!(a.n == 21 && b.n == 21 && c.n == 21 && inputs.len() >= 21);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * 21);
+            let pb = b.w.as_ptr().add(b.sel * 21);
+            let pc = c.w.as_ptr().add(c.sel * 21);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            macro_rules! dot_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let xlo = vget_low_s32(x);
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    let wc = vld1q_s32(pc.add($i));
+                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                }};
+            }
+            dot_step!(0);
+            dot_step!(4);
+            dot_step!(8);
+            dot_step!(12);
+            dot_step!(16);
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let x20 = *xp.add(20) as i64;
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da) + *pa.add(20) as i64 * x20;
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db) + *pb.add(20) as i64 * x20;
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc) + *pc.add(20) as i64 * x20;
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            let prc = c.squash_logit((dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (a.predict_with(inputs), b.predict_with(inputs), c.predict_with(inputs))
+        }
+    }
+
     /// Unrolled prediction of three width-20 mixers (mode 10).
     #[inline(always)]
     pub fn predict_three_n20(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
@@ -1074,6 +1132,78 @@ impl Mixer {
             for i in 0..4 {
                 let d = (err * inputs[i]) >> lr_shift;
                 self.w[base + i] = (self.w[base + i] + d).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
+    /// Unrolled update for three width-21 mixers; shifts are 10..=13.
+    #[inline(always)]
+    pub fn update_three_n21_shift(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        debug_assert!(
+            a.n == 21 && b.n == 21 && c.n == 21 && inputs.len() >= 21
+                && (10..=13).contains(&sa)
+                && (10..=13).contains(&sb)
+                && (10..=13).contains(&sc)
+        );
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * 21);
+            let pb = b.w.as_mut_ptr().add(b.sel * 21);
+            let pc = c.w.as_mut_ptr().add(c.sel * 21);
+            let va = vdupq_n_s32(ea << (13 - sa));
+            let vb = vdupq_n_s32(eb << (13 - sb));
+            let vc = vdupq_n_s32(ec << (13 - sc));
+            macro_rules! upd_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    let wc = vld1q_s32(pc.add($i));
+                    let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
+                    let nc = vsraq_n_s32::<13>(wc, vmulq_s32(vc, x));
+                    vst1q_s32(pa.add($i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                    vst1q_s32(pb.add($i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                    vst1q_s32(pc.add($i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                }};
+            }
+            upd_step!(0);
+            upd_step!(4);
+            upd_step!(8);
+            upd_step!(12);
+            upd_step!(16);
+            let x = *xp.add(20);
+            *pa.add(20) = (*pa.add(20) + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+            *pb.add(20) = (*pb.add(20) + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+            *pc.add(20) = (*pc.add(20) + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * 21;
+            let pb = b.sel * 21;
+            let pc = c.sel * 21;
+            for i in 0..21 {
+                let x = inputs[i];
+                a.w[pa + i] = (a.w[pa + i] + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
             }
         }
     }
