@@ -7988,7 +7988,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let v2 = ALL || (ALL || self.flat_v2);
         let v3 = ALL || (ALL || self.flat_v3);
-        let v4 = ALL || (ALL || self.flat_v4);
+        let v4 = (ALL || self.flat_v4) && self.config.flat_mode < 11;
         let v6 = ALL || (ALL || self.flat_v6);
         let v7 = ALL || (ALL || self.flat_v7);
         let v8 = ALL || (ALL || self.flat_v8);

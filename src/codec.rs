@@ -2853,7 +2853,6 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
                     let px = row_off + x * 3;
                     let byte0 = img.samples[px] as u8;
                     model.start_byte_flat_full_c(img, x, y, 0, 0);
-                    model.set_flat_route(0, 0);
                     if !model.encode_flat_full_byte(&mut enc, byte0, false, 0) {
                         return Err("internal error: forced terminal bit mismatch".into());
                     }
@@ -3317,7 +3316,31 @@ fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
         && config.feature_mask & FLAT_TOP5_V5_FEATURE != 0
         && !config.channel_planar
         && !force_slow_flat_bypass();
-    if config.channel_planar {
+    if config.kind == KIND_FLAT_V2
+        && config.flat_mode == 11
+        && !config.channel_planar
+        && ch == 3
+        && config.feature_mask & FLAT_TOP5_V21_FEATURE != 0
+    {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                for c in 0..3usize {
+                    model.start_byte_flat_full_c(img, x, y, c, 0);
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        let p = model.predict() as u32;
+                        let bit = dec.decode(p);
+                        model.update(bit);
+                        byte = (byte << 1) | bit as u8;
+                    }
+                    model.end_byte(byte);
+                    img.samples[px + c] = byte as u16;
+                }
+            }
+        }
+    } else if config.channel_planar {
         for c in 0..ch {
             idx = c;
             for y in 0..h {
