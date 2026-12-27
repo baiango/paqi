@@ -166,7 +166,8 @@ pub struct ModelConfig {
     /// 4 = model-style V24 context/RM profile with tuned rows/tables,
     /// 5 = mode 4 with compact 16-bit context and ext counters,
     /// 6 = mode 5 with sixth context (slot 13),
-    /// 7 = mode 6 with tuned compact schedule, ctx5 compact counter, LR and rows).
+    /// 7 = mode 6 with tuned compact schedule, ctx5 compact counter, LR and rows,
+    /// 8 = mode 7 with slower initial/flat shift-3 compact schedule).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2415,6 +2416,7 @@ pub struct Model<
     flat_v24: bool,
     flat_compact_on: bool,
     flat_model_v7: bool,
+    flat_model_v8: bool,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3268,6 +3270,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_compact_on = flat_uni && config.flat_mode >= 5;
         let flat_extra_ctx = flat_model_v24 && config.flat_mode >= 6;
         let flat_model_v7 = flat_compact_on && config.flat_mode >= 7;
+        let flat_model_v8 = flat_compact_on && config.flat_mode >= 8;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
@@ -3668,6 +3671,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v24,
             flat_compact_on,
             flat_model_v7,
+            flat_model_v8,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -14345,7 +14349,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if compact_flag && n == 6 {
             let ct = self.flat_ct.as_mut().unwrap().as_mut_ptr();
             let idx = self.idx;
-            if self.flat_model_v7 {
+            if self.flat_model_v8 {
+                unsafe {
+                    (*ct.add(0)).update_alt2(idx[0], bit);
+                    (*ct.add(1)).update_alt2(idx[1], bit);
+                    (*ct.add(2)).update_alt2(idx[2], bit);
+                    (*ct.add(3)).update_alt2(idx[3], bit);
+                    (*ct.add(4)).update_alt2(idx[4], bit);
+                    (*ct.add(5)).update_alt2(idx[5], bit);
+                }
+            } else if self.flat_model_v7 {
                 unsafe {
                     (*ct.add(0)).update_alt(idx[0], bit);
                     (*ct.add(1)).update_alt(idx[1], bit);
@@ -14424,7 +14437,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if let Some(c5) = self.flat_ctx5.as_mut() {
                 c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
             } else if let Some(c5) = self.flat_c5_16.as_mut() {
-                c5.update_alt(self.flat_ctx5_idx, bit);
+                if self.flat_model_v8 {
+                    c5.update_alt2(self.flat_ctx5_idx, bit);
+                } else {
+                    c5.update_alt(self.flat_ctx5_idx, bit);
+                }
             }
         }
         if !opt_flag || (uni_flag && !nomatch_flag) {
@@ -14498,7 +14515,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if compact_flag {
                 if ALL {
                     let ext16 = unsafe { self.flat_ext16.as_mut().unwrap_unchecked() };
-                    if self.flat_model_v7 {
+                    if self.flat_model_v8 {
+                        for e in 0..3 {
+                            ext16[e].update_alt2(self.flat_ext_idx[e], bit);
+                        }
+                    } else if self.flat_model_v7 {
                         for e in 0..3 {
                             ext16[e].update_alt(self.flat_ext_idx[e], bit);
                         }
@@ -14508,7 +14529,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 } else if let Some(ext16) = self.flat_ext16.as_mut() {
-                    if self.flat_model_v7 {
+                    if self.flat_model_v8 {
+                        for e in 0..3 {
+                            ext16[e].update_alt2(self.flat_ext_idx[e], bit);
+                        }
+                    } else if self.flat_model_v7 {
                         for e in 0..3 {
                             ext16[e].update_alt(self.flat_ext_idx[e], bit);
                         }

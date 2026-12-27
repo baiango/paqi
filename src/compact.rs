@@ -56,10 +56,23 @@ impl Compact16 {
     #[inline(always)]
     pub fn update_alt(&mut self, idx: usize, bit: u32) {
         const SHIFT_ALT_PACKED: u64 = 0x5444_4443_3333_2221;
+        self.update_packed(idx, bit, SHIFT_ALT_PACKED);
+    }
+
+    /// Mode-8 schedule: slower initial updates and flat shift-3 adaptation
+    /// through count 14, with the final shift-5 step at saturation.
+    #[inline(always)]
+    pub fn update_alt2(&mut self, idx: usize, bit: u32) {
+        const SHIFT_ALT2_PACKED: u64 = 0x5333_3333_3332_2222;
+        self.update_packed(idx, bit, SHIFT_ALT2_PACKED);
+    }
+
+    #[inline(always)]
+    fn update_packed(&mut self, idx: usize, bit: u32, packed: u64) {
         let s = unsafe { *self.slots.get_unchecked(idx) };
         let p = (s & 0x0fff) as i32;
         let n = (s >> 12) as u32;
-        let shift = ((SHIFT_ALT_PACKED >> (n * 4)) & 0x0f) as u32;
+        let shift = ((packed >> (n * 4)) & 0x0f) as u32;
         let target = (bit as i32) * 4095;
         let round = 1 << (shift - 1);
         let np = (p + ((target - p + round) >> shift)) as u16;
@@ -83,17 +96,24 @@ mod tests {
         const REF_SHIFT_ALT: [u32; 16] = [
             1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5,
         ];
+        const REF_SHIFT_ALT2: [u32; 16] = [
+            2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5,
+        ];
         let mut t = Compact16::new(8);
         for n in 0..16u32 {
             for p in 0..4096u32 {
                 for bit in 0..=1u32 {
                     let s = ((n as u16) << 12) | p as u16;
-                    for (alt, table) in [(false, &REF_SHIFT), (true, &REF_SHIFT_ALT)] {
+                    for (alt, table) in [
+                        (0u8, &REF_SHIFT),
+                        (1u8, &REF_SHIFT_ALT),
+                        (2u8, &REF_SHIFT_ALT2),
+                    ] {
                         t.slots[0] = s;
-                        if alt {
-                            t.update_alt(0, bit);
-                        } else {
-                            t.update(0, bit);
+                        match alt {
+                            1 => t.update_alt(0, bit),
+                            2 => t.update_alt2(0, bit),
+                            _ => t.update(0, bit),
                         }
                         let shift = table[n as usize];
                         let round = 1 << (shift - 1);
