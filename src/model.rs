@@ -8197,7 +8197,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let cur_dh = flat_s(l as i32 - ll as i32) as u32;
             let cur_dv = flat_s(u as i32 - uu as i32) as u32;
-            if COMPACT || self.tuning.model_mask & (1 << 4) != 0 {
+            if (COMPACT || self.tuning.model_mask & (1 << 4) != 0)
+                && !(self.flat_model_v9 && c <= 1)
+            {
             self.hashes[4] = if has_prev {
                 mix2(
                     mix2(salt ^ 0x1111_0003, l),
@@ -8207,7 +8209,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mix2(salt ^ 0x2222_0003, (cur_dh << 8) | u)
             };
             }
-            if COMPACT || self.tuning.model_mask & (1 << 5) != 0 {
+            if (COMPACT || self.tuning.model_mask & (1 << 5) != 0)
+                && !(self.flat_model_v9 && c == 0)
+            {
             self.hashes[5] = if has_prev {
                 mix2(
                     mix2(salt ^ 0x1111_0004, u),
@@ -8217,7 +8221,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mix2(salt ^ 0x2222_0004, (cur_dv << 8) | l)
             };
             }
-            if COMPACT || self.tuning.model_mask & (1 << 7) != 0 {
+            if (COMPACT || self.tuning.model_mask & (1 << 7) != 0)
+                && !(self.flat_model_v9 && c == 0)
+            {
             self.hashes[7] = if has_prev {
                 mix2(
                     mix2(salt ^ 0x1111_0006, ur),
@@ -8382,7 +8388,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mix2(mix2(salt, l), mix2(ll, u))
         };
         }
-        if self.tuning.model_mask & (1 << 13) != 0 {
+        if self.tuning.model_mask & (1 << 13) != 0
+            && !(self.flat_model_v10 && c == 0)
+        {
         self.hashes[13] = if !self.channel_planar && c >= 2 {
             if c == 2 {
                 if v3 {
@@ -14086,9 +14094,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if ALL {
                 if compact_flag {
                     let ext = unsafe { self.flat_ext16.as_ref().unwrap_unchecked() };
-                    let ext_masks = self.flat_ext_masks;
+                    let ext_masks = self.flat_ext_masks.as_ptr();
                     for e in 0..3 {
-                        let idx = (self.flat_ext_hashes[e] ^ ps) as usize & ext_masks[e];
+                        let idx = (self.flat_ext_hashes[e] ^ ps) as usize
+                            & unsafe { *ext_masks.add(e) };
                         let raw = ext[e].raw_premasked(idx);
                         self.flat_ext_idx[e] = idx;
                         self.flat_ext_logits[e] = unsafe { *tblp.get_unchecked(raw) as i32 };
