@@ -44,6 +44,30 @@ fn lr_profile(uses: u16, t1: u16, t2: u16) -> u32 {
     }
 }
 
+/// V21 flat-top5 per-gate learning-rate schedules for the coarse and
+/// left-byte first-level mixers.
+#[inline]
+fn flat_v21_lr1(uses: u16) -> u32 {
+    if uses <= 1024 {
+        9
+    } else if uses <= 4096 {
+        10
+    } else {
+        11
+    }
+}
+
+#[inline]
+fn flat_v21_lr3(uses: u16) -> u32 {
+    if uses <= 1024 {
+        8
+    } else if uses <= 4096 {
+        9
+    } else {
+        10
+    }
+}
+
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
 /// Each expert proposes the byte that a simple spatial predictor expects. Its
@@ -1053,6 +1077,10 @@ struct FlatK08Entry {
 }
 
 const fn build_pred_update_row(limit: u32) -> [u32; 256] {
+    build_pred_update_row_cap(limit, 7)
+}
+
+const fn build_pred_update_row_cap(limit: u32, cap: u32) -> [u32; 256] {
     let lim = if limit < 4 {
         4
     } else if limit > 255 {
@@ -1070,7 +1098,10 @@ const fn build_pred_update_row(limit: u32) -> [u32; 256] {
             v >>= 1;
             bits += 1;
         }
-        let shift = if 1 + bits > 7 { 7 } else { 1 + bits };
+        let mut shift = 1 + bits;
+        if shift > cap {
+            shift = cap;
+        }
         row[n] = shift | (carry << 16);
         n += 1;
     }
@@ -1079,6 +1110,8 @@ const fn build_pred_update_row(limit: u32) -> [u32; 256] {
 
 static PRED_CONF_UPDATE_ROW: [u32; 256] = build_pred_update_row(PRED_CONF_LIMIT);
 static PRED_RESCUE_UPDATE_ROW: [u32; 256] = build_pred_update_row(31);
+static PRED_CONF_UPDATE_ROW_V21: [u32; 256] = build_pred_update_row_cap(255, 9);
+static PRED_RESCUE_UPDATE_ROW_V21: [u32; 256] = build_pred_update_row_cap(127, 8);
 
 /// Fixed-size expert counter table. Keeping the boxed fixed array as a thin
 /// pointer (and the update row in static storage) shrinks each expert to one
@@ -1137,18 +1170,28 @@ impl<const N: usize, const LIMIT: u32> ExpertTable<N, LIMIT> {
 
     #[inline(always)]
     fn update_premasked_target(&mut self, idx: usize, target: i32) {
+        let row: &'static [u32; 256] = if LIMIT == PRED_CONF_LIMIT {
+            &PRED_CONF_UPDATE_ROW
+        } else {
+            &PRED_RESCUE_UPDATE_ROW
+        };
+        self.update_premasked_target_row(idx, target, row);
+    }
+
+    #[inline(always)]
+    fn update_premasked_target_row(
+        &mut self,
+        idx: usize,
+        target: i32,
+        update_row: &[u32; 256],
+    ) {
         debug_assert!(idx < N);
         // SAFETY: callers mask or bound `idx`.
         let s = unsafe { *self.slots.get_unchecked(idx) };
         let p = (s & 0xffff) as i32;
         let n = s >> 16;
         debug_assert!(n < 256);
-        let row: &'static [u32; 256] = if LIMIT == PRED_CONF_LIMIT {
-            &PRED_CONF_UPDATE_ROW
-        } else {
-            &PRED_RESCUE_UPDATE_ROW
-        };
-        let word = unsafe { *row.get_unchecked(n as usize) };
+        let word = unsafe { *update_row.get_unchecked(n as usize) };
         let shift = (word & 0xff) as i32;
         let d = (target - p) >> shift;
         let carry = word & 0x0001_0000;
@@ -1484,6 +1527,52 @@ impl PredExpert {
             self.conf.update_premasked_target(idx, t);
         } else {
             self.rescue.update_premasked_target(idx, target);
+        }
+    }
+
+    #[inline(always)]
+    fn update_desc_rows(
+        &mut self,
+        target: i32,
+        conf_row: &[u32; 256],
+        rescue_row: &[u32; 256],
+    ) {
+        let d = self.desc;
+        if d & DESC_SKIP != 0 {
+            return;
+        }
+        let idx = (d & 0x0fff) as usize;
+        if d & DESC_CONF != 0 {
+            let t = if d & DESC_INVERT != 0 {
+                65535 - target
+            } else {
+                target
+            };
+            self.conf.update_premasked_target_row(idx, t, conf_row);
+        } else {
+            self.rescue.update_premasked_target_row(idx, target, rescue_row);
+        }
+    }
+
+    #[inline(always)]
+    fn update_live_desc_rows(
+        &mut self,
+        target: i32,
+        conf_row: &[u32; 256],
+        rescue_row: &[u32; 256],
+    ) {
+        debug_assert!(self.desc & DESC_SKIP == 0);
+        let d = self.desc;
+        let idx = (d & 0x0fff) as usize;
+        if d & DESC_CONF != 0 {
+            let t = if d & DESC_INVERT != 0 {
+                65535 - target
+            } else {
+                target
+            };
+            self.conf.update_premasked_target_row(idx, t, conf_row);
+        } else {
+            self.rescue.update_premasked_target_row(idx, target, rescue_row);
         }
     }
 }
@@ -2250,6 +2339,7 @@ pub struct Model<
     flat_v18: bool,
     flat_v19: bool,
     flat_v20: bool,
+    flat_v21: bool,
     flat_ctx1_byte: u8,
     flat_transfer_act: u8,
     flat_blue_route: u8,
@@ -2272,6 +2362,9 @@ pub struct Model<
     flat_rescue_base: usize,
     flat_rescue_base_transfer: usize,
     flat_res: Option<CounterTable>,
+    flat_ctx5: Option<CounterTable>,
+    flat_ctx5_hash: u32,
+    flat_ctx5_idx: usize,
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     n_direct_ctx: usize,
@@ -3049,6 +3142,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let flat_v2 = config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask & crate::codec::FLAT_TOP5_V2_FEATURE != 0;
+        let flat_v21 = config.kind == crate::codec::KIND_FLAT_V2
+            && config.feature_mask & crate::codec::FLAT_TOP5_V20_FEATURE != 0
+            && config.feature_mask & crate::codec::FLAT_TOP5_V21_FEATURE != 0;
 
         if config.kind == crate::codec::KIND_FLAT_V2
             && config.feature_mask
@@ -3066,6 +3162,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // Version 8 used a much smaller order-1 table; keep it so legacy
             // streams reproduce their original collisions.
             table_bits[1] = 13;
+        }
+        if flat_v21 {
+            // Use the full per-image table budget for all three hashed flat
+            // contexts (slots 8, 12, 13).
+            table_bits[8] = cap;
+            table_bits[12] = cap;
+            table_bits[13] = cap;
         }
         let n_preds = NP;
         let n_inputs = NI;
@@ -3167,7 +3270,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             n_inputs
         };
         let lr1 = tuning.lr_shift;
-        let mix1_sets = if flat_mix_v3 {
+        let mix1_sets = if flat_v21 {
+            8192
+        } else if flat_mix_v3 {
             512
         } else {
             4 * 4 * 4 * 16 * 8
@@ -3204,7 +3309,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             None
         };
         let flat_res = if flat_v2 {
-            Some(CounterTable::with_limit(12, if flat_v5 { 31 } else { 15 }))
+            Some(CounterTable::with_limit(
+                12,
+                if flat_v5 {
+                    if flat_v21 { 63 } else { 31 }
+                } else {
+                    15
+                },
+            ))
         } else {
             None
         };
@@ -3255,6 +3367,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_v18,
             flat_v19,
             flat_v20,
+            flat_v21,
             flat_ctx1_byte: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
@@ -3270,8 +3383,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     // Slots [1, 8, 12, 13]: direct left 31, 2x2 15, cross 7,
                     // two-channel 7.
                     rows[0] = CounterTable::row_for_limit(31);
-                    rows[2] = CounterTable::row_for_limit(7);
-                    rows[3] = CounterTable::row_for_limit(7);
+                    if flat_v21 {
+                        rows[1] = CounterTable::row_for_limit(63);
+                        rows[2] = CounterTable::row_for_limit(63);
+                        rows[3] = CounterTable::row_for_limit(7);
+                    } else {
+                        rows[2] = CounterTable::row_for_limit(7);
+                        rows[3] = CounterTable::row_for_limit(7);
+                    }
                 }
                 rows
             },
@@ -3286,6 +3405,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rescue_base: 0,
             flat_rescue_base_transfer: 0,
             flat_res,
+            flat_ctx5: if flat_v21 {
+                Some(CounterTable::with_limit(cap.min(23), 63))
+            } else {
+                None
+            },
+            flat_ctx5_hash: 0,
+            flat_ctx5_idx: 0,
             active_ctx,
             n_active_ctx,
             n_direct_ctx,
@@ -7507,6 +7633,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             mix2(mix2(mix2(salt, l), mix2(u, uul)), 0x0f)
         };
+        if self.flat_v21 {
+            // V21 fifth context in the match input lane: previous channel's
+            // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
+            // channel for red and blue, red for green).
+            let c_eff = if c == 0 { 1 } else { c - 1 };
+            let r5 = |p: u32, chn: usize| -> u32 {
+                let sh = chn.min(3) as u32 * 8 + 3;
+                (p >> sh) & 31
+            };
+            let rl = r5(self.src_cache.l, c_eff);
+            let ru = r5(self.src_cache.u, c_eff);
+            let rul = r5(self.src_cache.ul, c_eff);
+            let rur = r5(self.src_cache.ur, c_eff);
+            let key = rl | (ru << 5) | (rul << 10) | (rur << 15);
+            self.flat_ctx5_hash = mix2(salt ^ 0x51A7_000B, key);
+        }
         // Five byte predictors into contiguous slots 0..4.
         let c8 = |v: i32| v.clamp(0, 255) as u32;
         let l32 = l as i32;
@@ -7934,7 +8076,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.med_q = med >> 4;
         self.pred_state = self.matchm.len_bucket().max(self.indirect.len_bucket());
         self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
-        self.mix_gate = if self.tuning.mix_med {
+        self.mix_gate = if self.tuning.mix_med || self.flat_v21 {
             (self.sel_base * 16 + self.med_q as usize) * 8
         } else {
             self.sel_base * 8
@@ -12795,7 +12937,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 a += 1;
             }
         }
-        if self.tuning.use_match {
+        if self.flat_v21 {
+            let c5 = self.flat_ctx5.as_ref().unwrap();
+            let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+            let raw5 = c5.raw_premasked(idx5);
+            self.flat_ctx5_idx = idx5;
+            self.inputs[self.match_pos] = unsafe { *tblp.get_unchecked(raw5) as i32 };
+            self.matchm.predict_bit(bitpos, prefix);
+        } else if self.tuning.use_match {
             let p = self.matchm.predict_bit(bitpos, prefix);
             self.inputs[self.match_pos] = p.map_or(0, |v| self.stretch_p(v));
         } else {
@@ -12809,6 +12958,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_half = 1i32 << (shift - 1);
         let res_mid = ((prefix_low << shift) as i32) + res_half;
         let pred_base = self.pred_base;
+        let v21_pred = self.flat_v21;
         if self.pred_compact && self.n_live_preds == 5 {
             let rel_chroma = self.cur_c & 1 == 0;
             let rel_bin_table = if rel_chroma {
@@ -12821,7 +12971,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             macro_rules! pred_input {
                 ($e:expr, $base:expr) => {{
                     let s = unsafe {
-                        if $e != 0 && v3 {
+                        if v3 && (v21_pred || $e != 0) {
                             self.preds.get_unchecked_mut($e).predict_rescue_rel_base_stretch(
                                 bitpos,
                                 prefix_low,
@@ -12991,8 +13141,54 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 a += 1;
             }
         }
+        if let Some(c5) = self.flat_ctx5.as_mut() {
+            let row5 = CounterTable::row_for_limit(63);
+            c5.update_premasked_target_row(self.flat_ctx5_idx, target, row5);
+        }
         self.matchm.update_bit(bit);
-        if self.n_live_preds == 5 {
+        if self.flat_v21 {
+            if self.n_live_preds == 5 {
+                let preds = self.preds.as_mut_ptr();
+                unsafe {
+                    (*preds.add(0)).update_live_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                    (*preds.add(1)).update_live_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                    (*preds.add(2)).update_live_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                    (*preds.add(3)).update_live_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                    (*preds.add(4)).update_live_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                }
+            } else {
+                let mut k = 0usize;
+                while k < self.n_live_preds {
+                    let e = self.live_preds[k] as usize;
+                    unsafe { self.preds.get_unchecked_mut(e) }.update_desc_rows(
+                        target,
+                        &PRED_CONF_UPDATE_ROW_V21,
+                        &PRED_RESCUE_UPDATE_ROW_V21,
+                    );
+                    k += 1;
+                }
+            }
+        } else if self.n_live_preds == 5 {
             let preds = self.preds.as_mut_ptr();
             unsafe {
                 (*preds.add(0)).update_live_desc(bit, target);
@@ -13016,14 +13212,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let view = &self.inputs[..12];
         if self.flat_mix_v3 {
-            let s1 = flat_top5_lr_shift(self.mixer.bump_use_count_sel());
+            let u1 = self.mixer.bump_use_count_sel();
+            let s1 = if self.flat_v21 {
+                flat_v21_lr1(u1)
+            } else {
+                flat_top5_lr_shift(u1)
+            };
             let m2_uses = self.mixer_pred.as_mut().unwrap().bump_use_count_sel();
             let s2 = if self.flat_v3 {
                 lr_profile(m2_uses, 2048, 4096)
             } else {
                 flat_top5_lr_shift(m2_uses)
             };
-            let s3 = flat_top5_lr_shift(self.mixer3.as_mut().unwrap().bump_use_count_sel());
+            let u3 = self.mixer3.as_mut().unwrap().bump_use_count_sel();
+            let s3 = if self.flat_v21 {
+                flat_v21_lr3(u3)
+            } else {
+                flat_top5_lr_shift(u3)
+            };
             let m1 = &mut self.mixer;
             let m2 = self.mixer_pred.as_mut().unwrap();
             let m3 = self.mixer3.as_mut().unwrap();
