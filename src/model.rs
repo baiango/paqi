@@ -180,7 +180,8 @@ pub struct ModelConfig {
     /// 14 = mode 13 with a 26-feature sliding-window tile predictor, wider
     ///      tile stride, per-row weight-2 recency and tuned precision,
     /// 15 = mode 14 with specialized tile Gram update/solve and added
-    ///      cross-channel tile features for channels 0 and 1).
+    ///      cross-channel tile features for channels 0 and 1,
+    /// 16 = mode 15 with extra source-domain and second-channel tile features).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1051,7 +1052,7 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 /// V21 per-predictor causal residual CDF map geometry.
 const FLAT_RM_PREDS: usize = 5;
 const FLAT_TILE_SIZE: usize = 16;
-const TILE14_MAXF: usize = 26;
+const TILE14_MAXF: usize = 30;
 const TILE14_FIT_ROWS: usize = 9;
 const TILE14_STRIDE: usize = 32;
 const TILE14_SHIFT: i32 = 10;
@@ -2497,6 +2498,7 @@ pub struct Model<
     tile_dec: u32,
     tile14_on: bool,
     tile15_on: bool,
+    tile16_on: bool,
     tile14_w: Vec<i32>,
     tile14_tot_a: Vec<[i32; TILE14_MAXF * TILE14_MAXF]>,
     tile14_tot_b: Vec<[i32; TILE14_MAXF]>,
@@ -3369,6 +3371,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile_row_local = flat_compact_on && config.flat_mode >= 13;
         let tile14_on = flat_compact_on && config.flat_mode >= 14;
         let tile15_on = flat_compact_on && config.flat_mode >= 15;
+        let tile16_on = flat_compact_on && config.flat_mode >= 16;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3813,6 +3816,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile_dec,
             tile14_on,
             tile15_on,
+            tile16_on,
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
@@ -8157,20 +8161,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tot_b = self.tile14_tot_b[slot].as_mut_ptr();
                 let ring_a = self.tile14_ring_a.as_mut_ptr().add(off_a);
                 let ring_b = self.tile14_ring_b.as_mut_ptr().add(off_b);
-                match slot % 3 {
-                    0 => Self::tile15_roll_slot::<18>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                    1 => Self::tile15_roll_slot::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                    _ => Self::tile15_roll_slot::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                if self.tile16_on {
+                    match slot % 3 {
+                        0 => Self::tile15_roll_slot::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => Self::tile15_roll_slot::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => Self::tile15_roll_slot::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
+                } else {
+                    match slot % 3 {
+                        0 => Self::tile15_roll_slot::<18>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => Self::tile15_roll_slot::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => Self::tile15_roll_slot::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
                 }
             }
         }
         for slot in 0..slots {
             let off_a = ring_base_a + slot * asz;
             let off_b = ring_base_b + slot * TILE14_MAXF;
-            match slot % 3 {
-                0 => self.tile15_solve_slot::<18>(slot, off_a, off_b),
-                1 => self.tile15_solve_slot::<21>(slot, off_a, off_b),
-                _ => self.tile15_solve_slot::<26>(slot, off_a, off_b),
+            if self.tile16_on {
+                match slot % 3 {
+                    0 => self.tile15_solve_slot::<21>(slot, off_a, off_b),
+                    1 => self.tile15_solve_slot::<22>(slot, off_a, off_b),
+                    _ => self.tile15_solve_slot::<28>(slot, off_a, off_b),
+                }
+            } else {
+                match slot % 3 {
+                    0 => self.tile15_solve_slot::<18>(slot, off_a, off_b),
+                    1 => self.tile15_solve_slot::<21>(slot, off_a, off_b),
+                    _ => self.tile15_solve_slot::<26>(slot, off_a, off_b),
+                }
             }
         }
     }
@@ -9919,13 +9939,36 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if c < 3 {
                 let mut feat = [0i32; TILE14_MAXF];
+                let mut nfe = nf;
                 for k in 0..nf {
                     feat[k] = allf[list[k] as usize];
                 }
+                if self.tile16_on {
+                    if ch_t == 0 {
+                        let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
+                        let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
+                        let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
+                        feat[nf] = flat_s(raw_gll - raw_gl);
+                        feat[nf + 1] = flat_s(raw_glul - raw_gl);
+                        feat[nf + 2] = flat_s(raw_guul - raw_gl);
+                        nfe = nf + 3;
+                    } else if ch_t == 1 {
+                        feat[nf] = flat_s(uul as i32 - l32);
+                        nfe = nf + 1;
+                    } else {
+                        let p2 = c - 2;
+                        let p2_up = up_prev(p2);
+                        let p2_ll = if x >= 2 { f.get(xi - 2, yi, p2) as i32 } else { 0 };
+                        let p2_uu = if y >= 2 { f.get(xi, yi - 2, p2) as i32 } else { 0 };
+                        feat[nf] = flat_s(pc2_left as i32 - p2_ll);
+                        feat[nf + 1] = flat_s(p2_up - p2_uu);
+                        nfe = nf + 2;
+                    }
+                }
                 let base = slot * TILE14_MAXF;
                 let mut dot = 0i32;
-                if base + nf <= self.tile14_w.len() {
-                    for k in 0..nf {
+                if base + nfe <= self.tile14_w.len() {
+                    for k in 0..nfe {
                         dot += self.tile14_w[base + k] * feat[k];
                     }
                 }
@@ -9934,7 +9977,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.tile14_cur_feat = feat;
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
-                self.tile14_cur_nf = nf;
+                self.tile14_cur_nf = nfe;
             } else {
                 self.flat_tile_pred = l32;
                 self.tile14_cur_nf = 0;
@@ -15842,7 +15885,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     match nf {
                         18 => self.tile15_accum::<18>(slot, t),
                         21 => self.tile15_accum::<21>(slot, t),
+                        22 => self.tile15_accum::<22>(slot, t),
                         26 => self.tile15_accum::<26>(slot, t),
+                        28 => self.tile15_accum::<28>(slot, t),
                         _ => {
                             let feats = self.tile14_cur_feat;
                             let row_b = &mut self.tile14_tot_b[slot];
