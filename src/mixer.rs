@@ -440,6 +440,142 @@ impl Mixer {
         }
     }
 
+    /// Fused prediction of three same-width mixers whose shared input width
+    /// is a multiple of four (used by the wider V21 flat-top5 mixers).
+    #[inline(always)]
+    pub fn predict_three_const<const N: usize>(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
+        let n = N;
+        debug_assert!(a.n == N && b.n == N && c.n == N && inputs.len() >= N);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * N);
+            let pb = b.w.as_ptr().add(b.sel * N);
+            let pc = c.w.as_ptr().add(c.sel * N);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            let mut i = 0usize;
+            while i + 4 <= N {
+                let x = vld1q_s32(xp.add(i));
+                let xlo = vget_low_s32(x);
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                i += 4;
+            }
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let mut dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let mut dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let mut dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            while i < N {
+                let x = *xp.add(i) as i64;
+                dota += *pa.add(i) as i64 * x;
+                dotb += *pb.add(i) as i64 * x;
+                dotc += *pc.add(i) as i64 * x;
+                i += 1;
+            }
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            let prc = c.squash_logit((dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (a.predict_with(inputs), b.predict_with(inputs), c.predict_with(inputs))
+        }
+    }
+
+    /// Fused prediction of three same-width mixers for any runtime width
+    /// `n` (including V21 mode-2 widths above 18). Falls back to scalar for
+    /// the 0..3 lane tail; exact same integer dot product as `predict_with`.
+    #[inline(always)]
+    pub fn predict_three_arbitrary(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        inputs: &[i32],
+        n: usize,
+    ) -> (i32, i32, i32) {
+        debug_assert!(
+            a.n == n && b.n == n && c.n == n && inputs.len() >= n
+        );
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * n);
+            let pb = b.w.as_ptr().add(b.sel * n);
+            let pc = c.w.as_ptr().add(c.sel * n);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let x = vld1q_s32(xp.add(i));
+                let xlo = vget_low_s32(x);
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
+                ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
+                blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
+                bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
+                chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                i += 4;
+            }
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let mut dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let mut dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let mut dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            while i < n {
+                let x = *xp.add(i) as i64;
+                dota += *pa.add(i) as i64 * x;
+                dotb += *pb.add(i) as i64 * x;
+                dotc += *pc.add(i) as i64 * x;
+                i += 1;
+            }
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            let prc = c.squash_logit((dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let n = n.min(inputs.len()).min(a.n).min(b.n).min(c.n);
+            let _ = n;
+            (
+                a.predict_with(inputs),
+                b.predict_with(inputs),
+                c.predict_with(inputs),
+            )
+        }
+    }
+
     /// Like [`Mixer::predict_with`] but adds an external signed logit (in the
     /// same integer units as `dot >> 16`) before the single squash clamp.
     #[inline]
@@ -750,6 +886,287 @@ impl Mixer {
         }
     }
 
+    /// Fused update of three same-width mixers (width multiple of four) with
+    /// independent per-mixer learning-rate shifts.
+    #[inline(always)]
+    pub fn update_three_const_shift<const N: usize>(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        let n = N;
+        debug_assert!(a.n == N && b.n == N && c.n == N && inputs.len() >= N);
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * N);
+            let pb = b.w.as_mut_ptr().add(b.sel * N);
+            let pc = c.w.as_mut_ptr().add(c.sel * N);
+            if (10..=12).contains(&sa)
+                && (10..=12).contains(&sb)
+                && (10..=12).contains(&sc)
+            {
+                let va = vdupq_n_s32(ea << (12 - sa));
+                let vb = vdupq_n_s32(eb << (12 - sb));
+                let vc = vdupq_n_s32(ec << (12 - sc));
+                let mut i = 0usize;
+                while i + 4 <= N {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let na = vsraq_n_s32::<12>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<12>(wb, vmulq_s32(vb, x));
+                    let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                    i += 4;
+                }
+                while i < N {
+                    let x = *xp.add(i);
+                    *pa.add(i) = (*pa.add(i) + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                    *pb.add(i) = (*pb.add(i) + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                    *pc.add(i) = (*pc.add(i) + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+                    i += 1;
+                }
+            } else {
+                let va = vdupq_n_s32(ea);
+                let vb = vdupq_n_s32(eb);
+                let vc = vdupq_n_s32(ec);
+                let vsa = vdupq_n_s32(-(sa as i32));
+                let vsb = vdupq_n_s32(-(sb as i32));
+                let vsc = vdupq_n_s32(-(sc as i32));
+                let mut i = 0usize;
+                while i + 4 <= N {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                    let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                    let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                    i += 4;
+                }
+                while i < N {
+                    let x = *xp.add(i);
+                    let da = (ea * x) >> sa;
+                    let db = (eb * x) >> sb;
+                    let dc = (ec * x) >> sc;
+                    *pa.add(i) = (*pa.add(i) + da).clamp(-(1 << 22), 1 << 22);
+                    *pb.add(i) = (*pb.add(i) + db).clamp(-(1 << 22), 1 << 22);
+                    *pc.add(i) = (*pc.add(i) + dc).clamp(-(1 << 22), 1 << 22);
+                    i += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * n;
+            let pb = b.sel * n;
+            let pc = c.sel * n;
+            for i in 0..n {
+                let x = inputs[i];
+                let da = (ea * x) >> sa;
+                let db = (eb * x) >> sb;
+                let dc = (ec * x) >> sc;
+                a.w[pa + i] = (a.w[pa + i] + da).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + db).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + dc).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
+    /// Fused update of three same-width mixers for any runtime width and
+    /// independent per-mixer shifts. Exact scalar-equivalent arithmetic.
+    #[inline(always)]
+    pub fn update_three_arbitrary_shift(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        let n = a.n;
+        debug_assert!(b.n == n && c.n == n && inputs.len() >= n && n > 0);
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * n);
+            let pb = b.w.as_mut_ptr().add(b.sel * n);
+            let pc = c.w.as_mut_ptr().add(c.sel * n);
+            if (10..=12).contains(&sa)
+                && (10..=12).contains(&sb)
+                && (10..=12).contains(&sc)
+            {
+                let va = vdupq_n_s32(ea << (12 - sa));
+                let vb = vdupq_n_s32(eb << (12 - sb));
+                let vc = vdupq_n_s32(ec << (12 - sc));
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let na = vsraq_n_s32::<12>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<12>(wb, vmulq_s32(vb, x));
+                    let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(na, vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                    i += 4;
+                }
+                while i < n {
+                    let x = *xp.add(i);
+                    *pa.add(i) =
+                        (*pa.add(i) + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                    *pb.add(i) =
+                        (*pb.add(i) + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                    *pc.add(i) =
+                        (*pc.add(i) + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+                    i += 1;
+                }
+            } else {
+                let va = vdupq_n_s32(ea);
+                let vb = vdupq_n_s32(eb);
+                let vc = vdupq_n_s32(ec);
+                let vsa = vdupq_n_s32(-(sa as i32));
+                let vsb = vdupq_n_s32(-(sb as i32));
+                let vsc = vdupq_n_s32(-(sc as i32));
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let x = vld1q_s32(xp.add(i));
+                    let wa = vld1q_s32(pa.add(i));
+                    let wb = vld1q_s32(pb.add(i));
+                    let wc = vld1q_s32(pc.add(i));
+                    let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                    let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                    let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                    vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
+                    vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
+                    vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                    i += 4;
+                }
+                while i < n {
+                    let x = *xp.add(i);
+                    let da = (ea * x) >> sa;
+                    let db = (eb * x) >> sb;
+                    let dc = (ec * x) >> sc;
+                    *pa.add(i) = (*pa.add(i) + da).clamp(-(1 << 22), 1 << 22);
+                    *pb.add(i) = (*pb.add(i) + db).clamp(-(1 << 22), 1 << 22);
+                    *pc.add(i) = (*pc.add(i) + dc).clamp(-(1 << 22), 1 << 22);
+                    i += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * n;
+            let pb = b.sel * n;
+            let pc = c.sel * n;
+            for i in 0..n {
+                let x = inputs[i];
+                a.w[pa + i] = (a.w[pa + i] + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
+    /// Fused update of three same-width mixers with the mixer's own LR shift.
+    #[inline(always)]
+    pub fn update_three_arbitrary(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        n: usize,
+    ) {
+        debug_assert!(a.n == n && b.n == n && c.n == n && inputs.len() >= n);
+        let sa = a.lr_shift;
+        let sb = b.lr_shift;
+        let sc = c.lr_shift;
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vlo = vdupq_n_s32(-(1 << 22));
+            let vhi = vdupq_n_s32(1 << 22);
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * n);
+            let pb = b.w.as_mut_ptr().add(b.sel * n);
+            let pc = c.w.as_mut_ptr().add(c.sel * n);
+            let va = vdupq_n_s32(ea);
+            let vb = vdupq_n_s32(eb);
+            let vc = vdupq_n_s32(ec);
+            let vsa = vdupq_n_s32(-(sa as i32));
+            let vsb = vdupq_n_s32(-(sb as i32));
+            let vsc = vdupq_n_s32(-(sc as i32));
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let x = vld1q_s32(xp.add(i));
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                vst1q_s32(pa.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wa, da), vlo), vhi));
+                vst1q_s32(pb.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wb, db), vlo), vhi));
+                vst1q_s32(pc.add(i), vminq_s32(vmaxq_s32(vaddq_s32(wc, dc), vlo), vhi));
+                i += 4;
+            }
+            while i < n {
+                let x = *xp.add(i);
+                *pa.add(i) = (*pa.add(i) + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                *pb.add(i) = (*pb.add(i) + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                *pc.add(i) = (*pc.add(i) + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+                i += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * n;
+            let pb = b.sel * n;
+            let pc = c.sel * n;
+            for i in 0..n {
+                let x = inputs[i];
+                a.w[pa + i] = (a.w[pa + i] + ((ea * x) >> sa)).clamp(-(1 << 22), 1 << 22);
+                b.w[pb + i] = (b.w[pb + i] + ((eb * x) >> sb)).clamp(-(1 << 22), 1 << 22);
+                c.w[pc + i] = (c.w[pc + i] + ((ec * x) >> sc)).clamp(-(1 << 22), 1 << 22);
+            }
+        }
+    }
+
     /// Fast update for the 4-input output mixer with an explicit LR shift.
     #[inline(always)]
     pub fn update_n4_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
@@ -943,6 +1360,74 @@ mod tests {
             b.update_with(bit, &inputs);
             assert_eq!(a.pr, b.pr);
             assert_eq!(a.w, b.w, "weights diverge at step {step}");
+        }
+    }
+
+    #[test]
+    fn fused_arbitrary_three_mixers_match_scalar() {
+        let mut seed = 0xC0FF_EE01u64;
+        let mut next = |limit: u64| -> u64 {
+            seed = seed
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (seed >> 32) % limit
+        };
+        for n in [13usize, 16, 18, 20, 24, 31, 32, 48, 64] {
+            for &(sa, sb, sc) in &[(12u32, 12, 12), (9, 10, 11), (8, 12, 24), (14, 13, 10)] {
+                let mut a = Mixer::with_lr(n, 3, 12);
+                let mut b = Mixer::with_lr(n, 3, 12);
+                let mut c = Mixer::with_lr(n, 3, 12);
+                let mut a2 = Mixer::with_lr(n, 3, 12);
+                let mut b2 = Mixer::with_lr(n, 3, 12);
+                let mut c2 = Mixer::with_lr(n, 3, 12);
+                for m in [&mut a, &mut b, &mut c] {
+                    m.sel = (next(3) as usize).min(2);
+                    for v in m.w.iter_mut() {
+                        *v = (next(60001) as i32) - 30000;
+                    }
+                }
+                a2.w.copy_from_slice(&a.w);
+                b2.w.copy_from_slice(&b.w);
+                c2.w.copy_from_slice(&c.w);
+                a2.sel = a.sel; b2.sel = b.sel; c2.sel = c.sel;
+                let inputs: Vec<i32> = (0..n)
+                    .map(|_| (next(4097) as i32) - 2048)
+                    .collect();
+                let (pa, pb, pc) =
+                    Mixer::predict_three_arbitrary(&mut a, &mut b, &mut c, &inputs, n);
+                assert_eq!(pa, a2.predict_with(&inputs), "n={n}");
+                assert_eq!(pb, b2.predict_with(&inputs), "n={n}");
+                assert_eq!(pc, c2.predict_with(&inputs), "n={n}");
+                let bit = (next(2) as u32) & 1;
+                let target = bit as i32 * 4096;
+                let (ea, eb, ec) = (target - pa, target - pb, target - pc);
+                let expect_a: Vec<i32> = (0..n)
+                    .map(|i| {
+                        (a2.w[a2.sel * n + i] + ((ea * inputs[i]) >> sa))
+                            .clamp(-(1 << 22), 1 << 22)
+                    })
+                    .collect();
+                let expect_b: Vec<i32> = (0..n)
+                    .map(|i| {
+                        (b2.w[b2.sel * n + i] + ((eb * inputs[i]) >> sb))
+                            .clamp(-(1 << 22), 1 << 22)
+                    })
+                    .collect();
+                let expect_c: Vec<i32> = (0..n)
+                    .map(|i| {
+                        (c2.w[c2.sel * n + i] + ((ec * inputs[i]) >> sc))
+                            .clamp(-(1 << 22), 1 << 22)
+                    })
+                    .collect();
+                Mixer::update_three_arbitrary_shift(
+                    &mut a, &mut b, &mut c, bit, &inputs, sa, sb, sc,
+                );
+                for i in 0..n {
+                    assert_eq!(a.w[a.sel * n + i], expect_a[i], "n={n} sa={sa} i={i}");
+                    assert_eq!(b.w[b.sel * n + i], expect_b[i], "n={n} sb={sb} i={i}");
+                    assert_eq!(c.w[c.sel * n + i], expect_c[i], "n={n} sc={sc} i={i}");
+                }
+            }
         }
     }
 
