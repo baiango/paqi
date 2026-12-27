@@ -14,11 +14,11 @@ image = { version = "0.25", default-features = false, features = ["png", "bmp", 
 libm = "0.2"
 
 [profile.release]
-opt-level = 2
+opt-level = 3
 lto = true
 codegen-units = 1
 
 [profile.bench]
-opt-level = 2
+opt-level = 3
 lto = true
 codegen-units = 1

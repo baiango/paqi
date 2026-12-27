@@ -45,14 +45,43 @@ impl Compact16 {
     pub fn update(&mut self, idx: usize, bit: u32) {
         let s = unsafe { *self.slots.get_unchecked(idx) };
         let p = (s & 0x0fff) as i32;
-        let n = ((s >> 12) & 15) as usize;
-        let shift = unsafe { *SHIFT.get_unchecked(n) };
+        let n1 = (s >> 12) as u32 + 1;
+        let shift = 32 - n1.leading_zeros();
         let target = (bit as i32) * 4095;
         let round = 1 << (shift - 1);
         let np = (p + ((target - p + round) >> shift)) as u16;
-        let nn = (n as u16 + 1).min(15);
+        let nn = if n1 < 15 { n1 as u16 } else { 15 };
         unsafe {
-            *self.slots.get_unchecked_mut(idx) = (np & 0x0fff) | (nn << 12);
+            *self.slots.get_unchecked_mut(idx) = np | (nn << 12);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_update_matches_shift_table_reference() {
+        const REF_SHIFT: [u32; 16] = [
+            1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5,
+        ];
+        let mut t = Compact16::new(8);
+        for n in 0..16u32 {
+            for p in 0..4096u32 {
+                for bit in 0..=1u32 {
+                    let s = ((n as u16) << 12) | p as u16;
+                    t.slots[0] = s;
+                    t.update(0, bit);
+                    let shift = REF_SHIFT[n as usize];
+                    let round = 1 << (shift - 1);
+                    let target = (bit as i32) * 4095;
+                    let np = (p as i32 + ((target - p as i32 + round) >> shift)) as u16;
+                    let nn = (n as u16 + 1).min(15);
+                    assert_eq!(t.slots[0], np | (nn << 12), "n={n} p={p} bit={bit}");
+                }
+            }
         }
     }
 }
