@@ -1924,65 +1924,11 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    let mut chosen_mode = 10u8;
-    // Per-image profile gate: compare the tuned compact model-style V24
-    // profile (mode 10) against the tuned unified V21/V22 profile (mode 2) on
-    // a 32-row uniformly sampled row mosaic with full-image table capacity.
-    // Require a clear relative win before selecting mode 10 so natural-photo
-    // mosaics keep the proven mode-2 path.
-    if img.height >= 64 && feature_mask & FLAT_TOP5_V21_FEATURE != 0 {
-        let rows = (img.height as usize).min(32);
-        let stride = img.width as usize * img.channels as usize;
-        let mut trial_samples = Vec::with_capacity(rows * stride);
-        for i in 0..rows {
-            let y = if rows <= 1 {
-                0
-            } else {
-                i * (img.height as usize - 1) / (rows - 1)
-            };
-            let s = y * stride;
-            trial_samples.extend_from_slice(&work.samples[s..s + stride]);
-        }
-        let trial_work = ImageData {
-            width: work.width,
-            height: rows as u32,
-            channels: work.channels,
-            bits: work.bits,
-            samples: trial_samples,
-        };
-        let mut trial_tuning = tuning;
-        trial_tuning.format_version = 18;
-        let lifted = trial_work.bits == 8 && trial_work.channels >= 3;
-        let mut cfg_m2 = model_config(
-            &V10Header::default(),
-            false,
-            lifted,
-            KIND_FLAT_V2,
-            feature_mask,
-            2,
-        );
-        cfg_m2.capacity_bytes = work.samples.len();
-        let mut cfg_m10 = cfg_m2;
-        cfg_m10.flat_mode = 10;
-        let len_m2 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
-            &trial_work,
-            trial_tuning,
-            cfg_m2,
-        )?
-        .len();
-        let len_m10 = encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
-            &trial_work,
-            trial_tuning,
-            cfg_m10,
-        )?
-        .len();
-        let enough = len_m10 < len_m2
-            && (len_m2 as u64 - len_m10 as u64) * 10_000
-                >= (len_m2 as u64) * 14;
-        if !enough {
-            chosen_mode = 2;
-        }
-    }
+    // The combined mode-10 profile dominates mode 2 on both ratio and
+    // throughput across the benchmark corpus; keep explicit mode-2 encoding
+    // available through `encode_flat_v2`/header modes without paying for two
+    // trial encodes on every image.
+    let chosen_mode = 10u8;
     encode_workspace_with_kind(
         img,
         &work,
