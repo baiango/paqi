@@ -3,6 +3,7 @@
 pub mod arith;
 pub mod avm_entropy;
 pub mod codec;
+pub mod compact;
 pub mod counter;
 pub mod image;
 pub mod indirect;
