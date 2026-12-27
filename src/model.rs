@@ -174,7 +174,8 @@ pub struct ModelConfig {
     ///      tuned blue predictor rows, a three-group channel-0 mixer gate and
     ///      an exact four-neighbour channel-0 slot-13 context,
     /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
-    ///      per-tile linear predictor residual map).
+    ///      per-tile linear predictor residual map,
+    /// 12 = mode 11 with per-row causal tile weight refits from decoded rows).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2459,6 +2460,12 @@ pub struct Model<
     flat_tile_w: Vec<i32>,
     flat_tile_cols: usize,
     flat_tile_pred: i32,
+    tile_row_ols: bool,
+    tile_ga: Vec<[i32; 64]>,
+    tile_gb: Vec<[i32; 8]>,
+    tile_cur_feat: [i32; 8],
+    tile_cur_t: i32,
+    tile_cur_idx: usize,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3316,6 +3323,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v9 = flat_compact_on && config.flat_mode >= 9;
         let flat_model_v10 = flat_compact_on && config.flat_mode >= 10;
         let flat_tile_on = flat_compact_on && config.flat_mode >= 11;
+        let tile_row_ols = flat_compact_on && config.flat_mode >= 12;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 {
@@ -3744,6 +3752,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_tile_w: Vec::new(),
             flat_tile_cols: 0,
             flat_tile_pred: 0,
+            tile_row_ols,
+            tile_ga: Vec::new(),
+            tile_gb: Vec::new(),
+            tile_cur_feat: [0; 8],
+            tile_cur_t: 0,
+            tile_cur_idx: 0,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -7238,6 +7252,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.flat_tile_on {
             self.flat_tile_cols = (width + FLAT_TILE_SIZE - 1) / FLAT_TILE_SIZE;
             self.flat_tile_w = vec![0i32; self.flat_tile_cols * 24];
+            if self.tile_row_ols {
+                self.tile_ga = vec![[0i32; 64]; self.flat_tile_cols * 3];
+                self.tile_gb = vec![[0i32; 8]; self.flat_tile_cols * 3];
+            }
         }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
@@ -7734,9 +7752,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if y == 0 || ch < 3 || w == 0 {
             for tx in 0..ntx {
                 for ci in 0..3 {
-                    let base = (tx * 3 + ci) * 8;
+                    let slot = tx * 3 + ci;
+                    let base = slot * 8;
                     for i in 0..8 {
                         self.flat_tile_w[base + i] = default[i];
+                    }
+                    if self.tile_row_ols {
+                        self.tile_ga[slot] = [0; 64];
+                        self.tile_gb[slot] = [0; 8];
                     }
                 }
             }
@@ -7785,13 +7808,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
+                let slot = tx * 3 + ci;
+                if self.tile_row_ols {
+                    for i in 0..8 {
+                        for j in 0..8 {
+                            self.tile_ga[slot][i * 8 + j] = a[i][j];
+                        }
+                        self.tile_gb[slot][i] = b[i];
+                    }
+                }
                 let mut aug = [[0f64; 9]; 8];
                 for i in 0..8 {
                     for j in 0..8 {
-                        aug[i][j] = a[i][j] as f64;
+                        let v = if self.tile_row_ols {
+                            self.tile_ga[slot][i * 8 + j]
+                        } else {
+                            a[i][j]
+                        };
+                        aug[i][j] = v as f64;
                     }
                     aug[i][i] += 0.5;
-                    aug[i][8] = b[i] as f64;
+                    aug[i][8] = if self.tile_row_ols {
+                        self.tile_gb[slot][i] as f64
+                    } else {
+                        b[i] as f64
+                    };
                 }
                 for col in 0..8 {
                     let mut piv = col;
@@ -7834,6 +7875,63 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_tile_w[base + i] =
                         (wv[i] * 256.0).round().clamp(-2048.0, 2047.0) as i32;
                 }
+            }
+        }
+    }
+
+    fn solve_flat_tile_weights(&mut self) {
+        let ntx = self.flat_tile_cols;
+        for slot in 0..(ntx * 3) {
+            let ga = self.tile_ga[slot];
+            let gb = self.tile_gb[slot];
+            let mut aug = [[0f64; 9]; 8];
+            for i in 0..8 {
+                for j in 0..8 {
+                    aug[i][j] = ga[i * 8 + j] as f64;
+                }
+                aug[i][i] += 0.5;
+                aug[i][8] = gb[i] as f64;
+            }
+            for col in 0..8 {
+                let mut piv = col;
+                for r in (col + 1)..8 {
+                    if aug[r][col].abs() > aug[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                if piv != col {
+                    aug.swap(piv, col);
+                }
+                let diag = aug[col][col];
+                if diag.abs() < 1e-12 {
+                    continue;
+                }
+                for r in (col + 1)..8 {
+                    let fac = aug[r][col] / diag;
+                    if fac != 0.0 {
+                        for c in col..9 {
+                            aug[r][c] -= fac * aug[col][c];
+                        }
+                    }
+                }
+            }
+            let mut wv = [0f64; 8];
+            for i in (0..8).rev() {
+                let diag = aug[i][i];
+                if diag.abs() < 1e-12 {
+                    wv[i] = 0.0;
+                    continue;
+                }
+                let mut sum = aug[i][8];
+                for j in (i + 1)..8 {
+                    sum -= aug[i][j] * wv[j];
+                }
+                wv[i] = sum / diag;
+            }
+            let base = slot * 8;
+            for i in 0..8 {
+                self.flat_tile_w[base + i] =
+                    (wv[i] * 256.0).round().clamp(-2048.0, 2047.0) as i32;
             }
         }
     }
@@ -8067,8 +8165,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_y = y as u32;
         self.cur_c = c as u8;
         self.flat_rm_bypass = false;
-        if self.flat_tile_on && x == 0 && c == 0 && y % FLAT_TILE_SIZE == 0 {
-            self.fit_flat_tile_row(img, y);
+        if self.flat_tile_on && x == 0 && c == 0 {
+            if y % FLAT_TILE_SIZE == 0 {
+                self.fit_flat_tile_row(img, y);
+            } else if self.tile_row_ols {
+                self.solve_flat_tile_weights();
+            }
         }
         if !opt_flag || (uni_flag && !nomatch_flag) {
             if ALL && !V21 {
@@ -9365,6 +9467,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 dot += wv * feat[i];
             }
             self.flat_tile_pred = out(l32 + ((dot + 128) >> 8)) as i32;
+            if self.tile_row_ols {
+                self.tile_cur_feat = feat;
+                self.tile_cur_t = l32;
+                self.tile_cur_idx = tx * 3 + ch_t;
+            }
         }
         if uni_flag {
             self.flat_rm_begin_byte(x, y, c);
@@ -14543,7 +14650,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
-        let (pr_a, pr_b, pr_c) = if n == 20 {
+        let (pr_a, pr_b, pr_c) = if n == 21 {
+            Mixer::predict_three_n21(&mut self.mixer, mixer_pred, mixer3, view)
+        } else if n == 20 {
             Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 19 {
             Mixer::predict_three_const::<19>(&mut self.mixer, mixer_pred, mixer3, view)
@@ -15009,7 +15118,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m1 = &mut self.mixer;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            if n_mix == 20 {
+            if n_mix == 21 {
+                Mixer::update_three_n21_shift(m1, m2, m3, bit, view, s1, s2, s3);
+            } else if n_mix == 20 {
                 Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 19 {
                 Mixer::update_three_const_shift::<19>(m1, m2, m3, bit, view, s1, s2, s3);
@@ -15206,6 +15317,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_rm_bytes = 0;
                 for v in self.flat_rm_cdf.iter_mut() {
                     *v >>= 1;
+                }
+            }
+        }
+        if self.tile_row_ols {
+            let slot = self.tile_cur_idx;
+            if slot < self.tile_ga.len() {
+                let feats = self.tile_cur_feat;
+                let t = flat_s(byte as i32 - self.tile_cur_t);
+                let ga = &mut self.tile_ga[slot];
+                for i in 0..8 {
+                    self.tile_gb[slot][i] += feats[i] * t;
+                    for j in 0..8 {
+                        ga[i * 8 + j] += feats[i] * feats[j];
+                    }
                 }
             }
         }
