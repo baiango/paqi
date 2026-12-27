@@ -175,7 +175,8 @@ pub struct ModelConfig {
     ///      an exact four-neighbour channel-0 slot-13 context,
     /// 11 = mode 10 with the RGB plateau/route shortcut disabled and a causal
     ///      per-tile linear predictor residual map,
-    /// 12 = mode 11 with per-row causal tile weight refits from decoded rows).
+    /// 12 = mode 11 with per-row causal tile weight refits from decoded rows,
+    /// 13 = mode 12 with row-weighted local tile Gram forgetting).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2466,6 +2467,10 @@ pub struct Model<
     tile_cur_feat: [i32; 8],
     tile_cur_t: i32,
     tile_cur_idx: usize,
+    tile_cw: i32,
+    tile_aw: i32,
+    tile_ridge: f64,
+    tile_dec: u32,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3324,6 +3329,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_model_v10 = flat_compact_on && config.flat_mode >= 10;
         let flat_tile_on = flat_compact_on && config.flat_mode >= 11;
         let tile_row_ols = flat_compact_on && config.flat_mode >= 12;
+        let tile_row_local = flat_compact_on && config.flat_mode >= 13;
+        let tile_cw = if tile_row_local { 4 } else { 1 };
+        let tile_aw = 1;
+        let tile_ridge = 0.5;
+        let tile_dec = if tile_row_local { 2 } else { 0 };
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 {
@@ -3758,6 +3768,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile_cur_feat: [0; 8],
             tile_cur_t: 0,
             tile_cur_idx: 0,
+            tile_cw,
+            tile_aw,
+            tile_ridge,
+            tile_dec,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -7800,10 +7814,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             f[7] = flat_s(pc - pcu);
                         }
                         let t = flat_s(xv - lv);
+                        let aw = self.tile_aw;
                         for i in 0..8 {
-                            b[i] += f[i] * t;
+                            b[i] += f[i] * t * aw;
                             for j in 0..8 {
-                                a[i][j] += f[i] * f[j];
+                                a[i][j] += f[i] * f[j] * aw;
                             }
                         }
                     }
@@ -7827,7 +7842,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                         aug[i][j] = v as f64;
                     }
-                    aug[i][i] += 0.5;
+                    aug[i][i] += self.tile_ridge;
                     aug[i][8] = if self.tile_row_ols {
                         self.tile_gb[slot][i] as f64
                     } else {
@@ -7889,7 +7904,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 for j in 0..8 {
                     aug[i][j] = ga[i * 8 + j] as f64;
                 }
-                aug[i][i] += 0.5;
+                aug[i][i] += self.tile_ridge;
                 aug[i][8] = gb[i] as f64;
             }
             for col in 0..8 {
@@ -8169,6 +8184,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if y % FLAT_TILE_SIZE == 0 {
                 self.fit_flat_tile_row(img, y);
             } else if self.tile_row_ols {
+                if self.tile_dec > 0 {
+                    let sh = self.tile_dec;
+                    let half = 1i64 << (sh - 1);
+                    for slot in 0..self.tile_ga.len() {
+                        for v in self.tile_ga[slot].iter_mut() {
+                            let x = *v as i64;
+                            let d = if x >= 0 {
+                                (x + half) >> sh
+                            } else {
+                                -((-x + half) >> sh)
+                            };
+                            *v = (x - d) as i32;
+                        }
+                        for v in self.tile_gb[slot].iter_mut() {
+                            let x = *v as i64;
+                            let d = if x >= 0 {
+                                (x + half) >> sh
+                            } else {
+                                -((-x + half) >> sh)
+                            };
+                            *v = (x - d) as i32;
+                        }
+                    }
+                }
                 self.solve_flat_tile_weights();
             }
         }
@@ -8236,7 +8275,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let v2 = ALL || (ALL || self.flat_v2);
         let v3 = ALL || (ALL || self.flat_v3);
-        let v4 = (ALL || self.flat_v4) && self.config.flat_mode < 11;
+        let v4 = (ALL || self.flat_v4) && self.config.flat_mode < 14;
         let v6 = ALL || (ALL || self.flat_v6);
         let v7 = ALL || (ALL || self.flat_v7);
         let v8 = ALL || (ALL || self.flat_v8);
@@ -15325,11 +15364,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if slot < self.tile_ga.len() {
                 let feats = self.tile_cur_feat;
                 let t = flat_s(byte as i32 - self.tile_cur_t);
+                let cw = self.tile_cw;
                 let ga = &mut self.tile_ga[slot];
                 for i in 0..8 {
-                    self.tile_gb[slot][i] += feats[i] * t;
+                    self.tile_gb[slot][i] += feats[i] * t * cw;
                     for j in 0..8 {
-                        ga[i * 8 + j] += feats[i] * feats[j];
+                        ga[i * 8 + j] += feats[i] * feats[j] * cw;
                     }
                 }
             }
