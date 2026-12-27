@@ -167,7 +167,9 @@ pub struct ModelConfig {
     /// 5 = mode 4 with compact 16-bit context and ext counters,
     /// 6 = mode 5 with sixth context (slot 13),
     /// 7 = mode 6 with tuned compact schedule, ctx5 compact counter, LR and rows,
-    /// 8 = mode 7 with slower initial/flat shift-3 compact schedule).
+    /// 8 = mode 7 with slower initial/flat shift-3 compact schedule,
+    /// 9 = mode 8 with channel-0/1 raw-source context refinements and
+    ///     reduced channel-0 predictor-expert work).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2432,6 +2434,7 @@ pub struct Model<
     flat_compact_on: bool,
     flat_model_v7: bool,
     flat_model_v8: bool,
+    flat_model_v9: bool,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
     flat_c5_16: Option<Compact16>,
@@ -3286,6 +3289,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_extra_ctx = flat_model_v24 && config.flat_mode >= 6;
         let flat_model_v7 = flat_compact_on && config.flat_mode >= 7;
         let flat_model_v8 = flat_compact_on && config.flat_mode >= 8;
+        let flat_model_v9 = flat_compact_on && config.flat_mode >= 9;
         let flat_v23 = flat_uni && config.flat_mode >= 3;
         let flat_v24 = flat_v23;
         let flat_rm_maps = if flat_uni && !flat_model_v24 { 3 } else { 5 };
@@ -3687,6 +3691,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_compact_on,
             flat_model_v7,
             flat_model_v8,
+            flat_model_v9,
             flat_ct,
             flat_ext16,
             flat_c5_16,
@@ -8156,6 +8161,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             };
             }
+            if self.flat_model_v9 {
+                if c == 0 {
+                    let raw_r_up_hi = ((self.src_cache.u & 255) >> 4) as u32;
+                    self.hashes[5] = mix2(
+                        salt ^ 0x2222_0004,
+                        ((l as u32) << 12) | ((u as u32) << 4) | raw_r_up_hi,
+                    );
+                    let raw_g_l = (self.src_cache.l >> 8) & 255;
+                    self.hashes[4] = mix2(
+                        salt ^ 0x2222_0003,
+                        ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
+                    );
+                    let key7 = (((l >> 4) as u32) << 12)
+                        | (((u >> 4) as u32) << 8)
+                        | (((ul >> 4) as u32) << 4)
+                        | ((ur >> 4) as u32);
+                    self.hashes[7] = mix2(salt ^ 0x2222_0006, key7);
+                } else if c == 1 {
+                    self.hashes[4] = mix2(salt, (pc_cur << 8) | l);
+                }
+            }
             if ext_flag {
                 let has_prev2 = !self.channel_planar && c > 1;
                 let (p2dh, p2dv, pdul) = if has_prev {
@@ -8524,6 +8550,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let cc_horiz = if !self.channel_planar && c > 0 {
             l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
+        } else if self.flat_model_v9 && c == 0 {
+            flat_b(l32 + flat_s(l32 - ll32) / 2) as u32
         } else {
             c8(l32 + (l32 - ll32) / 2)
         };
@@ -9033,6 +9061,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 self.ch * 8
             };
+        }
+        if self.flat_model_v9
+            && c == 0
+            && !self.channel_planar
+            && self.layout_channels == 3
+        {
+            let raw_r_l = self.src_cache.l & 255;
+            if raw_r_l >= 128 {
+                self.mix_gate += 384;
+                self.sel2_base += 12288;
+                self.sel3_base += 384;
+                self.out_fine_base += 6144;
+            }
         }
         if uni_flag {
             self.flat_rm_begin_byte(x, y, c);
@@ -13928,6 +13969,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 a += 1;
             }
         }
+        if self.flat_model_v9 && self.ch == 0 {
+            self.inputs[self.pred_base + 3] = 0;
+            self.inputs[self.pred_base + 4] = 0;
+        }
         if ext_flag && bitpos >= 4 {
             if ALL {
                 if compact_flag {
@@ -14055,8 +14100,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_input!(0, rel_base);
             pred_input!(1, rel_base);
             pred_input!(2, rel_base_transfer);
-            pred_input!(3, rel_base);
-            pred_input!(4, rel_base);
+            if !(self.flat_model_v9 && self.ch == 0) {
+                pred_input!(3, rel_base);
+                pred_input!(4, rel_base);
+            }
         } else {
             let mut n = 0usize;
             while n < self.n_live_preds {
@@ -14480,16 +14527,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (*preds.add(0)).update_live_desc_rows(target, pconf, presc);
                     (*preds.add(1)).update_live_desc_rows(target, pconf, presc);
                     (*preds.add(2)).update_live_desc_rows(target, pconf, presc);
-                    (*preds.add(3)).update_live_desc_rows(target, pconf, presc);
-                    (*preds.add(4)).update_live_desc_rows(target, pconf, presc);
+                    if !(self.flat_model_v9 && self.ch == 0) {
+                        (*preds.add(3)).update_live_desc_rows(target, pconf, presc);
+                        (*preds.add(4)).update_live_desc_rows(target, pconf, presc);
+                    }
                 }
             } else {
                 let mut k = 0usize;
                 while k < self.n_live_preds {
                     let e = self.live_preds[k] as usize;
-                    unsafe { self.preds.get_unchecked_mut(e) }.update_desc_rows(
-                        target, pconf, presc,
-                    );
+                    if !(self.flat_model_v9 && self.ch == 0 && (e == 3 || e == 4)) {
+                        unsafe { self.preds.get_unchecked_mut(e) }.update_desc_rows(
+                            target, pconf, presc,
+                        );
+                    }
                     k += 1;
                 }
             }
