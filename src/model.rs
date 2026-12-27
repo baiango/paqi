@@ -184,7 +184,8 @@ pub struct ModelConfig {
     /// 16 = mode 15 with extra source-domain and second-channel tile features,
     /// 17 = mode 16 with vectorized full-row Gram accumulation,
     /// 18 = mode 17 with tile-centered residual map and channel weight scales,
-    /// 19 = mode 18 with vectorized tile Gram ring updates).
+    /// 19 = mode 18 with vectorized tile Gram ring updates,
+    /// 20 = mode 19 with tile-prediction high bits in mixer gate state).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2505,6 +2506,7 @@ pub struct Model<
     tile17_on: bool,
     tile18_on: bool,
     tile19_on: bool,
+    tile20_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -3384,6 +3386,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile17_on = flat_compact_on && config.flat_mode >= 17;
         let tile18_on = flat_compact_on && config.flat_mode >= 18;
         let tile19_on = flat_compact_on && config.flat_mode >= 19;
+        let tile20_on = flat_compact_on && config.flat_mode >= 20;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3832,6 +3835,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile17_on,
             tile18_on,
             tile19_on,
+            tile20_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
             t17_shift: if tile18_on {
@@ -9947,11 +9951,159 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             act
         };
+        if self.tile14_on {
+            let ch_t = c.min(2);
+            let tx = x / TILE14_STRIDE;
+            let slot = tx * 3 + ch_t;
+            let (nf, list) = Self::tile14_nf(self.tile15_on, ch_t);
+            let mut allf = [0i32; 32];
+            allf[0] = flat_s(u as i32 - l32);
+            allf[1] = flat_s(ul as i32 - l32);
+            allf[2] = flat_s(ur as i32 - l32);
+            allf[3] = flat_s(ll as i32 - l32);
+            allf[4] = flat_s(uu as i32 - l32);
+            allf[8] = flat_s(uuu as i32 - l32);
+            allf[9] = flat_s(lll as i32 - l32);
+            allf[13] = flat_s(nne as i32 - l32);
+            allf[14] = flat_s(uur as i32 - l32);
+            allf[15] = flat_s(lul as i32 - l32);
+            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
+            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
+            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
+            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+            allf[16] = flat_s(raw_gu - raw_gl);
+            allf[18] = flat_s(raw_gul - raw_gl);
+            allf[19] = flat_s(raw_gur - raw_gl);
+            allf[20] = flat_s(raw_guu - raw_gl);
+            if !self.channel_planar && c > 0 {
+                let pc_up = up_prev(c - 1);
+                allf[5] = flat_s(pc_cur as i32 - pc_left as i32);
+                allf[6] = flat_s(pc_left as i32 - l32);
+                allf[7] = flat_s(pc_cur as i32 - pc_up);
+                let pch = c - 1;
+                let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, pch) as i32 } else { 0 };
+                let pc_ll = if x >= 2 { f.get(xi - 2, yi, pch) as i32 } else { 0 };
+                let pc_uu = if y >= 2 { f.get(xi, yi - 2, pch) as i32 } else { 0 };
+                allf[26] = flat_s(pc_left as i32 - pc_ul);
+                allf[27] = flat_s(pc_up - pc_ul);
+                allf[28] = flat_s(pc_left as i32 - pc_ll);
+                allf[29] = flat_s(pc_up - pc_uu);
+            }
+            if !self.channel_planar && c > 1 {
+                let pc2_up = up_prev(c - 2);
+                allf[10] = flat_s(pc2_cur as i32 - pc2_left as i32);
+                allf[11] = flat_s(pc2_left as i32 - l32);
+                allf[12] = flat_s(pc2_cur as i32 - pc2_up);
+                let p2 = c - 2;
+                let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, p2) as i32 } else { 0 };
+                let p2_up = if y > 0 { f.get(xi, yi - 1, p2) as i32 } else { 0 };
+                allf[30] = flat_s(pc2_left as i32 - p2_ul);
+                allf[31] = flat_s(p2_up - p2_ul);
+            }
+            if !self.channel_planar && c < 2 && self.tile15_on {
+                let c2l = ((((self.src_cache.l >> 16) & 255)
+                    - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                let c2u = ((((self.src_cache.u >> 16) & 255)
+                    - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                let c2ul = ((((self.src_cache.ul >> 16) & 255)
+                    - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                let c2ur = ((((self.src_cache.ur >> 16) & 255)
+                    - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
+                allf[17] = flat_s(c2l - c2u);
+                allf[21] = flat_s(c2ul - c2l);
+                allf[22] = flat_s(c2ur - c2l);
+                allf[23] = flat_s(c2ll - c2l);
+            }
+            if c < 3 {
+                let mut feat = [0i32; TILE14_MAXF];
+                let mut nfe = nf;
+                for k in 0..nf {
+                    feat[k] = allf[list[k] as usize];
+                }
+                if self.tile16_on {
+                    if ch_t == 0 {
+                        let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
+                        let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
+                        let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
+                        feat[nf] = flat_s(raw_gll - raw_gl);
+                        feat[nf + 1] = flat_s(raw_glul - raw_gl);
+                        feat[nf + 2] = flat_s(raw_guul - raw_gl);
+                        nfe = nf + 3;
+                    } else if ch_t == 1 {
+                        feat[nf] = flat_s(uul as i32 - l32);
+                        nfe = nf + 1;
+                    } else {
+                        let p2 = c - 2;
+                        let p2_up = up_prev(p2);
+                        let p2_ll = if x >= 2 { f.get(xi - 2, yi, p2) as i32 } else { 0 };
+                        let p2_uu = if y >= 2 { f.get(xi, yi - 2, p2) as i32 } else { 0 };
+                        feat[nf] = flat_s(pc2_left as i32 - p2_ll);
+                        feat[nf + 1] = flat_s(p2_up - p2_uu);
+                        nfe = nf + 2;
+                    }
+                }
+                let base = slot * TILE14_MAXF;
+                let mut dot = 0i32;
+                if base + nfe <= self.tile14_w.len() {
+                    for k in 0..nfe {
+                        dot += self.tile14_w[base + k] * feat[k];
+                    }
+                }
+                let sh = self.t17_shift[ch_t];
+                self.flat_tile_pred =
+                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
+                self.tile14_cur_feat = feat;
+                self.tile14_cur_t = l32;
+                self.tile14_cur_slot = slot;
+                self.tile14_cur_nf = nfe;
+            } else {
+                self.flat_tile_pred = l32;
+                self.tile14_cur_nf = 0;
+            }
+        } else if self.flat_tile_on {
+            let ch_t = c.min(3);
+            let tx = x / FLAT_TILE_SIZE;
+            let base = (tx * 3 + ch_t) * 8;
+            let mut feat = [0i32; 8];
+            feat[0] = flat_s(u as i32 - l32);
+            feat[1] = flat_s(ul as i32 - l32);
+            feat[2] = flat_s(ur as i32 - l32);
+            feat[3] = flat_s(ll as i32 - l32);
+            feat[4] = flat_s(uu as i32 - l32);
+            if !self.channel_planar && c > 0 {
+                let pc_up = up_prev(c - 1);
+                feat[5] = flat_s(pc_cur as i32 - pc_left as i32);
+                feat[6] = flat_s(pc_left as i32 - l32);
+                feat[7] = flat_s(pc_cur as i32 - pc_up);
+            }
+            let mut dot = 0i32;
+            for i in 0..8 {
+                let wv = if base + i < self.flat_tile_w.len() {
+                    self.flat_tile_w[base + i]
+                } else {
+                    0
+                };
+                dot += wv * feat[i];
+            }
+            self.flat_tile_pred = out(l32 + ((dot + 128) >> 8)) as i32;
+            if self.tile_row_ols {
+                self.tile_cur_feat = feat;
+                self.tile_cur_t = l32;
+                self.tile_cur_idx = tx * 3 + ch_t;
+            }
+        }
         self.left_byte = l as u8;
         self.direct_index = aux == 0;
         self.med_q = med >> 4;
+        let gate_ps = if self.tile20_on {
+            ((self.flat_tile_pred as u32 >> 6) & 3) as usize
+        } else {
+            ((med >> 6) & 3) as usize
+        };
         self.pred_state = if (opt_flag && !uni_flag) || nomatch_flag {
-            (med >> 6) as usize & 3
+            gate_ps
         } else {
             self.matchm.len_bucket().max(self.indirect.len_bucket())
         };
@@ -10127,149 +10279,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.sel3_base += 384;
                     self.out_fine_base += 6144;
                 }
-            }
-        }
-        if self.tile14_on {
-            let ch_t = c.min(2);
-            let tx = x / TILE14_STRIDE;
-            let slot = tx * 3 + ch_t;
-            let (nf, list) = Self::tile14_nf(self.tile15_on, ch_t);
-            let mut allf = [0i32; 32];
-            allf[0] = flat_s(u as i32 - l32);
-            allf[1] = flat_s(ul as i32 - l32);
-            allf[2] = flat_s(ur as i32 - l32);
-            allf[3] = flat_s(ll as i32 - l32);
-            allf[4] = flat_s(uu as i32 - l32);
-            allf[8] = flat_s(uuu as i32 - l32);
-            allf[9] = flat_s(lll as i32 - l32);
-            allf[13] = flat_s(nne as i32 - l32);
-            allf[14] = flat_s(uur as i32 - l32);
-            allf[15] = flat_s(lul as i32 - l32);
-            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
-            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
-            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
-            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
-            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
-            allf[16] = flat_s(raw_gu - raw_gl);
-            allf[18] = flat_s(raw_gul - raw_gl);
-            allf[19] = flat_s(raw_gur - raw_gl);
-            allf[20] = flat_s(raw_guu - raw_gl);
-            if !self.channel_planar && c > 0 {
-                let pc_up = up_prev(c - 1);
-                allf[5] = flat_s(pc_cur as i32 - pc_left as i32);
-                allf[6] = flat_s(pc_left as i32 - l32);
-                allf[7] = flat_s(pc_cur as i32 - pc_up);
-                let pch = c - 1;
-                let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, pch) as i32 } else { 0 };
-                let pc_ll = if x >= 2 { f.get(xi - 2, yi, pch) as i32 } else { 0 };
-                let pc_uu = if y >= 2 { f.get(xi, yi - 2, pch) as i32 } else { 0 };
-                allf[26] = flat_s(pc_left as i32 - pc_ul);
-                allf[27] = flat_s(pc_up - pc_ul);
-                allf[28] = flat_s(pc_left as i32 - pc_ll);
-                allf[29] = flat_s(pc_up - pc_uu);
-            }
-            if !self.channel_planar && c > 1 {
-                let pc2_up = up_prev(c - 2);
-                allf[10] = flat_s(pc2_cur as i32 - pc2_left as i32);
-                allf[11] = flat_s(pc2_left as i32 - l32);
-                allf[12] = flat_s(pc2_cur as i32 - pc2_up);
-                let p2 = c - 2;
-                let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, p2) as i32 } else { 0 };
-                let p2_up = if y > 0 { f.get(xi, yi - 1, p2) as i32 } else { 0 };
-                allf[30] = flat_s(pc2_left as i32 - p2_ul);
-                allf[31] = flat_s(p2_up - p2_ul);
-            }
-            if !self.channel_planar && c < 2 && self.tile15_on {
-                let c2l = ((((self.src_cache.l >> 16) & 255)
-                    - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
-                let c2u = ((((self.src_cache.u >> 16) & 255)
-                    - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
-                let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                    - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
-                let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                    - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
-                let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
-                allf[17] = flat_s(c2l - c2u);
-                allf[21] = flat_s(c2ul - c2l);
-                allf[22] = flat_s(c2ur - c2l);
-                allf[23] = flat_s(c2ll - c2l);
-            }
-            if c < 3 {
-                let mut feat = [0i32; TILE14_MAXF];
-                let mut nfe = nf;
-                for k in 0..nf {
-                    feat[k] = allf[list[k] as usize];
-                }
-                if self.tile16_on {
-                    if ch_t == 0 {
-                        let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
-                        let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
-                        let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
-                        feat[nf] = flat_s(raw_gll - raw_gl);
-                        feat[nf + 1] = flat_s(raw_glul - raw_gl);
-                        feat[nf + 2] = flat_s(raw_guul - raw_gl);
-                        nfe = nf + 3;
-                    } else if ch_t == 1 {
-                        feat[nf] = flat_s(uul as i32 - l32);
-                        nfe = nf + 1;
-                    } else {
-                        let p2 = c - 2;
-                        let p2_up = up_prev(p2);
-                        let p2_ll = if x >= 2 { f.get(xi - 2, yi, p2) as i32 } else { 0 };
-                        let p2_uu = if y >= 2 { f.get(xi, yi - 2, p2) as i32 } else { 0 };
-                        feat[nf] = flat_s(pc2_left as i32 - p2_ll);
-                        feat[nf + 1] = flat_s(p2_up - p2_uu);
-                        nfe = nf + 2;
-                    }
-                }
-                let base = slot * TILE14_MAXF;
-                let mut dot = 0i32;
-                if base + nfe <= self.tile14_w.len() {
-                    for k in 0..nfe {
-                        dot += self.tile14_w[base + k] * feat[k];
-                    }
-                }
-                let sh = self.t17_shift[ch_t];
-                self.flat_tile_pred =
-                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
-                self.tile14_cur_feat = feat;
-                self.tile14_cur_t = l32;
-                self.tile14_cur_slot = slot;
-                self.tile14_cur_nf = nfe;
-            } else {
-                self.flat_tile_pred = l32;
-                self.tile14_cur_nf = 0;
-            }
-        } else if self.flat_tile_on {
-            let ch_t = c.min(3);
-            let tx = x / FLAT_TILE_SIZE;
-            let base = (tx * 3 + ch_t) * 8;
-            let mut feat = [0i32; 8];
-            feat[0] = flat_s(u as i32 - l32);
-            feat[1] = flat_s(ul as i32 - l32);
-            feat[2] = flat_s(ur as i32 - l32);
-            feat[3] = flat_s(ll as i32 - l32);
-            feat[4] = flat_s(uu as i32 - l32);
-            if !self.channel_planar && c > 0 {
-                let pc_up = up_prev(c - 1);
-                feat[5] = flat_s(pc_cur as i32 - pc_left as i32);
-                feat[6] = flat_s(pc_left as i32 - l32);
-                feat[7] = flat_s(pc_cur as i32 - pc_up);
-            }
-            let mut dot = 0i32;
-            for i in 0..8 {
-                let wv = if base + i < self.flat_tile_w.len() {
-                    self.flat_tile_w[base + i]
-                } else {
-                    0
-                };
-                dot += wv * feat[i];
-            }
-            self.flat_tile_pred = out(l32 + ((dot + 128) >> 8)) as i32;
-            if self.tile_row_ols {
-                self.tile_cur_feat = feat;
-                self.tile_cur_t = l32;
-                self.tile_cur_idx = tx * 3 + ch_t;
             }
         }
         if uni_flag {
