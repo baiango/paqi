@@ -450,7 +450,23 @@ impl Mixer {
                 let n = self.n;
                 let fb = fine * n;
                 let cb = coarse * n;
-                self.w.copy_within(cb..cb + n, fb);
+                if n == 5 {
+                    unsafe {
+                        let p = self.w.as_mut_ptr();
+                        let v0 = *p.add(cb);
+                        let v1 = *p.add(cb + 1);
+                        let v2 = *p.add(cb + 2);
+                        let v3 = *p.add(cb + 3);
+                        let v4 = *p.add(cb + 4);
+                        *p.add(fb) = v0;
+                        *p.add(fb + 1) = v1;
+                        *p.add(fb + 2) = v2;
+                        *p.add(fb + 3) = v3;
+                        *p.add(fb + 4) = v4;
+                    }
+                } else {
+                    self.w.copy_within(cb..cb + n, fb);
+                }
             }
             coarse
         } else {
