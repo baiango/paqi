@@ -2289,7 +2289,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { [1u32; 3] } else { [1, 1, 3] };
         let rm_skip = if small28 { 1 } else { 0 };
-        let fit_rows = if small28 { 14 } else { 11 };
+        let fit_rows = if small28 { 14 } else { 9 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
         } else {
@@ -2636,7 +2636,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         self.flat_rm_cdf.clear();
         self.flat_rm_cdf.resize(rm_total_rows * FLAT_RM_ROW, 0);
-        let cap = width.saturating_mul(channels).saturating_mul(maps);
+        let cap = width.saturating_mul(channels).saturating_mul(maps) + 16;
         self.flat_rm_err_cur.clear();
         self.flat_rm_err_cur.resize(cap, 0);
         self.flat_rm_err_prev.clear();
@@ -3231,14 +3231,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.flat_rm_err_cur.fill(0);
         }
-        let ext = self.use_ext;
-        let maps = if ext { 11usize } else { 8usize };
+        const MAPS: usize = 11;
         let lanes = self.layout_channels.max(1) as usize;
         let width = self.layout_width;
-        let kstride = maps;
-        let step = lanes * kstride;
-        let idx = (x * lanes + c) * kstride;
-        const ZERO: [u8; 14] = [0; 14];
+        let step = lanes * MAPS;
+        let idx = (x * lanes + c) * MAPS;
+        const ZERO: [u8; 16] = [0; 16];
         let cur = self.flat_rm_err_cur.as_ptr();
         let prev = self.flat_rm_err_prev.as_ptr();
         let prev2 = self.flat_rm_err_prev2.as_ptr();
@@ -3254,99 +3252,67 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 zero
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
-            let prev_ch = if c > 0 && idx >= kstride {
-                cur.add(idx - kstride)
+            let prev_ch = if c > 0 && idx >= MAPS {
+                cur.add(idx - MAPS)
             } else {
                 zero
             };
             let mut bases = [0usize; 16];
             let mut masses = [0u32; 16];
             let mut preds = [0i32; 16];
-            let mut eavgs = [0u8; 14];
-            if ext {
-                #[cfg(target_arch = "aarch64")]
-                unsafe {
-                    use std::arch::aarch64::*;
-                    let l = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(left)))));
-                    let u = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up)))));
-                    let ul = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up_left)))));
-                    let ur = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up_right)))));
-                    let l2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(left2)))));
-                    let u2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up2)))));
-                    let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
-                    acc = vaddq_u16(acc, ul);
-                    acc = vaddq_u16(acc, ur);
-                    acc = vaddq_u16(acc, l2);
-                    acc = vaddq_u16(acc, u2);
-                    vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(vshrq_n_u16::<3>(acc)));
-                    for a in 8..11usize {
-                        let lv = *left.add(a) as i8 as i32;
-                        let uv = *up.add(a) as i8 as i32;
-                        let ulv = *up_left.add(a) as i8 as i32;
-                        let urv = *up_right.add(a) as i8 as i32;
-                        let l2v = *left2.add(a) as i8 as i32;
-                        let u2v = *up2.add(a) as i8 as i32;
-                        eavgs[a] = ((2 * lv.unsigned_abs()
-                            + 2 * uv.unsigned_abs()
-                            + ulv.unsigned_abs()
-                            + urv.unsigned_abs()
-                            + l2v.unsigned_abs()
-                            + u2v.unsigned_abs())
-                            >> 3)
-                            .min(255) as u8;
-                    }
+            let mut eavgs = [0u8; 16];
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                macro_rules! abs_avg {
+                    ($off:expr, $dst:expr) => {{
+                        let l = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(left.add($off))),
+                        )));
+                        let u = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(up.add($off))),
+                        )));
+                        let ul = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(up_left.add($off))),
+                        )));
+                        let ur = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(up_right.add($off))),
+                        )));
+                        let l2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(left2.add($off))),
+                        )));
+                        let u2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vreinterpret_s8_u8(vld1_u8(up2.add($off))),
+                        )));
+                        let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
+                        acc = vaddq_u16(acc, ul);
+                        acc = vaddq_u16(acc, ur);
+                        acc = vaddq_u16(acc, l2);
+                        acc = vaddq_u16(acc, u2);
+                        vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                    }};
                 }
-                #[cfg(not(target_arch = "aarch64"))]
-                for a in 0..11usize {
-                    let lv = *left.add(a) as i8 as i32;
-                    let uv = *up.add(a) as i8 as i32;
-                    let ulv = *up_left.add(a) as i8 as i32;
-                    let urv = *up_right.add(a) as i8 as i32;
-                    let l2v = *left2.add(a) as i8 as i32;
-                    let u2v = *up2.add(a) as i8 as i32;
-                    eavgs[a] = ((2 * lv.unsigned_abs()
-                        + 2 * uv.unsigned_abs()
-                        + ulv.unsigned_abs()
-                        + urv.unsigned_abs()
-                        + l2v.unsigned_abs()
-                        + u2v.unsigned_abs())
-                        >> 3)
-                        .min(255) as u8;
-                }
-            } else {
-                #[cfg(target_arch = "aarch64")]
-                unsafe {
-                    use std::arch::aarch64::*;
-                    let l = vmovl_u8(vld1_u8(left));
-                    let u = vmovl_u8(vld1_u8(up));
-                    let ul = vmovl_u8(vld1_u8(up_left));
-                    let ur = vmovl_u8(vld1_u8(up_right));
-                    let l2 = vmovl_u8(vld1_u8(left2));
-                    let u2 = vmovl_u8(vld1_u8(up2));
-                    let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
-                    acc = vaddq_u16(acc, ul);
-                    acc = vaddq_u16(acc, ur);
-                    acc = vaddq_u16(acc, l2);
-                    acc = vaddq_u16(acc, u2);
-                    vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(vshrq_n_u16::<3>(acc)));
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                for a in 0..8usize {
-                    eavgs[a] = ((2 * *left.add(a) as u32
-                        + 2 * *up.add(a) as u32
-                        + *up_left.add(a) as u32
-                        + *up_right.add(a) as u32
-                        + *left2.add(a) as u32
-                        + *up2.add(a) as u32)
-                        >> 3) as u8;
-                }
+                abs_avg!(0, 0);
+                abs_avg!(8, 8);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for a in 0..11usize {
+                let lv = *left.add(a) as i8 as i32;
+                let uv = *up.add(a) as i8 as i32;
+                let ulv = *up_left.add(a) as i8 as i32;
+                let urv = *up_right.add(a) as i8 as i32;
+                let l2v = *left2.add(a) as i8 as i32;
+                let u2v = *up2.add(a) as i8 as i32;
+                eavgs[a] = ((2 * lv.unsigned_abs()
+                    + 2 * uv.unsigned_abs()
+                    + ulv.unsigned_abs()
+                    + urv.unsigned_abs()
+                    + l2v.unsigned_abs()
+                    + u2v.unsigned_abs())
+                    >> 3)
+                    .min(255) as u8;
             }
             let cq = c & 3;
-            const RM_ROW_OFF_SMALL: [usize; 8] = [0, 256, 512, 768, 1024, 1280, 1536, 1792];
-            const RM_ROW_OFF_EXT: [usize; 11] = [
-                0, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 15360, 17408, 19456,
-            ];
-            let row_off: &[usize] = if ext { &RM_ROW_OFF_EXT } else { &RM_ROW_OFF_SMALL };
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             macro_rules! rm_setup {
                 ($new:expr, $a:expr, $rowoff:expr) => {{
@@ -3400,7 +3366,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             rm_setup!(3, 3, 6144);
             rm_setup!(4, 4, 8192);
             rm_setup!(5, 5, 10240);
-            rm_setup!(6, 6, 12288);
             rm_setup!(7, 7, 14336);
             rm_setup!(8, 8, 15360);
             rm_setup!(9, 9, 17408);
@@ -3803,7 +3768,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             }
         } else {
-            mix2(salt ^ 0x1000_0067, ((bgl as u32) << 8) | bgu as u32)
+            let gur = (self.src_cache.ur >> 8) & 255;
+            let key = if c == 0 {
+                ((gur as u32) << 8) | bgl as u32
+            } else if c == 1 {
+                ((gl as u32) << 8) | gur as u32
+            } else {
+                ((bgl as u32) << 8) | bgu as u32
+            };
+            mix2(salt ^ 0x1000_0067, key)
         };
         self.flat_ctx1_byte = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | self.flat_ctx1_byte as u32;
@@ -5135,7 +5108,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_upper_lane!(3);
                     rm_upper_lane!(4);
                     rm_upper_lane!(5);
-                    rm_upper_lane!(6);
                     rm_upper_lane!(7);
                     rm_upper_lane!(8);
                     rm_upper_lane!(9);
@@ -5188,7 +5160,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inp.add(rm_base + 3) = self.stretch_p(vgetq_lane_s32::<3>(p0i));
                     *inp.add(rm_base + 4) = self.stretch_p(vgetq_lane_s32::<0>(p1i));
                     *inp.add(rm_base + 5) = self.stretch_p(vgetq_lane_s32::<1>(p1i));
-                    *inp.add(rm_base + 6) = self.stretch_p(vgetq_lane_s32::<2>(p1i));
+                    *inp.add(rm_base + 6) = 0;
                     *inp.add(rm_base + 7) = self.stretch_p(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
@@ -5240,6 +5212,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *self.inputs.get_unchecked_mut(rm_base + a) = self.stretch_p(pvals[a]);
                         }
                         if ext {
+                            *self.inputs.get_unchecked_mut(rm_base + 6) = 0;
                             *self.inputs.get_unchecked_mut(21) = self.stretch_p(pvals[8]);
                             *self.inputs.get_unchecked_mut(20) = self.stretch_p(pvals[9]);
                             *self.inputs.get_unchecked_mut(22) = self.stretch_p(pvals[10]);
@@ -5797,19 +5770,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 let mut errs = [0u8; 14];
                 if ext {
-                    for a in 0..11usize {
-                        unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            let r = (byte as usize + 256 - pred) & 255;
-                            if do_update {
-                                let row_ptr = *bases.add(a) as *mut u16;
-                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                flat_rm_cdf_add(row, r + 1);
+                    macro_rules! rm_end_step {
+                        ($a:expr) => {{
+                            let a = $a;
+                            unsafe {
+                                let pred = (*preds.add(a) & 255) as usize;
+                                let r = (byte as usize + 256 - pred) & 255;
+                                if do_update {
+                                    let row_ptr = *bases.add(a) as *mut u16;
+                                    let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                    flat_rm_cdf_add(row, r + 1);
+                                }
+                                *errs.get_unchecked_mut(a) =
+                                    flat_s(byte_i - pred as i32) as i8 as u8;
                             }
-                            *errs.get_unchecked_mut(a) =
-                                flat_s(byte_i - pred as i32) as i8 as u8;
-                        }
+                        }};
                     }
+                    rm_end_step!(0);
+                    rm_end_step!(1);
+                    rm_end_step!(2);
+                    rm_end_step!(3);
+                    rm_end_step!(4);
+                    rm_end_step!(5);
+                    rm_end_step!(7);
+                    rm_end_step!(8);
+                    rm_end_step!(9);
+                    rm_end_step!(10);
                 } else {
                     for a in 0..upd_maps {
                         unsafe {
@@ -6069,7 +6055,7 @@ mod tests {
         let mut large =
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(2_000_000);
         assert!(!large.small28);
-        assert_eq!(large.fit_rows, 11);
+        assert_eq!(large.fit_rows, 9);
         assert_eq!(large.t17_shift, [10, 11, 12]);
 
         let (w, h) = (8usize, 4usize);
