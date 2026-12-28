@@ -3372,8 +3372,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 16];
-            let mut signs = [0u16; 16];
-            let mut bins = [0u16; 16];
+            let mut sbs = [0u16; 16];
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
@@ -3407,7 +3406,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             vaddq_s16(uls, urs),
                         );
                         let sg = vandq_u16(vcgeq_s16(sum, vzero), vone);
-                        vst1q_u16(signs.as_mut_ptr().add($off), sg);
+                        let mut sb = vshlq_n_u16::<10>(sg);
                         if c != 0 {
                             let pv = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
                                 vld1_s8(prev_ch.add($off) as *const i8),
@@ -3417,8 +3416,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let mut b = vandq_u16(vcgtq_u16(p2, eavgv), vone);
                             b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), vone));
                             b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
-                            vst1q_u16(bins.as_mut_ptr().add($off), b);
+                            sb = vorrq_u16(sb, vshlq_n_u16::<2>(b));
                         }
+                        vst1q_u16(sbs.as_mut_ptr().add($off), sb);
                     }};
                 }
                 abs_avg!(0, 0);
@@ -3448,13 +3448,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
-                    let bin = {
+                    let h = if a == 7 {
+                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                        (q << 6) | (bin3 << 2) | (cq & 3)
+                    } else {
                         #[cfg(target_arch = "aarch64")]
-                        {
-                            *bins.get_unchecked(a) as usize
-                        }
+                        let sb = *sbs.get_unchecked(a) as usize;
                         #[cfg(not(target_arch = "aarch64"))]
-                        {
+                        let sb = {
                             let p = (*prev_ch.add(a) as i8).unsigned_abs() as usize;
                             let mut bin = (p * 2 > eavg) as usize
                                 + (p > eavg) as usize
@@ -3462,32 +3463,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             if a == 6 {
                                 bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
                             }
-                            bin
-                        }
-                    };
-                    let mut h = if a == 7 {
-                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
-                        (q << 6) | (bin3 << 2) | (cq & 3)
-                    } else {
-                        (q << 5) | (bin << 2) | (cq & 3)
-                    };
-                    if a != 7 {
-                        let sgn = {
-                            #[cfg(target_arch = "aarch64")]
-                            {
-                                *signs.get_unchecked(a) as usize
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
-                            {
-                                let lv = *left.add(a) as i8 as i32;
-                                let uv = *up.add(a) as i8 as i32;
-                                let ulv = *up_left.add(a) as i8 as i32;
-                                let urv = *up_right.add(a) as i8 as i32;
-                                ((2 * (lv + uv) + ulv + urv) >= 0) as usize
-                            }
+                            let lv = *left.add(a) as i8 as i32;
+                            let uv = *up.add(a) as i8 as i32;
+                            let ulv = *up_left.add(a) as i8 as i32;
+                            let urv = *up_right.add(a) as i8 as i32;
+                            let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
+                            (sgn << 10) | (bin << 2)
                         };
-                        h |= sgn << 10;
-                    }
+                        (q << 5) | sb | (cq & 3)
+                    };
                     let base = ($rowoff + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases_p.add($new) = row as usize;
