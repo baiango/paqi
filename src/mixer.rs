@@ -2165,6 +2165,71 @@ impl Mixer {
         }
     }
 
+    /// Fused width-5 output-mixer prediction and weight update.
+    #[inline(always)]
+    pub fn predict_update_n5_raw(
+        wp: *mut i32,
+        logits: &[i32; 5],
+        bit: u32,
+        lr_shift: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = logits.as_ptr();
+            let x = vld1q_s32(xp);
+            let w = vld1q_s32(wp);
+            let mut acc = vmull_s32(vget_low_s32(w), vget_low_s32(x));
+            acc = vmlal_high_s32(acc, w, x);
+            let dot = vaddvq_s64(acc) + (*wp.add(4) as i64) * (logits[4] as i64);
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            let verr = vdupq_n_s32(err);
+            let d = match lr_shift {
+                12 => vshrq_n_s32::<12>(vmulq_s32(verr, x)),
+                13 => vshrq_n_s32::<13>(vmulq_s32(verr, x)),
+                sh => vshlq_s32(vmulq_s32(verr, x), vdupq_n_s32(-(sh as i32))),
+            };
+            vst1q_s32(wp, vaddq_s32(w, d));
+            *wp.add(4) += (err * logits[4]) >> lr_shift;
+            pr
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut dot = 0i64;
+            for i in 0..5usize {
+                dot += (*wp.add(i) as i64) * (logits[i] as i64);
+            }
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            for i in 0..5usize {
+                *wp.add(i) += (err * logits[i]) >> lr_shift;
+            }
+            pr
+        }
+    }
+
+    /// Fused width-5 output-mixer prediction and update for the low-2-bit phase.
+    #[inline(always)]
+    pub fn predict_update_n5_lo2_raw(
+        wp: *mut i32,
+        logits: &[i32; 2],
+        bit: u32,
+        lr_shift: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        unsafe {
+            let dot = (*wp as i64) * (logits[0] as i64)
+                + (*wp.add(1) as i64) * (logits[1] as i64);
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            *wp += (err * logits[0]) >> lr_shift;
+            *wp.add(1) += (err * logits[1]) >> lr_shift;
+            pr
+        }
+    }
+
     /// Fused width-24 prediction and weight update. Keeps weight rows in
     /// registers so the update does not reload them after the dot product.
     #[inline(always)]

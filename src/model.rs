@@ -5446,7 +5446,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 5)
             };
-            self.mout_row = mout_row;
+            if !FUSED {
+                self.mout_row = mout_row;
+            }
             if FUSED {
                 let next_prefix = (self.prefix << 1) | enc_bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
@@ -5475,7 +5477,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     squash,
                 )
             };
-            if bitpos >= 4 {
+            if FUSED {
+                let uses = unsafe {
+                    self.mixer_out
+                        .as_mut()
+                        .unwrap_unchecked()
+                        .bump_use_count_sel()
+                };
+                let sh = if uses <= 2048 { 12 } else { 13 };
+                let pr = if bitpos >= 4 {
+                    let logits = [
+                        st!(pr_a),
+                        st!(pr_b),
+                        self.flat_ext_logits[0],
+                        self.flat_ext_logits[1],
+                        self.flat_ext_logits[2],
+                    ];
+                    Mixer::predict_update_n5_raw(
+                        mout_row, &logits, enc_bit, sh, squash,
+                    )
+                } else {
+                    let logits = [st!(pr_a), st!(pr_b)];
+                    Mixer::predict_update_n5_lo2_raw(
+                        mout_row, &logits, enc_bit, sh, squash,
+                    )
+                };
+                pr.clamp(1, 4095)
+            } else if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
                     *lp = st!(pr_a);
@@ -5969,31 +5997,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
             );
         }
-        let logits = self.flat_logits.as_ptr();
-        let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-        let sh = if SMALL {
-            let uses = mout.bump_use_count_sel();
-            if uses <= 2048 { 12 } else { 13 }
-        } else {
-            13
-        };
-        if SMALL {
-            let wp = self.mout_row;
-            if bitpos >= 4 {
-                let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
-                mout.update_n5_shift_at(wp, bit, slice, sh);
+        if !(SMALL && FUSED) {
+            let logits = self.flat_logits.as_ptr();
+            let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
+            let sh = if SMALL {
+                let uses = mout.bump_use_count_sel();
+                if uses <= 2048 { 12 } else { 13 }
             } else {
-                let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
-                mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
+                13
+            };
+            if SMALL {
+                let wp = self.mout_row;
+                if bitpos >= 4 {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
+                    mout.update_n5_shift_at(wp, bit, slice, sh);
+                } else {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
+                    mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
+                }
+            } else if bitpos >= 4 {
+                let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
+                let wp = self.mout_row;
+                mout.update_n8_shift_at(wp, bit, slice, sh);
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
+                let wp = self.mout_row;
+                mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
             }
-        } else if bitpos >= 4 {
-            let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
-            let wp = self.mout_row;
-            mout.update_n8_shift_at(wp, bit, slice, sh);
-        } else {
-            let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
-            let wp = self.mout_row;
-            mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
         }
         self.prefix = next_prefix;
         self.bitpos = bitpos + 1;
