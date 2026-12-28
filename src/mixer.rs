@@ -616,6 +616,35 @@ impl Mixer {
         *c
     }
 
+    /// Small-profile branchless gate use-count increment.
+    #[inline(always)]
+    pub fn bump_use_count_sel_small(&mut self) -> u32 {
+        debug_assert!(self.sel < self.uses.len());
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                c = out(reg) c,
+                p = in(reg) self.uses.as_mut_ptr(),
+                i = in(reg) self.sel,
+                options(nostack)
+            );
+            c
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let c = self.uses.get_unchecked_mut(self.sel);
+            if *c < 8193 {
+                *c += 1;
+            }
+            *c as u32
+        }
+    }
+
     /// Weight update with an explicit per-call learning-rate shift.
     #[inline]
     pub fn update_with_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
@@ -3351,6 +3380,13 @@ mod tests {
                 assert_eq!(fused.bump_use_count_sel(), expect, "sel={sel} start={start}");
                 assert_eq!(fused.uses[sel], legacy.uses[sel]);
                 assert_eq!(fused.uses[sel], expect);
+                fused.uses[sel] = start;
+                legacy.uses[sel] = start;
+                legacy.bump_use();
+                let expect = legacy.use_count_sel();
+                assert_eq!(fused.bump_use_count_sel_small(), expect as u32, "small sel={sel} start={start}");
+                assert_eq!(fused.uses[sel], legacy.uses[sel]);
+                assert_eq!(fused.uses[sel], expect);
             }
         }
         // Repeated increments stay exact through the saturation ceiling.
@@ -3362,6 +3398,14 @@ mod tests {
             legacy.bump_use();
             let expect = legacy.use_count_sel();
             assert_eq!(fused.bump_use_count_sel(), expect);
+        }
+        assert_eq!(fused.use_count_sel(), 8193);
+        fused.uses.fill(0);
+        legacy.uses.fill(0);
+        for _ in 0..8200 {
+            legacy.bump_use();
+            let expect = legacy.use_count_sel();
+            assert_eq!(fused.bump_use_count_sel_small(), expect as u32);
         }
         assert_eq!(fused.use_count_sel(), 8193);
     }

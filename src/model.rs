@@ -35,7 +35,7 @@ fn flat_top5_lr_m3_v24(uses: u16) -> u32 {
 }
 
 #[inline]
-fn flat_top5_lr_shift(uses: u16) -> u32 {
+fn flat_top5_lr_shift(uses: u32) -> u32 {
     if uses <= 2048 {
         10
     } else if uses <= 8192 {
@@ -5528,9 +5528,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let (pr_a, pr_b) = if FUSED {
-                let u1 = self.mixer.bump_use_count_sel();
+                let u1 = self.mixer.bump_use_count_sel_small();
                 let s1 = flat_top5_lr_shift(u1);
-                let u3 = mixer3.bump_use_count_sel();
+                let u3 = mixer3.bump_use_count_sel_small();
                 let s3 = flat_top5_lr_shift(u3);
                 Mixer::predict_update_two_n16_raw(
                     p1, p3, view, enc_bit, s1, s3, squash,
@@ -5550,7 +5550,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.mixer_out
                         .as_mut()
                         .unwrap_unchecked()
-                        .bump_use_count_sel()
+                        .bump_use_count_sel_small()
                 };
                 let sh = if uses <= 2048 { 12 } else { 13 };
                 let pr = if bitpos >= 4 {
@@ -6046,10 +6046,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p3 = self.m3_row;
                 let pr_a = m1.pr;
                 let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-                let u1 = m1.bump_use_count_sel();
+                let u1 = m1.bump_use_count_sel_small();
                 let s1 = flat_top5_lr_shift(u1);
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-                let u3 = m3.bump_use_count_sel();
+                let u3 = m3.bump_use_count_sel_small();
                 let s3 = flat_top5_lr_shift(u3);
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             }
