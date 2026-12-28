@@ -2288,7 +2288,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { [1u32; 3] } else { [1, 1, 3] };
-        let rm_skip = if small28 { 1 } else { 0 };
+        let rm_skip = if small28 { 4 } else { 0 };
         let fit_rows = if small28 { 14 } else { 9 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
@@ -2452,7 +2452,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
-            flat_rm_half: 65536,
+            flat_rm_half: if small28 { 98304 } else { 94208 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
             flat_rm_mass: [0; 16],
@@ -2668,13 +2668,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            40
+            match ci { 0 => 12, 1 => 25, _ => 20 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
+        let ridge = if SMALL { 40.0 } else { 10.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -2733,7 +2734,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 j += 1;
                             }
                         }
-                        *augp.add(off) += 0.5;
+                        *augp.add(off) += ridge;
                     }
                     let mut i = 0usize;
                     while i + 4 <= NF {
@@ -2841,7 +2842,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *augp.add(idx) = a as f64;
                             j += 1;
                         }
-                        *augp.add(off) += 0.5;
+                        *augp.add(off) += ridge;
                         let t = *tslot_b.add(i);
                         let r = *rslot_b.add(i);
                         let ownb = if SMALL {
@@ -2912,7 +2913,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *augp.add(idx) = acc as f64;
                         j += 1;
                     }
-                    *augp.add(off) += 0.5;
+                    *augp.add(off) += ridge;
                     let ownb = (*tslot_b.add(i))
                         .wrapping_add(if SMALL {
                             (*rslot_b.add(i)).wrapping_mul(2)
@@ -5761,11 +5762,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
+            let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
+            let half_upd = do_update && ((self.flat_rm_bytes & 1) == 0);
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
                 const SMALL_OLD: [usize; 6] = [0, 1, 2, 3, 4, 6];
-                if (self.flat_rm_bytes & 1) == 0 {
+                if do_update {
                     for a in 0..6usize {
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
@@ -5792,39 +5795,43 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if ext {
                 macro_rules! rm_end_ext {
-                    ($a:expr) => {{
+                    ($a:expr, $halfmap:expr) => {{
                         let a = $a;
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
                             let r = (byte as usize + 256 - pred) & 255;
-                            let row_ptr = *bases.add(a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            flat_rm_cdf_add(row, r + 1);
+                            if if $halfmap { half_upd } else { do_update } {
+                                let row_ptr = *bases.add(a) as *mut u16;
+                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add(row, r + 1);
+                            }
                             *dst.add(a) = flat_s(byte_i - pred as i32) as i8 as u8;
                         }
                     }};
                 }
-                rm_end_ext!(0);
-                rm_end_ext!(1);
-                rm_end_ext!(2);
-                rm_end_ext!(3);
-                rm_end_ext!(4);
-                rm_end_ext!(5);
+                rm_end_ext!(0, true);
+                rm_end_ext!(1, true);
+                rm_end_ext!(2, true);
+                rm_end_ext!(3, false);
+                rm_end_ext!(4, true);
+                rm_end_ext!(5, true);
                 unsafe {
                     *dst.add(6) = 0;
                 }
-                rm_end_ext!(7);
-                rm_end_ext!(8);
-                rm_end_ext!(9);
-                rm_end_ext!(10);
+                rm_end_ext!(7, false);
+                rm_end_ext!(8, true);
+                rm_end_ext!(9, false);
+                rm_end_ext!(10, false);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
                         let pred = (*preds.add(a) & 255) as usize;
                         let r = (byte as usize + 256 - pred) & 255;
-                        let row_ptr = *bases.add(a) as *mut u16;
-                        let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                        flat_rm_cdf_add(row, r + 1);
+                        if do_update {
+                            let row_ptr = *bases.add(a) as *mut u16;
+                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                            flat_rm_cdf_add(row, r + 1);
+                        }
                         *dst.add(a) =
                             flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                     }
