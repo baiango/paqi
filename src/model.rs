@@ -5115,10 +5115,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     >(
         &mut self,
         enc_bit: u32,
+        prefix: u32,
+        next_prefix: u32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
-        let prefix = self.prefix;
         let prefix_byte = prefix & 255;
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
@@ -5529,7 +5530,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mout_row = mout_row;
             }
             if FUSED {
-                let next_prefix = (self.prefix << 1) | enc_bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
                     enc_bit,
                     bitpos,
@@ -5637,7 +5637,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.mout_row = mout_row;
             if FUSED {
-                let next_prefix = (self.prefix << 1) | enc_bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
                     enc_bit,
                     bitpos,
@@ -6076,8 +6075,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit: u32,
     ) {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
-        let next_prefix = (self.prefix << 1) | bit;
         if !FUSED {
+            let next_prefix = (self.prefix << 1) | bit;
             self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
                 bit,
                 bitpos,
@@ -6085,6 +6084,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_res_idx,
                 self.pd_idx_a,
             );
+            self.prefix = next_prefix;
+            self.bitpos = bitpos + 1;
         }
         let n_mix = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
@@ -6145,8 +6146,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
             }
         }
-        self.prefix = next_prefix;
-        self.bitpos = bitpos + 1;
     }
 
     /// True when the full flat-top5 model can take the fused encode path.
@@ -6162,12 +6161,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
     ) {
         let mut probs = [0u16; 8];
+        let mut prefix = self.prefix;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
-                probs[$k] =
-                    self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit) as u16;
+                let next_prefix = (prefix << 1) | bit;
+                probs[$k] = self
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
+                        bit, prefix, next_prefix,
+                    ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
+                prefix = next_prefix;
             }};
         }
         bit_step!(0);
@@ -6189,11 +6193,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         enc: &mut crate::arith::Encoder,
         byte: u8,
     ) {
+        let mut prefix = self.prefix;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
-                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit) as u32;
+                let next_prefix = (prefix << 1) | bit;
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
+                    bit, prefix, next_prefix,
+                ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
+                prefix = next_prefix;
                 enc.encode(bit, p);
             }};
         }
@@ -6436,22 +6445,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Probability (12 bit) that the next bit is 1.
     #[inline]
     pub fn predict(&mut self) -> i32 {
+        let prefix = self.prefix;
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false, false>(0)
+                self.predict_flat_top5::<true, true, 8, false, false>(0, prefix, 0)
             } else {
-                self.predict_flat_top5::<true, false, 8, false, false>(0)
+                self.predict_flat_top5::<true, false, 8, false, false>(0, prefix, 0)
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true, false>(0)
+                self.predict_flat_top5::<false, true, 8, true, false>(0, prefix, 0)
             } else {
-                self.predict_flat_top5::<false, false, 8, true, false>(0)
+                self.predict_flat_top5::<false, false, 8, true, false>(0, prefix, 0)
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false, false>(0)
+            self.predict_flat_top5::<false, true, 8, false, false>(0, prefix, 0)
         } else {
-            self.predict_flat_top5::<false, false, 8, false, false>(0)
+            self.predict_flat_top5::<false, false, 8, false, false>(0, prefix, 0)
         }
     }
 
