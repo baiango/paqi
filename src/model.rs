@@ -1918,6 +1918,16 @@ fn tile14_chol_solve<const NF: usize>(
     }
 }
 const FLAT_RM_ROW: usize = 257;
+const FLAT_RM_TAIL_MASK: [u16; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 0,
+];
 /// Companded local-error quantisation for the V21 residual map context.
 const FLAT_RM_Q: [u8; 256] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
 
@@ -2003,14 +2013,10 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         }
         let rem = len - i;
         if rem > 0 {
-            const LANE_IDX: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-            let idx = vld1q_u16(LANE_IDX.as_ptr());
-            let unit = vdupq_n_u16(1);
-            let mask = vcltq_u16(idx, vdupq_n_u16(rem as u16));
+            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(rem * 8));
             let p = ptr.add(i);
             let v = vld1q_u16(p);
-            let inc = vandq_u16(mask, unit);
-            vst1q_u16(p, vaddq_u16(v, inc));
+            vst1q_u16(p, vaddq_u16(v, mask));
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -3969,11 +3975,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ct.get_unchecked(a).prefetch_premasked(idx);
             }
             if !SMALL {
-                if let Some(c5) = self.flat_c5_16.as_ref() {
-                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
-                    self.flat_ctx5_idx = idx5;
-                    c5.prefetch_premasked(idx5);
-                }
+                let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
+                let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+                self.flat_ctx5_idx = idx5;
+                c5.prefetch_premasked(idx5);
             }
             if c == 1 || c == 2 {
                 if SMALL {
@@ -5338,8 +5343,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         {
             sel = if SMALL { self.mix_gate + bit } else { 0 };
             sel2 = self.sel2_base + bit;
-            let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             if SMALL {
+                let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
                 sel3 = self.sel3_base + bit;
                 let fine = self.out_fine_base + bit;
                 let coarse = self.out_coarse_base + bit;
@@ -5350,19 +5355,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 out_sel = shifted | (((self.flat_tile_pred as usize) >> 4) & 15);
             }
         }
-        self.mixer.sel = sel;
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
         if !SMALL {
             mixer_pred.sel = sel2;
         }
-        unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
-        let n = self.mixer.n;
+        let n = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n) };
         if SMALL {
+            self.mixer.sel = sel;
             let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             mixer3.sel = sel3;
+            unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
             let p1 = self.mixer.row_ptr_mut(sel, 16);
             let p3 = mixer3.row_ptr_mut(sel3, 16);
             self.m1_row = p1;
@@ -5406,7 +5411,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            mixer3.sel = sel3;
             let p1 = self.mixer.row_ptr_mut(sel, 24);
             let p2 = mixer_pred.row_ptr_mut(sel2, 24);
             let p3 = mixer3.row_ptr_mut(sel3, 24);
@@ -5525,8 +5529,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     );
                 }
             } else {
-                let ct = self.flat_ct.as_mut().unwrap();
-                let c5 = self.flat_c5_16.as_mut().unwrap();
+                let ct = unsafe { self.flat_ct.as_mut().unwrap_unchecked() };
+                let c5 = unsafe { self.flat_c5_16.as_mut().unwrap_unchecked() };
                 unsafe {
                     Compact16::update_alt2_seven(ct, c5, idx, idx5, target12);
                 }
@@ -5678,6 +5682,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     self.dense_hashes[0] = raw ^ ps;
                     #[cfg(target_arch = "aarch64")]
+                    let vps = {
+                        use std::arch::aarch64::*;
+                        vdupq_n_u32(ps)
+                    };
+                    #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
                         macro_rules! pf_ptr {
@@ -5686,7 +5695,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 crate::tables::prefetch_l1_ptr(ptr);
                             }};
                         }
-                        let vps = vdupq_n_u32(ps);
                         let h0 = vld1q_u32(self.dense_hashes.as_ptr());
                         let m0 = vld1q_u32(self.flat_masks.as_ptr());
                         let i0 = vandq_u32(veorq_u32(h0, vps), m0);
@@ -5710,11 +5718,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             pf_slot!(*self.ct_ptrs.get_unchecked(a), idx);
                         }
                     }
-                    if let Some(c5) = self.flat_c5_16.as_ref() {
-                        let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
-                        self.flat_ctx5_idx = idx5;
-                        c5.prefetch_premasked(idx5);
-                    }
+                    let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
+                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+                    self.flat_ctx5_idx = idx5;
+                    c5.prefetch_premasked(idx5);
                     if next_bit >= 4 {
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -5725,7 +5732,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     crate::tables::prefetch_l1_ptr(ptr);
                                 }};
                             }
-                            let vps = vdupq_n_u32(ps);
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
                             let m = vld1q_u32(self.flat_ext_masks.as_ptr());
                             let ix = vandq_u32(veorq_u32(h, vps), m);
@@ -5753,7 +5759,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     crate::tables::prefetch_l1_ptr(ptr);
                                 }};
                             }
-                            let vps = vdupq_n_u32(ps);
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
                             let m = vld1q_u32(self.extra_masks.as_ptr());
                             let ix = vandq_u32(veorq_u32(h, vps), m);
@@ -5779,7 +5784,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        let n_mix = self.mixer.n;
+        let n_mix = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
         let m1 = &mut self.mixer;
         let _ = n_mix;
