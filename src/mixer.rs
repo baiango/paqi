@@ -668,12 +668,9 @@ impl Mixer {
             let pa = a.w.as_ptr().add(a.sel * N);
             let pb = b.w.as_ptr().add(b.sel * N);
             let pc = c.w.as_ptr().add(c.sel * N);
-            let mut alo = vdupq_n_s64(0);
-            let mut ahi = vdupq_n_s64(0);
-            let mut blo = vdupq_n_s64(0);
-            let mut bhi = vdupq_n_s64(0);
-            let mut clo = vdupq_n_s64(0);
-            let mut chi = vdupq_n_s64(0);
+            let mut va = vdupq_n_s64(0);
+            let mut vb = vdupq_n_s64(0);
+            let mut vc = vdupq_n_s64(0);
             let mut i = 0usize;
             while i + 4 <= N {
                 let x = vld1q_s32(xp.add(i));
@@ -681,20 +678,17 @@ impl Mixer {
                 let wa = vld1q_s32(pa.add(i));
                 let wb = vld1q_s32(pb.add(i));
                 let wc = vld1q_s32(pc.add(i));
-                alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
-                ahi = vmlal_high_s32(ahi, wa, x);
-                blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
-                bhi = vmlal_high_s32(bhi, wb, x);
-                clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
-                chi = vmlal_high_s32(chi, wc, x);
+                va = vmlal_s32(va, vget_low_s32(wa), xlo);
+                va = vmlal_high_s32(va, wa, x);
+                vb = vmlal_s32(vb, vget_low_s32(wb), xlo);
+                vb = vmlal_high_s32(vb, wb, x);
+                vc = vmlal_s32(vc, vget_low_s32(wc), xlo);
+                vc = vmlal_high_s32(vc, wc, x);
                 i += 4;
             }
-            let da = vaddq_s64(alo, ahi);
-            let db = vaddq_s64(blo, bhi);
-            let dc = vaddq_s64(clo, chi);
-            let mut dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
-            let mut dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
-            let mut dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let mut dota = vgetq_lane_s64::<0>(va) + vgetq_lane_s64::<1>(va);
+            let mut dotb = vgetq_lane_s64::<0>(vb) + vgetq_lane_s64::<1>(vb);
+            let mut dotc = vgetq_lane_s64::<0>(vc) + vgetq_lane_s64::<1>(vc);
             while i < N {
                 let x = *xp.add(i) as i64;
                 dota += *pa.add(i) as i64 * x;
@@ -1498,24 +1492,21 @@ impl Mixer {
             let pa = a.w.as_mut_ptr().add(a.sel * N);
             let pb = b.w.as_mut_ptr().add(b.sel * N);
             let pc = c.w.as_mut_ptr().add(c.sel * N);
-            let va = vdupq_n_s32(ea);
-            let vb = vdupq_n_s32(eb);
-            let vc = vdupq_n_s32(ec);
-            let vsa = vdupq_n_s32(-(sa as i32));
-            let vsb = vdupq_n_s32(-(sb as i32));
-            let vsc = vdupq_n_s32(-(sc as i32));
+            let va = vdupq_n_s32(ea << (13 - sa));
+            let vb = vdupq_n_s32(eb << (13 - sb));
+            let vc = vdupq_n_s32(ec << (13 - sc));
             let mut i = 0usize;
             while i + 4 <= N {
                 let x = vld1q_s32(xp.add(i));
                 let wa = vld1q_s32(pa.add(i));
                 let wb = vld1q_s32(pb.add(i));
                 let wc = vld1q_s32(pc.add(i));
-                let da = vshlq_s32(vmulq_s32(va, x), vsa);
-                let db = vshlq_s32(vmulq_s32(vb, x), vsb);
-                let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
-                vst1q_s32(pa.add(i), vaddq_s32(wa, da));
-                vst1q_s32(pb.add(i), vaddq_s32(wb, db));
-                vst1q_s32(pc.add(i), vaddq_s32(wc, dc));
+                let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
+                let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
+                let nc = vsraq_n_s32::<13>(wc, vmulq_s32(vc, x));
+                vst1q_s32(pa.add(i), na);
+                vst1q_s32(pb.add(i), nb);
+                vst1q_s32(pc.add(i), nc);
                 i += 4;
             }
             while i < N {
@@ -1621,30 +1612,26 @@ impl Mixer {
             let xp = inputs.as_ptr();
             let pa = a.w.as_ptr().add(a.sel * 16);
             let pb = b.w.as_ptr().add(b.sel * 16);
-            let mut alo = vdupq_n_s64(0);
-            let mut ahi = vdupq_n_s64(0);
-            let mut blo = vdupq_n_s64(0);
-            let mut bhi = vdupq_n_s64(0);
+            let mut va = vdupq_n_s64(0);
+            let mut vb = vdupq_n_s64(0);
             macro_rules! dot_step {
                 ($i:expr) => {{
                     let x = vld1q_s32(xp.add($i));
                     let xlo = vget_low_s32(x);
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
-                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
-                    ahi = vmlal_high_s32(ahi, wa, x);
-                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
-                    bhi = vmlal_high_s32(bhi, wb, x);
+                    va = vmlal_s32(va, vget_low_s32(wa), xlo);
+                    va = vmlal_high_s32(va, wa, x);
+                    vb = vmlal_s32(vb, vget_low_s32(wb), xlo);
+                    vb = vmlal_high_s32(vb, wb, x);
                 }};
             }
             dot_step!(0);
             dot_step!(4);
             dot_step!(8);
             dot_step!(12);
-            let da = vaddq_s64(alo, ahi);
-            let db = vaddq_s64(blo, bhi);
-            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
-            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dota = vgetq_lane_s64::<0>(va) + vgetq_lane_s64::<1>(va);
+            let dotb = vgetq_lane_s64::<0>(vb) + vgetq_lane_s64::<1>(vb);
             let pra = a.squash_logit((dota >> 16) as i32);
             let prb = b.squash_logit((dotb >> 16) as i32);
             a.pr = pra;
