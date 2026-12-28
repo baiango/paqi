@@ -5002,8 +5002,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn predict_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize, const EXT: bool>(
+    fn predict_flat_top5<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const BP: usize,
+        const EXT: bool,
+        const FUSED: bool,
+    >(
         &mut self,
+        enc_bit: u32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
@@ -5381,34 +5388,55 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
-        let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
         if !SMALL {
-            mixer_pred.sel = sel2;
+            unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }.sel = sel2;
         }
-        let n = if SMALL { 16usize } else { 24usize };
-        let view = unsafe { self.inputs.get_unchecked(..n) };
         if SMALL {
             self.mixer.sel = sel;
             let squash = self.mixer.squash_table();
-            let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            mixer3.sel = sel3;
+            unsafe { self.mixer3.as_mut().unwrap_unchecked() }.sel = sel3;
             unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
             let p1 = self.mixer.row_ptr_mut(sel, 16);
-            let p3 = mixer3.row_ptr_mut(sel3, 16);
+            let p3 = unsafe {
+                self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
+            };
             self.m1_row = p1;
             self.m3_row = p3;
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 5)
             };
             self.mout_row = mout_row;
-            let (pr_a, pr_b) = Mixer::predict_two_n16_raw(
-                &mut self.mixer,
-                mixer3,
-                p1,
-                p3,
-                view,
-                squash,
-            );
+            if FUSED {
+                let next_prefix = (self.prefix << 1) | enc_bit;
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+                    enc_bit,
+                    bitpos,
+                    next_prefix,
+                );
+            }
+            let view = unsafe { self.inputs.get_unchecked(..16usize) };
+            let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
+            let (pr_a, pr_b) = if FUSED {
+                let u1 = self.mixer.bump_use_count_sel();
+                let s1 = flat_top5_lr_shift(u1);
+                let u3 = mixer3.bump_use_count_sel();
+                let s3 = flat_top5_lr_shift(u3);
+                let (pr_a, pr_b) = Mixer::predict_update_two_n16_raw(
+                    p1, p3, view, enc_bit, s1, s3, squash,
+                );
+                self.mixer.pr = pr_a;
+                mixer3.pr = pr_b;
+                (pr_a, pr_b)
+            } else {
+                Mixer::predict_two_n16_raw(
+                    &mut self.mixer,
+                    mixer3,
+                    p1,
+                    p3,
+                    view,
+                    squash,
+                )
+            };
             if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
@@ -5435,7 +5463,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else {
             let squash = self.mixer.squash_table();
-            let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let p1 = if BP == 0 {
                 self.mixer.row_ptr_mut(sel, 24)
             } else if BP < 8 {
@@ -5444,13 +5471,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mixer.row_ptr_mut(sel, 24)
             };
             let p2 = if BP == 0 {
-                mixer_pred.row_ptr_mut(sel2, 24)
+                unsafe { self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 24) }
             } else if BP < 8 {
                 unsafe { self.m2_row.add(24) }
             } else {
-                mixer_pred.row_ptr_mut(sel2, 24)
+                unsafe { self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 24) }
             };
-            let p3 = mixer3.row_ptr_mut(sel3, 24);
+            let p3 = unsafe {
+                self.mixer3
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel3, 24)
+            };
             if BP == 0 || BP >= 8 {
                 self.m1_row = p1;
             }
@@ -5460,16 +5492,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
             };
             self.mout_row = mout_row;
-            let (pr_a, pr_b, pr_c) = Mixer::predict_three_n24_raw(
-                &mut self.mixer,
-                mixer_pred,
-                mixer3,
-                p1,
-                p2,
-                p3,
-                view,
-                squash,
-            );
+            if FUSED {
+                let next_prefix = (self.prefix << 1) | enc_bit;
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+                    enc_bit,
+                    bitpos,
+                    next_prefix,
+                );
+            }
+            let view = unsafe { self.inputs.get_unchecked(..24usize) };
+            let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
+            let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
+            let (pr_a, pr_b, pr_c) = if FUSED {
+                let uses = mixer_pred.bump_use_count_sel();
+                let s2 = lr_profile(uses, 1280, 8192) + 1;
+                Mixer::predict_update_three_n24_raw(
+                    &mut self.mixer,
+                    mixer_pred,
+                    mixer3,
+                    p1,
+                    p2,
+                    p3,
+                    view,
+                    enc_bit,
+                    s2,
+                    squash,
+                )
+            } else {
+                Mixer::predict_three_n24_raw(
+                    &mut self.mixer,
+                    mixer_pred,
+                    mixer3,
+                    p1,
+                    p2,
+                    p3,
+                    view,
+                    squash,
+                )
+            };
             let l3 = st!(pr_c);
             let l0 = st!(pr_a);
             let l1 = st!(pr_b);
@@ -5506,14 +5566,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn update_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize, const EXT: bool>(
+    fn update_flat_contexts<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const BP: usize,
+        const EXT: bool,
+    >(
         &mut self,
         bit: u32,
+        bitpos: u32,
+        next_prefix: u32,
     ) {
         let target = bit as i32 * 65535;
-        let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
-        let next_prefix = (self.prefix << 1) | bit;
         let extra_on = EXTRA;
         {
             let idx = self.idx.as_ptr();
@@ -5821,21 +5886,43 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn update_flat_top5<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const BP: usize,
+        const EXT: bool,
+        const FUSED: bool,
+    >(
+        &mut self,
+        bit: u32,
+    ) {
+        let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
+        let next_prefix = (self.prefix << 1) | bit;
+        if !FUSED {
+            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(bit, bitpos, next_prefix);
+        }
         let n_mix = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
         let m1 = &mut self.mixer;
         let _ = n_mix;
         if SMALL {
-            let p1 = self.m1_row;
-            let p3 = self.m3_row;
-            let pr_a = m1.pr;
-            let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-            let u1 = m1.bump_use_count_sel();
-            let s1 = flat_top5_lr_shift(u1);
-            let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            let u3 = m3.bump_use_count_sel();
-            let s3 = flat_top5_lr_shift(u3);
-            Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
+            if !FUSED {
+                let p1 = self.m1_row;
+                let p3 = self.m3_row;
+                let pr_a = m1.pr;
+                let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+                let u1 = m1.bump_use_count_sel();
+                let s1 = flat_top5_lr_shift(u1);
+                let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
+                let u3 = m3.bump_use_count_sel();
+                let s3 = flat_top5_lr_shift(u3);
+                Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
+            }
+        } else if FUSED {
+            // Mixer weights were updated in the fused prediction step.
         } else {
             let _s1 = 11;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
@@ -5897,8 +5984,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
-                probs[$k] = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>() as u16;
-                self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
+                probs[$k] =
+                    self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit) as u16;
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
             }};
         }
         bit_step!(0);
@@ -5919,25 +6007,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
-        dep: bool,
-        left_byte: u32,
-    ) -> bool {
-        let dep_last = dep && (byte >> 1) as u32 == (left_byte >> 1);
-        let implied = 1 - (left_byte & 1);
+    ) {
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
-                if $k == 7 && dep_last {
-                    if bit != implied {
-                        return false;
-                    }
-                    let _ = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>();
-                    self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
-                } else {
-                    let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>() as u32;
-                    enc.encode(bit, p);
-                    self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
-                }
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit) as u32;
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
+                enc.encode(bit, p);
             }};
         }
         bit_step!(0);
@@ -5948,7 +6024,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
-        true
     }
 
     #[inline(always)]
@@ -6110,20 +6185,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn predict(&mut self) -> i32 {
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false>()
+                self.predict_flat_top5::<true, true, 8, false, false>(0)
             } else {
-                self.predict_flat_top5::<true, false, 8, false>()
+                self.predict_flat_top5::<true, false, 8, false, false>(0)
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true>()
+                self.predict_flat_top5::<false, true, 8, true, false>(0)
             } else {
-                self.predict_flat_top5::<false, false, 8, true>()
+                self.predict_flat_top5::<false, false, 8, true, false>(0)
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false>()
+            self.predict_flat_top5::<false, true, 8, false, false>(0)
         } else {
-            self.predict_flat_top5::<false, false, 8, false>()
+            self.predict_flat_top5::<false, false, 8, false, false>(0)
         }
     }
 
@@ -6131,20 +6206,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn update(&mut self, bit: u32) {
         if self.small28 {
             if self.extra_on {
-                self.update_flat_top5::<true, true, 8, false>(bit)
+                self.update_flat_top5::<true, true, 8, false, false>(bit)
             } else {
-                self.update_flat_top5::<true, false, 8, false>(bit)
+                self.update_flat_top5::<true, false, 8, false, false>(bit)
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.update_flat_top5::<false, true, 8, true>(bit)
+                self.update_flat_top5::<false, true, 8, true, false>(bit)
             } else {
-                self.update_flat_top5::<false, false, 8, true>(bit)
+                self.update_flat_top5::<false, false, 8, true, false>(bit)
             }
         } else if self.extra_on {
-            self.update_flat_top5::<false, true, 8, false>(bit)
+            self.update_flat_top5::<false, true, 8, false, false>(bit)
         } else {
-            self.update_flat_top5::<false, false, 8, false>(bit)
+            self.update_flat_top5::<false, false, 8, false, false>(bit)
         }
     }
 
