@@ -6041,8 +6041,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn end_byte_flat_top5<const SMALL: bool, const EXT: bool>(&mut self, byte: u8) {
-        if !self.flat_rm_bypass && !self.flat_rm_cdf.is_empty() {
+    fn end_byte_flat_top5<const SMALL: bool, const EXT: bool, const FULL: bool>(
+        &mut self,
+        byte: u8,
+    ) {
+        if FULL || (!self.flat_rm_bypass && !self.flat_rm_cdf.is_empty()) {
             let ext = EXT;
             let maps = if ext { 11usize } else { 8usize };
             let upd_maps = if SMALL { 6usize } else { maps };
@@ -6282,18 +6285,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
         if self.small28 {
-            self.end_byte_flat_top5::<true, false>(byte);
+            self.end_byte_flat_top5::<true, false, false>(byte);
         } else if self.use_ext {
-            self.end_byte_flat_top5::<false, true>(byte);
+            self.end_byte_flat_top5::<false, true, false>(byte);
         } else {
-            self.end_byte_flat_top5::<false, false>(byte);
+            self.end_byte_flat_top5::<false, false, false>(byte);
         }
     }
 
     /// Fast end-of-byte path for the fused flat-top5 encode loop.
     #[inline(always)]
     pub fn end_byte_fast<const SMALL: bool, const EXT: bool>(&mut self, byte: u8) {
-        self.end_byte_flat_top5::<SMALL, EXT>(byte);
+        self.end_byte_flat_top5::<SMALL, EXT, true>(byte);
     }
 }
 
