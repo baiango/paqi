@@ -3180,7 +3180,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte_small<const SMALL: bool>(&mut self, x: usize, y: usize, c: usize) {
+    fn flat_rm_begin_byte_small<const C: usize, const SMALL: bool>(
+        &mut self,
+        x: usize,
+        y: usize,
+        c: usize,
+    ) {
+        let c = if C < 3 { C } else { c };
         if self.flat_rm_err_cur.is_empty() {
             return;
         }
@@ -3237,14 +3243,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 acc = vaddq_u16(acc, u2);
                 let eavgv = vshrq_n_u16::<3>(acc);
                 vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(eavgv));
-                let pv = vmovl_u8(vld1_u8(prev_ch));
-                let p2 = vshlq_n_u16::<1>(pv);
-                let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
-                let one = vdupq_n_u16(1);
-                let mut b = vandq_u16(vcgtq_u16(p2, eavgv), one);
-                b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), one));
-                b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), one));
-                vst1q_u16(bins.as_mut_ptr(), b);
+                if c != 0 {
+                    let pv = vmovl_u8(vld1_u8(prev_ch));
+                    let p2 = vshlq_n_u16::<1>(pv);
+                    let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
+                    let one = vdupq_n_u16(1);
+                    let mut b = vandq_u16(vcgtq_u16(p2, eavgv), one);
+                    b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), one));
+                    b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), one));
+                    vst1q_u16(bins.as_mut_ptr(), b);
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
             for a in 0..8usize {
@@ -3332,14 +3340,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte<const SMALL: bool, const EXT: bool>(
+    fn flat_rm_begin_byte<const C: usize, const SMALL: bool, const EXT: bool>(
         &mut self,
         x: usize,
         y: usize,
         c: usize,
     ) {
+        let c = if C < 3 { C } else { c };
         if SMALL || !EXT {
-            self.flat_rm_begin_byte_small::<SMALL>(x, y, c);
+            self.flat_rm_begin_byte_small::<C, SMALL>(x, y, c);
             return;
         }
         if self.flat_rm_err_cur.is_empty() {
@@ -3421,15 +3430,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         );
                         let sg = vandq_u16(vcgeq_s16(sum, vzero), vone);
                         vst1q_u16(signs.as_mut_ptr().add($off), sg);
-                        let pv = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vld1_s8(prev_ch.add($off) as *const i8),
-                        )));
-                        let p2 = vshlq_n_u16::<1>(pv);
-                        let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
-                        let mut b = vandq_u16(vcgtq_u16(p2, eavgv), vone);
-                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), vone));
-                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
-                        vst1q_u16(bins.as_mut_ptr().add($off), b);
+                        if c != 0 {
+                            let pv = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                                vld1_s8(prev_ch.add($off) as *const i8),
+                            )));
+                            let p2 = vshlq_n_u16::<1>(pv);
+                            let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
+                            let mut b = vandq_u16(vcgtq_u16(p2, eavgv), vone);
+                            b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), vone));
+                            b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
+                            vst1q_u16(bins.as_mut_ptr().add($off), b);
+                        }
                     }};
                 }
                 abs_avg!(0, 0);
@@ -5018,7 +5029,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.prefetch_row(ro.min(mout.n_sets - 1));
             }
         }
-        self.flat_rm_begin_byte::<SMALL, EXT>(x, y, c);
+        self.flat_rm_begin_byte::<C, SMALL, EXT>(x, y, c);
         let bm = self.big_mask as u32;
         if SMALL {
             self.dense_hashes[0] = self.hashes[0] & bm;
