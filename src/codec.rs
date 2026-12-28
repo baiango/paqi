@@ -1418,6 +1418,31 @@ fn code_alpha_byte<IO: BitIo>(
     Ok(None)
 }
 
+#[inline(always)]
+fn encode_rgb_flat_stream<const SMALL: bool>(
+    img: &ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    enc: &mut Encoder,
+    w: usize,
+    h: usize,
+) -> Result<(), String> {
+    for y in 0..h {
+        let row_off = y * w * 3;
+        for x in 0..w {
+            let px = row_off + x * 3;
+            for c in 0..3usize {
+                let byte = img.samples[px + c] as u8;
+                model.start_byte_flat_full_c(img, x, y, c, 0);
+                if !model.encode_flat_full_byte::<SMALL>(enc, byte, false, 0) {
+                    return Err("internal error: forced terminal bit mismatch".into());
+                }
+                model.end_byte_fast(byte);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn encode_stream(
     img: &ImageData,
     feature_mask: u32,
@@ -1441,19 +1466,10 @@ fn encode_stream(
         None
     };
     if ch == 3 {
-        for y in 0..h {
-            let row_off = y * w * 3;
-            for x in 0..w {
-                let px = row_off + x * 3;
-                for c in 0..3usize {
-                    let byte = img.samples[px + c] as u8;
-                    model.start_byte_flat_full_c(img, x, y, c, 0);
-                    if !model.encode_flat_full_byte(&mut enc, byte, false, 0) {
-                        return Err("internal error: forced terminal bit mismatch".into());
-                    }
-                    model.end_byte_fast(byte);
-                }
-            }
+        if model.is_small28() {
+            encode_rgb_flat_stream::<true>(img, &mut model, &mut enc, w, h)?;
+        } else {
+            encode_rgb_flat_stream::<false>(img, &mut model, &mut enc, w, h)?;
         }
     } else {
         let mut idx = 0usize;

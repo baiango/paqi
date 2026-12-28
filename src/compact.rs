@@ -5,13 +5,21 @@
 //! with round-to-nearest steps so the smaller field does not stall in a
 //! truncation dead zone.
 
+pub const SCHED_LARGE: [u8; 16] = [2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
+pub const SCHED_SMALL: [u8; 16] = [1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
+
 pub struct Compact16 {
     slots: Vec<u16>,
     mask: usize,
+    pub(crate) sched: &'static [u8; 16],
 }
 
 impl Compact16 {
     pub fn new(bits: u32) -> Self {
+        Self::new_sched(bits, &SCHED_LARGE)
+    }
+
+    pub fn new_sched(bits: u32, sched: &'static [u8; 16]) -> Self {
         let bits = bits.clamp(8, 24);
         let size = 1usize << bits;
         let mut slots: Vec<u16> = Vec::with_capacity(size);
@@ -53,12 +61,16 @@ impl Compact16 {
             }
             slots.set_len(size);
         }
-        Self { slots, mask: size - 1 }
+        Self { slots, mask: size - 1, sched }
     }
 
     #[inline(always)]
     pub fn mask(&self) -> usize {
         self.mask
+    }
+    #[inline(always)]
+    pub fn slots_ptr(&self) -> *const u16 {
+        self.slots.as_ptr()
     }
 
     #[inline(always)]
@@ -101,15 +113,21 @@ impl Compact16 {
     pub fn update_alt2(&mut self, idx: usize, bit: u32) {
         let s = unsafe { *self.slots.get_unchecked(idx) };
         unsafe {
-            *self.slots.get_unchecked_mut(idx) = Self::update_alt2_value(s, bit != 0);
+            *self.slots.get_unchecked_mut(idx) =
+                Self::update_alt2_value_sched(s, bit != 0, self.sched);
         }
     }
 
     #[inline(always)]
     pub fn update_alt2_value(s: u16, bit: bool) -> u16 {
+        Self::update_alt2_value_sched(s, bit, &SCHED_LARGE)
+    }
+
+    #[inline(always)]
+    pub fn update_alt2_value_sched(s: u16, bit: bool, sched: &[u8; 16]) -> u16 {
         let p = (s & 0x0fff) as i32;
         let n = (s >> 12) as u32;
-        let shift = if n < 5 { 2 } else if n < 15 { 3 } else { 5 };
+        let shift = sched[n as usize] as i32;
         let target = (bit as i32) * 4095;
         let round = 1 << (shift - 1);
         let np = (p + ((target - p + round) >> shift)) as u16;
@@ -138,14 +156,14 @@ impl Compact16 {
     unsafe fn update_alt2_vec(
         s: std::arch::aarch64::uint16x8_t,
         target: u16,
+        sched: &[u8; 16],
     ) -> std::arch::aarch64::uint16x8_t {
         use std::arch::aarch64::*;
-        const SHIFT_TBL: [u8; 16] = [2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
         let one = vdupq_n_u16(1);
         let p = vandq_u16(s, vdupq_n_u16(0x0fff));
         let n = vshrq_n_u16::<12>(s);
         let n8 = vmovn_u16(n);
-        let tbl = vld1q_u8(SHIFT_TBL.as_ptr());
+        let tbl = vld1q_u8(sched.as_ptr());
         let idx16 = vcombine_u8(n8, n8);
         let sh8 = vget_low_u8(vqtbl1q_u8(tbl, idx16));
         let shift_u = vmovl_u8(sh8);
@@ -169,6 +187,7 @@ impl Compact16 {
             use std::arch::aarch64::*;
             debug_assert!(ct.len() >= 6);
             let base = ct.as_mut_ptr();
+            let sched = (*base).sched;
             let p0 = (*base).slots.as_mut_ptr();
             let p1 = (*base.add(1)).slots.as_mut_ptr();
             let p2 = (*base.add(2)).slots.as_mut_ptr();
@@ -188,7 +207,7 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
-            let out = Self::update_alt2_vec(s, target);
+            let out = Self::update_alt2_vec(s, target, sched);
             vst1q_lane_u16::<0>(p0.add(i0), out);
             vst1q_lane_u16::<1>(p1.add(i1), out);
             vst1q_lane_u16::<2>(p2.add(i2), out);
@@ -215,6 +234,7 @@ impl Compact16 {
             use std::arch::aarch64::*;
             debug_assert!(ext.len() >= 3);
             let base = ext.as_mut_ptr();
+            let sched = (*base).sched;
             let p0 = (*base).slots.as_mut_ptr();
             let p1 = (*base.add(1)).slots.as_mut_ptr();
             let p2 = (*base.add(2)).slots.as_mut_ptr();
@@ -225,7 +245,7 @@ impl Compact16 {
             s = vld1q_lane_u16::<0>(p0.add(i0), s);
             s = vld1q_lane_u16::<1>(p1.add(i1), s);
             s = vld1q_lane_u16::<2>(p2.add(i2), s);
-            let out = Self::update_alt2_vec(s, target);
+            let out = Self::update_alt2_vec(s, target, sched);
             vst1q_lane_u16::<0>(p0.add(i0), out);
             vst1q_lane_u16::<1>(p1.add(i1), out);
             vst1q_lane_u16::<2>(p2.add(i2), out);
@@ -256,6 +276,7 @@ impl Compact16 {
             debug_assert!(a.len() >= 3 && b.len() >= 3);
             let ap = a.as_mut_ptr();
             let bp = b.as_mut_ptr();
+            let sched = (*ap).sched;
             let p0 = (*ap).slots.as_mut_ptr();
             let p1 = (*ap.add(1)).slots.as_mut_ptr();
             let p2 = (*ap.add(2)).slots.as_mut_ptr();
@@ -275,7 +296,7 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
-            let out = Self::update_alt2_vec(s, target);
+            let out = Self::update_alt2_vec(s, target, sched);
             vst1q_lane_u16::<0>(p0.add(i0), out);
             vst1q_lane_u16::<1>(p1.add(i1), out);
             vst1q_lane_u16::<2>(p2.add(i2), out);
@@ -312,6 +333,7 @@ impl Compact16 {
             use std::arch::aarch64::*;
             debug_assert!(ct.len() >= 6);
             let base = ct.as_mut_ptr();
+            let sched = (*base).sched;
             let p0 = (*base).slots.as_mut_ptr();
             let p1 = (*base.add(1)).slots.as_mut_ptr();
             let p2 = (*base.add(2)).slots.as_mut_ptr();
@@ -333,7 +355,7 @@ impl Compact16 {
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
             s = vld1q_lane_u16::<6>(p6.add(idx5), s);
-            let out = Self::update_alt2_vec(s, target);
+            let out = Self::update_alt2_vec(s, target, sched);
             vst1q_lane_u16::<0>(p0.add(i0), out);
             vst1q_lane_u16::<1>(p1.add(i1), out);
             vst1q_lane_u16::<2>(p2.add(i2), out);
