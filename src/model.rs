@@ -5912,7 +5912,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let frac_upd = if SMALL {
                 false
             } else {
-                ((self.flat_rm_bytes.wrapping_add(2)) & 7) < 3
+                ((self.flat_rm_bytes.wrapping_add(3)) & 7) < 3
             };
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
@@ -5972,7 +5972,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_end_ext!(1, 2, true);
                 rm_end_ext!(2, 1, false);
                 rm_end_ext!(3, 2, false);
-                rm_end_ext!(4, 2, true);
+                rm_end_ext!(4, 2, false);
                 rm_end_ext!(5, 2, true);
                 unsafe {
                     *dst.add(6) = 0;
