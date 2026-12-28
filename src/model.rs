@@ -3535,16 +3535,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ($k:expr, $cv:expr) => {{
                 if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
                     if SMALL || x + 9 < img.width as usize {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false>(
                             img, x, y, $cv, aux,
                         )
                     } else {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false>(
                             img, x, y, $cv, aux,
                         )
                     }
                 } else {
-                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false>(
+                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false>(
                         img, x, y, $cv, aux,
                     )
                 }
@@ -3569,16 +3569,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
             if SMALL || x + 9 < img.width as usize {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true>(
                     img, x, y, C, aux,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true>(
                     img, x, y, C, aux,
                 )
             }
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true>(
                 img, x, y, C, aux,
             )
         }
@@ -3610,6 +3610,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const INT: bool,
         const FEAT: bool,
+        const RGB3: bool,
     >(
         &mut self,
         img: &ImageData,
@@ -3631,14 +3632,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !INT && x == 0 && c == 0 {
             self.tile14_begin_row(y);
         }
-        let f = Frame::new(img);
+        let channels = if RGB3 { 3usize } else { img.channels as usize };
+        let mut f = Frame::new(img);
+        if RGB3 {
+            f.ch = 3;
+        }
         let (xi, yi) = (x as isize, y as isize);
         let interior = INT;
         let feat_interior = FEAT;
-        let stride = img.width as usize * img.channels as usize;
-        let chn = img.channels as isize;
+        let stride = img.width as usize * channels;
+        let chn = channels as isize;
         let base_row = unsafe {
-            img.samples.as_ptr().add((y * img.width as usize + x) * img.channels as usize)
+            img.samples.as_ptr().add((y * img.width as usize + x) * channels)
         };
         let getw = |dx: isize, dy: isize, cc: usize| -> u32 {
             if SMALL {
@@ -4029,7 +4034,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if c == 1 || c == 2 {
             let pch = c - 1;
             let pc_up = if interior {
-                let chn = img.channels as usize;
+                let chn = channels;
                 let idx = ((y - 1) * img.width as usize + x) * chn + pch;
                 unsafe { *img.samples.get_unchecked(idx) as u32 }
             } else {
@@ -4199,7 +4204,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let nne_w = unwrap(nne);
                 let uur_w = unwrap(uur);
                 let nw2 = if interior {
-                    let chn = img.channels as usize;
+                    let chn = channels;
                     let idx = ((y - 2) * img.width as usize + (x - 2)) * chn + c;
                     unsafe { *img.samples.get_unchecked(idx) as u32 }
                 } else {
@@ -4309,7 +4314,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let up_prev = |pch: usize| -> i32 {
             if interior {
-                let chn = img.channels as usize;
+                let chn = channels;
                 let idx = ((y - 1) * img.width as usize + x) * chn + pch;
                 unsafe { *img.samples.get_unchecked(idx) as i32 }
             } else {
@@ -4374,7 +4379,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 l
             } else {
                 let (g_u, g_ur, g_ul, d_u, d_ur, d_ul) = if interior {
-                    let chn = img.channels as usize;
+                    let chn = channels;
                     let row = ((y - 1) * img.width as usize + x) * chn;
                     unsafe {
                         let p = img.samples.as_ptr().add(row);
@@ -4450,7 +4455,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_act_transfer = self.flat_transfer_act as usize;
         self.flat_rescue_base_transfer = (self.ch * 32 + res_act_transfer) << 5;
         let gate_state = if aux == 0 {
-            let raw_high = if img.channels >= 3 {
+            let raw_high = if RGB3 || channels >= 3 {
                 self.src_cache.raw_high
             } else {
                 activity >= 12
@@ -4833,7 +4838,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if EXT {
             let sc = self.src_cache;
             let fast_raw = (INT || f.shift == 0)
-                && img.channels == 3
+                && (RGB3 || channels == 3)
                 && (INT || y >= 2)
                 && (FEAT || x + 3 < img.width as usize);
             let rd = |dx: isize, dy: isize, pair: u8| -> i32 {
@@ -4997,7 +5002,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 * 8;
             self.out_coarse_base = (self.ch * 4 + 1) * 512;
         }
-        if self.layout_channels == 3 {
+        if RGB3 || self.layout_channels == 3 {
             let raw_r_l = self.src_cache.l & 255;
             let gidx: usize = if raw_r_l == 0 {
                 0
