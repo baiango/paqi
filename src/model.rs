@@ -3485,6 +3485,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);
         let interior = f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize;
+        let feat_interior = if SMALL {
+            interior
+        } else {
+            interior && x + 9 < img.width as usize
+        };
+        let stride = img.width as usize * img.channels as usize;
+        let chn = img.channels as isize;
+        let base_row = unsafe {
+            img.samples.as_ptr().add((y * img.width as usize + x) * img.channels as usize)
+        };
+        let getw = |dx: isize, dy: isize, cc: usize| -> u32 {
+            if SMALL {
+                f.get_window(xi + dx, yi + dy, cc, feat_interior)
+            } else if feat_interior {
+                let off = dy * stride as isize + dx * chn + cc as isize;
+                unsafe { (*base_row.offset(off) & 0xff) as u32 }
+            } else {
+                f.get(xi + dx, yi + dy, cc)
+            }
+        };
         let nb = if interior {
             f.neighbours_interior(x, y, c)
         } else {
@@ -3511,11 +3531,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let (pc_cur, pc_left) = if c > 0 {
             if interior {
                 (
-                    f.get_window(xi, yi, c - 1, true),
-                    f.get_window(xi - 1, yi, c - 1, true),
+                    getw(0, 0, c - 1),
+                    getw(-1, 0, c - 1),
                 )
             } else {
-                (f.get(xi, yi, c - 1), f.get(xi - 1, yi, c - 1))
+                (getw(0, 0, c - 1), getw(-1, 0, c - 1))
             }
         } else {
             (l, ul)
@@ -3528,11 +3548,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let (pc2_cur, pc2_left) = if c > 1 {
             if interior {
                 (
-                    f.get_window(xi, yi, c - 2, true),
-                    f.get_window(xi - 1, yi, c - 2, true),
+                    getw(0, 0, c - 2),
+                    getw(-1, 0, c - 2),
                 )
             } else {
-                (f.get(xi, yi, c - 2), f.get(xi - 1, yi, c - 2))
+                (getw(0, 0, c - 2), getw(-1, 0, c - 2))
             }
         } else {
             (l, ul)
@@ -3695,8 +3715,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let has_prev = c > 0;
         let (pdh, pdv, pdur) = if has_prev {
             let pch = c - 1;
-            let pc_up = f.get(xi, yi - 1, pch) & 0xff;
-            let pc_ur = f.get(xi + 1, yi - 1, pch) & 0xff;
+            let pc_up = getw(0, -1, pch) & 0xff;
+            let pc_ur = getw(1, -1, pch) & 0xff;
             (
                 flat_s(pc_cur as i32 - pc_left as i32) as u32,
                 flat_s(pc_cur as i32 - pc_up as i32) as u32,
@@ -3742,12 +3762,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let has_prev2 = c > 1;
         let (p2dh, p2dv, pdul) = if has_prev {
             let pch = c - 1;
-            let pc_ul = f.get(xi - 1, yi - 1, pch) & 0xff;
+            let pc_ul = getw(-1, -1, pch) & 0xff;
             let (a, b) = if has_prev2 {
                 let pch2 = c - 2;
                 let p2c = pc2_cur & 0xff;
                 let p2l = pc2_left & 0xff;
-                let p2u = f.get(xi, yi - 1, pch2) & 0xff;
+                let p2u = getw(0, -1, pch2) & 0xff;
                 (
                     flat_s(p2c as i32 - p2l as i32) as u32,
                     flat_s(p2c as i32 - p2u as i32) as u32,
@@ -3838,8 +3858,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.hashes[13] = mix2(mix2(salt, l), mix2(u, qd));
             }
         } else {
-            let r0 = f.get(xi, yi, 0);
-            let g = f.get(xi, yi, 1);
+            let r0 = getw(0, 0, 0);
+            let g = getw(0, 0, 1);
             self.hashes[13] = mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e);
         }
         // V21 fifth context in the match input lane: previous channel's
@@ -3860,13 +3880,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let idx = ((y - 1) * img.width as usize + x) * chn + pch;
                 unsafe { *img.samples.get_unchecked(idx) as u32 }
             } else {
-                f.get(xi, yi - 1, pch) as u32
+                getw(0, -1, pch) as u32
             };
             let pc_u = pc_cur & 255;
             let pc_l = pc_left & 255;
             if c == 1 {
                 let pc_ur = if y > 0 && x + 1 < img.width as usize {
-                    f.get(xi + 1, yi - 1, 0) as u32
+                    getw(1, -1, 0) as u32
                 } else {
                     ur & 255
                 };
@@ -4013,7 +4033,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = ((y - 2) * img.width as usize + (x - 2)) * chn + c;
                     unsafe { *img.samples.get_unchecked(idx) as u32 }
                 } else {
-                    f.get(xi - 2, yi - 2, c)
+                    getw(-2, -2, c)
                 };
                 let nw2_w = unwrap(nw2);
                 let cl = 3 * ((lu - ll_w).abs() + (uu_w - ul_w).abs());
@@ -4123,7 +4143,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let idx = ((y - 1) * img.width as usize + x) * chn + pch;
                 unsafe { *img.samples.get_unchecked(idx) as i32 }
             } else {
-                f.get(xi, yi - 1, pch) as i32
+                getw(0, -1, pch) as i32
             }
         };
         let p2_value = if c == 2 {
@@ -4199,12 +4219,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else {
                     (
-                        f.get(xi, yi - 1, 1) as i32,
-                        f.get(xi + 1, yi - 1, 1) as i32,
-                        f.get(xi - 1, yi - 1, 1) as i32,
-                        f.get(xi, yi - 1, 0) as i32,
-                        f.get(xi + 1, yi - 1, 0) as i32,
-                        f.get(xi - 1, yi - 1, 0) as i32,
+                        getw(0, -1, 1) as i32,
+                        getw(1, -1, 1) as i32,
+                        getw(-1, -1, 1) as i32,
+                        getw(0, -1, 0) as i32,
+                        getw(1, -1, 0) as i32,
+                        getw(-1, -1, 0) as i32,
                     )
                 };
                 let (wg, wd) = (1, 1);
@@ -4306,7 +4326,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
-                            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(10) = flat_s(raw_gu - raw_gl);
                             *fp.add(11) = flat_s(raw_gul - raw_gl);
                             *fp.add(12) = flat_s(raw_gur - raw_gl);
@@ -4315,19 +4335,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
-                            let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
+                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
                             *fp.add(14) = flat_s(c2l - c2u);
                             *fp.add(15) = flat_s(c2ul - c2l);
                             *fp.add(16) = flat_s(c2ur - c2l);
                             *fp.add(17) = flat_s(c2ll - c2l);
-                            let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
-                            let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
-                            let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
+                            let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
+                            let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
                             *fp.add(18) = flat_s(raw_gll - raw_gl);
                             *fp.add(19) = flat_s(raw_glul - raw_gl);
                             *fp.add(20) = flat_s(raw_guul - raw_gl);
-                            let c2_lx = if x > 0 { f.get(xi - 1, yi, 2) as i32 } else { 0 };
-                            let c2_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 2) as i32 } else { 0 };
+                            let c2_lx = if x > 0 { getw(-1, 0, 2) as i32 } else { 0 };
+                            let c2_lul = if x >= 2 && y > 0 { getw(-2, -1, 2) as i32 } else { 0 };
                             *fp.add(21) = flat_s(raw_gl - l32);
                             *fp.add(22) = flat_s(uul as i32 - l32);
                             *fp.add(23) = flat_s(c2_lul - c2_lx);
@@ -4339,9 +4359,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, 0) as i32 } else { 0 };
-                            let pc_ll = if x >= 2 { f.get(xi - 2, yi, 0) as i32 } else { 0 };
-                            let pc_uu = if y >= 2 { f.get(xi, yi - 2, 0) as i32 } else { 0 };
+                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
+                            let pc_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
                             *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
                             *fp.add(14) = flat_s(pc_up - pc_ul);
                             *fp.add(15) = flat_s(pc_left as i32 - pc_ll);
@@ -4350,17 +4370,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
-                            let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
+                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
                             *fp.add(17) = flat_s(c2l - c2u);
                             *fp.add(18) = flat_s(c2ul - c2l);
                             *fp.add(19) = flat_s(c2ur - c2l);
                             *fp.add(20) = flat_s(c2ll - c2l);
                             *fp.add(21) = flat_s(uul as i32 - l32);
                             let pc_ur = if y > 0 && x + 1 < img.width as usize {
-                                f.get(xi + 1, yi - 1, 0) as i32
+                                getw(1, -1, 0) as i32
                             } else { 0 };
                             let pc_lul = if x >= 2 && y > 0 {
-                                f.get(xi - 2, yi - 1, 0) as i32
+                                getw(-2, -1, 0) as i32
                             } else { 0 };
                             *fp.add(22) = flat_s(pc_ur - pc_left as i32);
                             *fp.add(23) = flat_s(pc_lul - pc_left as i32);
@@ -4371,9 +4391,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, 1) as i32 } else { 0 };
-                            let pc_ll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
-                            let pc_uu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
+                            let pc_uu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
                             *fp.add(21) = flat_s(pc_up - pc_ul);
                             *fp.add(22) = flat_s(pc_left as i32 - pc_ll);
@@ -4382,8 +4402,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
                             *fp.add(14) = flat_s(pc2_left as i32 - l32);
                             *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
-                            let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, 0) as i32 } else { 0 };
-                            let p2_up = if y > 0 { f.get(xi, yi - 1, 0) as i32 } else { 0 };
+                            let p2_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = if y > 0 { getw(0, -1, 0) as i32 } else { 0 };
                             *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
                             *fp.add(25) = flat_s(p2_up - p2_ul);
                             let sc = self.src_cache;
@@ -4391,22 +4411,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
-                            let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(16) = flat_s(raw_gu - raw_gl);
                             *fp.add(17) = flat_s(raw_gul - raw_gl);
                             *fp.add(18) = flat_s(raw_gur - raw_gl);
                             *fp.add(19) = flat_s(raw_guu - raw_gl);
-                            let p2_ll = if x >= 2 { f.get(xi - 2, yi, 0) as i32 } else { 0 };
-                            let p2_uu = if y >= 2 { f.get(xi, yi - 2, 0) as i32 } else { 0 };
+                            let p2_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
+                            let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
                             *fp.add(26) = flat_s(pc2_left as i32 - p2_ll);
                             *fp.add(27) = flat_s(pc2_up - p2_uu);
-                            let g_lll = if x >= 3 { f.get(xi - 3, yi, 1) as i32 } else { 0 };
+                            let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
                             *fp.add(28) = flat_s(g_lll - raw_gl);
                             let rmin_g_lul = if x >= 2 && y > 0 {
-                                f.get(xi - 2, yi - 1, 0) as i32
+                                getw(-2, -1, 0) as i32
                             } else { 0 };
                             let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
-                                f.get(xi + 1, yi - 1, 0) as i32
+                                getw(1, -1, 0) as i32
                             } else { 0 };
                             *fp.add(29) = flat_s(rmin_g_lul - pc2_left as i32);
                             *fp.add(30) = flat_s(rmin_g_ur - pc2_left as i32);
@@ -4439,7 +4459,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 allf[19] = flat_s(raw_gur - raw_gl);
             }
             if SMALL || c == 2 {
-                let raw_guu = if y >= 2 { f.get(xi, yi - 2, 1) as i32 } else { 0 };
+                let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
                 allf[20] = flat_s(raw_guu - raw_gl);
             }
             if c > 0 {
@@ -4448,14 +4468,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 allf[6] = flat_s(pc_left as i32 - l32);
                 allf[7] = flat_s(pc_cur as i32 - pc_up);
                 let pch = c - 1;
-                let pc_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, pch) as i32 } else { 0 };
+                let pc_ul = if y > 0 && x > 0 { getw(-1, -1, pch) as i32 } else { 0 };
                 allf[26] = flat_s(pc_left as i32 - pc_ul);
                 allf[27] = flat_s(pc_up - pc_ul);
                 if SMALL || c != 1 {
-                    let pc_ll = if x >= 2 { f.get(xi - 2, yi, pch) as i32 } else { 0 };
+                    let pc_ll = if x >= 2 { getw(-2, 0, pch) as i32 } else { 0 };
                     allf[28] = flat_s(pc_left as i32 - pc_ll);
                 }
-                let pc_uu = if y >= 2 { f.get(xi, yi - 2, pch) as i32 } else { 0 };
+                let pc_uu = if y >= 2 { getw(0, -2, pch) as i32 } else { 0 };
                 allf[29] = flat_s(pc_up - pc_uu);
             }
             if c > 1 {
@@ -4464,8 +4484,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 allf[11] = flat_s(pc2_left as i32 - l32);
                 allf[12] = flat_s(pc2_cur as i32 - pc2_up);
                 let p2 = c - 2;
-                let p2_ul = if y > 0 && x > 0 { f.get(xi - 1, yi - 1, p2) as i32 } else { 0 };
-                let p2_up = if y > 0 { f.get(xi, yi - 1, p2) as i32 } else { 0 };
+                let p2_ul = if y > 0 && x > 0 { getw(-1, -1, p2) as i32 } else { 0 };
+                let p2_up = if y > 0 { getw(0, -1, p2) as i32 } else { 0 };
                 allf[30] = flat_s(pc2_left as i32 - p2_ul);
                 allf[31] = flat_s(p2_up - p2_ul);
             }
@@ -4482,7 +4502,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 allf[21] = flat_s(c2ul - c2l);
                 allf[22] = flat_s(c2ur - c2l);
                 if SMALL || c != 1 {
-                    let c2ll = if x >= 2 { f.get(xi - 2, yi, 2) as i32 } else { 0 };
+                    let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
                     allf[23] = flat_s(c2ll - c2l);
                 }
             }
@@ -4566,9 +4586,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 nfe = nf;
                 {
                     if ch_t == 0 {
-                        let raw_gll = if x >= 2 { f.get(xi - 2, yi, 1) as i32 } else { 0 };
-                        let raw_glul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
-                        let raw_guul = if x > 0 && y >= 2 { f.get(xi - 1, yi - 2, 1) as i32 } else { 0 };
+                        let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
+                        let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
+                        let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
                         self.tile14_cur_feat[nf] = flat_s(raw_gll - raw_gl);
                         self.tile14_cur_feat[nf + 1] = flat_s(raw_glul - raw_gl);
                         self.tile14_cur_feat[nf + 2] = flat_s(raw_guul - raw_gl);
@@ -4579,8 +4599,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         let p2 = c - 2;
                         let p2_up = up_prev(p2);
-                        let p2_ll = if x >= 2 { f.get(xi - 2, yi, p2) as i32 } else { 0 };
-                        let p2_uu = if y >= 2 { f.get(xi, yi - 2, p2) as i32 } else { 0 };
+                        let p2_ll = if x >= 2 { getw(-2, 0, p2) as i32 } else { 0 };
+                        let p2_uu = if y >= 2 { getw(0, -2, p2) as i32 } else { 0 };
                         self.tile14_cur_feat[nf] = flat_s(pc2_left as i32 - p2_ll);
                         self.tile14_cur_feat[nf + 1] = flat_s(p2_up - p2_uu);
                         nfe = nf + 2;
@@ -4588,22 +4608,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 {
                     if ch_t == 0 {
-                        let raw_g_l = if x > 0 { f.get(xi - 1, yi, 1) as i32 } else { 0 };
+                        let raw_g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
                         self.tile14_cur_feat[nfe] = flat_s(raw_g_l - l32);
                         self.tile14_cur_feat[nfe + 1] = flat_s(uul as i32 - l32);
                         if SMALL {
-                            let c2_lx = if x > 0 { f.get(xi - 1, yi, 2) as i32 } else { 0 };
-                            let c2_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 2) as i32 } else { 0 };
+                            let c2_lx = if x > 0 { getw(-1, 0, 2) as i32 } else { 0 };
+                            let c2_lul = if x >= 2 && y > 0 { getw(-2, -1, 2) as i32 } else { 0 };
                             self.tile14_cur_feat[nfe + 2] = flat_s(c2_lul - c2_lx);
                         }
                         nfe += 3;
                     } else if ch_t == 1 {
-                        let pc_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                        let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
                         let pc_ur = if y > 0 && x + 1 < img.width as usize {
-                            f.get(xi + 1, yi - 1, 0) as i32
+                            getw(1, -1, 0) as i32
                         } else { 0 };
                         let pc_lul = if x >= 2 && y > 0 {
-                            f.get(xi - 2, yi - 1, 0) as i32
+                            getw(-2, -1, 0) as i32
                         } else { 0 };
                         self.tile14_cur_feat[nfe] = flat_s(pc_ur - pc_l);
                         self.tile14_cur_feat[nfe + 1] = flat_s(pc_lul - pc_l);
@@ -4612,22 +4632,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 if ch_t == 1 {
                     if !SMALL {
-                        let pc_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
-                        let pc_lll = if x >= 3 { f.get(xi - 3, yi, 0) as i32 } else { 0 };
+                        let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
+                        let pc_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
                         self.tile14_cur_feat[nfe] = flat_s(pc_lll - pc_l);
                         nfe += 1;
                     }
                 } else if ch_t == 2 {
-                    let g_l = if x > 0 { f.get(xi - 1, yi, 1) as i32 } else { 0 };
-                    let g_lll = if x >= 3 { f.get(xi - 3, yi, 1) as i32 } else { 0 };
+                    let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
+                    let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
                     self.tile14_cur_feat[nfe] = flat_s(g_lll - g_l);
                     nfe += 1;
-                    let rmin_g_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                    let rmin_g_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
                     let rmin_g_lul = if x >= 2 && y > 0 {
-                        f.get(xi - 2, yi - 1, 0) as i32
+                        getw(-2, -1, 0) as i32
                     } else { 0 };
                     let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
-                        f.get(xi + 1, yi - 1, 0) as i32
+                        getw(1, -1, 0) as i32
                     } else { 0 };
                     self.tile14_cur_feat[nfe] = flat_s(rmin_g_lul - rmin_g_l);
                     self.tile14_cur_feat[nfe + 1] = flat_s(rmin_g_ur - rmin_g_l);
@@ -4638,11 +4658,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     nfe += 1;
                 }
                 if !SMALL && ch_t == 2 {
-                    let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
-                    let p2_uu = if y >= 2 { f.get(xi, yi - 2, 0) as i32 } else { 0 };
+                    let p2_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
+                    let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
                     if SMALL {
                         let p2_ur = if y > 0 && x + 1 < img.width as usize {
-                            f.get(xi + 1, yi - 1, 0) as i32
+                            getw(1, -1, 0) as i32
                         } else { 0 };
                         self.tile14_cur_feat[nfe] = flat_s(p2_ur - p2_l);
                         self.tile14_cur_feat[nfe + 1] = flat_s(p2_uu - p2_l);
@@ -4650,29 +4670,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         self.tile14_cur_feat[nfe] = flat_s(p2_uu - p2_l);
                         nfe += 1;
-                        let g_l = if x > 0 { f.get(xi - 1, yi, 1) as i32 } else { 0 };
-                        let g_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
+                        let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
+                        let g_lul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
                         self.tile14_cur_feat[nfe] = flat_s(g_lul - g_l);
                         nfe += 1;
                     }
                 }
                 if !SMALL && ch_t == 2 {
-                    let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
-                    let p2_lll = if x >= 3 { f.get(xi - 3, yi, 0) as i32 } else { 0 };
+                    let p2_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
+                    let p2_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
                     self.tile14_cur_feat[nfe] = flat_s(p2_lll - p2_l);
                     nfe += 1;
                 }
                 if !SMALL {
                     if ch_t == 0 {
-                        self.tile14_cur_feat[23] = flat_s(f.get(xi + 2, yi - 1, 0) as i32 - l32);
-                        self.tile14_cur_feat[12] = flat_s(f.get(xi + 4, yi - 1, 0) as i32 - l32);
-                        self.tile14_cur_feat[13] = flat_s(f.get(xi + 7, yi - 1, 0) as i32 - l32);
-                        self.tile14_cur_feat[8] = flat_s(f.get(xi - 4, yi - 1, 0) as i32 - l32);
+                        self.tile14_cur_feat[23] = flat_s(getw(2, -1, 0) as i32 - l32);
+                        self.tile14_cur_feat[12] = flat_s(getw(4, -1, 0) as i32 - l32);
+                        self.tile14_cur_feat[13] = flat_s(getw(7, -1, 0) as i32 - l32);
+                        self.tile14_cur_feat[8] = flat_s(getw(-4, -1, 0) as i32 - l32);
                     } else if ch_t == 1 {
-                        self.tile14_cur_feat[20] = flat_s(f.get(xi + 2, yi - 1, 1) as i32 - l32);
-                        self.tile14_cur_feat[14] = flat_s(f.get(xi + 4, yi - 1, 1) as i32 - l32);
-                        self.tile14_cur_feat[15] = flat_s(f.get(xi + 9, yi - 1, 1) as i32 - l32);
-                        self.tile14_cur_feat[24] = flat_s(f.get(xi - 4, yi - 1, 1) as i32 - l32);
+                        self.tile14_cur_feat[20] = flat_s(getw(2, -1, 1) as i32 - l32);
+                        self.tile14_cur_feat[14] = flat_s(getw(4, -1, 1) as i32 - l32);
+                        self.tile14_cur_feat[15] = flat_s(getw(9, -1, 1) as i32 - l32);
+                        self.tile14_cur_feat[24] = flat_s(getw(-4, -1, 1) as i32 - l32);
                     }
                 }
             }
@@ -4766,15 +4786,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else {
                     match pair {
-                        0 => f.get(xi + dx, yi + dy, 0) as i32,
+                        0 => getw(dx, dy, 0) as i32,
                         1 => {
-                            ((f.get(xi + dx, yi + dy, 0)
-                                + f.get(xi + dx, yi + dy, 1))
+                            ((getw(dx, dy, 0)
+                                + getw(dx, dy, 1))
                                 & 255) as i32
                         }
                         _ => {
-                            ((f.get(xi + dx, yi + dy, 1)
-                                + f.get(xi + dx, yi + dy, 2))
+                            ((getw(dx, dy, 1)
+                                + getw(dx, dy, 2))
                                 & 255) as i32
                         }
                     }
@@ -5573,8 +5593,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else {
                 unsafe {
+                    macro_rules! pf_slot {
+                        ($p:expr, $idx:expr) => {{
+                            let ptr = ($p as *const u16).add($idx) as *const u32;
+                            crate::tables::prefetch_l1_ptr(ptr);
+                        }};
+                    }
                     self.dense_hashes[0] = raw ^ ps;
-                    let ct = self.flat_ct.as_ref().unwrap_unchecked();
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
@@ -5587,19 +5612,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let m1 = vld1q_u32(self.flat_masks.as_ptr().add(4));
                         let i1 = vandq_u32(veorq_u32(h1, vps), m1);
                         vst1q_u32(self.idx.as_mut_ptr().add(4), i1);
-                        ct.get_unchecked(0).prefetch_premasked(vgetq_lane_u32::<0>(i0) as usize);
-                        ct.get_unchecked(1).prefetch_premasked(vgetq_lane_u32::<1>(i0) as usize);
-                        ct.get_unchecked(2).prefetch_premasked(vgetq_lane_u32::<2>(i0) as usize);
-                        ct.get_unchecked(3).prefetch_premasked(vgetq_lane_u32::<3>(i0) as usize);
-                        ct.get_unchecked(4).prefetch_premasked(vgetq_lane_u32::<0>(i1) as usize);
-                        ct.get_unchecked(5).prefetch_premasked(vgetq_lane_u32::<1>(i1) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(i0) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(3), vgetq_lane_u32::<3>(i0) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(4), vgetq_lane_u32::<0>(i1) as usize);
+                        pf_slot!(*self.ct_ptrs.get_unchecked(5), vgetq_lane_u32::<1>(i1) as usize);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
                         for a in 0..6usize {
                             let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
                             self.idx[a] = idx as u32;
-                            ct.get_unchecked(a).prefetch_premasked(idx);
+                            pf_slot!(*self.ct_ptrs.get_unchecked(a), idx);
                         }
                     }
                     if let Some(c5) = self.flat_c5_16.as_ref() {
@@ -5608,7 +5633,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         c5.prefetch_premasked(idx5);
                     }
                     if next_bit >= 4 {
-                        let ext = self.flat_ext16.as_ref().unwrap_unchecked();
                         #[cfg(target_arch = "aarch64")]
                         {
                             use std::arch::aarch64::*;
@@ -5617,16 +5641,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let m = vld1q_u32(self.flat_ext_masks.as_ptr());
                             let ix = vandq_u32(veorq_u32(h, vps), m);
                             vst1q_u32(self.flat_ext_idx.as_mut_ptr(), ix);
-                            ext.get_unchecked(0).prefetch_premasked(vgetq_lane_u32::<0>(ix) as usize);
-                            ext.get_unchecked(1).prefetch_premasked(vgetq_lane_u32::<1>(ix) as usize);
-                            ext.get_unchecked(2).prefetch_premasked(vgetq_lane_u32::<2>(ix) as usize);
+                            pf_slot!(*self.ext_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
+                            pf_slot!(*self.ext_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
+                            pf_slot!(*self.ext_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             for e in 0..3usize {
                                 let idx = ((self.flat_ext_hashes[e] ^ ps) & self.flat_ext_masks[e]) as usize;
                                 self.flat_ext_idx[e] = idx as u32;
-                                ext.get_unchecked(e).prefetch_premasked(idx);
+                                pf_slot!(*self.ext_ptrs.get_unchecked(e), idx);
                             }
                         }
                     }
@@ -5639,16 +5663,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let m = vld1q_u32(self.extra_masks.as_ptr());
                             let ix = vandq_u32(veorq_u32(h, vps), m);
                             vst1q_u32(self.extra_idx.as_mut_ptr(), ix);
-                            self.extra_ct.get_unchecked(0).prefetch_premasked(vgetq_lane_u32::<0>(ix) as usize);
-                            self.extra_ct.get_unchecked(1).prefetch_premasked(vgetq_lane_u32::<1>(ix) as usize);
-                            self.extra_ct.get_unchecked(2).prefetch_premasked(vgetq_lane_u32::<2>(ix) as usize);
+                            pf_slot!(*self.extra_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
+                            pf_slot!(*self.extra_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
+                            pf_slot!(*self.extra_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             for e in 0..3usize {
                                 let idx = ((self.extra_hashes[e] ^ ps) & self.extra_masks[e]) as usize;
                                 self.extra_idx[e] = idx as u32;
-                                self.extra_ct.get_unchecked(e).prefetch_premasked(idx);
+                                pf_slot!(*self.extra_ptrs.get_unchecked(e), idx);
                             }
                         }
                     }
@@ -5763,75 +5787,56 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
-            let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
             let idx0 = (x * lanes + c) * maps;
+            let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
                 const SMALL_OLD: [usize; 6] = [0, 1, 2, 3, 4, 6];
-                let in_bounds = idx0 + maps <= self.flat_rm_err_cur.len();
-                let dst = if in_bounds {
-                    unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) }
-                } else {
-                    std::ptr::null_mut()
-                };
-                for a in 0..6usize {
-                    unsafe {
-                        let pred = (*preds.add(a) & 255) as usize;
-                        let r = (byte as usize + 256 - pred) & 255;
-                        if do_update {
+                if (self.flat_rm_bytes & 1) == 0 {
+                    for a in 0..6usize {
+                        unsafe {
+                            let pred = (*preds.add(a) & 255) as usize;
+                            let r = (byte as usize + 256 - pred) & 255;
                             let row_ptr = *bases.add(a) as *mut u16;
                             let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
                             flat_rm_cdf_add(row, r + 1);
+                            *dst.add(*SMALL_OLD.get_unchecked(a)) =
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                         }
-                        if in_bounds {
+                    }
+                } else {
+                    for a in 0..6usize {
+                        unsafe {
+                            let pred = (*preds.add(a) & 255) as usize;
                             *dst.add(*SMALL_OLD.get_unchecked(a)) =
                                 flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                         }
                     }
                 }
-                if in_bounds {
+                unsafe {
+                    *dst.add(5) = 0;
+                    *dst.add(7) = 0;
+                }
+            } else if ext {
+                for a in 0..11usize {
                     unsafe {
-                        *dst.add(5) = 0;
-                        *dst.add(7) = 0;
+                        let pred = (*preds.add(a) & 255) as usize;
+                        let r = (byte as usize + 256 - pred) & 255;
+                        let row_ptr = *bases.add(a) as *mut u16;
+                        let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                        flat_rm_cdf_add(row, r + 1);
+                        *dst.add(a) = flat_s(byte_i - pred as i32) as i8 as u8;
                     }
                 }
             } else {
-                let mut errs = [0u8; 14];
-                if ext {
-                    for a in 0..11usize {
-                        unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            let r = (byte as usize + 256 - pred) & 255;
-                            if do_update {
-                                let row_ptr = *bases.add(a) as *mut u16;
-                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                flat_rm_cdf_add(row, r + 1);
-                            }
-                            *errs.get_unchecked_mut(a) =
-                                flat_s(byte_i - pred as i32) as i8 as u8;
-                        }
-                    }
-                } else {
-                    for a in 0..upd_maps {
-                        unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            let r = (byte as usize + 256 - pred) & 255;
-                            if do_update {
-                                let row_ptr = *bases.add(a) as *mut u16;
-                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                flat_rm_cdf_add(row, r + 1);
-                            }
-                            *errs.get_unchecked_mut(a) =
-                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
-                        }
-                    }
-                }
-                if idx0 + maps <= self.flat_rm_err_cur.len() {
+                for a in 0..upd_maps {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            errs.as_ptr(),
-                            self.flat_rm_err_cur.as_mut_ptr().add(idx0),
-                            maps,
-                        );
+                        let pred = (*preds.add(a) & 255) as usize;
+                        let r = (byte as usize + 256 - pred) & 255;
+                        let row_ptr = *bases.add(a) as *mut u16;
+                        let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                        flat_rm_cdf_add(row, r + 1);
+                        *dst.add(a) =
+                            flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                     }
                 }
             }
