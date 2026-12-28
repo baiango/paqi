@@ -206,7 +206,8 @@ pub struct ModelConfig {
     /// 26 = mode 25 with channel-2 `uul` feature and constant mixer bias,
     /// 27 = mode 26 with retuned chroma tile pooling, a fourth tile RM
     ///      context, extra second-channel blue tile features and width-22
-    ///      mixer fast paths).
+    ///      mixer fast paths,
+    /// 28 = mode 27 with image-scale adaptive mixer/tile-window schedules).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2535,6 +2536,10 @@ pub struct Model<
     tile25_on: bool,
     tile26_on: bool,
     tile27_on: bool,
+    tile28_on: bool,
+    small28: bool,
+    fit_rows: usize,
+    newest_w: i32,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -3377,6 +3382,7 @@ impl Model<20, 17, N_INPUTS> {
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn new_with(total_bytes: usize, tuning: Tuning, config: ModelConfig) -> Self {
+        let original_total = total_bytes;
         let total_bytes = if config.capacity_bytes != 0 {
             config.capacity_bytes
         } else {
@@ -3422,6 +3428,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile25_on = flat_compact_on && config.flat_mode >= 25;
         let tile26_on = flat_compact_on && config.flat_mode >= 26;
         let tile27_on = flat_compact_on && config.flat_mode >= 27;
+        let tile28_on = flat_compact_on && config.flat_mode >= 28;
+        let small28 = tile28_on && original_total < 2_000_000;
+        let fit_rows = if tile28_on {
+            if small28 { 14 } else { 11 }
+        } else {
+            TILE14_FIT_ROWS
+        };
+        let newest_w = if tile28_on && !small28 { 3 } else { 2 };
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3699,7 +3713,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mix1_sets = if flat_v21 && !flat_v22 {
             8192
         } else if flat_mix_v3 {
-            if tile24_on { 10 } else if flat_model_v10 { 640 } else { 512 }
+            if tile28_on {
+                if small28 { 640 } else { 1 }
+            } else if tile24_on { 10 } else if flat_model_v10 { 640 } else { 512 }
         } else {
             4 * 4 * 4 * 16 * 8
         };
@@ -3889,9 +3905,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile25_on,
             tile26_on,
             tile27_on,
+            tile28_on,
+            small28,
+            fit_rows,
+            newest_w,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
-            t17_shift: if tile24_on {
+            t17_shift: if tile28_on {
+                if small28 { [10, 10, 12] } else { [10, 11, 11] }
+            } else if tile24_on {
                 [10, 10, 12]
             } else if tile18_on {
                 [10, 9, 12]
@@ -7418,8 +7440,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.tile14_tot_b = vec![[0i32; TILE14_MAXF]; slots];
             self.tile14_row_a = vec![[0i32; TILE14_MAXF * TILE14_MAXF]; slots];
             self.tile14_row_b = vec![[0i32; TILE14_MAXF]; slots];
-            self.tile14_ring_a = vec![0i32; TILE14_FIT_ROWS * slots * asz];
-            self.tile14_ring_b = vec![0i32; TILE14_FIT_ROWS * slots * TILE14_MAXF];
+            self.tile14_ring_a = vec![0i32; self.fit_rows * slots * asz];
+            self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_MAXF];
         }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
@@ -8396,63 +8418,48 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pc: i32 = if self.tile27_on {
             if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
         } else if ci == 0 { 8 } else if ci == 2 { 16 } else { 1 };
-        let mut aug = [[0f64; TILE14_MAXF + 1]; TILE14_MAXF];
-        for i in 0..nf {
-            for j in i..nf {
-                let idx = i * TILE14_MAXF + j;
-                let own = self.tile14_tot_a[slot][idx]
-                    .wrapping_add(self.tile14_ring_a[ring_base_a + slot * asz + idx]);
-                let mut acc = pc.wrapping_mul(own);
-                if ci != 1 {
-                    if tx > 0 {
-                        let ns = slot - 3;
-                        let v = self.tile14_tot_a[ns][idx]
-                            .wrapping_add(self.tile14_ring_a[ring_base_a + ns * asz + idx]);
-                        acc = acc.wrapping_add(v);
+        let nw = self.newest_w - 1;
+        let mut chol_un = std::mem::MaybeUninit::<[[f64; TILE14_MAXF]; TILE14_MAXF]>::uninit();
+        let cp = chol_un.as_mut_ptr() as *mut f64;
+        unsafe {
+            for i in 0..nf {
+                for j in 0..=i {
+                    let idx = j * TILE14_MAXF + i;
+                    let own = self.tile14_tot_a[slot][idx].wrapping_add(
+                        self.tile14_ring_a[ring_base_a + slot * asz + idx].wrapping_mul(nw));
+                    let mut acc = pc.wrapping_mul(own);
+                    if ci != 1 {
+                        if tx > 0 {
+                            let ns = slot - 3;
+                            let v = self.tile14_tot_a[ns][idx].wrapping_add(
+                                self.tile14_ring_a[ring_base_a + ns * asz + idx].wrapping_mul(nw));
+                            acc = acc.wrapping_add(v);
+                        }
+                        if tx + 1 < ncols {
+                            let ns = slot + 3;
+                            let v = self.tile14_tot_a[ns][idx].wrapping_add(
+                                self.tile14_ring_a[ring_base_a + ns * asz + idx].wrapping_mul(nw));
+                            acc = acc.wrapping_add(v);
+                        }
+                    } else {
+                        acc = own;
                     }
-                    if tx + 1 < ncols {
-                        let ns = slot + 3;
-                        let v = self.tile14_tot_a[ns][idx]
-                            .wrapping_add(self.tile14_ring_a[ring_base_a + ns * asz + idx]);
-                        acc = acc.wrapping_add(v);
+                    let mut sum = acc as f64;
+                    if i == j { sum += 0.5; }
+                    let rowa = cp.add(i * TILE14_MAXF);
+                    let rowb = cp.add(j * TILE14_MAXF);
+                    let mut k = 0usize;
+                    while k + 8 <= j {
+                        sum -= *rowa.add(k) * *rowb.add(k);
+                        sum -= *rowa.add(k + 1) * *rowb.add(k + 1);
+                        sum -= *rowa.add(k + 2) * *rowb.add(k + 2);
+                        sum -= *rowa.add(k + 3) * *rowb.add(k + 3);
+                        sum -= *rowa.add(k + 4) * *rowb.add(k + 4);
+                        sum -= *rowa.add(k + 5) * *rowb.add(k + 5);
+                        sum -= *rowa.add(k + 6) * *rowb.add(k + 6);
+                        sum -= *rowa.add(k + 7) * *rowb.add(k + 7);
+                        k += 8;
                     }
-                } else {
-                    acc = own;
-                }
-                aug[i][j] = acc as f64;
-                aug[j][i] = acc as f64;
-            }
-            aug[i][i] += 0.5;
-            let ownb = self.tile14_tot_b[slot][i]
-                .wrapping_add(self.tile14_ring_b[ring_base_b + slot * TILE14_MAXF + i]);
-            let mut accb;
-            if ci == 1 {
-                accb = ownb;
-            } else {
-                accb = pc.wrapping_mul(ownb);
-                if tx > 0 {
-                    let ns = slot - 3;
-                    let v = self.tile14_tot_b[ns][i]
-                        .wrapping_add(self.tile14_ring_b[ring_base_b + ns * TILE14_MAXF + i]);
-                    accb = accb.wrapping_add(v);
-                }
-                if tx + 1 < ncols {
-                    let ns = slot + 3;
-                    let v = self.tile14_tot_b[ns][i]
-                        .wrapping_add(self.tile14_ring_b[ring_base_b + ns * TILE14_MAXF + i]);
-                    accb = accb.wrapping_add(v);
-                }
-            }
-            aug[i][nf] = accb as f64;
-        }
-        let mut chol = [[0f64; TILE14_MAXF]; TILE14_MAXF];
-        for i in 0..nf {
-            for j in 0..=i {
-                let mut sum = aug[i][j];
-                let rowa = chol[i].as_ptr();
-                let rowb = chol[j].as_ptr();
-                let mut k = 0usize;
-                unsafe {
                     while k + 4 <= j {
                         sum -= *rowa.add(k) * *rowb.add(k);
                         sum -= *rowa.add(k + 1) * *rowb.add(k + 1);
@@ -8464,59 +8471,89 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         sum -= *rowa.add(k) * *rowb.add(k);
                         k += 1;
                     }
-                }
-                if i == j {
-                    chol[i][i] = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
-                } else {
-                    chol[i][j] = sum / chol[j][j];
+                    if i == j {
+                        *cp.add(i * TILE14_MAXF + j) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
+                    } else {
+                        *cp.add(i * TILE14_MAXF + j) = sum / *cp.add(j * TILE14_MAXF + j);
+                    }
                 }
             }
-        }
-        let mut yv = [0f64; TILE14_MAXF];
-        for i in 0..nf {
-            let mut sum = aug[i][nf];
-            let rowi = chol[i].as_ptr();
-            let mut k = 0usize;
-            unsafe {
+            let mut y_un = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
+            let yp = y_un.as_mut_ptr() as *mut f64;
+            for i in 0..nf {
+                let ownb = self.tile14_tot_b[slot][i].wrapping_add(
+                    self.tile14_ring_b[ring_base_b + slot * TILE14_MAXF + i].wrapping_mul(nw));
+                let mut accb;
+                if ci == 1 {
+                    accb = ownb;
+                } else {
+                    accb = pc.wrapping_mul(ownb);
+                    if tx > 0 {
+                        let ns = slot - 3;
+                        let v = self.tile14_tot_b[ns][i].wrapping_add(
+                            self.tile14_ring_b[ring_base_b + ns * TILE14_MAXF + i].wrapping_mul(nw));
+                        accb = accb.wrapping_add(v);
+                    }
+                    if tx + 1 < ncols {
+                        let ns = slot + 3;
+                        let v = self.tile14_tot_b[ns][i].wrapping_add(
+                            self.tile14_ring_b[ring_base_b + ns * TILE14_MAXF + i].wrapping_mul(nw));
+                        accb = accb.wrapping_add(v);
+                    }
+                }
+                let mut sum = accb as f64;
+                let rowi = cp.add(i * TILE14_MAXF);
+                let mut k = 0usize;
+                while k + 8 <= i {
+                    sum -= *rowi.add(k) * *yp.add(k);
+                    sum -= *rowi.add(k + 1) * *yp.add(k + 1);
+                    sum -= *rowi.add(k + 2) * *yp.add(k + 2);
+                    sum -= *rowi.add(k + 3) * *yp.add(k + 3);
+                    sum -= *rowi.add(k + 4) * *yp.add(k + 4);
+                    sum -= *rowi.add(k + 5) * *yp.add(k + 5);
+                    sum -= *rowi.add(k + 6) * *yp.add(k + 6);
+                    sum -= *rowi.add(k + 7) * *yp.add(k + 7);
+                    k += 8;
+                }
                 while k + 4 <= i {
-                    sum -= *rowi.add(k) * yv[k];
-                    sum -= *rowi.add(k + 1) * yv[k + 1];
-                    sum -= *rowi.add(k + 2) * yv[k + 2];
-                    sum -= *rowi.add(k + 3) * yv[k + 3];
+                    sum -= *rowi.add(k) * *yp.add(k);
+                    sum -= *rowi.add(k + 1) * *yp.add(k + 1);
+                    sum -= *rowi.add(k + 2) * *yp.add(k + 2);
+                    sum -= *rowi.add(k + 3) * *yp.add(k + 3);
                     k += 4;
                 }
                 while k < i {
-                    sum -= *rowi.add(k) * yv[k];
+                    sum -= *rowi.add(k) * *yp.add(k);
                     k += 1;
                 }
+                *yp.add(i) = sum / *cp.add(i * TILE14_MAXF + i);
             }
-            yv[i] = sum / chol[i][i];
-        }
-        let mut wv = [0f64; TILE14_MAXF];
-        for i in (0..nf).rev() {
-            let mut sum = yv[i];
-            let mut k = i + 1;
-            unsafe {
+            let mut w_un = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
+            let wp = w_un.as_mut_ptr() as *mut f64;
+            for i in (0..nf).rev() {
+                let mut sum = *yp.add(i);
+                let mut k = i + 1;
                 while k + 4 <= nf {
-                    sum -= chol[k][i] * wv[k];
-                    sum -= chol[k + 1][i] * wv[k + 1];
-                    sum -= chol[k + 2][i] * wv[k + 2];
-                    sum -= chol[k + 3][i] * wv[k + 3];
+                    sum -= *cp.add(k * TILE14_MAXF + i) * *wp.add(k);
+                    sum -= *cp.add((k + 1) * TILE14_MAXF + i) * *wp.add(k + 1);
+                    sum -= *cp.add((k + 2) * TILE14_MAXF + i) * *wp.add(k + 2);
+                    sum -= *cp.add((k + 3) * TILE14_MAXF + i) * *wp.add(k + 3);
                     k += 4;
                 }
                 while k < nf {
-                    sum -= chol[k][i] * wv[k];
+                    sum -= *cp.add(k * TILE14_MAXF + i) * *wp.add(k);
                     k += 1;
                 }
+                *wp.add(i) = sum / *cp.add(i * TILE14_MAXF + i);
             }
-            wv[i] = sum / chol[i][i];
-        }
-        let sh = self.t17_shift[ci];
-        let base = slot * TILE14_MAXF;
-        for k in 0..nf {
-            self.tile14_w[base + k] = (wv[k] * (1i64 << sh) as f64)
-                .round()
-                .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64) as i32;
+            let sh = self.t17_shift[ci];
+            let base = slot * TILE14_MAXF;
+            let scale = (1i64 << sh) as f64;
+            for k in 0..nf {
+                self.tile14_w[base + k] = (*wp.add(k) * scale)
+                    .round()
+                    .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64) as i32;
+            }
         }
     }
 
@@ -8549,8 +8586,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let prev = y - 1;
-        let ring_idx = prev % TILE14_FIT_ROWS;
-        let have_old = prev >= TILE14_FIT_ROWS;
+        let ring_idx = prev % self.fit_rows;
+        let have_old = prev >= self.fit_rows;
         let ring_base_a = ring_idx * slots * asz;
         let ring_base_b = ring_idx * slots * TILE14_MAXF;
         for slot in 0..slots {
@@ -8639,13 +8676,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline(always)]
     fn tile15_accum<const N: usize>(&mut self, slot: usize, t: i32) {
-        let feat = self.tile14_cur_feat;
+        let fp = self.tile14_cur_feat.as_ptr();
         let row_b = &mut self.tile14_row_b[slot];
         let row_a = &mut self.tile14_row_a[slot];
         unsafe {
             let ap = row_a.as_mut_ptr();
             let bp = row_b.as_mut_ptr();
-            let fp = feat.as_ptr();
             for i in 0..N {
                 let fi = *fp.add(i);
                 *bp.add(i) += fi * t;
@@ -8658,13 +8694,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline(always)]
     fn tile17_accum<const N: usize>(&mut self, slot: usize, t: i32) {
-        let feat = self.tile14_cur_feat;
+        let fp = self.tile14_cur_feat.as_ptr();
         let row_b = &mut self.tile14_row_b[slot];
         let row_a = &mut self.tile14_row_a[slot];
         unsafe {
             let ap = row_a.as_mut_ptr();
             let bp = row_b.as_mut_ptr();
-            let fp = feat.as_ptr();
             #[cfg(target_arch = "aarch64")]
             {
                 use core::arch::aarch64::*;
@@ -8741,8 +8776,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let prev = y - 1;
-        let ring_idx = prev % TILE14_FIT_ROWS;
-        let have_old = prev >= TILE14_FIT_ROWS;
+        let ring_idx = prev % self.fit_rows;
+        let have_old = prev >= self.fit_rows;
         let ring_base_a = ring_idx * slots * asz;
         let ring_base_b = ring_idx * slots * TILE14_MAXF;
         for slot in 0..slots {
@@ -10373,7 +10408,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let sh = self.t17_shift[ch_t];
                 self.flat_tile_pred =
                     out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
-                self.tile14_cur_feat = feat;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(feat.as_ptr(), self.tile14_cur_feat.as_mut_ptr(), nfe);
+                }
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
                 self.tile14_cur_nf = nfe;
@@ -15756,7 +15793,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let coarse = self.out_coarse_base + bit;
             // SAFETY: flat-top5 models always allocate the output mixer.
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-            out_sel = mout.backoff_sel(fine, coarse, if self.tile24_on { 0 } else { 8 });
+            out_sel = mout.backoff_sel(fine, coarse, if self.tile28_on { if self.small28 { 1024 } else { 1 } } else if self.tile24_on { 0 } else { 8 });
         } else {
             let ch = self.ch;
             let gate_state = (self.sel_base >> 2) & 3;
@@ -16253,7 +16290,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.flat_mix_v3 {
             let u1 = self.mixer.bump_use_count_sel();
             let s1 = if uni_flag {
-                if self.tile24_on { flat_top5_lr_m1_v24(u1) } else { flat_top5_lr_shift(u1) }
+                if self.tile28_on {
+                    if self.small28 { flat_top5_lr_shift(u1) } else { flat_top5_lr_m1_v24(u1) }
+                } else if self.tile24_on { flat_top5_lr_m1_v24(u1) } else { flat_top5_lr_shift(u1) }
             } else if v21_flag {
                 flat_v21_lr1(u1)
             } else {
@@ -16277,7 +16316,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let u3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() }
                 .bump_use_count_sel();
             let s3 = if uni_flag {
-                if self.tile24_on { flat_top5_lr_m3_v24(u3) } else { flat_top5_lr_shift(u3) }
+                if self.tile28_on {
+                    if self.small28 { flat_top5_lr_shift(u3) } else { flat_top5_lr_m3_v24(u3) }
+                } else if self.tile24_on { flat_top5_lr_m3_v24(u3) } else { flat_top5_lr_shift(u3) }
             } else if v21_flag {
                 flat_v21_lr3(u3)
             } else {
@@ -16326,7 +16367,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let nlog = if self.bitpos >= 4 { 8 } else { 4 };
             if self.flat_mix_v3 {
                 let uses = mout.bump_use_count_sel();
-                let threshold = if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
+                let threshold = if self.tile28_on { if self.small28 { 2048 } else { 512 } } else if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
                 let sh = if uses <= threshold { 12 } else { 13 };
                 if nlog == 8 {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
@@ -16342,7 +16383,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if self.flat_mix_v3 {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let uses = mout.bump_use_count_sel();
-            let threshold = if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
+            let threshold = if self.tile28_on { if self.small28 { 2048 } else { 512 } } else if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
             let sh = if uses <= threshold { 12 } else { 13 };
             let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
             mout.update_n4_shift(bit, slice, sh);
