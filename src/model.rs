@@ -3296,9 +3296,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 zero
             };
-            let mut bases = [0usize; 16];
-            let mut masses = [0u32; 16];
-            let mut preds = [0i32; 16];
+            let bases_p = self.flat_rm_base.as_mut_ptr();
+            let masses_p = self.flat_rm_mass.as_mut_ptr();
+            let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 16];
             #[cfg(target_arch = "aarch64")]
             unsafe {
@@ -3381,8 +3381,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let base = ($rowoff + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
-                    *bases.get_unchecked_mut($new) = row as usize;
-                    *masses.get_unchecked_mut($new) = *row as u32;
+                    *bases_p.add($new) = row as usize;
+                    *masses_p.add($new) = *row as u32;
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -3396,7 +3396,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
-                    *preds.get_unchecked_mut($new) = pbyte;
+                    *preds_p.add($new) = pbyte;
                 }};
             }
             rm_setup!(0, 0, 0);
@@ -3409,10 +3409,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             rm_setup!(8, 8, 15360);
             rm_setup!(9, 9, 17408);
             rm_setup!(10, 10, 19456);
-            self.flat_rm_base = bases;
-            self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 16];
-            self.flat_rm_preds = preds;
         }
     }
 
@@ -5056,6 +5052,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prefix = self.prefix;
         let prefix_byte = prefix & 255;
         let tblp = self.stretch_padded;
+        let tbl = self.stretch_tbl;
+        macro_rules! st {
+            ($p:expr) => {
+                unsafe { *tbl.get_unchecked($p as usize) as i32 }
+            };
+        }
         {
             unsafe {
                 let p0 = *self.ct_ptrs.get_unchecked(0);
@@ -5208,21 +5210,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
-                    *inp.add(rm_base) = self.stretch_p(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = self.stretch_p(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = self.stretch_p(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = self.stretch_p(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(rm_base + 4) = self.stretch_p(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 6) = self.stretch_p(vgetq_lane_s32::<1>(p1i));
+                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
+                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(rm_base + 6) = st!(vgetq_lane_s32::<1>(p1i));
                 } else {
-                    *inp.add(rm_base) = self.stretch_p(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = self.stretch_p(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = self.stretch_p(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = self.stretch_p(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(rm_base + 4) = self.stretch_p(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 5) = self.stretch_p(vgetq_lane_s32::<1>(p1i));
+                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
+                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(rm_base + 5) = st!(vgetq_lane_s32::<1>(p1i));
                     *inp.add(rm_base + 6) = 0;
-                    *inp.add(rm_base + 7) = self.stretch_p(vgetq_lane_s32::<3>(p1i));
+                    *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
                         let u2 = vld1q_u32(self.flat_rm_upper.as_ptr().add(off));
@@ -5236,9 +5238,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             ),
                             hi,
                         );
-                        *inp.add(21) = self.stretch_p(vgetq_lane_s32::<0>(p2i));
-                        *inp.add(20) = self.stretch_p(vgetq_lane_s32::<1>(p2i));
-                        *inp.add(22) = self.stretch_p(vgetq_lane_s32::<2>(p2i));
+                        *inp.add(21) = st!(vgetq_lane_s32::<0>(p2i));
+                        *inp.add(20) = st!(vgetq_lane_s32::<1>(p2i));
+                        *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
                     } else {
                         for i in 20..25usize {
                             *inp.add(i) = 0;
@@ -5265,18 +5267,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     if SMALL {
                         for a in 0..5usize {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = self.stretch_p(pvals[a]);
+                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
                         }
-                        *self.inputs.get_unchecked_mut(rm_base + 6) = self.stretch_p(pvals[5]);
+                        *self.inputs.get_unchecked_mut(rm_base + 6) = st!(pvals[5]);
                     } else {
                         for a in 0..8usize {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = self.stretch_p(pvals[a]);
+                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
                         }
                         if ext {
                             *self.inputs.get_unchecked_mut(rm_base + 6) = 0;
-                            *self.inputs.get_unchecked_mut(21) = self.stretch_p(pvals[8]);
-                            *self.inputs.get_unchecked_mut(20) = self.stretch_p(pvals[9]);
-                            *self.inputs.get_unchecked_mut(22) = self.stretch_p(pvals[10]);
+                            *self.inputs.get_unchecked_mut(21) = st!(pvals[8]);
+                            *self.inputs.get_unchecked_mut(20) = st!(pvals[9]);
+                            *self.inputs.get_unchecked_mut(22) = st!(pvals[10]);
                         } else {
                             for i in 20..24usize {
                                 self.inputs[i] = 0;
@@ -5375,8 +5377,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
-                    *lp = self.stretch_p(pr_a);
-                    *lp.add(1) = self.stretch_p(pr_b);
+                    *lp = st!(pr_a);
+                    *lp.add(1) = st!(pr_b);
                     *lp.add(2) = self.flat_ext_logits[0];
                     *lp.add(3) = self.flat_ext_logits[1];
                     *lp.add(4) = self.flat_ext_logits[2];
@@ -5388,8 +5390,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
-                    *lp = self.stretch_p(pr_a);
-                    *lp.add(1) = self.stretch_p(pr_b);
+                    *lp = st!(pr_a);
+                    *lp.add(1) = st!(pr_b);
                     let logits = std::slice::from_raw_parts(lp, 2);
                     let pr = self.mixer_out.as_mut().unwrap_unchecked()
                         .predict_n5_lo2_at(mout_row, logits, squash);
@@ -5420,9 +5422,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 view,
                 squash,
             );
-            let l3 = self.stretch_p(pr_c);
-            let l0 = self.stretch_p(pr_a);
-            let l1 = self.stretch_p(pr_b);
+            let l3 = st!(pr_c);
+            let l0 = st!(pr_a);
+            let l1 = st!(pr_b);
             if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
