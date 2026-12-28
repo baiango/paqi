@@ -212,11 +212,10 @@ impl Compact16 {
         let one = vdupq_n_u16(1);
         let p = vandq_u16(s, vdupq_n_u16(0x0fff));
         let n = vshrq_n_u16::<12>(s);
-        let n8 = vmovn_u16(n);
         let tbl = vld1q_u8(sched.as_ptr());
-        let idx16 = vcombine_u8(n8, n8);
-        let sh8 = vget_low_u8(vqtbl1q_u8(tbl, idx16));
-        let shift_u = vmovl_u8(sh8);
+        let idx = vreinterpretq_u8_u16(n);
+        let sh8 = vqtbl1q_u8(tbl, idx);
+        let shift_u = vandq_u16(vreinterpretq_u16_u8(sh8), vdupq_n_u16(0x00ff));
         let shift_i = vreinterpretq_s16_u16(shift_u);
         let round = vshlq_u16(one, vsubq_s16(shift_i, vreinterpretq_s16_u16(one)));
         let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
