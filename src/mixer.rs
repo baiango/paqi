@@ -598,6 +598,38 @@ impl Mixer {
         }
     }
 
+    /// Small-profile branchless gate count bump returning the direct update shift exponent.
+    #[inline(always)]
+    pub fn bump_use_count_lr_exp_small(&mut self) -> u32 {
+        debug_assert!(self.sel < self.uses.len());
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            let e: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                "mov {e:w}, #1",
+                "csinc {e:w}, {e:w}, {e:w}, hs",
+                "cmp {c:w}, #2048",
+                "csinc {e:w}, {e:w}, {e:w}, hi",
+                c = out(reg) c,
+                e = out(reg) e,
+                p = in(reg) self.uses.as_mut_ptr(),
+                i = in(reg) self.sel,
+                options(nostack)
+            );
+            e
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let u = self.bump_use_count_sel_small();
+            if u <= 2048 { 3 } else if u <= 8192 { 2 } else { 1 }
+        }
+    }
+
     /// Large-profile branchless gate count bump returning the mixer LR shift.
     #[inline(always)]
     pub fn bump_use_count_lr_large(&mut self) -> u32 {
@@ -612,9 +644,8 @@ impl Mixer {
                 "csinc {c:w}, {c:w}, {c:w}, hi",
                 "strh {c:w}, [{p}, {i}, lsl #1]",
                 "mov {s:w}, #11",
+                "csinc {s:w}, {s:w}, {s:w}, lo",
                 "cmp {c:w}, #1280",
-                "csinc {s:w}, {s:w}, {s:w}, ls",
-                "cmp {c:w}, #8192",
                 "csinc {s:w}, {s:w}, {s:w}, ls",
                 c = out(reg) c,
                 s = out(reg) s,
@@ -2148,8 +2179,8 @@ impl Mixer {
         pb: *mut i32,
         inputs: &[i32],
         bit: u32,
-        sa: u32,
-        sb: u32,
+        sa_exp: u32,
+        sb_exp: u32,
         squash: &'static [i16; 4096],
     ) -> (i32, i32) {
         #[cfg(target_arch = "aarch64")]
@@ -2193,8 +2224,8 @@ impl Mixer {
             let pra = squash_at(squash, (dota >> 16) as i32);
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let target = bit as i32 * 4096;
-            let ca = vdupq_n_s32((target - pra) << (13 - sa));
-            let cb = vdupq_n_s32((target - prb) << (13 - sb));
+            let ca = vdupq_n_s32((target - pra) << sa_exp);
+            let cb = vdupq_n_s32((target - prb) << sb_exp);
             vst1q_s32(pa, vsraq_n_s32::<13>(wa0, vmulq_s32(ca, x0)));
             vst1q_s32(pb, vsraq_n_s32::<13>(wb0, vmulq_s32(cb, x0)));
             vst1q_s32(pa.add(4), vsraq_n_s32::<13>(wa1, vmulq_s32(ca, x1)));
@@ -2220,8 +2251,8 @@ impl Mixer {
             let eb = target - prb;
             for i in 0..16usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> sa;
-                *pb.add(i) += (eb * x) >> sb;
+                *pa.add(i) += (ea * x) >> (13 - sa_exp);
+                *pb.add(i) += (eb * x) >> (13 - sb_exp);
             }
             (pra, prb)
         }
@@ -2674,8 +2705,8 @@ impl Mixer {
         pr_b: i32,
         bit: u32,
         inputs: &[i32],
-        sa: u32,
-        sb: u32,
+        sa_exp: u32,
+        sb_exp: u32,
     ) {
         let target = bit as i32 * 4096;
         let ea = target - pr_a;
@@ -2684,8 +2715,8 @@ impl Mixer {
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let va = vdupq_n_s32(ea << (13 - sa));
-            let vb = vdupq_n_s32(eb << (13 - sb));
+            let va = vdupq_n_s32(ea << sa_exp);
+            let vb = vdupq_n_s32(eb << sb_exp);
             macro_rules! upd_step {
                 ($i:expr) => {{
                     let x = vld1q_s32(xp.add($i));
@@ -2706,8 +2737,8 @@ impl Mixer {
         {
             for i in 0..16usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> sa;
-                *pb.add(i) += (eb * x) >> sb;
+                *pa.add(i) += (ea * x) >> (13 - sa_exp);
+                *pb.add(i) += (eb * x) >> (13 - sb_exp);
             }
         }
     }
@@ -3418,6 +3449,14 @@ mod tests {
                 legacy.bump_use();
                 let expect = legacy.use_count_sel();
                 assert_eq!(fused.bump_use_count_sel_small(), expect as u32, "small sel={sel} start={start}");
+                assert_eq!(fused.uses[sel], legacy.uses[sel]);
+                assert_eq!(fused.uses[sel], expect);
+                fused.uses[sel] = start;
+                legacy.uses[sel] = start;
+                legacy.bump_use();
+                let expect = legacy.use_count_sel();
+                let expect_exp = if expect <= 2048 { 3 } else if expect <= 8192 { 2 } else { 1 };
+                assert_eq!(fused.bump_use_count_lr_exp_small(), expect_exp, "exp sel={sel} start={start}");
                 assert_eq!(fused.uses[sel], legacy.uses[sel]);
                 assert_eq!(fused.uses[sel], expect);
                 fused.uses[sel] = start;
