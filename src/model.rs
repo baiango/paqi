@@ -6177,39 +6177,52 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *dst.add(7) = 0;
                 }
             } else if ext {
-                macro_rules! rm_end_ext {
-                    ($a:expr, $mode:expr) => {{
-                        let a = $a;
+                macro_rules! rm_res_ext {
+                    ($a:expr) => {{
                         unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            let upd = match $mode {
-                                0 => do_update,
-                                1 => half_upd,
-                                _ => half_odd_upd,
-                            };
-                            if upd {
-                                let r = (byte as usize + 256 - pred) & 255;
-                                let row_ptr = *bases.add(a) as *mut u16;
-                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                flat_rm_cdf_add(row, r + 1);
-                            }
-                            *dst.add(a) = flat_s(byte_i - pred as i32) as i8 as u8;
+                            let pred = (*preds.add($a) & 255) as usize;
+                            *dst.add($a) =
+                                ((byte as usize + 256 - pred) & 255) as u8;
                         }
                     }};
                 }
-                rm_end_ext!(0, 2);
-                rm_end_ext!(1, 2);
-                rm_end_ext!(2, 1);
-                rm_end_ext!(3, 2);
-                rm_end_ext!(4, 2);
-                rm_end_ext!(5, 2);
+                rm_res_ext!(0);
+                rm_res_ext!(1);
+                rm_res_ext!(2);
+                rm_res_ext!(3);
+                rm_res_ext!(4);
+                rm_res_ext!(5);
                 unsafe {
                     *dst.add(6) = 0;
                 }
-                rm_end_ext!(7, 0);
-                rm_end_ext!(8, 2);
-                rm_end_ext!(9, 1);
-                rm_end_ext!(10, 1);
+                rm_res_ext!(7);
+                rm_res_ext!(8);
+                rm_res_ext!(9);
+                rm_res_ext!(10);
+                macro_rules! rm_upd_ext {
+                    ($a:expr) => {{
+                        unsafe {
+                            let r = *dst.add($a) as usize;
+                            let row_ptr = *bases.add($a) as *mut u16;
+                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                            flat_rm_cdf_add(row, r + 1);
+                        }
+                    }};
+                }
+                if odd_byte {
+                    rm_upd_ext!(0);
+                    rm_upd_ext!(1);
+                    rm_upd_ext!(3);
+                    rm_upd_ext!(4);
+                    rm_upd_ext!(5);
+                    rm_upd_ext!(7);
+                    rm_upd_ext!(8);
+                } else {
+                    rm_upd_ext!(2);
+                    rm_upd_ext!(7);
+                    rm_upd_ext!(9);
+                    rm_upd_ext!(10);
+                }
             } else {
                 for a in 0..upd_maps {
                     unsafe {
