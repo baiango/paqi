@@ -1786,6 +1786,7 @@ pub struct Model<
     small28: bool,
     fit_rows: usize,
     newest_w: i32,
+    tile_stride: usize,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
     tile14_w: Vec<i32>,
@@ -1957,8 +1958,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             small28,
             fit_rows,
             newest_w,
+            tile_stride: if small28 { TILE14_STRIDE } else { 17 },
             flat_res_pbyte: 0,
-            t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 11] },
+            t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 12] },
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
@@ -2153,7 +2155,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.layout_channels = channels as u8;
         self.layout_width = width;
         self.use_ext = !self.small28 && channels == 3;
-        let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
+        let cols = (width + self.tile_stride - 1) / self.tile_stride;
         let slots = cols * 3;
         self.tile14_w = vec![0i32; slots * TILE14_B_LEN];
         self.tile14_tot_a = vec![[0i32; TILE14_GA_LEN]; slots];
@@ -2198,7 +2200,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !self.small28 {
-            3
+            if ci == 0 { 2 } else { 3 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !self.small28 || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
@@ -3471,7 +3473,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         {
             let ch_t = c.min(2);
-            let tx = x / TILE14_STRIDE;
+            let tx = x / self.tile_stride;
             let slot = tx * 3 + ch_t;
             let nf = match ch_t {
                 0 => 18,
@@ -3736,13 +3738,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 if ch_t == 2 {
                     let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
-                    let p2_ur = if y > 0 && x + 1 < img.width as usize {
-                        f.get(xi + 1, yi - 1, 0) as i32
-                    } else { 0 };
                     let p2_uu = if y >= 2 { f.get(xi, yi - 2, 0) as i32 } else { 0 };
-                    self.tile14_cur_feat[nfe] = flat_s(p2_ur - p2_l);
-                    self.tile14_cur_feat[nfe + 1] = flat_s(p2_uu - p2_l);
-                    nfe += 2;
+                    if self.small28 {
+                        let p2_ur = if y > 0 && x + 1 < img.width as usize {
+                            f.get(xi + 1, yi - 1, 0) as i32
+                        } else { 0 };
+                        self.tile14_cur_feat[nfe] = flat_s(p2_ur - p2_l);
+                        self.tile14_cur_feat[nfe + 1] = flat_s(p2_uu - p2_l);
+                        nfe += 2;
+                    } else {
+                        self.tile14_cur_feat[nfe] = flat_s(p2_uu - p2_l);
+                        nfe += 1;
+                        let g_l = if x > 0 { f.get(xi - 1, yi, 1) as i32 } else { 0 };
+                        let g_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 1) as i32 } else { 0 };
+                        self.tile14_cur_feat[nfe] = flat_s(g_lul - g_l);
+                        nfe += 1;
+                    }
                 }
                 if !self.small28 && ch_t == 2 {
                     let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
@@ -3989,15 +4000,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     1 + (dgrad <= 0) as usize
                 };
             }
+            let tp = self.flat_tile_pred as usize;
+            let sel2_q = if self.small28 { self.med_q as usize & 15 } else { (tp >> 5) & 15 };
             self.sel2_base =
-                ((((self.ch * 16 + (self.med_q as usize & 15)) * 4 + act_sel) * 4
+                ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
                     + orient_sel)
                     * 2
                     + dep_sel)
                     * 8;
             self.sel3_base = (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
-            self.out_fine_base = ((((self.ch * 4 + gs) * 4 + act_u) * 4
-                + self.flat_plateau as usize)
+            let plat_sel = if self.small28 { self.flat_plateau as usize } else { (tp >> 2) & 3 };
+            let out_act = if self.small28 { act_u } else { (tp >> 4) & 3 };
+            self.out_fine_base = ((((self.ch * 4 + gs) * 4 + out_act) * 4
+                + plat_sel)
                 * 4
                 + pst)
                 * 8;
@@ -4869,13 +4884,15 @@ mod tests {
         assert!(small.small28);
         assert_eq!(small.fit_rows, 14);
         assert_eq!(small.newest_w, 2);
+        assert_eq!(small.tile_stride, 32);
         assert_eq!(small.t17_shift, [10, 10, 12]);
         let mut large =
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(2_000_000);
         assert!(!large.small28);
         assert_eq!(large.fit_rows, 11);
         assert_eq!(large.newest_w, 3);
-        assert_eq!(large.t17_shift, [10, 11, 11]);
+        assert_eq!(large.tile_stride, 17);
+        assert_eq!(large.t17_shift, [10, 11, 12]);
 
         let (w, h) = (8usize, 4usize);
         let samples: Vec<u16> = (0..w * h * 3)
