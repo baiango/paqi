@@ -5969,16 +5969,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }};
                 }
                 rm_end_ext!(0, 1, true);
-                rm_end_ext!(1, 2, true);
+                rm_end_ext!(1, 2, false);
                 rm_end_ext!(2, 1, false);
                 rm_end_ext!(3, 2, false);
                 rm_end_ext!(4, 2, false);
-                rm_end_ext!(5, 2, true);
+                rm_end_ext!(5, 2, false);
                 unsafe {
                     *dst.add(6) = 0;
                 }
                 rm_end_ext!(7, 0, false);
-                rm_end_ext!(8, 1, true);
+                rm_end_ext!(8, 1, false);
                 rm_end_ext!(9, 1, false);
                 rm_end_ext!(10, 1, false);
             } else {
