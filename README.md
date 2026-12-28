@@ -7,7 +7,8 @@ result with a binary arithmetic coder.
 
 * Strong ratios: typically **35–42 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
-* **Predictor experts:** 30 predictor slots feed the same single mixer.
+* **Flat-top5 default profile:** five predictor experts and a causal per-tile
+  linear predictor feed a logistic mixer, with compact residual/context maps.
   Pixels stay raw (no residual coding) and no side map is stored.
 * Lossless and verifiable: pixel containers carry a CRC32 of the image data;
   JPEG transcodes reconstruct the original file byte-for-byte.
@@ -41,8 +42,8 @@ cargo build --release
 # force the 2D pixel model for a JPEG instead
 ./target/release/paqi compress photo.jpg -o photo.paq --pixels
 
-# flat-content profile: dedicated flat predictor set + RGB plateau route
-./target/release/paqi compress flat_render.png --config flat -o flat_render.paq --verify
+# flat-top5 is the default image profile
+./target/release/paqi compress flat_render.png -o flat_render.paq --verify
 
 # inspect a file
 ./target/release/paqi info photo.paq
@@ -72,7 +73,7 @@ Example output:
 
 ```
 input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
-model   fixed path, 20 contexts + 30 predictors, lr 2^-12, count limit 15, colour G / R-G / B-G
+model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour G / R-G / B-G
 output  photo.paq  553415 bytes  (7.51 bpp, 31.3% of raw)
 png     855236 bytes  (11.60 bpp, 64.7% of PNG, input file)
 time    load 0.01s, encode 3.9s (0.15 Mpx/s)
@@ -87,18 +88,18 @@ Options:
 | `--pixels` | force pixel-model coding for JPEG input |
 | `--verify` | decode in memory and compare bit-for-bit |
 | `--compare-png` | also report a PNG baseline and the ratio |
-| `--config <name>` | input profile: `default` (image), `flat` (flat-content image profile), or `av2` (AVM OBU → PAQI) |
+| `--config <name>` | input profile: `flat-top5` (default image profile) or `av2` (AVM OBU → PAQI) |
 | `--dav2d <path>` | patched `dav2d` CLI (AV2 profile) |
 | `--dav2d-libdir <path>` | directory containing `libdav2d` (AV2 profile) |
 | `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
-The default image CLI path uses 8-bit `G / R-G / B-G`, the balanced model,
-exact verified structural shortcuts, and layout-gated RGBA alpha shortcuts
-without a content heuristic. `--config flat` opts into the separate kind-7 flat
-profile with its own flat predictor experts and RGB flat-region plateau route
-for flat/3D-rendered content; `.paq` headers are self-describing, so
+The image path uses 8-bit `G / R-G / B-G` and the **flat-top5** profile by
+default: five predictor experts, compact residual/context models, and a causal
+per-tile linear predictor, with exact verified structural shortcuts and
+layout-gated RGBA alpha shortcuts. `.paq` headers are self-describing, so
 decompression needs no profile option. Explicit colour modes and legacy models
-remain available only through the library API for tests.
+remain available only through the library API for tests. The `default` and
+`flat` image profiles have been removed.
 
 The compressor is also a library:
 
@@ -144,13 +145,11 @@ Rust `image` crate's PNG encoder. `xz -9` was run on the raw 3-byte pixels.
 Ratios are content dependent, but the fixed model beats PNG and xz on the
 photos and graphics used here and is competitive with JXL on the photo set.
 
-Speed is the usual context-mixing trade-off: roughly **0.06–0.15 megapixels per
-second** on an Apple M4, single-threaded (a 768×512 RGB image takes a few
-seconds). Effort is fixed at one balanced preset — there is no level switch to
-tune, so every run has the same cost and the same output. The fixed path uses
-20 active context slots and 30 predictor slots; peak memory is roughly
-100–120 MB for a 768×512 photo, and the context tables scale with the image
-size.
+Speed is the usual context-mixing trade-off, single-threaded on one core per
+image. Effort is fixed at one preset — the flat-top5 default — with no level
+switch to tune, so every run has the same cost and the same output. Peak memory
+for a 768×512 photo is roughly 100–120 MB, and the context tables scale with
+the image size.
 
 Low-contrast benchmark (fixed eight-file corpus: four 1600×900 RGBA
 visual-novel backgrounds plus synthetic low-contrast gradients and a uniform
@@ -191,8 +190,8 @@ file I/O; CPU time is the aggregate user+system time of the worker processes.
 | LPCB | 107 | 3,462,571,880 | 1,104,280,779 | 1568.790 | 15187.398 | 1691.873 | 15410.359 |
 | UCID | 1,338 | 789,204,582 | 383,683,947 | 359.450 | 3469.322 | 363.147 | 3501.397 |
 
-The earlier 24-image Kodak total in Results predates the current default
-profile; this table measures the current default profile.
+The earlier 24-image Kodak total in Results predates the current flat-top5
+default; this table measures an earlier default profile.
 
 ## How it works
 

@@ -1666,14 +1666,9 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageProfile {
-    /// Default balanced path: kind-6 alpha shortcuts when eligible, otherwise v18.
+    /// Default flat-top5 image profile: dedicated flat predictor set, five
+    /// predictors, modular chroma and residual-distance modelling.
     #[default]
-    Default,
-    /// Explicit flat-image profile: dedicated kind-8 flat predictor set plus
-    /// the RGB flat-region plateau route.
-    Flat,
-    /// Dedicated flat profile restricted to four context models and five
-    /// predictors, with modular chroma and residual-distance modelling.
     FlatTop5,
 }
 
@@ -1692,34 +1687,74 @@ impl Default for EncodeOptions {
     }
 }
 
-/// Encode a raw image into a `.paq` container.
+/// Encode a raw image into a `.paq` container with the default flat-top5 profile.
 pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result<Vec<u8>, String> {
-    encode_with(img, opts, suggest_ext, Tuning::default())
+    encode_with(img, opts, suggest_ext, Tuning::level(2))
 }
 
 /// Encode with explicit model tuning (the tuning is stored in the header).
 ///
-/// Default `Auto` encodes always use the single universal version-12 path:
-/// fixed colour transform, fixed 26/30/59 model geometry, all-zero feature
-/// header, and adaptive causal reference predictors. Explicit non-`Auto`
-/// colour modes and legacy `format_version` values remain available for
-/// library compatibility tests.
+/// Current level-2 `Auto` 8-bit encodes use the default flat-top5 profile:
+/// verified structural shortcuts are tried first, then the dedicated kind-8
+/// flat predictor set with five predictors and residual-distance modelling.
+/// Explicit non-`Auto` colour modes and legacy `format_version` values remain
+/// available for library compatibility tests.
 pub fn encode_with(
     img: &ImageData,
     opts: EncodeOptions,
     suggest_ext: &str,
     tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
-    encode_with_profile(img, opts, suggest_ext, tuning, ImageProfile::Default)
+    encode_with_profile(img, opts, suggest_ext, tuning, ImageProfile::FlatTop5)
 }
 
-/// Encode with an explicit image profile (`Default` or `Flat`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncodeRoute {
+    FlatTop5,
+    #[cfg(test)]
+    LegacyDefault,
+    #[cfg(test)]
+    LegacyFlat,
+}
+
+/// Encode with the default flat-top5 image profile.
 pub fn encode_with_profile(
     img: &ImageData,
     opts: EncodeOptions,
     suggest_ext: &str,
-    mut tuning: Tuning,
+    tuning: Tuning,
     profile: ImageProfile,
+) -> Result<Vec<u8>, String> {
+    let ImageProfile::FlatTop5 = profile;
+    encode_with_route(img, opts, suggest_ext, tuning, EncodeRoute::FlatTop5)
+}
+
+#[cfg(test)]
+fn encode_legacy_default(
+    img: &ImageData,
+    opts: EncodeOptions,
+    suggest_ext: &str,
+    tuning: Tuning,
+) -> Result<Vec<u8>, String> {
+    encode_with_route(img, opts, suggest_ext, tuning, EncodeRoute::LegacyDefault)
+}
+
+#[cfg(test)]
+fn encode_legacy_flat(
+    img: &ImageData,
+    opts: EncodeOptions,
+    suggest_ext: &str,
+    tuning: Tuning,
+) -> Result<Vec<u8>, String> {
+    encode_with_route(img, opts, suggest_ext, tuning, EncodeRoute::LegacyFlat)
+}
+
+fn encode_with_route(
+    img: &ImageData,
+    opts: EncodeOptions,
+    suggest_ext: &str,
+    mut tuning: Tuning,
+    route: EncodeRoute,
 ) -> Result<Vec<u8>, String> {
     validate(img)?;
     if tuning.format_version >= VERSION {
@@ -1727,47 +1762,44 @@ pub fn encode_with_profile(
             if let Some((kind, payload)) = select_structural(img, tuning) {
                 return encode_structural(img, kind, payload, suggest_ext, tuning);
             }
-            match profile {
-                ImageProfile::Default => {
-                    if let Some(mask) = select_kind6_mask(img) {
-                        return encode_kind6(img, suggest_ext, tuning, mask);
-                    }
+            #[cfg(test)]
+            let legacy_default = route == EncodeRoute::LegacyDefault;
+            #[cfg(not(test))]
+            let legacy_default = false;
+            if legacy_default {
+                if let Some(mask) = select_kind6_mask(img) {
+                    return encode_kind6(img, suggest_ext, tuning, mask);
                 }
-                ImageProfile::Flat | ImageProfile::FlatTop5 => {
-                    if let Some(mask) = select_flat_mask(img) {
-                        let mut fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
-                            | FLAT_JOINT_FEATURE
-                            | (5 << FLAT_REV_SHIFT);
-                        if profile == ImageProfile::FlatTop5 {
-                            fm = (fm & !FLAT_REV_MASK) | (7 << FLAT_REV_SHIFT);
-                            fm |= FLAT_TOP5_DEDICATED_FEATURE
-                                | FLAT_TOP5_V2_FEATURE
-                                | FLAT_TOP5_V3_FEATURE
-                                | FLAT_TOP5_V4_FEATURE
-                                | FLAT_TOP5_V5_FEATURE
-                                | FLAT_TOP5_V6_FEATURE
-                                | FLAT_TOP5_V7_FEATURE
-                                | FLAT_TOP5_V8_FEATURE
-                                | FLAT_TOP5_V9_FEATURE
-                                | FLAT_TOP5_V10_FEATURE
-                                | FLAT_TOP5_V11_FEATURE
-                                | FLAT_TOP5_V12_FEATURE
-                                | FLAT_TOP5_V13_FEATURE
-                                | FLAT_TOP5_V14_FEATURE
-                                | FLAT_TOP5_V15_FEATURE
-                                | FLAT_TOP5_V16_FEATURE
-                                | FLAT_TOP5_V17_FEATURE
-                                | FLAT_TOP5_V18_FEATURE
-                                | FLAT_TOP5_V19_FEATURE
-                                | FLAT_TOP5_V20_FEATURE
-                                | FLAT_TOP5_V21_FEATURE;
-                        }
-                        if profile == ImageProfile::FlatTop5 {
-                            return encode_flat_top5_profile(img, suggest_ext, tuning, fm);
-                        }
-                        return encode_flat_v2(img, suggest_ext, tuning, fm);
-                    }
+            } else if let Some(mask) = select_flat_mask(img) {
+                let mut fm = (mask & ALPHA_FEATURES_IMPLEMENTED)
+                    | FLAT_JOINT_FEATURE
+                    | (5 << FLAT_REV_SHIFT);
+                if route == EncodeRoute::FlatTop5 {
+                    fm = (fm & !FLAT_REV_MASK) | (7 << FLAT_REV_SHIFT);
+                    fm |= FLAT_TOP5_DEDICATED_FEATURE
+                        | FLAT_TOP5_V2_FEATURE
+                        | FLAT_TOP5_V3_FEATURE
+                        | FLAT_TOP5_V4_FEATURE
+                        | FLAT_TOP5_V5_FEATURE
+                        | FLAT_TOP5_V6_FEATURE
+                        | FLAT_TOP5_V7_FEATURE
+                        | FLAT_TOP5_V8_FEATURE
+                        | FLAT_TOP5_V9_FEATURE
+                        | FLAT_TOP5_V10_FEATURE
+                        | FLAT_TOP5_V11_FEATURE
+                        | FLAT_TOP5_V12_FEATURE
+                        | FLAT_TOP5_V13_FEATURE
+                        | FLAT_TOP5_V14_FEATURE
+                        | FLAT_TOP5_V15_FEATURE
+                        | FLAT_TOP5_V16_FEATURE
+                        | FLAT_TOP5_V17_FEATURE
+                        | FLAT_TOP5_V18_FEATURE
+                        | FLAT_TOP5_V19_FEATURE
+                        | FLAT_TOP5_V20_FEATURE
+                        | FLAT_TOP5_V21_FEATURE;
+                    return encode_flat_top5_profile(img, suggest_ext, tuning, fm);
                 }
+                return encode_flat_v2(img, suggest_ext, tuning, fm);
             }
         }
         // Only current Auto level-2 8-bit requests above may select v19. Every
@@ -4296,7 +4328,7 @@ mod tests {
     #[test]
     fn v19_kind6_selection_and_header_scaffold() {
         let ok = v19_route_image(24, 16, false);
-        let coded = encode_with(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        let coded = encode_legacy_default(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(coded[5], 19);
         assert_eq!(coded[30], KIND_ALPHA);
         assert_eq!(
@@ -4317,13 +4349,13 @@ mod tests {
         assert_eq!(back, ok);
         assert_eq!(h2.kind, KIND_ALPHA);
         assert_eq!(h2.feature_mask, 0x1e);
-        let coded2 = encode_with(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        let coded2 = encode_legacy_default(&ok, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(coded, coded2, "deterministic kind-6 encode");
 
         // All-opaque RGBA with changing green selects R06 alone.
         let opaque = v19_route_image(24, 16, true);
         let coded_op =
-            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+            encode_legacy_default(&opaque, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(coded_op[5], 19);
         let hop = read_header(&coded_op).unwrap();
         assert_eq!(hop.kind, KIND_ALPHA);
@@ -4336,7 +4368,7 @@ mod tests {
             px[1] = 77;
         }
         let cf =
-            encode_with(&flat_green, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+            encode_legacy_default(&flat_green, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(cf[5], 19);
         let hcf = read_header(&cf).unwrap();
         assert_eq!(hcf.kind, KIND_ALPHA);
@@ -4350,14 +4382,14 @@ mod tests {
             }
         }
         let ct =
-            encode_with(&translucent, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+            encode_legacy_default(&translucent, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(ct[5], 19);
         assert_eq!(read_header(&ct).unwrap().kind, KIND_ALPHA);
         assert_eq!(decode(&ct).unwrap().0, translucent);
 
         let small = v19_route_image(3, 16, true);
         assert_eq!(
-            encode_with(&small, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
+            encode_legacy_default(&small, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
             18
         );
         let rgb: ImageData = {
@@ -4380,17 +4412,17 @@ mod tests {
             }
         };
         assert_eq!(
-            encode_with(&rgb, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
+            encode_legacy_default(&rgb, EncodeOptions::default(), "png", Tuning::level(2)).unwrap()[5],
             18
         );
         // Only level-2 requests are routed to v19; default/other levels fall
         // back to v18.
         assert_eq!(
-            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::default()).unwrap()[5],
+            encode_legacy_default(&opaque, EncodeOptions::default(), "png", Tuning::default()).unwrap()[5],
             18
         );
         assert_eq!(
-            encode_with(&opaque, EncodeOptions::default(), "png", Tuning::level(1)).unwrap()[5],
+            encode_legacy_default(&opaque, EncodeOptions::default(), "png", Tuning::level(1)).unwrap()[5],
             18
         );
     }
@@ -4428,7 +4460,7 @@ mod tests {
     #[test]
     fn v19_kind6_header_rejections() {
         let img = v19_route_image(24, 16, false);
-        let good = encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
+        let good = encode_legacy_default(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert!(read_header(&good).is_ok());
         let reject = |mutate: &dyn Fn(&mut Vec<u8>)| {
             let mut bad = good.clone();
@@ -4485,22 +4517,16 @@ mod tests {
     }
 
     #[test]
-    fn flat_profile_roundtrip_and_default_unchanged() {
+    fn flat_top5_default_and_legacy_flat_compat() {
         let img = v19_route_image(24, 16, false);
         let dflt = encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(dflt[5], 19);
         let dh = read_header(&dflt).unwrap();
-        assert_eq!(dh.kind, KIND_ALPHA);
-        assert_eq!(dh.feature_mask & RGB_FLAT_FEATURE, 0);
+        assert_eq!(dh.kind, KIND_FLAT_V2);
+        assert_ne!(dh.feature_mask & FLAT_TOP5_V21_FEATURE, 0);
+        assert_eq!(decode(&dflt).unwrap().0, img);
 
-        let flat = encode_with_profile(
-            &img,
-            EncodeOptions::default(),
-            "png",
-            Tuning::level(2),
-            ImageProfile::Flat,
-        )
-        .unwrap();
+        let flat = encode_legacy_flat(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         assert_eq!(flat[5], 19);
         let fh = read_header(&flat).unwrap();
         assert_eq!(fh.kind, KIND_FLAT_V2);
@@ -4518,14 +4544,8 @@ mod tests {
         );
 
         let opaque = v19_route_image(24, 16, true);
-        let fro = encode_with_profile(
-            &opaque,
-            EncodeOptions::default(),
-            "png",
-            Tuning::level(2),
-            ImageProfile::Flat,
-        )
-        .unwrap();
+        let fro =
+            encode_legacy_flat(&opaque, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         let oh = read_header(&fro).unwrap();
         assert_eq!(oh.kind, KIND_FLAT_V2);
         assert_eq!(
@@ -4553,23 +4573,14 @@ mod tests {
                 samples: s,
             }
         };
-        let frgb = encode_with_profile(
-            &rgb,
-            EncodeOptions::default(),
-            "png",
-            Tuning::level(2),
-            ImageProfile::Flat,
-        )
-        .unwrap();
+        let frgb =
+            encode_legacy_flat(&rgb, EncodeOptions::default(), "png", Tuning::level(2)).unwrap();
         let rh = read_header(&frgb).unwrap();
         assert_eq!(rh.kind, KIND_FLAT_V2);
-        assert_eq!(
-            rh.feature_mask,
-            FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT)
-        );
+        assert_eq!(rh.feature_mask, FLAT_JOINT_FEATURE | (5 << FLAT_REV_SHIFT));
         assert_eq!(decode(&frgb).unwrap().0, rgb);
 
-        // Default encode_with remains the default profile.
+        // Default encode_with produces the flat-top5 profile.
         assert_eq!(
             encode_with(&img, EncodeOptions::default(), "png", Tuning::level(2)).unwrap(),
             dflt

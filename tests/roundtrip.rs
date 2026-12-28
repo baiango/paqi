@@ -270,10 +270,10 @@ fn version_eight_streams_decode_on_the_legacy_path() {
     assert_eq!(header.tuning.format_version, 8);
 
     let current = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
-    assert_eq!(current[5], 18);
+    assert_eq!(current[5], 19);
     assert_ne!(
         current, coded,
-        "v18 model semantics must change the payload"
+        "current model semantics must change the payload"
     );
 }
 
@@ -470,7 +470,7 @@ fn default_encoding_never_selects_aligned_colour() {
     assert_eq!(find_horizontal_shift(&img, 2), 6);
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let h = codec::read_header(&coded).unwrap();
-    assert_eq!(coded[5], 18);
+    assert_eq!(coded[5], 19);
     assert_eq!(h.color, ColorMode::Diff);
     assert_eq!(h.align, None);
     let (back, _) = codec::decode(&coded).unwrap();

@@ -4,7 +4,7 @@ mod av2;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use paqi::codec::{self, EncodeOptions, ImageProfile};
+use paqi::codec::{self, EncodeOptions};
 use paqi::image::{self, ColorMode};
 use paqi::jpeg;
 use paqi::model::Tuning;
@@ -19,17 +19,16 @@ USAGE:
   paqi decompress <file.paqi> [-o <out.y4m>]
   paqi info <file.paq>
 
-Every image uses the fixed G / R-G / B-G 8-bit colour path. The default
-profile selects the balanced image model; --config flat enables the separate
-flat-content predictor set and RGB plateau route. Containers are self-describing,
-so decompression needs no profile flag.
+Every image uses the fixed G / R-G / B-G 8-bit colour path and the flat-top5
+image profile by default. Containers are self-describing, so decompression
+needs no profile flag.
 
 OPTIONS:
   -o, --output <path>   output file
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
-      --config <name>   input profile: default (image), flat (flat predictor set), flat-top5 (flat + top 5 predictors), or av2 (AVM OBU -> PAQI)
+      --config <name>   input profile: flat-top5 (default image profile) or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
@@ -77,8 +76,6 @@ fn run() -> Result<(), String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigKind {
-    Default,
-    Flat,
     FlatTop5,
     Av2,
 }
@@ -100,7 +97,7 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
-    let mut config = ConfigKind::Default;
+    let mut config = ConfigKind::FlatTop5;
     let mut av2_cli = av2::Av2CliPaths::default();
     let mut i = 0;
     while i < args.len() {
@@ -118,20 +115,14 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
             "--config" | "--profile" => {
                 i += 1;
                 config = match args.get(i).map(String::as_str) {
-                    Some("default") => ConfigKind::Default,
-                    Some("flat") => ConfigKind::Flat,
                     Some("flat-top5") => ConfigKind::FlatTop5,
                     Some("av2") => ConfigKind::Av2,
                     Some(other) => {
                         return Err(format!(
-                            "unknown config '{other}' (expected default, flat, flat-top5, or av2)"
+                            "unknown config '{other}' (expected flat-top5 or av2)"
                         ))
                     }
-                    None => {
-                        return Err(
-                            "--config needs a name (default, flat, flat-top5, or av2)".into(),
-                        )
-                    }
+                    None => return Err("--config needs a name (flat-top5 or av2)".into()),
                 };
             }
             "--dav2d" => {
@@ -193,10 +184,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     if a.config == ConfigKind::Av2 {
         return compress_av2(&a);
     }
-    if !matches!(a.config, ConfigKind::Flat | ConfigKind::FlatTop5)
-        && !a.pixels
-        && is_jpeg_file(&a.input)
-    {
+    if !a.pixels && is_jpeg_file(&a.input) {
         let raw = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
         if jpeg::is_jpeg(&raw) {
             return compress_jpeg(&a, raw);
@@ -206,7 +194,7 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let img = image::load(&a.input)?;
     let load_time = t0.elapsed();
     let raw_bytes = img.samples.len() * (img.bits as usize / 8);
-    // One fixed preset: the balanced model, same for every image.
+    // One fixed preset: the default flat-top5 model, same for every image.
     let tuning = Tuning::level(2);
     println!(
         "input   {}  ({}x{}, {} channel{}, {} bit, {:.2} MiB)",
@@ -218,33 +206,16 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         img.bits,
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
-    let profile_label = match a.config {
-        ConfigKind::Flat => "flat profile",
-        ConfigKind::FlatTop5 => "flat profile + top 5 predictors",
-        _ => "fixed path",
-    };
-    let pred_label = if a.config == ConfigKind::FlatTop5 {
-        "5 predictors"
-    } else {
-        "30 predictors"
-    };
     println!(
-        "model   {}, {} contexts + {}, lr 2^-{}, count limit {}, colour {}",
-        profile_label,
+        "model   flat-top5 profile, {} contexts + 5 predictors, lr 2^-{}, count limit {}, colour {}",
         tuning.model_mask.count_ones() + 6,
-        pred_label,
         tuning.lr_shift,
         tuning.limit,
         color_name(ColorMode::Auto.resolved(img.channels, img.bits))
     );
 
-    let profile = match a.config {
-        ConfigKind::Flat => ImageProfile::Flat,
-        ConfigKind::FlatTop5 => ImageProfile::FlatTop5,
-        _ => ImageProfile::Default,
-    };
     let t1 = Instant::now();
-    let coded = codec::encode_with_profile(&img, a.opts, suggest_ext(&a.input), tuning, profile)?;
+    let coded = codec::encode_with(&img, a.opts, suggest_ext(&a.input), tuning)?;
     let enc_time = t1.elapsed();
 
     std::fs::write(&a.output, &coded).map_err(|e| format!("{}: {e}", a.output.display()))?;
