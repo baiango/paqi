@@ -3628,7 +3628,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_y = y as u32;
         self.cur_c = c as u8;
         self.flat_rm_bypass = false;
-        if x == 0 && c == 0 {
+        if !INT && x == 0 && c == 0 {
             self.tile14_begin_row(y);
         }
         let f = Frame::new(img);
@@ -3703,7 +3703,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             (l, ul)
         };
         let sat_r = c == 1
-            && x > 0
+            && (INT || x > 0)
             && {
                 let rr = self.src_cache.l & 255;
                 rr == 0 || rr == 255
@@ -3797,7 +3797,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_dep = (activity == 0) as u8;
         self.flat_res_base = (c * 32 + transfer_act as usize) << 5;
 
-        let v7_blue_interior = c == 2 && x > 0 && y > 0;
+        let v7_blue_interior = c == 2 && (INT || x > 0) && (INT || y > 0);
         let (b7_er, b7_eg, b7_med) = if v7_blue_interior {
             let med_raw = self.src_cache.med;
             (
@@ -3814,7 +3814,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 & 0x00ff_0000)
                 == 0;
         let v13_blue_flat4 = v13_blue_flat3
-            && x + 1 < img.width as usize
+            && (INT || x + 1 < img.width as usize)
             && (self.src_cache.l ^ self.src_cache.ur) & 0x00ff_0000 == 0;
 
         // Four active context models: slot 12 (cross-channel), slot 1
@@ -3989,9 +3989,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if c == 2 {
             self.hashes[13] = mix2(salt, (pc2_cur << 8) | pc_cur);
         } else if c == 1 {
-            if x > 0
-                && y > 0
-                && x + 1 < img.width as usize
+            if (INT || x > 0)
+                && (INT || y > 0)
+                && (INT || x + 1 < img.width as usize)
                 && activity == 0
                 && !sat_r
             {
@@ -4038,7 +4038,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pc_u = pc_cur & 255;
             let pc_l = pc_left & 255;
             if c == 1 {
-                let pc_ur = if y > 0 && x + 1 < img.width as usize {
+                let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                     getw(1, -1, 0) as u32
                 } else {
                     ur & 255
@@ -4184,7 +4184,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let p1 = out(qmid / 2 + sp_d / 2);
         self.pred_bytes[0] = p0 as u8;
         self.pred_bytes[1] = p1 as u8;
-        let mut p16 = if c < 3 && x >= 2 && y >= 2 {
+        let mut p16 = if c < 3 && (INT || x >= 2) && (INT || y >= 2) {
             if all_eq {
                 l
             } else {
@@ -4244,7 +4244,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let mut blue_eg = 0i32;
         let mut blue_red_only = false;
-        let p21 = if c == 2 && x > 0 && y > 0 {
+        let p21 = if c == 2 && (INT || x > 0) && (INT || y > 0) {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
             let (er, blue_med, eg) = if v7_blue_interior {
@@ -4274,20 +4274,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             cc_horiz
         };
         if c == 2
-            && x > 0
-            && y > 0
+            && (INT || x > 0)
+            && (INT || y > 0)
             && activity == 0
             && p16 == l
         {
             if blue_eg != 0 {
                 p16 = flat_b(l32 - blue_eg.signum()) as u32;
-            } else if ur != l && x + 1 < img.width as usize {
+            } else if ur != l && (INT || x + 1 < img.width as usize) {
                 p16 = flat_b(l32 + flat_s(ur32 - l32).signum()) as u32;
             }
         }
         if c == 2
-            && x > 0
-            && y > 0
+            && (INT || x > 0)
+            && (INT || y > 0)
             && activity != 0
             && b7_eg.abs() == 1
             && b7_er != 0
@@ -4297,8 +4297,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             p16 = flat_b(b7_med - pc_cur as i32) as u32;
         }
         if c == 1
-            && x > 0
-            && y > 0
+            && (INT || x > 0)
+            && (INT || y > 0)
             && !sat_r
             && activity == 0
             && p16 == l
@@ -4334,9 +4334,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             c8(u32 + 3 * (l32 - ul32) / 4)
         };
-        let p10a_apply = x > 0
-            && y > 0
-            && x + 1 < img.width as usize
+        let p10a_apply = (INT || x > 0)
+            && (INT || y > 0)
+            && (INT || x + 1 < img.width as usize)
             && c < 2
             && activity == 0
             && ur != l;
@@ -4351,9 +4351,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             old23
         };
         let p11a_apply = c == 0
-            && x >= 2
-            && y >= 2
-            && x + 1 < img.width as usize
+            && (INT || x >= 2)
+            && (INT || y >= 2)
+            && (INT || x + 1 < img.width as usize)
             && activity == 0
             && ur == l
             && ll != l;
@@ -4364,7 +4364,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let mut left_exact = false;
         let mut best_cost_out = 255i32;
-        let p23 = if c == 2 && x > 0 && y > 0 && x + 1 < img.width as usize {
+        let p23 = if c == 2 && (INT || x > 0) && (INT || y > 0) && (INT || x + 1 < img.width as usize) {
             let g0 = pc_cur as i32;
             let d0 = pc2_cur as i32;
             let (g_l, d_l) = (pc_left as i32, pc2_left as i32);
@@ -4496,7 +4496,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
-                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                            let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(10) = flat_s(raw_gu - raw_gl);
                             *fp.add(11) = flat_s(raw_gul - raw_gl);
                             *fp.add(12) = flat_s(raw_gur - raw_gl);
@@ -4505,19 +4505,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
-                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
+                            let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                             *fp.add(14) = flat_s(c2l - c2u);
                             *fp.add(15) = flat_s(c2ul - c2l);
                             *fp.add(16) = flat_s(c2ur - c2l);
                             *fp.add(17) = flat_s(c2ll - c2l);
-                            let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
-                            let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
-                            let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
+                            let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
+                            let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
                             *fp.add(18) = flat_s(raw_gll - raw_gl);
                             *fp.add(19) = flat_s(raw_glul - raw_gl);
                             *fp.add(20) = flat_s(raw_guul - raw_gl);
-                            let c2_lx = if x > 0 { getw(-1, 0, 2) as i32 } else { 0 };
-                            let c2_lul = if x >= 2 && y > 0 { getw(-2, -1, 2) as i32 } else { 0 };
+                            let c2_lx = if (INT || x > 0) { getw(-1, 0, 2) as i32 } else { 0 };
+                            let c2_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 2) as i32 } else { 0 };
                             *fp.add(21) = flat_s(raw_gl - l32);
                             *fp.add(22) = flat_s(uul as i32 - l32);
                             *fp.add(23) = flat_s(c2_lul - c2_lx);
@@ -4529,9 +4529,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
-                            let pc_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
-                            let pc_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
+                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
+                            let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
                             *fp.add(14) = flat_s(pc_up - pc_ul);
                             *fp.add(15) = flat_s(pc_left as i32 - pc_ll);
@@ -4540,16 +4540,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
-                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
+                            let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                             *fp.add(17) = flat_s(c2l - c2u);
                             *fp.add(18) = flat_s(c2ul - c2l);
                             *fp.add(19) = flat_s(c2ur - c2l);
                             *fp.add(20) = flat_s(c2ll - c2l);
                             *fp.add(21) = flat_s(uul as i32 - l32);
-                            let pc_ur = if y > 0 && x + 1 < img.width as usize {
+                            let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
-                            let pc_lul = if x >= 2 && y > 0 {
+                            let pc_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
                             *fp.add(22) = flat_s(pc_ur - pc_left as i32);
@@ -4561,9 +4561,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
-                            let pc_ll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
-                            let pc_uu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
+                            let pc_uu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
                             *fp.add(21) = flat_s(pc_up - pc_ul);
                             *fp.add(22) = flat_s(pc_left as i32 - pc_ll);
@@ -4572,8 +4572,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
                             *fp.add(14) = flat_s(pc2_left as i32 - l32);
                             *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
-                            let p2_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
-                            let p2_up = if y > 0 { getw(0, -1, 0) as i32 } else { 0 };
+                            let p2_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = if (INT || y > 0) { getw(0, -1, 0) as i32 } else { 0 };
                             *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
                             *fp.add(25) = flat_s(p2_up - p2_ul);
                             let sc = self.src_cache;
@@ -4581,21 +4581,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
-                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                            let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(16) = flat_s(raw_gu - raw_gl);
                             *fp.add(17) = flat_s(raw_gul - raw_gl);
                             *fp.add(18) = flat_s(raw_gur - raw_gl);
                             *fp.add(19) = flat_s(raw_guu - raw_gl);
-                            let p2_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
-                            let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
+                            let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
+                            let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             *fp.add(26) = flat_s(pc2_left as i32 - p2_ll);
                             *fp.add(27) = flat_s(pc2_up - p2_uu);
-                            let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
+                            let g_lll = if (INT || x >= 3) { getw(-3, 0, 1) as i32 } else { 0 };
                             *fp.add(28) = flat_s(g_lll - raw_gl);
-                            let rmin_g_lul = if x >= 2 && y > 0 {
+                            let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
-                            let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
+                            let rmin_g_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             *fp.add(29) = flat_s(rmin_g_lul - pc2_left as i32);
@@ -4630,11 +4630,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((self.src_cache.ur >> 16) & 255)
                                 - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
-                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
-                            let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
-                            let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
-                            let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
-                            let raw_g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
+                            let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
+                            let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
+                            let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
+                            let raw_g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
                             *fp.add(8) = flat_s(getw(-3, -1, 0) as i32 - l32);
                             *fp.add(10) = flat_s(raw_gu - raw_gl);
                             *fp.add(11) = flat_s(raw_gul - raw_gl);
@@ -4654,8 +4654,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         1 => {
                             let pc_up = up_prev(0);
-                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
-                            let pc_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
+                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             let c2l = ((((self.src_cache.l >> 16) & 255)
                                 - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((self.src_cache.u >> 16) & 255)
@@ -4664,12 +4664,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((self.src_cache.ur >> 16) & 255)
                                 - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
-                            let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                            let pc_ur = if y > 0 && x + 1 < img.width as usize {
+                            let pc_l = if (INT || x > 0) { getw(-1, 0, 0) as i32 } else { 0 };
+                            let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
-                            let pc_lul = if x >= 2 && y > 0 { getw(-2, -1, 0) as i32 } else { 0 };
-                            let pc_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
+                            let pc_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
+                            let pc_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
                             *fp.add(8) = flat_s(uur as i32 - l32);
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
@@ -4691,27 +4691,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         _ => {
                             let pc_up = up_prev(1);
-                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
-                            let pc_ll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
-                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             let pc2_up = up_prev(0);
-                            let p2_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
-                            let p2_up = if y > 0 { getw(0, -1, 0) as i32 } else { 0 };
+                            let p2_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = if (INT || y > 0) { getw(0, -1, 0) as i32 } else { 0 };
                             let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
                             let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
                             let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
                             let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
-                            let p2_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
-                            let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
-                            let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
-                            let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
-                            let rmin_g_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                            let rmin_g_lul = if x >= 2 && y > 0 { getw(-2, -1, 0) as i32 } else { 0 };
-                            let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
+                            let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
+                            let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
+                            let g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
+                            let g_lll = if (INT || x >= 3) { getw(-3, 0, 1) as i32 } else { 0 };
+                            let rmin_g_l = if (INT || x > 0) { getw(-1, 0, 0) as i32 } else { 0 };
+                            let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
+                            let rmin_g_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
-                            let g_lul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
-                            let p2_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
+                            let g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
+                            let p2_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
                             *fp.add(8) = flat_s(uur as i32 - l32);
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
@@ -4834,8 +4834,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let sc = self.src_cache;
             let fast_raw = (INT || f.shift == 0)
                 && img.channels == 3
-                && y >= 2
-                && x + 3 < img.width as usize;
+                && (INT || y >= 2)
+                && (FEAT || x + 3 < img.width as usize);
             let rd = |dx: isize, dy: isize, pair: u8| -> i32 {
                 if fast_raw {
                     let base = ((y as isize + dy) as usize * img.width as usize
@@ -4921,19 +4921,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
             }
             if c == 1
-                && x > 0
-                && y > 0
+                && (INT || x > 0)
+                && (INT || y > 0)
                 && ((code == 0 && self.flat_blue_route == 0) || code == 3)
             {
                 let sc = &self.src_cache;
                 let flat3 = ((sc.l ^ sc.u) | (sc.l ^ sc.ul)) & 255 == 0;
-                let flat4 = flat3 && x + 1 < img.width as usize && (sc.l ^ sc.ur) & 255 == 0;
+                let flat4 = flat3 && (INT || x + 1 < img.width as usize) && (sc.l ^ sc.ur) & 255 == 0;
                 orient_sel = if flat4 { 0 } else if flat3 { 3 } else { 1 + (dgrad <= 0) as usize };
             }
             if c == 1
-                && x > 0
-                && y > 0
-                && x + 1 < img.width as usize
+                && (INT || x > 0)
+                && (INT || y > 0)
+                && (INT || x + 1 < img.width as usize)
                 && code == 1
                 && !sat_r
             {
