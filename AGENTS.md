@@ -29,7 +29,11 @@ Backward compatibility is **not required**.
 - **No Claude- or GPT-written code.** This restriction applies only to Claude
   and GPT: Claude/GPT assistance is acceptable for documentation only, and
   Claude/GPT-authored code must not be accepted, generated, or copied into this
-  repository. Other coding agents and models may write code normally.
+  repository. Claude/GPT-written code has been observed to trend toward reward
+  hacking (optimizing reported metrics or shortcuts instead of genuine
+  correctness/generalization), so review any such contribution with extra
+  skepticism and reject it if code is involved. Other coding agents and models
+  may write code normally.
 - Before committing, run `cargo test --release`, verify exact roundtrips on the
   relevant VN/Kodak inputs, check `git diff --check`, and leave the worktree
   clean of temporary files. Use the configured Git identity (no author or
