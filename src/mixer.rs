@@ -598,6 +598,39 @@ impl Mixer {
         }
     }
 
+    /// Large-profile branchless gate count bump returning the mixer LR shift.
+    #[inline(always)]
+    pub fn bump_use_count_lr_large(&mut self) -> u32 {
+        debug_assert!(self.sel < self.uses.len());
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            let s: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                "mov {s:w}, #11",
+                "cmp {c:w}, #1280",
+                "csinc {s:w}, {s:w}, {s:w}, ls",
+                "cmp {c:w}, #8192",
+                "csinc {s:w}, {s:w}, {s:w}, ls",
+                c = out(reg) c,
+                s = out(reg) s,
+                p = in(reg) self.uses.as_mut_ptr(),
+                i = in(reg) self.sel,
+                options(nostack)
+            );
+            s
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let u = self.bump_use_count_sel();
+            if u <= 1280 { 11 } else if u <= 8192 { 12 } else { 13 }
+        }
+    }
+
     #[inline(always)]
     pub fn use_count_sel(&self) -> u16 {
         debug_assert!(self.sel < self.uses.len());
@@ -3372,7 +3405,7 @@ mod tests {
         for sel in 0..4usize {
             fused.sel = sel;
             legacy.sel = sel;
-            for start in [0u16, 1, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65535] {
+            for start in [0u16, 1, 1279, 1280, 1281, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65535] {
                 fused.uses[sel] = start;
                 legacy.uses[sel] = start;
                 legacy.bump_use();
@@ -3385,6 +3418,14 @@ mod tests {
                 legacy.bump_use();
                 let expect = legacy.use_count_sel();
                 assert_eq!(fused.bump_use_count_sel_small(), expect as u32, "small sel={sel} start={start}");
+                assert_eq!(fused.uses[sel], legacy.uses[sel]);
+                assert_eq!(fused.uses[sel], expect);
+                fused.uses[sel] = start;
+                legacy.uses[sel] = start;
+                legacy.bump_use();
+                let expect = legacy.use_count_sel();
+                let expect_shift = if expect <= 1280 { 11 } else if expect <= 8192 { 12 } else { 13 };
+                assert_eq!(fused.bump_use_count_lr_large(), expect_shift, "large sel={sel} start={start}");
                 assert_eq!(fused.uses[sel], legacy.uses[sel]);
                 assert_eq!(fused.uses[sel], expect);
             }

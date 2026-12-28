@@ -45,17 +45,6 @@ fn flat_top5_lr_shift(uses: u32) -> u32 {
     }
 }
 
-#[inline]
-fn lr_profile(uses: u16, t1: u16, t2: u16) -> u32 {
-    if uses <= t1 {
-        10
-    } else if uses <= t2 {
-        11
-    } else {
-        12
-    }
-}
-
 /// Predictor-byte experts fed to the mixer alongside the context models.
 ///
 /// Each expert proposes the byte that a simple spatial predictor expects. Its
@@ -5653,8 +5642,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let (pr_a, pr_b, pr_c) = if FUSED {
-                let uses = mixer_pred.bump_use_count_sel();
-                let s2 = lr_profile(uses, 1280, 8192) + 1;
+                let s2 = mixer_pred.bump_use_count_lr_large();
                 Mixer::predict_update_three_n24_raw(
                     p1, p2, p3, view, enc_bit, s2, squash,
                 )
@@ -6069,8 +6057,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let _s1 = 11;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-            let m2_uses = m2.bump_use_count_sel();
-            let s2 = lr_profile(m2_uses, 1280, 8192) + 1;
+            let s2 = m2.bump_use_count_lr_large();
             let pr_a = m1.pr;
             let pr_b = m2.pr;
             let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
