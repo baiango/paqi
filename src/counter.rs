@@ -68,6 +68,21 @@ impl CounterTable {
         self.mask
     }
 
+    #[inline(always)]
+    pub fn slots_ptr(&self) -> *const u32 {
+        self.slots.as_ptr()
+    }
+
+    #[inline(always)]
+    pub fn slots_ptr_mut(&mut self) -> *mut u32 {
+        self.slots.as_mut_ptr()
+    }
+
+    #[inline(always)]
+    pub fn update_row_ptr(&self) -> *const u32 {
+        self.update_row.as_ptr()
+    }
+
     /// Shared update row for all tables created with `limit`.
     #[inline]
     pub fn row_for_limit(limit: u32) -> &'static [u32; 256] {

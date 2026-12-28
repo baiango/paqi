@@ -2217,6 +2217,12 @@ pub struct Model<
     ct_mut_ptrs: [*mut u16; 6],
     ext_mut_ptrs: [*mut u16; 3],
     extra_mut_ptrs: [*mut u16; 3],
+    c5_slots_ptr: *const u16,
+    c5_slots_mut: *mut u16,
+    ctx_a_slots_ptr: *const u16,
+    ctx_a_slots_mut: *mut u16,
+    res_slots_ptr: *mut u32,
+    res_update_row: *const u32,
     big_mask: usize,
     flat_res_idx: usize,
     flat_res_base: usize,
@@ -2318,10 +2324,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (e, c) in flat_ext16.iter().enumerate() {
             flat_ext_masks[e] = c.mask() as u32;
         }
-        let flat_c5_16 = if small28 {
+        let mut flat_c5_16 = if small28 {
             None
         } else {
             Some(Compact16::new_sched((cap.min(23) + 1).min(24), sched))
+        };
+        let (c5_slots_ptr, c5_slots_mut) = if let Some(c5) = flat_c5_16.as_mut() {
+            (c5.slots_ptr(), c5.slots_ptr_mut())
+        } else {
+            (std::ptr::null(), std::ptr::null_mut())
         };
         let extra_ct: Vec<Compact16> = (0..if small28 { 1 } else { 3 })
             .map(|_| Compact16::new_sched((cap.min(23) + 1).min(24), sched))
@@ -2356,8 +2367,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for s in salts.iter_mut() {
             *s &= big_mask as u32;
         }
-        let ctx_pred_a = Compact16::new(18);
-        let flat_res = CounterTable::with_limit(12, 63);
+        let mut ctx_pred_a = Compact16::new(18);
+        let ctx_a_slots_ptr = ctx_pred_a.slots_ptr();
+        let ctx_a_slots_mut = ctx_pred_a.slots_ptr_mut();
+        let mut flat_res = CounterTable::with_limit(12, 63);
+        let res_slots_ptr = flat_res.slots_ptr_mut();
+        let res_update_row = flat_res.update_row_ptr();
         let mixer_n = if small28 { 16usize } else { 24usize };
         let lr1 = 12u32;
         let mix1_sets = if small28 { 640 } else { 1 };
@@ -2444,6 +2459,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ct_mut_ptrs,
             ext_mut_ptrs,
             extra_mut_ptrs,
+            c5_slots_ptr,
+            c5_slots_mut,
+            ctx_a_slots_ptr,
+            ctx_a_slots_mut,
+            res_slots_ptr,
+            res_update_row,
             big_mask,
             flat_res_idx: 0,
             flat_res_base: 0,
@@ -5063,9 +5084,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if !SMALL {
-            let c5 = unsafe { self.flat_c5_16.as_ref().unwrap_unchecked() };
             let idx5 = self.flat_ctx5_idx;
-            let raw5 = c5.raw_premasked(idx5);
+            let raw5 = unsafe { (*self.c5_slots_ptr.add(idx5) & 0x0fff) as usize };
             unsafe {
                 *self.inputs.get_unchecked_mut(6) =
                     *tblp.get_unchecked(raw5) as i32;
@@ -5084,7 +5104,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let delta_idx = (res_mid + 255 - pbyte) as usize;
             let bin = unsafe { *self.flat_bin_table.get_unchecked(delta_idx) as usize };
             let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
-            let raw = unsafe { self.flat_res.as_ref().unwrap_unchecked() }.raw_premasked(idx);
+            let raw = unsafe {
+                let p16 = *self.res_slots_ptr.add(idx) & 0xffff;
+                ((p16 + 8) >> 4) as usize
+            };
             self.flat_res_idx = idx;
             unsafe {
                 *self.inputs.get_unchecked_mut(res_pos) =
@@ -5282,7 +5305,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     | (((prefix_byte as usize) & 255) << 8)
                     | (self.pd_ctx_a as usize);
                 self.pd_idx_a = idx_a;
-                let raw_a = self.ctx_pred_a.raw_premasked(idx_a);
+                let raw_a = (*self.ctx_a_slots_ptr.add(idx_a) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
             }
         } else if !SMALL {
@@ -5345,10 +5368,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         } else {
+            let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             mixer3.sel = sel3;
             let (pr_a, pr_b, pr_c) =
-                Mixer::predict_three_n24(&mut self.mixer, mixer_pred, mixer3, view);
+                Mixer::predict_three_n24(&mut self.mixer, mixer_pred, mixer3, view, squash);
             let l3 = self.stretch_p(pr_c);
             let l0 = self.stretch_p(pr_a);
             let l1 = self.stretch_p(pr_b);
@@ -5364,7 +5388,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(6) = self.flat_ext_logits[2];
                     *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8(logits);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8_squash(logits, squash);
                     pr.clamp(1, 4095)
                 }
             } else {
@@ -5375,7 +5399,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(2) = l3;
                     *lp.add(3) = 0;
                     let logits = std::slice::from_raw_parts(lp, 4);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8_lo4(logits);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8_lo4_squash(logits, squash);
                     pr.clamp(1, 4095)
                 }
             }
@@ -5427,8 +5451,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if ext {
                 let ct = self.ct_mut_ptrs.as_ptr();
-                let c5 = self.flat_c5_16.as_mut().unwrap().slots_ptr_mut();
-                let ctxa = self.ctx_pred_a.slots_ptr_mut();
+                let c5 = self.c5_slots_mut;
+                let ctxa = self.ctx_a_slots_mut;
                 unsafe {
                     Compact16::update_alt2_eight_ptrs(
                         ct,
@@ -5450,9 +5474,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let _ = target;
-        {
-            let res = unsafe { self.flat_res.as_mut().unwrap_unchecked() };
-            res.update_premasked_target(self.flat_res_idx, target);
+        unsafe {
+            let idx = self.flat_res_idx;
+            let s = *self.res_slots_ptr.add(idx);
+            let p = (s & 0xffff) as i32;
+            let n = s >> 16;
+            let word = *self.res_update_row.add(n as usize);
+            let shift = (word & 0xff) as i32;
+            let d = (target - p) >> shift;
+            let carry = word & 0x0001_0000;
+            *self.res_slots_ptr.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {

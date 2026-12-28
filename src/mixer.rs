@@ -190,6 +190,74 @@ fn update_weights_n8(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
 }
 
 #[inline(always)]
+unsafe fn update_weights_n8_ptr(wp: *mut i32, xs: &[i32], err: i32, lr_shift: u32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        macro_rules! upd8 {
+            ($sh:expr) => {{
+                let verr = vdupq_n_s32(err);
+                let xp = xs.as_ptr();
+                let w0 = vld1q_s32(wp);
+                let x0 = vld1q_s32(xp);
+                let w1 = vld1q_s32(wp.add(4));
+                let x1 = vld1q_s32(xp.add(4));
+                let d0 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x0));
+                let d1 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x1));
+                vst1q_s32(wp, vaddq_s32(w0, d0));
+                vst1q_s32(wp.add(4), vaddq_s32(w1, d1));
+            }};
+        }
+        match lr_shift {
+            12 => { upd8!(12); return; }
+            13 => { upd8!(13); return; }
+            _ => {}
+        }
+        let verr = vdupq_n_s32(err);
+        let vsh = vdupq_n_s32(-(lr_shift as i32));
+        let xp = xs.as_ptr();
+        let w0 = vld1q_s32(wp);
+        let x0 = vld1q_s32(xp);
+        let w1 = vld1q_s32(wp.add(4));
+        let x1 = vld1q_s32(xp.add(4));
+        let d0 = vshlq_s32(vmulq_s32(verr, x0), vsh);
+        let d1 = vshlq_s32(vmulq_s32(verr, x1), vsh);
+        vst1q_s32(wp, vaddq_s32(w0, d0));
+        vst1q_s32(wp.add(4), vaddq_s32(w1, d1));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..8usize {
+            *wp.add(i) += (err * xs[i]) >> lr_shift;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn update_weights_n4_prefix_ptr(wp: *mut i32, xs: &[i32], err: i32, lr_shift: u32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let verr = vdupq_n_s32(err);
+        let xp = xs.as_ptr();
+        let w = vld1q_s32(wp);
+        let x = vld1q_s32(xp);
+        let d = match lr_shift {
+            12 => vshrq_n_s32::<12>(vmulq_s32(verr, x)),
+            13 => vshrq_n_s32::<13>(vmulq_s32(verr, x)),
+            sh => vshlq_s32(vmulq_s32(verr, x), vdupq_n_s32(-(sh as i32))),
+        };
+        vst1q_s32(wp, vaddq_s32(w, d));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..4usize {
+            *wp.add(i) += (err * xs[i]) >> lr_shift;
+        }
+    }
+}
+
+#[inline(always)]
 fn update_weights_n4_prefix(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
     debug_assert!(ws.len() >= 4 && xs.len() >= 4);
     #[cfg(target_arch = "aarch64")]
@@ -595,11 +663,32 @@ impl Mixer {
     }
 
     #[inline(always)]
+    pub fn predict_n8_squash(&mut self, inputs: &[i32], squash: &'static [i16; 4096]) -> i32 {
+        debug_assert!(self.n == 8 && inputs.len() >= 8);
+        let ws = unsafe { self.w.as_ptr().add(self.sel * 8) };
+        let dot = unsafe { dot_n8(ws, inputs.as_ptr()) };
+        self.pr = squash_at(squash, (dot >> 16) as i32);
+        self.pr
+    }
+
+    #[inline(always)]
+    pub fn predict_n8_lo4_squash(&mut self, inputs: &[i32], squash: &'static [i16; 4096]) -> i32 {
+        debug_assert!(self.n == 8 && inputs.len() >= 4);
+        let ws = unsafe { self.w.as_ptr().add(self.sel * 8) };
+        let dot = unsafe { dot_n4(ws, inputs.as_ptr()) };
+        self.pr = squash_at(squash, (dot >> 16) as i32);
+        self.pr
+    }
+
+    #[inline(always)]
     pub fn update_n8_shift(&mut self, bit: u32, inputs: &[i32], lr_shift: u32) {
         debug_assert!(self.n == 8 && inputs.len() >= 8);
         let err = (bit as i32) * 4096 - self.pr;
         let base = self.sel * 8;
-        update_weights_n8(&mut self.w[base..base + 8], inputs, err, lr_shift);
+        unsafe {
+            let wp = self.w.as_mut_ptr().add(base);
+            update_weights_n8_ptr(wp, inputs, err, lr_shift);
+        }
     }
 
     #[inline(always)]
@@ -607,7 +696,10 @@ impl Mixer {
         debug_assert!(self.n == 8 && inputs.len() >= 4);
         let err = (bit as i32) * 4096 - self.pr;
         let base = self.sel * 8;
-        update_weights_n4_prefix(&mut self.w[base..base + 8], inputs, err, lr_shift);
+        unsafe {
+            let wp = self.w.as_mut_ptr().add(base);
+            update_weights_n4_prefix_ptr(wp, inputs, err, lr_shift);
+        }
     }
 
     #[inline(always)]
@@ -734,7 +826,13 @@ impl Mixer {
 
     /// Unrolled prediction of three width-24 mixers.
     #[inline(always)]
-    pub fn predict_three_n24(a: &mut Self, b: &mut Self, c: &mut Self, inputs: &[i32]) -> (i32, i32, i32) {
+    pub fn predict_three_n24(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        inputs: &[i32],
+        squash: &'static [i16; 4096],
+    ) -> (i32, i32, i32) {
         debug_assert!(a.n == 24 && b.n == 24 && c.n == 24 && inputs.len() >= 24);
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -776,9 +874,9 @@ impl Mixer {
             let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
             let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
             let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
-            let pra = a.squash_logit((dota >> 16) as i32);
-            let prb = b.squash_logit((dotb >> 16) as i32);
-            let prc = c.squash_logit((dotc >> 16) as i32);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
             a.pr = pra;
             b.pr = prb;
             c.pr = prc;
