@@ -5442,6 +5442,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m1_row = p1;
                 self.m3_row = p3;
             }
+            if bitpos < 7 {
+                unsafe {
+                    crate::tables::prefetch_l1_ptr(p3.add(16) as *const u32);
+                    crate::tables::prefetch_l1_ptr(p3.add(31) as *const u32);
+                }
+            }
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 5)
             };
@@ -5828,11 +5834,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.extra_idx[0] = idx as u32;
                         pf_ptr!(*self.extra_ptrs.get_unchecked(0), idx);
                     }
-                    let sel3_next = self.sel3_base + next_bit as usize;
-                    self.mixer3
-                        .as_ref()
-                        .unwrap_unchecked()
-                        .prefetch_row_16(sel3_next);
                 }
             } else {
                 unsafe {
