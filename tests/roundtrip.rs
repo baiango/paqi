@@ -1,6 +1,5 @@
 use paqi::codec::{self, EncodeOptions};
 use paqi::image::{color_forward, color_inverse, ColorMode};
-use paqi::model::Tuning;
 use paqi::ImageData;
 
 fn make_image(
@@ -119,20 +118,7 @@ fn current_format_rejects_legacy_and_unsupported_inputs() {
         samples: vec![0; 8 * 8 * 3],
     };
     assert!(codec::encode(&rgb16, EncodeOptions::default(), "png").is_err());
-    assert!(codec::encode_with(
-        &img,
-        EncodeOptions::default(),
-        "png",
-        Tuning::default()
-    )
-    .is_err());
-    assert!(codec::encode_with(
-        &img,
-        EncodeOptions { color: ColorMode::None },
-        "png",
-        Tuning::level(2)
-    )
-    .is_err());
+    assert!(codec::encode(&img, EncodeOptions { color: ColorMode::None }, "png").is_err());
 }
 
 #[test]

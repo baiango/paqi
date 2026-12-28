@@ -548,18 +548,7 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
         h.bits
     );
     println!("colour    {}", color_name(h.color));
-    println!(
-        "model     {} contexts + {} predictors, lr 2^-{}, count limit {}, tables {:+}",
-        h.tuning.model_mask.count_ones(),
-        if h.tuning.pred_experts {
-            paqi::model::N_PRED_EXPERTS_V14
-        } else {
-            0
-        },
-        h.tuning.lr_shift,
-        h.tuning.limit,
-        h.tuning.table_delta
-    );
+    println!("model     flat-top5, 21 contexts + 5 predictors, lr 2^-12, count limit 15");
     println!("checksum  {:08x}", h.crc);
     println!("suggested extension  .{}", h.suggest_ext);
     let pixels = h.width as u64 * h.height as u64;

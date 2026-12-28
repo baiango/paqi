@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use crate::arith::{Decoder, Encoder};
 use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
 use crate::model::{
-    med_predict, Model, ModelConfig, Tuning, N_INPUTS_V14, N_MODELS_V11, N_PRED_EXPERTS_V14,
+    med_predict, Model, N_INPUTS_V14, N_MODELS_V11, N_PRED_EXPERTS_V14,
 };
 
 const MAGIC: &[u8; 5] = b"PAQ2D";
@@ -16,6 +16,8 @@ pub const CURRENT_FLAT_MODE: u8 = 29;
 const HEADER_PREFIX: usize = 30;
 const V19_AREA_LEN: usize = 16;
 const HEADER_LEN: usize = HEADER_PREFIX + V19_AREA_LEN + 1;
+/// Fixed serialized model parameter bytes (limit 15, LR 12, table delta -1).
+const TUNING_BYTES: [u8; 9] = [15, 12, 0, 255, 9, 255, 179, 1, 0];
 /// Safety limit so a corrupt or hostile header cannot request an enormous
 /// allocation. 512 M samples is a 1 GiB 16-bit buffer.
 const MAX_SAMPLES: usize = 1 << 29;
@@ -29,7 +31,6 @@ pub struct Header {
     pub color: ColorMode,
     pub crc: u32,
     pub suggest_ext: String,
-    pub tuning: Tuning,
     /// Current flat-top5 shortcut kind: 1..5 are verified structural payloads,
     /// 8 is the flat-top5 entropy-coded image stream.
     pub kind: u8,
@@ -42,15 +43,11 @@ pub struct Header {
 /// Version-19 feature bits for recommendations 6..25 are `1 << (i - 6)`.
 /// Kind 6 implements the alpha shortcuts R06..R10 (bits 0..4); kind 7 is the
 /// explicit flat-image profile using the RGB flat-region predictor (bit 5).
-pub(crate) const KIND_ALPHA: u8 = 6;
-pub(crate) const KIND_FLAT: u8 = 7;
 pub(crate) const KIND_FLAT_V2: u8 = 8;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
 pub(crate) const FLAT_REV_SHIFT: u32 = 6;
-pub(crate) const FLAT_REV_MASK: u32 = 7 << FLAT_REV_SHIFT;
 /// Experimental kind-8 feature bit: keep only the five flat predictor slots
 /// with the largest leave-one-out contribution on the VN low-contrast set.
-pub(crate) const FLAT_TOP5_FEATURE: u32 = 1 << 9;
 /// Dedicated five-predictor flat path: computes only five byte predictors and
 /// packs them into contiguous mixer slots. Kept separate so earlier sparse
 /// streams still decode.
@@ -123,36 +120,7 @@ pub(crate) const FLAT_TOP5_V20_FEATURE: u32 = 1 << 29;
 /// schedules and gates, relative predictor rescue for all experts, and the
 /// previous-channel raw 5-bit 2x2 context replacing the match input lane.
 pub(crate) const FLAT_TOP5_V21_FEATURE: u32 = 1 << 30;
-/// Top five flat predictor slots from ablation: 23, 21, 4, 16, 9.
-pub(crate) const FLAT_TOP5_PREDICTOR_MASK: u64 =
-    (1 << 4) | (1 << 9) | (1 << 16) | (1 << 21) | (1 << 24);
-/// Four context models selected by greedy ablation on the VN set:
-/// 12 (cross-channel), 1 (left), 8 (2x2 quantised), 13 (two-channel).
-pub(crate) const FLAT_TOP5_CONTEXT_MASK: u32 =
-    (1 << 1) | (1 << 8) | (1 << 12) | (1 << 13);
-/// Unified V21 mode-2 context set: left, two directional cross-channel delta
-/// contexts, 2x2 quantised, and the two-channel pair context.
-pub(crate) const FLAT_TOP5_UNIFIED_CONTEXT_MASK: u32 =
-    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 13);
-/// Model-branch V24 context set used by flat mode 4: left, three directional
-/// cross-channel delta contexts, and the 2x2 quantised context.
-pub(crate) const FLAT_TOP5_V24_CONTEXT_MASK: u32 =
-    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8);
-/// Mode-6 V24 compact context set adds the two-channel pair context (slot 13)
-/// as a sixth first-level compact context.
-pub(crate) const FLAT_TOP5_V24_MODE6_CONTEXT_MASK: u32 =
-    FLAT_TOP5_V24_CONTEXT_MASK | (1 << 13);
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
-
-#[inline]
-pub(crate) fn flat_revision(feature_mask: u32) -> u32 {
-    (feature_mask & FLAT_REV_MASK) >> FLAT_REV_SHIFT
-}
-
-#[inline]
-pub(crate) fn is_flat_kind(kind: u8) -> bool {
-    kind == KIND_FLAT || kind == KIND_FLAT_V2
-}
 
 pub(crate) const FLAT_TOP5_BASE_MASK: u32 = FLAT_JOINT_FEATURE
     | (7 << FLAT_REV_SHIFT)
@@ -187,13 +155,9 @@ fn validate_current_header(
     bits: u8,
     width: u32,
     height: u32,
-    tuning_raw: &[u8; 9],
 ) -> Result<(), String> {
     if bits != 8 {
         return Err("current format requires 8-bit samples".into());
-    }
-    if tuning_raw != &Tuning::level(2).to_bytes() {
-        return Err("current format requires the fixed flat-top5 preset".into());
     }
     if width == 0 || height == 0 {
         return Err("invalid image dimensions".into());
@@ -657,10 +621,7 @@ fn is_shorter(best: &Option<(u8, Vec<u8>)>, len: usize) -> bool {
 /// Try the verified v19 structural payloads (kinds 1..5) for the current
 /// Auto level-2 8-bit request. Returns the shortest accepted payload, ties
 /// going to the lower kind. All candidates verify every sample before use.
-fn select_structural(img: &ImageData, tuning: Tuning) -> Option<(u8, Vec<u8>)> {
-    if tuning.to_bytes() != Tuning::level(2).to_bytes() {
-        return None;
-    }
+fn select_structural(img: &ImageData) -> Option<(u8, Vec<u8>)> {
     if img.bits != 8 {
         return None;
     }
@@ -738,9 +699,7 @@ fn encode_structural(
     kind: u8,
     payload: Vec<u8>,
     suggest_ext: &str,
-    mut tuning: Tuning,
 ) -> Result<Vec<u8>, String> {
-    tuning.format_version = VERSION;
     let header = Header {
         width: img.width,
         height: img.height,
@@ -749,7 +708,6 @@ fn encode_structural(
         color: ColorMode::None,
         crc: crc32_image(img),
         suggest_ext: suggest_ext.to_string(),
-        tuning,
         kind,
         feature_mask: 0,
         flat_mode: 0,
@@ -989,7 +947,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     out.extend_from_slice(&h.width.to_le_bytes());
     out.extend_from_slice(&h.height.to_le_bytes());
     out.extend_from_slice(&h.crc.to_le_bytes());
-    out.extend_from_slice(&h.tuning.to_bytes());
+    out.extend_from_slice(&TUNING_BYTES);
     out.push(h.kind);
     out.extend_from_slice(&h.feature_mask.to_le_bytes());
     out.push(h.flat_mode);
@@ -1020,7 +978,9 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let height = u32::from_le_bytes(data[13..17].try_into().unwrap());
     let crc = u32::from_le_bytes(data[17..21].try_into().unwrap());
     let tuning_raw: [u8; 9] = data[21..30].try_into().unwrap();
-    let mut tuning = Tuning::from_bytes(&tuning_raw)?;
+    if tuning_raw != TUNING_BYTES {
+        return Err("invalid model parameters in header".into());
+    }
     let area: [u8; V19_AREA_LEN] = data[HEADER_PREFIX..HEADER_PREFIX + V19_AREA_LEN]
         .try_into()
         .unwrap();
@@ -1039,9 +999,7 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
         bits,
         width,
         height,
-        &tuning_raw,
     )?;
-    tuning.format_version = if kind == KIND_FLAT_V2 { 18 } else { 19 };
     let ext_code = data[HEADER_PREFIX + V19_AREA_LEN];
     let suggest_ext = ext_name(ext_code)?.to_string();
     Ok((
@@ -1053,7 +1011,6 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
             color,
             crc,
             suggest_ext,
-            tuning,
             kind,
             feature_mask,
             flat_mode,
@@ -1079,29 +1036,12 @@ impl Default for EncodeOptions {
 
 /// Encode a raw image into the current `.paq` container.
 pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result<Vec<u8>, String> {
-    encode_with(img, opts, suggest_ext, Tuning::level(2))
-}
-
-/// Encode a raw image with the fixed current flat-top5 preset.
-///
-/// The tuning argument is kept for library callers but must be the fixed
-/// level-2 preset; legacy versions, profiles, colour modes and tuning knobs
-/// are not supported.
-pub fn encode_with(
-    img: &ImageData,
-    opts: EncodeOptions,
-    suggest_ext: &str,
-    tuning: Tuning,
-) -> Result<Vec<u8>, String> {
     validate(img)?;
     if opts.color != ColorMode::Auto {
         return Err("explicit colour transforms are not supported by the current format".into());
     }
-    if tuning.to_bytes() != Tuning::level(2).to_bytes() {
-        return Err("the current format requires the fixed level-2 flat-top5 preset".into());
-    }
-    if let Some((kind, payload)) = select_structural(img, tuning) {
-        return encode_structural(img, kind, payload, suggest_ext, tuning);
+    if let Some((kind, payload)) = select_structural(img) {
+        return encode_structural(img, kind, payload, suggest_ext);
     }
     if img.bits != 8 || (img.channels != 3 && img.channels != 4) {
         return Err("flat-top5 requires an 8-bit RGB or RGBA image".into());
@@ -1121,13 +1061,12 @@ pub fn encode_with(
         0
     };
     let fm = FLAT_TOP5_BASE_MASK | alpha_mask;
-    encode_flat_top5_profile(img, suggest_ext, tuning, fm)
+    encode_flat_top5_profile(img, suggest_ext, fm)
 }
 
 fn encode_flat_top5_profile(
     img: &ImageData,
     suggest_ext: &str,
-    tuning: Tuning,
     feature_mask: u32,
 ) -> Result<Vec<u8>, String> {
     let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
@@ -1142,35 +1081,18 @@ fn encode_flat_top5_profile(
     }
     let mut work = img.clone();
     color_forward(&mut work, ColorMode::Diff);
-    encode_current_stream(
-        img,
-        &work,
-        suggest_ext,
-        tuning,
-        feature_mask,
-        CURRENT_FLAT_MODE,
-    )
+    encode_current_stream(img, &work, suggest_ext, feature_mask, CURRENT_FLAT_MODE)
 }
 
 fn encode_current_stream(
     img: &ImageData,
     work: &ImageData,
     suggest_ext: &str,
-    tuning: Tuning,
     feature_mask: u32,
     flat_mode: u8,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let mut eff_tuning = tuning;
-    eff_tuning.format_version = 18;
-    let payload = encode_payload(
-        work,
-        eff_tuning,
-        true,
-        KIND_FLAT_V2,
-        feature_mask,
-        flat_mode,
-    )?;
+    let payload = encode_payload(work, feature_mask, flat_mode)?;
     let header = Header {
         width: img.width,
         height: img.height,
@@ -1179,7 +1101,6 @@ fn encode_current_stream(
         color: ColorMode::Diff,
         crc,
         suggest_ext: suggest_ext.to_string(),
-        tuning: eff_tuning,
         kind: KIND_FLAT_V2,
         feature_mask,
         flat_mode,
@@ -1189,29 +1110,15 @@ fn encode_current_stream(
     Ok(out)
 }
 
-fn model_config(lifted_rgb: bool, kind: u8, feature_mask: u32, flat_mode: u8) -> ModelConfig {
-    ModelConfig {
-        lifted_rgb,
-        kind,
-        feature_mask,
-        flat_mode,
-        ..ModelConfig::default()
-    }
-}
-
 fn encode_payload(
     img: &ImageData,
-    tuning: Tuning,
-    lifted_rgb: bool,
-    kind: u8,
     feature_mask: u32,
     flat_mode: u8,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    let config = model_config(lifted_rgb, kind, feature_mask, flat_mode);
-    encode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(img, tuning, config)
+    encode_stream(img, feature_mask, flat_mode)
 }
 
 /// Adaptive binary counter for the Worker B route tests. Starts at (1,1),
@@ -1511,14 +1418,15 @@ fn code_alpha_byte<IO: BitIo>(
     Ok(None)
 }
 
-fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
+fn encode_stream(
     img: &ImageData,
-    tuning: Tuning,
-    config: ModelConfig,
+    feature_mask: u32,
+    _flat_mode: u8,
 ) -> Result<Vec<u8>, String> {
-    let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
+    let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(
+        img.samples.len(),
+    );
     model.configure_layout(img.width as usize, img.channels as usize, false);
-    let flat_full_fast = model.flat_full_fast();
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
@@ -1527,12 +1435,12 @@ fn encode_stream<const NM: usize, const NP: usize, const NI: usize>(
     let coded_sample_count = w.saturating_mul(h).saturating_mul(ch);
     let capacity = (coded_sample_count / 2 + 16).max(64);
     let mut enc = Encoder::with_capacity(capacity);
-    let mut alpha = if config.feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
-        Some(AlphaRouteState::new(config.feature_mask))
+    let mut alpha = if feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
+        Some(AlphaRouteState::new(feature_mask))
     } else {
         None
     };
-    if flat_full_fast && ch == 3 {
+    if ch == 3 {
         for y in 0..h {
             let row_off = y * w * 3;
             for x in 0..w {
@@ -1620,7 +1528,6 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             header.width,
             header.height,
             header.channels,
-            header.tuning,
             payload,
             header.feature_mask,
             header.flat_mode,
@@ -1651,7 +1558,6 @@ fn decode_payload(
     width: u32,
     height: u32,
     channels: u8,
-    tuning: Tuning,
     payload: &[u8],
     feature_mask: u32,
     flat_mode: u8,
@@ -1667,27 +1573,26 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    let config = model_config(true, KIND_FLAT_V2, feature_mask, flat_mode);
-    decode_stream::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>(
-        &mut img, payload, tuning, config,
-    )?;
+    decode_stream(&mut img, payload, feature_mask, flat_mode)?;
     Ok(img.samples)
 }
 
-fn decode_stream<const NM: usize, const NP: usize, const NI: usize>(
+fn decode_stream(
     img: &mut ImageData,
     payload: &[u8],
-    tuning: Tuning,
-    config: ModelConfig,
+    feature_mask: u32,
+    _flat_mode: u8,
 ) -> Result<(), String> {
     let w = img.width as usize;
     let h = img.height as usize;
     let ch = img.channels as usize;
-    let mut model = Model::<NM, NP, NI>::new_with(img.samples.len(), tuning, config);
+    let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(
+        img.samples.len(),
+    );
     model.configure_layout(img.width as usize, img.channels as usize, false);
     let mut dec = Decoder::new(payload);
-    let mut alpha = if config.feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
-        Some(AlphaRouteState::new(config.feature_mask))
+    let mut alpha = if feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
+        Some(AlphaRouteState::new(feature_mask))
     } else {
         None
     };
@@ -1886,13 +1791,6 @@ mod tests {
         // Small non-structural grayscale is outside the current flat-top5 format.
         assert!(encode(&gray, EncodeOptions::default(), "pgm").is_err());
         let rgb = rgb_image(8, 8);
-        assert!(encode_with(&rgb, EncodeOptions::default(), "png", Tuning::default()).is_err());
-        assert!(encode_with(
-            &rgb,
-            EncodeOptions { color: ColorMode::None },
-            "png",
-            Tuning::level(2)
-        )
-        .is_err());
+        assert!(encode(&rgb, EncodeOptions { color: ColorMode::None }, "png").is_err());
     }
 }
