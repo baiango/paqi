@@ -2211,7 +2211,6 @@ pub struct Model<
     use_ext: bool,
     small28: bool,
     fit_rows: usize,
-    newest_w: i32,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
     tile14_w: Vec<i32>,
@@ -2321,8 +2320,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { 1 } else { 0 };
         let rm_skip = if small28 { 1 } else { 0 };
-        let fit_rows = if small28 { 14 } else { 8 };
-        let newest_w = 3;
+        let fit_rows = if small28 { 14 } else { 7 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
         } else {
@@ -2435,7 +2433,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             use_ext: false,
             small28,
             fit_rows,
-            newest_w,
             flat_res_pbyte: 0,
             t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 12] },
             tile14_w: Vec::new(),
@@ -2686,7 +2683,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn tile14_solve_pool<const NF: usize>(
+    fn tile14_solve_pool<const NF: usize, const SMALL: bool>(
         &mut self,
         slot: usize,
         ring_base_a: usize,
@@ -2696,16 +2693,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ncols = slots / 3;
         let ci = slot % 3;
         let tx = slot / 3;
-        let pc: i32 = if !self.small28 {
+        let pc: i32 = if !SMALL {
             if ci == 0 { 2 } else { 3 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
-        let pool_nb = !self.small28 || ci != 1;
+        let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let nw = self.newest_w - 1;
-        let reg = if self.small28 { 0.5 } else { 10.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -2725,144 +2720,182 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             {
                 use std::arch::aarch64::*;
                 if !pool_nb {
-
-                let vnw = vdupq_n_s32(nw);
-                for i in 0..NF {
-                    let off = *TILE14_GA_OFF.get_unchecked(i);
-                    let row_len = NF - i;
-                    let end_idx = off + row_len;
-                    let mut j = i;
-                    while j + 4 <= NF {
-                        let idx = off + (j - i);
-                        let own = vaddq_s32(
-                            vld1q_s32(tslot_a.add(idx)),
-                            vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
-                        );
-                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                        vst1q_f64(augp.add(idx), lo);
-                        vst1q_f64(augp.add(idx + 2), hi);
-                        j += 4;
-                    }
-                    if j < NF && row_len >= 4 {
-                        let idx = end_idx - 4;
-                        let own = vaddq_s32(
-                            vld1q_s32(tslot_a.add(idx)),
-                            vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
-                        );
-                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                        vst1q_f64(augp.add(idx), lo);
-                        vst1q_f64(augp.add(idx + 2), hi);
-                    } else {
-                        while j < NF {
+                    // Small-image middle-channel solve: own/ring pool only,
+                    // preserving the factor-2 newest ring weight.
+                    let vnw = vdupq_n_s32(2);
+                    for i in 0..NF {
+                        let off = *TILE14_GA_OFF.get_unchecked(i);
+                        let row_len = NF - i;
+                        let end_idx = off + row_len;
+                        let mut j = i;
+                        while j + 4 <= NF {
                             let idx = off + (j - i);
-                            let own = (*tslot_a.add(idx))
-                                .wrapping_add((*rslot_a.add(idx)).wrapping_mul(nw));
-                            *augp.add(idx) = own as f64;
+                            let own = vaddq_s32(
+                                vld1q_s32(tslot_a.add(idx)),
+                                vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
+                            );
+                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
+                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
+                            vst1q_f64(augp.add(idx), lo);
+                            vst1q_f64(augp.add(idx + 2), hi);
+                            j += 4;
+                        }
+                        if j < NF && row_len >= 4 {
+                            let idx = end_idx - 4;
+                            let own = vaddq_s32(
+                                vld1q_s32(tslot_a.add(idx)),
+                                vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
+                            );
+                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
+                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
+                            vst1q_f64(augp.add(idx), lo);
+                            vst1q_f64(augp.add(idx + 2), hi);
+                        } else {
+                            while j < NF {
+                                let idx = off + (j - i);
+                                let own = (*tslot_a.add(idx))
+                                    .wrapping_add((*rslot_a.add(idx)).wrapping_mul(2));
+                                *augp.add(idx) = own as f64;
+                                j += 1;
+                            }
+                        }
+                        *augp.add(off) += 0.5;
+                    }
+                    let mut i = 0usize;
+                    while i + 4 <= NF {
+                        let own = vaddq_s32(
+                            vld1q_s32(tslot_b.add(i)),
+                            vmulq_s32(vld1q_s32(rslot_b.add(i)), vnw),
+                        );
+                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
+                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
+                        vst1q_f64(rhsp.add(i), lo);
+                        vst1q_f64(rhsp.add(i + 2), hi);
+                        i += 4;
+                    }
+                    if i < NF && NF >= 4 {
+                        let idx = NF - 4;
+                        let own = vaddq_s32(
+                            vld1q_s32(tslot_b.add(idx)),
+                            vmulq_s32(vld1q_s32(rslot_b.add(idx)), vnw),
+                        );
+                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
+                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
+                        vst1q_f64(rhsp.add(idx), lo);
+                        vst1q_f64(rhsp.add(idx + 2), hi);
+                    } else {
+                        while i < NF {
+                            let own = (*tslot_b.add(i))
+                                .wrapping_add((*rslot_b.add(i)).wrapping_mul(2));
+                            *rhsp.add(i) = own as f64;
+                            i += 1;
+                        }
+                    }
+                } else {
+                    let vpc = vdupq_n_s32(pc);
+                    let z = vdupq_n_s32(0);
+                    let lv_a = la.map(|(tp, rp)| (tp, rp));
+                    let rv_a = ra.map(|(tp, rp)| (tp, rp));
+                    for i in 0..NF {
+                        let off = *TILE14_GA_OFF.get_unchecked(i);
+                        let len = NF - i;
+                        let mut j = 0usize;
+                        while j + 4 <= len {
+                            let idx = off + j;
+                            let ta = vld1q_s32(tslot_a.add(idx));
+                            let ra_ = vld1q_s32(rslot_a.add(idx));
+                            let own = if SMALL {
+                                vaddq_s32(ta, vaddq_s32(ra_, ra_))
+                            } else {
+                                vaddq_s32(ta, ra_)
+                            };
+                            let mut acc = vmlaq_s32(z, own, vpc);
+                            if let Some((tp, rp)) = lv_a {
+                                let a = vld1q_s32(tp.add(idx));
+                                let b = vld1q_s32(rp.add(idx));
+                                let part = if SMALL {
+                                    vaddq_s32(a, vaddq_s32(b, b))
+                                } else {
+                                    vaddq_s32(a, b)
+                                };
+                                acc = vaddq_s32(acc, part);
+                            }
+                            if let Some((tp, rp)) = rv_a {
+                                let a = vld1q_s32(tp.add(idx));
+                                let b = vld1q_s32(rp.add(idx));
+                                let part = if SMALL {
+                                    vaddq_s32(a, vaddq_s32(b, b))
+                                } else {
+                                    vaddq_s32(a, b)
+                                };
+                                acc = vaddq_s32(acc, part);
+                            }
+                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
+                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
+                            vst1q_f64(augp.add(idx), lo);
+                            vst1q_f64(augp.add(idx + 2), hi);
+                            j += 4;
+                        }
+                        while j < len {
+                            let idx = off + j;
+                            let t = *tslot_a.add(idx);
+                            let r = *rslot_a.add(idx);
+                            let own = if SMALL {
+                                t.wrapping_add(r.wrapping_mul(2))
+                            } else {
+                                t.wrapping_add(r)
+                            };
+                            let mut a = pc.wrapping_mul(own);
+                            if let Some((tp, rp)) = la {
+                                let t2 = *tp.add(idx);
+                                let r2 = *rp.add(idx);
+                                a = a.wrapping_add(if SMALL {
+                                    t2.wrapping_add(r2.wrapping_mul(2))
+                                } else {
+                                    t2.wrapping_add(r2)
+                                });
+                            }
+                            if let Some((tp, rp)) = ra {
+                                let t2 = *tp.add(idx);
+                                let r2 = *rp.add(idx);
+                                a = a.wrapping_add(if SMALL {
+                                    t2.wrapping_add(r2.wrapping_mul(2))
+                                } else {
+                                    t2.wrapping_add(r2)
+                                });
+                            }
+                            *augp.add(idx) = a as f64;
                             j += 1;
                         }
-                    }
-                    *augp.add(off) += reg;
-                }
-                let mut i = 0usize;
-                while i + 4 <= NF {
-                    let own = vaddq_s32(
-                        vld1q_s32(tslot_b.add(i)),
-                        vmulq_s32(vld1q_s32(rslot_b.add(i)), vnw),
-                    );
-                    let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                    let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                    vst1q_f64(rhsp.add(i), lo);
-                    vst1q_f64(rhsp.add(i + 2), hi);
-                    i += 4;
-                }
-                if i < NF && NF >= 4 {
-                    let idx = NF - 4;
-                    let own = vaddq_s32(
-                        vld1q_s32(tslot_b.add(idx)),
-                        vmulq_s32(vld1q_s32(rslot_b.add(idx)), vnw),
-                    );
-                    let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                    let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                    vst1q_f64(rhsp.add(idx), lo);
-                    vst1q_f64(rhsp.add(idx + 2), hi);
-                } else {
-                    while i < NF {
-                        let own = (*tslot_b.add(i))
-                            .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
-                        *rhsp.add(i) = own as f64;
-                        i += 1;
-                    }
-                }
-                } else {
-                let vpc = vdupq_n_s32(pc);
-                let vnw = vdupq_n_s32(nw);
-                let z = vdupq_n_s32(0);
-                let lv_a = la.map(|(tp, rp)| (tp, rp));
-                let rv_a = ra.map(|(tp, rp)| (tp, rp));
-                for i in 0..NF {
-                    let off = *TILE14_GA_OFF.get_unchecked(i);
-                    let len = NF - i;
-                    let mut j = 0usize;
-                    while j + 4 <= len {
-                        let idx = off + j;
-                        let ta = vld1q_s32(tslot_a.add(idx));
-                        let ra_ = vld1q_s32(rslot_a.add(idx));
-                        let own = vmlaq_s32(ta, ra_, vnw);
-                        let mut acc = vmlaq_s32(z, own, vpc);
-                        if let Some((tp, rp)) = lv_a {
-                            let a = vld1q_s32(tp.add(idx));
-                            let b = vld1q_s32(rp.add(idx));
-                            acc = vaddq_s32(acc, vmlaq_s32(a, b, vnw));
+                        *augp.add(off) += 0.5;
+                        let t = *tslot_b.add(i);
+                        let r = *rslot_b.add(i);
+                        let ownb = if SMALL {
+                            t.wrapping_add(r.wrapping_mul(2))
+                        } else {
+                            t.wrapping_add(r)
+                        };
+                        let mut ab = pc.wrapping_mul(ownb);
+                        if let Some((tp, rp)) = lb {
+                            let t2 = *tp.add(i);
+                            let r2 = *rp.add(i);
+                            ab = ab.wrapping_add(if SMALL {
+                                t2.wrapping_add(r2.wrapping_mul(2))
+                            } else {
+                                t2.wrapping_add(r2)
+                            });
                         }
-                        if let Some((tp, rp)) = rv_a {
-                            let a = vld1q_s32(tp.add(idx));
-                            let b = vld1q_s32(rp.add(idx));
-                            acc = vaddq_s32(acc, vmlaq_s32(a, b, vnw));
+                        if let Some((tp, rp)) = rb {
+                            let t2 = *tp.add(i);
+                            let r2 = *rp.add(i);
+                            ab = ab.wrapping_add(if SMALL {
+                                t2.wrapping_add(r2.wrapping_mul(2))
+                            } else {
+                                t2.wrapping_add(r2)
+                            });
                         }
-                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
-                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
-                        vst1q_f64(augp.add(idx), lo);
-                        vst1q_f64(augp.add(idx + 2), hi);
-                        j += 4;
+                        *rhsp.add(i) = ab as f64;
                     }
-                    while j < len {
-                        let idx = off + j;
-                        let own = (*tslot_a.add(idx))
-                            .wrapping_add((*rslot_a.add(idx)).wrapping_mul(nw));
-                        let mut a = pc.wrapping_mul(own);
-                        if let Some((tp, rp)) = la {
-                            a = a.wrapping_add(
-                                (*tp.add(idx))
-                                    .wrapping_add((*rp.add(idx)).wrapping_mul(nw)),
-                            );
-                        }
-                        if let Some((tp, rp)) = ra {
-                            a = a.wrapping_add(
-                                (*tp.add(idx))
-                                    .wrapping_add((*rp.add(idx)).wrapping_mul(nw)),
-                            );
-                        }
-                        *augp.add(idx) = a as f64;
-                        j += 1;
-                    }
-                    *augp.add(off) += reg;
-                    let ownb = (*tslot_b.add(i))
-                        .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
-                    let mut ab = pc.wrapping_mul(ownb);
-                    if let Some((tp, rp)) = lb {
-                        ab = ab.wrapping_add(
-                            (*tp.add(i)).wrapping_add((*rp.add(i)).wrapping_mul(nw)),
-                        );
-                    }
-                    if let Some((tp, rp)) = rb {
-                        ab = ab.wrapping_add(
-                            (*tp.add(i)).wrapping_add((*rp.add(i)).wrapping_mul(nw)),
-                        );
-                    }
-                    *rhsp.add(i) = ab as f64;
-                }
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -2873,21 +2906,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     while j < NF {
                         let idx = off + (j - i);
                         let own = (*tslot_a.add(idx))
-                            .wrapping_add((*rslot_a.add(idx)).wrapping_mul(nw));
+                            .wrapping_add(if SMALL {
+                                (*rslot_a.add(idx)).wrapping_mul(2)
+                            } else {
+                                *rslot_a.add(idx)
+                            });
                         let acc = if !pool_nb {
                             own
                         } else {
                             let mut a = pc.wrapping_mul(own);
                             if let Some((tp, rp)) = la {
                                 a = a.wrapping_add(
-                                    (*tp.add(idx))
-                                        .wrapping_add((*rp.add(idx)).wrapping_mul(nw)),
+                                    (*tp.add(idx)).wrapping_add(if SMALL {
+                                        (*rp.add(idx)).wrapping_mul(2)
+                                    } else {
+                                        *rp.add(idx)
+                                    }),
                                 );
                             }
                             if let Some((tp, rp)) = ra {
                                 a = a.wrapping_add(
-                                    (*tp.add(idx))
-                                        .wrapping_add((*rp.add(idx)).wrapping_mul(nw)),
+                                    (*tp.add(idx)).wrapping_add(if SMALL {
+                                        (*rp.add(idx)).wrapping_mul(2)
+                                    } else {
+                                        *rp.add(idx)
+                                    }),
                                 );
                             }
                             a
@@ -2895,21 +2938,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *augp.add(idx) = acc as f64;
                         j += 1;
                     }
-                    *augp.add(off) += reg;
+                    *augp.add(off) += 0.5;
                     let ownb = (*tslot_b.add(i))
-                        .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
+                        .wrapping_add(if SMALL {
+                            (*rslot_b.add(i)).wrapping_mul(2)
+                        } else {
+                            *rslot_b.add(i)
+                        });
                     let accb = if !pool_nb {
                         ownb
                     } else {
                         let mut a = pc.wrapping_mul(ownb);
                         if let Some((tp, rp)) = lb {
                             a = a.wrapping_add(
-                                (*tp.add(i)).wrapping_add((*rp.add(i)).wrapping_mul(nw)),
+                                (*tp.add(i)).wrapping_add(if SMALL {
+                                    (*rp.add(i)).wrapping_mul(2)
+                                } else {
+                                    *rp.add(i)
+                                }),
                             );
                         }
                         if let Some((tp, rp)) = rb {
                             a = a.wrapping_add(
-                                (*tp.add(i)).wrapping_add((*rp.add(i)).wrapping_mul(nw)),
+                                (*tp.add(i)).wrapping_add(if SMALL {
+                                    (*rp.add(i)).wrapping_mul(2)
+                                } else {
+                                    *rp.add(i)
+                                }),
                             );
                         }
                         a
@@ -3036,9 +3091,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             for slot in 0..slots {
                 match slot % 3 {
-                    0 => self.tile14_solve_pool::<24>(slot, ring_base_a, ring_base_b),
-                    1 => self.tile14_solve_pool::<24>(slot, ring_base_a, ring_base_b),
-                    _ => self.tile14_solve_pool::<32>(slot, ring_base_a, ring_base_b),
+                    0 => self.tile14_solve_pool::<24, true>(slot, ring_base_a, ring_base_b),
+                    1 => self.tile14_solve_pool::<24, true>(slot, ring_base_a, ring_base_b),
+                    _ => self.tile14_solve_pool::<32, true>(slot, ring_base_a, ring_base_b),
                 }
             }
         } else {
@@ -3049,9 +3104,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     continue;
                 }
                 match ci {
-                    0 => self.tile14_solve_pool::<24>(slot, ring_base_a, ring_base_b),
-                    1 => self.tile14_solve_pool::<26>(slot, ring_base_a, ring_base_b),
-                    _ => self.tile14_solve_pool::<35>(slot, ring_base_a, ring_base_b),
+                    0 => self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b),
+                    1 => self.tile14_solve_pool::<26, false>(slot, ring_base_a, ring_base_b),
+                    _ => self.tile14_solve_pool::<35, false>(slot, ring_base_a, ring_base_b),
                 }
             }
         }
@@ -3784,7 +3839,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             }
         } else {
-            mix2(salt ^ 0x1000_0067, ((bgl as u32) << 8) | bgu as u32)
+            let gur = (self.src_cache.ur >> 8) & 255;
+            let key = if c == 0 {
+                ((gur as u32) << 8) | bgl as u32
+            } else if c == 1 {
+                ((gl as u32) << 8) | gur as u32
+            } else {
+                ((bgl as u32) << 8) | bgu as u32
+            };
+            mix2(salt ^ 0x1000_0067, key)
         };
         self.flat_ctx1_byte = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | self.flat_ctx1_byte as u32;
@@ -4648,12 +4711,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if ch_t == 0 {
                         self.tile14_cur_feat[23] = flat_s(f.get(xi + 2, yi - 1, 0) as i32 - l32);
                         self.tile14_cur_feat[12] = flat_s(f.get(xi + 4, yi - 1, 0) as i32 - l32);
-                        self.tile14_cur_feat[13] = flat_s(f.get(xi + 6, yi - 1, 0) as i32 - l32);
+                        self.tile14_cur_feat[13] = flat_s(f.get(xi + 7, yi - 1, 0) as i32 - l32);
                         self.tile14_cur_feat[8] = flat_s(f.get(xi - 4, yi - 1, 0) as i32 - l32);
                     } else if ch_t == 1 {
                         self.tile14_cur_feat[20] = flat_s(f.get(xi + 2, yi - 1, 1) as i32 - l32);
                         self.tile14_cur_feat[14] = flat_s(f.get(xi + 4, yi - 1, 1) as i32 - l32);
-                        self.tile14_cur_feat[15] = flat_s(f.get(xi + 4, yi - 2, 1) as i32 - l32);
+                        self.tile14_cur_feat[15] = flat_s(f.get(xi + 9, yi - 1, 1) as i32 - l32);
                         self.tile14_cur_feat[24] = flat_s(f.get(xi - 4, yi - 1, 1) as i32 - l32);
                     }
                 }
@@ -5994,13 +6057,11 @@ mod tests {
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(1000);
         assert!(small.small28);
         assert_eq!(small.fit_rows, 14);
-        assert_eq!(small.newest_w, 3);
         assert_eq!(small.t17_shift, [10, 10, 12]);
         let mut large =
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(2_000_000);
         assert!(!large.small28);
-        assert_eq!(large.fit_rows, 8);
-        assert_eq!(large.newest_w, 3);
+        assert_eq!(large.fit_rows, 7);
         assert_eq!(large.t17_shift, [10, 11, 12]);
 
         let (w, h) = (8usize, 4usize);

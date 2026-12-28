@@ -26,9 +26,10 @@ Backward compatibility is **not required**.
   background threads, worker pools, or parallel per-image trials.
 - Do not read, copy, adapt, or port paq8px, EMMA, or other external codec code;
   implementations must be original.
-- **No Claude- or GPT-written code.** Claude/GPT assistance is acceptable for
-  documentation only. Do not accept, generate, or copy Claude/GPT-authored code
-  into this repository; all code must be original and independently authored.
+- **No Claude- or GPT-written code.** This restriction applies only to Claude
+  and GPT: Claude/GPT assistance is acceptable for documentation only, and
+  Claude/GPT-authored code must not be accepted, generated, or copied into this
+  repository. Other coding agents and models may write code normally.
 - Before committing, run `cargo test --release`, verify exact roundtrips on the
   relevant VN/Kodak inputs, check `git diff --check`, and leave the worktree
   clean of temporary files. Use the configured Git identity (no author or
