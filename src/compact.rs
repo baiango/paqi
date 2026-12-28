@@ -898,6 +898,159 @@ impl Compact16 {
         }
     }
 
+    /// Pointer-based update of six first-level contexts, ctx5, and one extra table.
+    #[inline(always)]
+    pub unsafe fn update_alt2_eight_ptrs(
+        ct: *const *mut u16,
+        c5: *mut u16,
+        extra: *mut u16,
+        idx: *const u32,
+        idx5: usize,
+        idxe: usize,
+        target: u16,
+        sched: &[u8; 16],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let p0 = *ct.add(0);
+            let p1 = *ct.add(1);
+            let p2 = *ct.add(2);
+            let p3 = *ct.add(3);
+            let p4 = *ct.add(4);
+            let p5 = *ct.add(5);
+            let i0 = *idx.add(0) as usize;
+            let i1 = *idx.add(1) as usize;
+            let i2 = *idx.add(2) as usize;
+            let i3 = *idx.add(3) as usize;
+            let i4 = *idx.add(4) as usize;
+            let i5 = *idx.add(5) as usize;
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            s = vld1q_lane_u16::<3>(p3.add(i3), s);
+            s = vld1q_lane_u16::<4>(p4.add(i4), s);
+            s = vld1q_lane_u16::<5>(p5.add(i5), s);
+            s = vld1q_lane_u16::<6>(c5.add(idx5), s);
+            s = vld1q_lane_u16::<7>(extra.add(idxe), s);
+            let out = Self::update_alt2_vec(s, target, sched);
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+            vst1q_lane_u16::<3>(p3.add(i3), out);
+            vst1q_lane_u16::<4>(p4.add(i4), out);
+            vst1q_lane_u16::<5>(p5.add(i5), out);
+            vst1q_lane_u16::<6>(c5.add(idx5), out);
+            vst1q_lane_u16::<7>(extra.add(idxe), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for k in 0..6usize {
+                let p = *ct.add(k);
+                let i = *idx.add(k) as usize;
+                let s = *p.add(i);
+                *p.add(i) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            }
+            let s = *c5.add(idx5);
+            *c5.add(idx5) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            let s = *extra.add(idxe);
+            *extra.add(idxe) = Self::update_alt2_value_sched(s, target == 4095, sched);
+        }
+    }
+
+    /// Pointer-based update of two groups of three compact contexts.
+    #[inline(always)]
+    pub unsafe fn update_alt2_six_ptrs(
+        a: *const *mut u16,
+        b: *const *mut u16,
+        ia: *const u32,
+        ib: *const u32,
+        target: u16,
+        sched: &[u8; 16],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let p0 = *a.add(0);
+            let p1 = *a.add(1);
+            let p2 = *a.add(2);
+            let p3 = *b.add(0);
+            let p4 = *b.add(1);
+            let p5 = *b.add(2);
+            let i0 = *ia.add(0) as usize;
+            let i1 = *ia.add(1) as usize;
+            let i2 = *ia.add(2) as usize;
+            let i3 = *ib.add(0) as usize;
+            let i4 = *ib.add(1) as usize;
+            let i5 = *ib.add(2) as usize;
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            s = vld1q_lane_u16::<3>(p3.add(i3), s);
+            s = vld1q_lane_u16::<4>(p4.add(i4), s);
+            s = vld1q_lane_u16::<5>(p5.add(i5), s);
+            let out = Self::update_alt2_vec(s, target, sched);
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+            vst1q_lane_u16::<3>(p3.add(i3), out);
+            vst1q_lane_u16::<4>(p4.add(i4), out);
+            vst1q_lane_u16::<5>(p5.add(i5), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for k in 0..3usize {
+                let p = *a.add(k);
+                let i = *ia.add(k) as usize;
+                let s = *p.add(i);
+                *p.add(i) = Self::update_alt2_value_sched(s, target == 4095, sched);
+                let p = *b.add(k);
+                let i = *ib.add(k) as usize;
+                let s = *p.add(i);
+                *p.add(i) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            }
+        }
+    }
+
+    /// Pointer-based update of three compact contexts.
+    #[inline(always)]
+    pub unsafe fn update_alt2_three_ptrs(
+        ptrs: *const *mut u16,
+        idx: *const u32,
+        target: u16,
+        sched: &[u8; 16],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let p0 = *ptrs.add(0);
+            let p1 = *ptrs.add(1);
+            let p2 = *ptrs.add(2);
+            let i0 = *idx.add(0) as usize;
+            let i1 = *idx.add(1) as usize;
+            let i2 = *idx.add(2) as usize;
+            let mut s = vdupq_n_u16(0);
+            s = vld1q_lane_u16::<0>(p0.add(i0), s);
+            s = vld1q_lane_u16::<1>(p1.add(i1), s);
+            s = vld1q_lane_u16::<2>(p2.add(i2), s);
+            let out = Self::update_alt2_vec(s, target, sched);
+            vst1q_lane_u16::<0>(p0.add(i0), out);
+            vst1q_lane_u16::<1>(p1.add(i1), out);
+            vst1q_lane_u16::<2>(p2.add(i2), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for k in 0..3usize {
+                let p = *ptrs.add(k);
+                let i = *idx.add(k) as usize;
+                let s = *p.add(i);
+                *p.add(i) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            }
+        }
+    }
+
     /// Vectorised update of six first-level contexts, ctx5, and one extra table.
     #[inline(always)]
     pub unsafe fn update_alt2_eight(

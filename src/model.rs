@@ -5278,10 +5278,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ext {
             unsafe {
-                let key_a = ((self.ch) << 16)
+                let idx_a = ((self.ch) << 16)
                     | (((prefix_byte as usize) & 255) << 8)
-                    | (self.pd_ctx_a as usize & 255);
-                let idx_a = key_a & self.ctx_pred_a.mask();
+                    | (self.pd_ctx_a as usize);
                 self.pd_idx_a = idx_a;
                 let raw_a = self.ctx_pred_a.raw_premasked(idx_a);
                 *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
@@ -5427,17 +5426,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             } else if ext {
-                let ct = self.flat_ct.as_mut().unwrap();
-                let c5 = self.flat_c5_16.as_mut().unwrap();
+                let ct = self.ct_mut_ptrs.as_ptr();
+                let c5 = self.flat_c5_16.as_mut().unwrap().slots_ptr_mut();
+                let ctxa = self.ctx_pred_a.slots_ptr_mut();
                 unsafe {
-                    Compact16::update_alt2_eight(
+                    Compact16::update_alt2_eight_ptrs(
                         ct,
                         c5,
-                        &mut self.ctx_pred_a,
+                        ctxa,
                         idx,
                         idx5,
                         self.pd_idx_a,
                         target12,
+                        &crate::compact::SCHED_LARGE,
                     );
                 }
             } else {
@@ -5491,31 +5492,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if !SMALL {
             if bitpos >= 4 {
-                let ext16 = unsafe { self.flat_ext16.as_mut().unwrap_unchecked() };
                 let target12 = (bit * 4095) as u16;
+                let ext = self.ext_mut_ptrs.as_ptr();
+                let extra = self.extra_mut_ptrs.as_ptr();
                 if extra_on {
-                    let extra = self.extra_ct.as_mut_slice();
                     unsafe {
-                        Compact16::update_alt2_two_threes(
+                        Compact16::update_alt2_six_ptrs(
                             extra,
-                            ext16,
+                            ext,
                             self.extra_idx.as_ptr(),
                             self.flat_ext_idx.as_ptr(),
                             target12,
+                            &crate::compact::SCHED_LARGE,
                         );
                     }
                 } else {
                     unsafe {
-                        Compact16::update_alt2_three(ext16, self.flat_ext_idx.as_ptr(), target12);
+                        Compact16::update_alt2_three_ptrs(
+                            ext,
+                            self.flat_ext_idx.as_ptr(),
+                            target12,
+                            &crate::compact::SCHED_LARGE,
+                        );
                     }
                 }
             } else if extra_on {
-                let extra = self.extra_ct.as_mut_slice();
                 unsafe {
-                    Compact16::update_alt2_three(
-                        extra,
+                    Compact16::update_alt2_three_ptrs(
+                        self.extra_mut_ptrs.as_ptr(),
                         self.extra_idx.as_ptr(),
                         (bit * 4095) as u16,
+                        &crate::compact::SCHED_LARGE,
                     );
                 }
             }
@@ -5583,6 +5590,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
+                        macro_rules! pf_ptr {
+                            ($p:expr, $idx:expr) => {{
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr(ptr);
+                            }};
+                        }
                         let vps = vdupq_n_u32(ps);
                         let h0 = vld1q_u32(self.dense_hashes.as_ptr());
                         let m0 = vld1q_u32(self.flat_masks.as_ptr());
@@ -5616,6 +5629,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             use std::arch::aarch64::*;
+                            macro_rules! pf_ptr {
+                                ($p:expr, $idx:expr) => {{
+                                    let ptr = ($p as *const u16).add($idx) as *const u32;
+                                    crate::tables::prefetch_l1_ptr(ptr);
+                                }};
+                            }
                             let vps = vdupq_n_u32(ps);
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
                             let m = vld1q_u32(self.flat_ext_masks.as_ptr());
@@ -5638,6 +5657,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             use std::arch::aarch64::*;
+                            macro_rules! pf_ptr {
+                                ($p:expr, $idx:expr) => {{
+                                    let ptr = ($p as *const u16).add($idx) as *const u32;
+                                    crate::tables::prefetch_l1_ptr(ptr);
+                                }};
+                            }
                             let vps = vdupq_n_u32(ps);
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
                             let m = vld1q_u32(self.extra_masks.as_ptr());
