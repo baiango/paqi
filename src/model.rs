@@ -2481,7 +2481,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
-            flat_rm_half: if small28 { 98304 } else { 131072 },
+            flat_rm_half: if small28 { 98304 } else { 126976 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
             flat_rm_mass: [0; 16],
@@ -2697,14 +2697,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            match ci { 0 => 8, 1 => 20, _ => 10 }
+            match ci { 0 => 10, 1 => 19, _ => 10 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL { 40.0 } else { 9.0 };
+        let ridge = if SMALL { 40.0 } else { 4.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -5945,18 +5945,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }};
                 }
                 rm_end_ext!(0, 1);
-                rm_end_ext!(1, 0);
-                rm_end_ext!(2, 0);
-                rm_end_ext!(3, 0);
+                rm_end_ext!(1, 2);
+                rm_end_ext!(2, 1);
+                rm_end_ext!(3, 2);
                 rm_end_ext!(4, 2);
                 rm_end_ext!(5, 2);
                 unsafe {
                     *dst.add(6) = 0;
                 }
                 rm_end_ext!(7, 0);
-                rm_end_ext!(8, 0);
-                rm_end_ext!(9, 0);
-                rm_end_ext!(10, 0);
+                rm_end_ext!(8, 1);
+                rm_end_ext!(9, 1);
+                rm_end_ext!(10, 1);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
