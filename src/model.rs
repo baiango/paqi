@@ -3528,15 +3528,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     /// Channel-specialized dispatch for the fused/fast flat-top5 encode loop.
     #[inline(always)]
-    pub fn start_byte_flat_full_c<const SMALL: bool, const EXT: bool>(
+    pub fn start_byte_flat_full_c<const C: usize, const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
         x: usize,
         y: usize,
-        c: usize,
         aux: u32,
     ) {
-        self.start_byte_flat_top5::<SMALL, EXT>(img, x, y, c, aux);
+        self.start_byte_flat_top5_impl::<C, SMALL, EXT>(img, x, y, C, aux);
     }
 
 

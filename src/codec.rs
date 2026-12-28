@@ -1430,16 +1430,17 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
         let row_off = y * w * 3;
         for x in 0..w {
             let px = row_off + x * 3;
-            for c in 0..3usize {
-                let byte = img.samples[px + c] as u8;
-                model.start_byte_flat_full_c::<SMALL, EXT>(img, x, y, c, 0);
-                if c == 0 {
-                    model.encode_flat_full_byte_fast::<SMALL, EXT, false>(enc, byte);
-                } else {
-                    model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
-                }
-                model.end_byte_fast::<SMALL, EXT>(byte);
+            macro_rules! encode_channel {
+                ($c:expr, $extra:expr) => {{
+                    let byte = img.samples[px + $c] as u8;
+                    model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y, 0);
+                    model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
+                    model.end_byte_fast::<SMALL, EXT>(byte);
+                }};
             }
+            encode_channel!(0, false);
+            encode_channel!(1, true);
+            encode_channel!(2, true);
         }
     }
     Ok(())
