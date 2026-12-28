@@ -187,7 +187,8 @@ pub struct ModelConfig {
     /// 19 = mode 18 with vectorized tile Gram ring updates,
     /// 20 = mode 19 with tile-prediction high bits in mixer gate state,
     /// 21 = mode 20 with neighbouring-tile Gram pooling for chroma channels
-    ///      and tile-prediction high bits in the tile residual-map context).
+    ///      and tile-prediction high bits in the tile residual-map context,
+    /// 22 = mode 21 with extra causal chroma/previous-channel tile features).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1845,6 +1846,407 @@ fn flat_tile14_add_22(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
             row_b[i] += fi * t;
             let off = TILE14_GA_OFF[i];
             for j in i..22 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_24(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+            aadd!(48, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+            aadd!(76, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+            aadd!(104, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+            aadd!(152, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+            aadd!(176, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+            aadd!(200, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+            aadd!(240, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+            aadd!(260, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+            aadd!(280, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+            aadd!(312, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+            aadd!(328, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+            aadd!(344, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+            aadd!(368, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+            aadd!(380, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+            aadd!(392, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(408, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(22));
+            aadd!(416, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(23));
+            aadd!(424, 23, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..24 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..24 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_25(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        badd!(24);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+            aadd!(24, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(28, 1, fi);
+            aadd!(32, 5, fi);
+            aadd!(36, 9, fi);
+            aadd!(40, 13, fi);
+            aadd!(44, 17, fi);
+            aadd!(48, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(56, 2, fi);
+            aadd!(60, 6, fi);
+            aadd!(64, 10, fi);
+            aadd!(68, 14, fi);
+            aadd!(72, 18, fi);
+            aadd!(76, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(84, 3, fi);
+            aadd!(88, 7, fi);
+            aadd!(92, 11, fi);
+            aadd!(96, 15, fi);
+            aadd!(100, 19, fi);
+            aadd!(104, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(112, 4, fi);
+            aadd!(116, 8, fi);
+            aadd!(120, 12, fi);
+            aadd!(124, 16, fi);
+            aadd!(128, 20, fi);
+            aadd!(132, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(136, 5, fi);
+            aadd!(140, 9, fi);
+            aadd!(144, 13, fi);
+            aadd!(148, 17, fi);
+            aadd!(152, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(160, 6, fi);
+            aadd!(164, 10, fi);
+            aadd!(168, 14, fi);
+            aadd!(172, 18, fi);
+            aadd!(176, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(184, 7, fi);
+            aadd!(188, 11, fi);
+            aadd!(192, 15, fi);
+            aadd!(196, 19, fi);
+            aadd!(200, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(208, 8, fi);
+            aadd!(212, 12, fi);
+            aadd!(216, 16, fi);
+            aadd!(220, 20, fi);
+            aadd!(224, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(228, 9, fi);
+            aadd!(232, 13, fi);
+            aadd!(236, 17, fi);
+            aadd!(240, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(248, 10, fi);
+            aadd!(252, 14, fi);
+            aadd!(256, 18, fi);
+            aadd!(260, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(268, 11, fi);
+            aadd!(272, 15, fi);
+            aadd!(276, 19, fi);
+            aadd!(280, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(288, 12, fi);
+            aadd!(292, 16, fi);
+            aadd!(296, 20, fi);
+            aadd!(300, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(304, 13, fi);
+            aadd!(308, 17, fi);
+            aadd!(312, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(320, 14, fi);
+            aadd!(324, 18, fi);
+            aadd!(328, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(336, 15, fi);
+            aadd!(340, 19, fi);
+            aadd!(344, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(352, 16, fi);
+            aadd!(356, 20, fi);
+            aadd!(360, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(364, 17, fi);
+            aadd!(368, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(376, 18, fi);
+            aadd!(380, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(388, 19, fi);
+            aadd!(392, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(400, 20, fi);
+            aadd!(404, 24, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(408, 21, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(22));
+            aadd!(416, 22, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(23));
+            aadd!(424, 23, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(24));
+            aadd!(432, 24, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..25 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..25 {
                 row_a[off + j - i] += fi * *f.add(j);
             }
         }
@@ -4182,6 +4584,7 @@ pub struct Model<
     tile18_on: bool,
     tile20_on: bool,
     tile21_on: bool,
+    tile22_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -5061,6 +5464,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile18_on = flat_compact_on && config.flat_mode >= 18;
         let tile20_on = flat_compact_on && config.flat_mode >= 20;
         let tile21_on = flat_compact_on && config.flat_mode >= 21;
+        let tile22_on = flat_compact_on && config.flat_mode >= 22;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -5509,6 +5913,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile18_on,
             tile20_on,
             tile21_on,
+            tile22_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
             t17_shift: if tile18_on {
@@ -9878,6 +10283,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ring_base_a = ring_idx * slots * TILE14_GA_LEN;
         let ring_base_b = ring_idx * slots * TILE14_B_LEN;
         if self.tile21_on {
+            let t22 = self.tile22_on;
             for slot in 0..slots {
                 let off_a = ring_base_a + slot * TILE14_GA_LEN;
                 let off_b = ring_base_b + slot * TILE14_B_LEN;
@@ -9887,17 +10293,33 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tot_b = &mut self.tile14_tot_b[slot];
                 let ring_a = &mut self.tile14_ring_a[off_a..off_a + TILE14_GA_LEN];
                 let ring_b = &mut self.tile14_ring_b[off_b..off_b + TILE14_B_LEN];
-                match slot % 3 {
-                    0 => tile14_roll_only::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                    1 => tile14_roll_only::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                    _ => tile14_roll_only::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                if t22 {
+                    match slot % 3 {
+                        0 => tile14_roll_only::<24>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => tile14_roll_only::<25>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => tile14_roll_only::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
+                } else {
+                    match slot % 3 {
+                        0 => tile14_roll_only::<21>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => tile14_roll_only::<22>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => tile14_roll_only::<28>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
                 }
             }
             for slot in 0..slots {
-                match slot % 3 {
-                    0 => self.tile14_solve_pool::<21>(slot, ring_base_a, ring_base_b),
-                    1 => self.tile14_solve_pool::<22>(slot, ring_base_a, ring_base_b),
-                    _ => self.tile14_solve_pool::<28>(slot, ring_base_a, ring_base_b),
+                if t22 {
+                    match slot % 3 {
+                        0 => self.tile14_solve_pool::<24>(slot, ring_base_a, ring_base_b),
+                        1 => self.tile14_solve_pool::<25>(slot, ring_base_a, ring_base_b),
+                        _ => self.tile14_solve_pool::<28>(slot, ring_base_a, ring_base_b),
+                    }
+                } else {
+                    match slot % 3 {
+                        0 => self.tile14_solve_pool::<21>(slot, ring_base_a, ring_base_b),
+                        1 => self.tile14_solve_pool::<22>(slot, ring_base_a, ring_base_b),
+                        _ => self.tile14_solve_pool::<28>(slot, ring_base_a, ring_base_b),
+                    }
                 }
             }
             return;
@@ -11559,8 +11981,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         nfe = nf + 2;
                     }
                 }
+                if self.tile22_on {
+                    if ch_t == 0 {
+                        let raw_g_l = if x > 0 { f.get(xi - 1, yi, 1) as i32 } else { 0 };
+                        let c2_lx = if x > 0 { f.get(xi - 1, yi, 2) as i32 } else { 0 };
+                        let c2_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 2) as i32 } else { 0 };
+                        self.tile14_cur_feat[nfe] = flat_s(raw_g_l - l32);
+                        self.tile14_cur_feat[nfe + 1] = flat_s(uul as i32 - l32);
+                        self.tile14_cur_feat[nfe + 2] = flat_s(c2_lul - c2_lx);
+                        nfe += 3;
+                    } else if ch_t == 1 {
+                        let pc_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                        let pc_ur = if y > 0 && x + 1 < img.width as usize {
+                            f.get(xi + 1, yi - 1, 0) as i32
+                        } else { 0 };
+                        let pc_lul = if x >= 2 && y > 0 {
+                            f.get(xi - 2, yi - 1, 0) as i32
+                        } else { 0 };
+                        let c2_lx = if x > 0 { f.get(xi - 1, yi, 2) as i32 } else { 0 };
+                        let c2_lul = if x >= 2 && y > 0 { f.get(xi - 2, yi - 1, 2) as i32 } else { 0 };
+                        self.tile14_cur_feat[nfe] = flat_s(pc_ur - pc_l);
+                        self.tile14_cur_feat[nfe + 1] = flat_s(pc_lul - pc_l);
+                        self.tile14_cur_feat[nfe + 2] = flat_s(c2_lul - c2_lx);
+                        nfe += 3;
+                    }
+                }
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
-                let dot = if self.tile16_on {
+                let dot = if self.tile22_on {
+                    match ch_t {
+                        0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
+                        1 => tile14_dot::<25>(wp, &self.tile14_cur_feat),
+                        _ => tile14_dot::<28>(wp, &self.tile14_cur_feat),
+                    }
+                } else if self.tile16_on {
                     match ch_t {
                         0 => tile14_dot::<21>(wp, &self.tile14_cur_feat),
                         1 => tile14_dot::<22>(wp, &self.tile14_cur_feat),
@@ -17729,6 +18182,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     18 => flat_tile14_add_18(row_a, row_b, fp, t),
                     21 => flat_tile14_add_21(row_a, row_b, fp, t),
                     22 => flat_tile14_add_22(row_a, row_b, fp, t),
+                    24 => flat_tile14_add_24(row_a, row_b, fp, t),
+                    25 => flat_tile14_add_25(row_a, row_b, fp, t),
                     26 => flat_tile14_add_26(row_a, row_b, fp, t),
                     _ => flat_tile14_add_28(row_a, row_b, fp, t),
                 }
