@@ -5085,6 +5085,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prefix_byte = prefix & 255;
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
+        let mut res_idx_cur = 0usize;
+        let mut pd_idx_cur = 0usize;
         macro_rules! st {
             ($p:expr) => {
                 unsafe { *tbl.get_unchecked($p as usize) as i32 }
@@ -5154,7 +5156,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p16 = *self.res_slots_ptr.add(idx) & 0xffff;
                 ((p16 + 8) >> 4) as usize
             };
-            self.flat_res_idx = idx;
+            res_idx_cur = idx;
+            if !FUSED {
+                self.flat_res_idx = idx;
+            }
             unsafe {
                 *self.inputs.get_unchecked_mut(res_pos) =
                     *tblp.get_unchecked(raw) as i32;
@@ -5427,7 +5432,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let idx_a = ((self.ch) << 16)
                     | (((prefix_byte as usize) & 255) << 8)
                     | (self.pd_ctx_a as usize);
-                self.pd_idx_a = idx_a;
+                pd_idx_cur = idx_a;
+                if !FUSED {
+                    self.pd_idx_a = idx_a;
+                }
                 let raw_a = (*self.ctx_a_slots_ptr.add(idx_a) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
             }
@@ -5489,6 +5497,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     enc_bit,
                     bitpos,
                     next_prefix,
+                    res_idx_cur,
+                    pd_idx_cur,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
@@ -5600,6 +5610,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     enc_bit,
                     bitpos,
                     next_prefix,
+                    res_idx_cur,
+                    pd_idx_cur,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
@@ -5669,6 +5681,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit: u32,
         bitpos: u32,
         next_prefix: u32,
+        res_idx: usize,
+        pd_idx_a: usize,
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
@@ -5720,7 +5734,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         ctxa,
                         idx,
                         idx5,
-                        self.pd_idx_a,
+                        pd_idx_a,
                         target12,
                         &crate::compact::SCHED_LARGE,
                     );
@@ -5735,7 +5749,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let _ = target;
         unsafe {
-            let idx = self.flat_res_idx;
+            let idx = res_idx;
             let s = *self.res_slots_ptr.add(idx);
             let p = (s & 0xffff) as i32;
             let n = s >> 16;
@@ -5990,7 +6004,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let next_prefix = (self.prefix << 1) | bit;
         if !FUSED {
-            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(bit, bitpos, next_prefix);
+            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+                bit,
+                bitpos,
+                next_prefix,
+                self.flat_res_idx,
+                self.pd_idx_a,
+            );
         }
         let n_mix = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
