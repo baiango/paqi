@@ -2217,6 +2217,10 @@ pub struct Model<
     ct_mut_ptrs: [*mut u16; 6],
     ext_mut_ptrs: [*mut u16; 3],
     extra_mut_ptrs: [*mut u16; 3],
+    m1_row: *mut i32,
+    m2_row: *mut i32,
+    m3_row: *mut i32,
+    mout_row: *mut i32,
     c5_slots_ptr: *const u16,
     c5_slots_mut: *mut u16,
     ctx_a_slots_ptr: *const u16,
@@ -2459,6 +2463,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ct_mut_ptrs,
             ext_mut_ptrs,
             extra_mut_ptrs,
+            m1_row: std::ptr::null_mut(),
+            m2_row: std::ptr::null_mut(),
+            m3_row: std::ptr::null_mut(),
+            mout_row: std::ptr::null_mut(),
             c5_slots_ptr,
             c5_slots_mut,
             ctx_a_slots_ptr,
@@ -5348,7 +5356,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             mixer3.sel = sel3;
-            let (pr_a, pr_b) = Mixer::predict_two_n16(&mut self.mixer, mixer3, view, squash);
+            let p1 = self.mixer.row_ptr_mut(sel, 16);
+            let p3 = mixer3.row_ptr_mut(sel3, 16);
+            self.m1_row = p1;
+            self.m3_row = p3;
+            let mout_row = unsafe {
+                self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 5)
+            };
+            self.mout_row = mout_row;
+            let (pr_a, pr_b) = Mixer::predict_two_n16_raw(
+                &mut self.mixer,
+                mixer3,
+                p1,
+                p3,
+                view,
+                squash,
+            );
             if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
@@ -5358,7 +5381,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(3) = self.flat_ext_logits[1];
                     *lp.add(4) = self.flat_ext_logits[2];
                     let logits = std::slice::from_raw_parts(lp, 5);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5(logits, squash);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n5_at(mout_row, logits, squash);
                     pr.clamp(1, 4095)
                 }
             } else {
@@ -5367,7 +5391,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp = self.stretch_p(pr_a);
                     *lp.add(1) = self.stretch_p(pr_b);
                     let logits = std::slice::from_raw_parts(lp, 2);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5_lo2(logits, squash);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n5_lo2_at(mout_row, logits, squash);
                     pr.clamp(1, 4095)
                 }
             }
@@ -5375,8 +5400,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             mixer3.sel = sel3;
-            let (pr_a, pr_b, pr_c) =
-                Mixer::predict_three_n24(&mut self.mixer, mixer_pred, mixer3, view, squash);
+            let p1 = self.mixer.row_ptr_mut(sel, 24);
+            let p2 = mixer_pred.row_ptr_mut(sel2, 24);
+            let p3 = mixer3.row_ptr_mut(sel3, 24);
+            self.m1_row = p1;
+            self.m2_row = p2;
+            self.m3_row = p3;
+            let mout_row = unsafe {
+                self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
+            };
+            self.mout_row = mout_row;
+            let (pr_a, pr_b, pr_c) = Mixer::predict_three_n24_raw(
+                &mut self.mixer,
+                mixer_pred,
+                mixer3,
+                p1,
+                p2,
+                p3,
+                view,
+                squash,
+            );
             let l3 = self.stretch_p(pr_c);
             let l0 = self.stretch_p(pr_a);
             let l1 = self.stretch_p(pr_b);
@@ -5392,7 +5435,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(6) = self.flat_ext_logits[2];
                     *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8_squash(logits, squash);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n8_squash_at(mout_row, logits, squash);
                     pr.clamp(1, 4095)
                 }
             } else {
@@ -5403,7 +5447,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(2) = l3;
                     *lp.add(3) = 0;
                     let logits = std::slice::from_raw_parts(lp, 4);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n8_lo4_squash(logits, squash);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n8_lo4_squash_at(mout_row, logits, squash);
                     pr.clamp(1, 4095)
                 }
             }
@@ -5729,19 +5774,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let m1 = &mut self.mixer;
         let _ = n_mix;
         if SMALL {
+            let p1 = self.m1_row;
+            let p3 = self.m3_row;
+            let pr_a = m1.pr;
+            let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
             let u1 = m1.bump_use_count_sel();
             let s1 = flat_top5_lr_shift(u1);
             let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let u3 = m3.bump_use_count_sel();
             let s3 = flat_top5_lr_shift(u3);
-            Mixer::update_two_n16_shift(m1, m3, bit, view, s1, s3);
+            Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
         } else {
             let _s1 = 11;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let m2_uses = m2.bump_use_count_sel();
             let s2 = lr_profile(m2_uses, 1280, 8192) + 1;
-            let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            Mixer::update_three_n24_large_shift(m1, m2, m3, bit, view, s2);
+            let pr_a = m1.pr;
+            let pr_b = m2.pr;
+            let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+            let p1 = self.m1_row;
+            let p2 = self.m2_row;
+            let p3 = self.m3_row;
+            Mixer::update_three_n24_large_shift_raw(
+                p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+            );
         }
         let logits = self.flat_logits.as_ptr();
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
@@ -5752,19 +5808,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             13
         };
         if SMALL {
+            let wp = self.mout_row;
             if bitpos >= 4 {
                 let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
-                mout.update_n5_shift(bit, slice, sh);
+                mout.update_n5_shift_at(wp, bit, slice, sh);
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
-                mout.update_n5_lo2_shift(bit, slice, sh);
+                mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
             }
         } else if bitpos >= 4 {
             let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
-            mout.update_n8_shift(bit, slice, sh);
+            let wp = self.mout_row;
+            mout.update_n8_shift_at(wp, bit, slice, sh);
         } else {
             let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
-            mout.update_n8_lo4_shift(bit, slice, sh);
+            let wp = self.mout_row;
+            mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
         }
         self.prefix = next_prefix;
         self.bitpos = bitpos + 1;
