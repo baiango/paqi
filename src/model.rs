@@ -2352,7 +2352,6 @@ pub struct Model<
     match_pos: usize,
     pred_base: usize,
     solve_mask: [u32; 3],
-    rm_skip: u32,
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -2361,7 +2360,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { [1u32; 3] } else { [1, 1, 3] };
-        let rm_skip = if small28 { 4 } else { 0 };
         let fit_rows = if small28 { 14 } else { 9 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
@@ -2598,7 +2596,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             match_pos,
             pred_base,
             solve_mask,
-            rm_skip,
         }
     }
 
@@ -6076,7 +6073,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
             let do_update = if SMALL {
-                self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0
+                (self.flat_rm_bytes & 4) == 0
             } else {
                 true
             };
@@ -6086,27 +6083,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
-                const SMALL_OLD: [usize; 6] = [0, 1, 2, 3, 4, 6];
+                macro_rules! rm_end_small {
+                    ($a:expr, $dstidx:expr, $update:literal) => {{
+                        unsafe {
+                            let pred = (*preds.add($a) & 255) as usize;
+                            if $update {
+                                let r = (byte as usize + 256 - pred) & 255;
+                                let row_ptr = *bases.add($a) as *mut u16;
+                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add(row, r + 1);
+                            }
+                            *dst.add($dstidx) =
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                        }
+                    }};
+                }
                 if do_update {
-                    for a in 0..6usize {
-                        unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            let r = (byte as usize + 256 - pred) & 255;
-                            let row_ptr = *bases.add(a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            flat_rm_cdf_add(row, r + 1);
-                            *dst.add(*SMALL_OLD.get_unchecked(a)) =
-                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
-                        }
-                    }
+                    rm_end_small!(0, 0, true);
+                    rm_end_small!(1, 1, true);
+                    rm_end_small!(2, 2, true);
+                    rm_end_small!(3, 3, true);
+                    rm_end_small!(4, 4, true);
+                    rm_end_small!(5, 6, true);
                 } else {
-                    for a in 0..6usize {
-                        unsafe {
-                            let pred = (*preds.add(a) & 255) as usize;
-                            *dst.add(*SMALL_OLD.get_unchecked(a)) =
-                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
-                        }
-                    }
+                    rm_end_small!(0, 0, false);
+                    rm_end_small!(1, 1, false);
+                    rm_end_small!(2, 2, false);
+                    rm_end_small!(3, 3, false);
+                    rm_end_small!(4, 4, false);
+                    rm_end_small!(5, 6, false);
                 }
                 unsafe {
                     *dst.add(5) = 0;
