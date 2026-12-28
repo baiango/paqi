@@ -201,7 +201,8 @@ pub struct ModelConfig {
     /// 22 = mode 21 with extra causal chroma/previous-channel tile features,
     /// 23 = mode 22 with further long-reach chroma tile features,
     /// 24 = mode 23 with tuned table/RM budgets, global red-channel mixer gate
-    ///      sharing and adjusted mixer learning-rate schedules).
+    ///      sharing and adjusted mixer learning-rate schedules,
+    /// 25 = mode 24 with maximum compact-context and extended-table budgets).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -4871,6 +4872,7 @@ pub struct Model<
     tile22_on: bool,
     tile23_on: bool,
     tile24_on: bool,
+    tile25_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -5753,6 +5755,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile22_on = flat_compact_on && config.flat_mode >= 22;
         let tile23_on = flat_compact_on && config.flat_mode >= 23;
         let tile24_on = flat_compact_on && config.flat_mode >= 24;
+        let tile25_on = flat_compact_on && config.flat_mode >= 25;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -5781,7 +5784,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_rm_half: u32 = 65536;
         let exp_ctxbits: u32 = 19;
         let exp_c5bits: u32 = 18;
-        let exp_extbits: u32 = if tile24_on { 22 } else { 18 };
+        let exp_extbits: u32 = if tile25_on { 23 } else if tile24_on { 22 } else { 18 };
         let exp_c13bits: u32 = 21;
 
         if config.kind == crate::codec::KIND_FLAT_V2
@@ -5836,11 +5839,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             table_bits[13] = cap;
         }
         if tile24_on {
-            table_bits[4] = 22;
-            table_bits[5] = 22;
-            table_bits[7] = 22;
-            table_bits[8] = 22;
-            table_bits[13] = 22;
+            let cb = if tile25_on { 23 } else { 22 };
+            table_bits[4] = cb;
+            table_bits[5] = cb;
+            table_bits[7] = cb;
+            table_bits[8] = cb;
+            table_bits[13] = cb;
         }
         let n_preds = NP;
         let n_inputs = NI;
@@ -6114,7 +6118,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             None
         };
         let flat_c5_16 = if flat_v21 && flat_model_v7 {
-            let c5bits = if tile24_on { 22 } else { 19 };
+            let c5bits = if tile25_on { 23 } else if tile24_on { 22 } else { 19 };
             Some(Compact16::new((cap.min(c5bits) + 1).min(24)))
         } else {
             None
@@ -6212,6 +6216,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile22_on,
             tile23_on,
             tile24_on,
+            tile25_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
             t17_shift: if tile24_on {
