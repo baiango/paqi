@@ -5872,28 +5872,73 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx0 = ((raw as u32) & mask0) as usize;
                     *self.idx.get_unchecked_mut(0) = idx0 as u32;
                     pf_ptr!(*self.ct_ptrs.get_unchecked(0), idx0);
-                    macro_rules! pf_ctx {
-                        ($a:expr) => {{
-                            let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
-                            *self.idx.get_unchecked_mut($a) = idx as u32;
-                            pf_ptr!(*self.ct_ptrs.get_unchecked($a), idx);
-                        }};
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        let vps = vdupq_n_u32(ps);
+                        let h = vld1q_u32(self.dense_hashes.as_ptr().add(1));
+                        let ix = veorq_u32(h, vps);
+                        vst1q_u32(self.idx.as_mut_ptr().add(1), ix);
+                        pf_ptr!(
+                            *self.ct_ptrs.get_unchecked(1),
+                            vgetq_lane_u32::<0>(ix) as usize
+                        );
+                        pf_ptr!(
+                            *self.ct_ptrs.get_unchecked(2),
+                            vgetq_lane_u32::<1>(ix) as usize
+                        );
+                        pf_ptr!(
+                            *self.ct_ptrs.get_unchecked(3),
+                            vgetq_lane_u32::<2>(ix) as usize
+                        );
+                        pf_ptr!(
+                            *self.ct_ptrs.get_unchecked(4),
+                            vgetq_lane_u32::<3>(ix) as usize
+                        );
+                        if next_bit >= 4 {
+                            let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
+                            let ix = veorq_u32(h, vps);
+                            vst1q_u32(self.flat_ext_idx.as_mut_ptr(), ix);
+                            pf_ptr!(
+                                *self.ext_ptrs.get_unchecked(0),
+                                vgetq_lane_u32::<0>(ix) as usize
+                            );
+                            pf_ptr!(
+                                *self.ext_ptrs.get_unchecked(1),
+                                vgetq_lane_u32::<1>(ix) as usize
+                            );
+                            pf_ptr!(
+                                *self.ext_ptrs.get_unchecked(2),
+                                vgetq_lane_u32::<2>(ix) as usize
+                            );
+                        }
                     }
-                    pf_ctx!(1);
-                    pf_ctx!(2);
-                    pf_ctx!(3);
-                    pf_ctx!(4);
-                    if next_bit >= 4 {
-                        macro_rules! pf_ext16 {
-                            ($e:expr) => {{
-                                let idx = (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
-                                *self.flat_ext_idx.get_unchecked_mut($e) = idx as u32;
-                                pf_ptr!(*self.ext_ptrs.get_unchecked($e), idx);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        macro_rules! pf_ctx {
+                            ($a:expr) => {{
+                                let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
+                                *self.idx.get_unchecked_mut($a) = idx as u32;
+                                pf_ptr!(*self.ct_ptrs.get_unchecked($a), idx);
                             }};
                         }
-                        pf_ext16!(0);
-                        pf_ext16!(1);
-                        pf_ext16!(2);
+                        pf_ctx!(1);
+                        pf_ctx!(2);
+                        pf_ctx!(3);
+                        pf_ctx!(4);
+                        if next_bit >= 4 {
+                            macro_rules! pf_ext16 {
+                                ($e:expr) => {{
+                                    let idx =
+                                        (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
+                                    *self.flat_ext_idx.get_unchecked_mut($e) = idx as u32;
+                                    pf_ptr!(*self.ext_ptrs.get_unchecked($e), idx);
+                                }};
+                            }
+                            pf_ext16!(0);
+                            pf_ext16!(1);
+                            pf_ext16!(2);
+                        }
                     }
                     if EXTRA {
                         let idx = (self.extra_hashes[1] ^ ps) as usize;
