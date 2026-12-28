@@ -113,6 +113,7 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
+Measured at commit `7d2ac7aff782bf28b3d3beea736273b657388174` (`7d2ac7a`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |

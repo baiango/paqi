@@ -9,9 +9,9 @@ Backward compatibility is **not required**.
 - Historical `.paq` containers, old default/flat profiles, old container
   versions (8–18), legacy kinds/modes and old model feature paths do not need
   to decode or be preserved.
-- Pinned baseline commit: `7d2ac7aff782bf28b3d3beea736273b657388174`.
-- Changes after this pin may remove or replace format/model code freely; do not
-  add compatibility shims or retain legacy branches unless explicitly asked.
+- Changes may remove or replace format/model code freely; do not add
+  compatibility shims or retain legacy branches unless explicitly asked.
+- Record the source commit alongside commit-specific benchmark/results numbers.
 
 ## Current targets
 
