@@ -203,7 +203,10 @@ pub struct ModelConfig {
     /// 24 = mode 23 with tuned table/RM budgets, global red-channel mixer gate
     ///      sharing and adjusted mixer learning-rate schedules,
     /// 25 = mode 24 with maximum compact-context and extended-table budgets,
-    /// 26 = mode 25 with channel-2 `uul` feature and constant mixer bias).
+    /// 26 = mode 25 with channel-2 `uul` feature and constant mixer bias,
+    /// 27 = mode 26 with retuned chroma tile pooling, a fourth tile RM
+    ///      context, extra second-channel blue tile features and width-22
+    ///      mixer fast paths).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2531,6 +2534,7 @@ pub struct Model<
     tile24_on: bool,
     tile25_on: bool,
     tile26_on: bool,
+    tile27_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -2589,13 +2593,13 @@ pub struct Model<
     flat_ctx5_hash: u32,
     flat_ctx5_idx: usize,
     flat_rm_maps: usize,
-    flat_rm_sel: [u8; 7],
+    flat_rm_sel: [u8; 8],
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
-    flat_rm_base: [usize; 7],
-    flat_rm_mass: [u32; 7],
-    flat_rm_upper: [u32; 7],
-    flat_rm_preds: [i32; 7],
+    flat_rm_base: [usize; 8],
+    flat_rm_mass: [u32; 8],
+    flat_rm_upper: [u32; 8],
+    flat_rm_preds: [i32; 8],
     flat_rm_err_cur: Vec<u8>,
     flat_rm_err_prev: Vec<u8>,
     flat_rm_err_prev2: Vec<u8>,
@@ -3417,6 +3421,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile24_on = flat_compact_on && config.flat_mode >= 24;
         let tile25_on = flat_compact_on && config.flat_mode >= 25;
         let tile26_on = flat_compact_on && config.flat_mode >= 26;
+        let tile27_on = flat_compact_on && config.flat_mode >= 27;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3426,20 +3431,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_rm_maps = if flat_uni && !flat_model_v24 {
             3
         } else if flat_tile_on {
-            7
+            if tile27_on { 8 } else { 7 }
         } else if flat_model_v10 {
             6
         } else {
             5
         };
-        let flat_rm_sel: [u8; 7] = if flat_rm_maps == 3 {
-            [1, 3, 4, 0, 0, 0, 0]
+        let flat_rm_sel: [u8; 8] = if flat_rm_maps == 3 {
+            [1, 3, 4, 0, 0, 0, 0, 0]
+        } else if flat_rm_maps == 8 {
+            [0, 1, 2, 3, 4, 5, 6, 7]
         } else if flat_rm_maps == 7 {
-            [0, 1, 2, 3, 4, 5, 6]
+            [0, 1, 2, 3, 4, 5, 6, 0]
         } else if flat_rm_maps == 6 {
-            [0, 1, 2, 3, 4, 5, 0]
+            [0, 1, 2, 3, 4, 5, 0, 0]
         } else {
-            [0, 1, 2, 3, 4, 0, 0]
+            [0, 1, 2, 3, 4, 0, 0, 0]
         };
         let flat_row_limit: u32 = 31;
         let flat_rm_half: u32 = 65536;
@@ -3881,6 +3888,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile24_on,
             tile25_on,
             tile26_on,
+            tile27_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
             t17_shift: if tile24_on {
@@ -3962,10 +3970,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_sel,
             flat_rm_half,
             flat_rm_cdf: Vec::new(),
-            flat_rm_base: [0; 7],
-            flat_rm_mass: [0; 7],
-            flat_rm_upper: [0; 7],
-            flat_rm_preds: [0; 7],
+            flat_rm_base: [0; 8],
+            flat_rm_mass: [0; 8],
+            flat_rm_upper: [0; 8],
+            flat_rm_preds: [0; 8],
             flat_rm_err_cur: Vec::new(),
             flat_rm_err_prev: Vec::new(),
             flat_rm_err_prev2: Vec::new(),
@@ -7415,7 +7423,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if self.flat_uni {
             let maps = self.flat_rm_maps;
-            let hist = if self.flat_model_v10 {
+            let hist = if self.tile27_on {
+                512
+            } else if self.flat_model_v10 {
                 FLAT_RM_HIST_V10
             } else {
                 FLAT_RM_HIST
@@ -8367,7 +8377,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let asz = TILE14_MAXF * TILE14_MAXF;
         let ci = slot % 3;
         let tx = slot / 3;
-        let nf = if self.tile23_on {
+        let nf = if self.tile27_on {
+            match ci { 0 => 24, 1 => 26, _ => 34 }
+        } else if self.tile23_on {
             match ci { 0 => 24, 1 => 26, _ => if self.tile26_on { 32 } else { 31 } }
         } else if self.tile22_on {
             match ci { 0 => 24, 1 => 25, _ => 28 }
@@ -8381,7 +8393,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 (false, _) => 26,
             }
         };
-        let pc: i32 = if ci == 0 { 8 } else if ci == 2 { 16 } else { 1 };
+        let pc: i32 = if self.tile27_on {
+            if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
+        } else if ci == 0 { 8 } else if ci == 2 { 16 } else { 1 };
         let mut aug = [[0f64; TILE14_MAXF + 1]; TILE14_MAXF];
         for i in 0..nf {
             for j in i..nf {
@@ -8549,7 +8563,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tot_b = self.tile14_tot_b[slot].as_mut_ptr();
                 let ring_a = self.tile14_ring_a.as_mut_ptr().add(off_a);
                 let ring_b = self.tile14_ring_b.as_mut_ptr().add(off_b);
-                if self.tile23_on {
+                if self.tile27_on {
+                    match slot % 3 {
+                        0 => Self::tile19_roll_slot::<24>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        1 => Self::tile19_roll_slot::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => Self::tile19_roll_slot::<34>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                    }
+                } else if self.tile23_on {
                     match slot % 3 {
                         0 => Self::tile19_roll_slot::<24>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
                         1 => Self::tile19_roll_slot::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
@@ -8830,7 +8850,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let k = self.flat_rm_maps;
         let step = lanes * k;
         let idx = (x * lanes + c) * k;
-        const ZERO: [u8; 7] = [0; 7];
+        const ZERO: [u8; 8] = [0; 8];
         let cur = self.flat_rm_err_cur.as_ptr();
         let prev = self.flat_rm_err_prev.as_ptr();
         let prev2 = self.flat_rm_err_prev2.as_ptr();
@@ -8847,12 +8867,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 && idx >= k { cur.add(idx - k) } else { zero };
-            let mut bases = [0usize; 7];
-            let mut masses = [0u32; 7];
-            let mut preds = [0i32; 7];
+            let mut bases = [0usize; 8];
+            let mut masses = [0u32; 8];
+            let mut preds = [0i32; 8];
             let cq = c & 3;
             let v10 = self.flat_model_v10;
-            let hist_stride = if v10 { FLAT_RM_HIST_V10 } else { FLAT_RM_HIST };
+            let hist_stride = if self.tile27_on {
+                512
+            } else if v10 {
+                FLAT_RM_HIST_V10
+            } else {
+                FLAT_RM_HIST
+            };
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             macro_rules! rm_setup {
                 ($a:expr) => {{
@@ -8879,7 +8905,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if self.tile21_on && *self.flat_rm_sel.get_unchecked(a) as usize == 6 {
                             bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
                         }
-                        (q << 4) | (bin << 2) | (cq & 3)
+                        if self.tile27_on && a == 7 {
+                            let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                            (q << 5) | (bin3 << 2) | (cq & 3)
+                        } else {
+                            (q << 4) | (bin << 2) | (cq & 3)
+                        }
                     } else {
                         (q << 2) | (cq & 3)
                     };
@@ -8887,7 +8918,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *bases.get_unchecked_mut(a) = base;
                     *masses.get_unchecked_mut(a) = *cdf_ptr.add(base + 256) as u32;
                     let e = *self.flat_rm_sel.get_unchecked(a) as usize;
-                    let pbyte = if self.flat_tile_on && e == 6 {
+                    let pbyte = if self.flat_tile_on && (e == 6 || (self.tile27_on && e == 7)) {
                         self.flat_tile_pred
                     } else if v10 && e == 5 {
                         self.flat_med_ref as i32
@@ -8910,6 +8941,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(3);
                 rm_setup!(4);
                 rm_setup!(5);
+            } else if k == 8 {
+                rm_setup!(0);
+                rm_setup!(1);
+                rm_setup!(2);
+                rm_setup!(3);
+                rm_setup!(4);
+                rm_setup!(5);
+                rm_setup!(6);
+                rm_setup!(7);
             } else if k == 7 {
                 rm_setup!(0);
                 rm_setup!(1);
@@ -8925,7 +8965,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.flat_rm_base = bases;
             self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 7];
+            self.flat_rm_upper = [0; 8];
             self.flat_rm_preds = preds;
         }
     }
@@ -10312,6 +10352,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if self.tile26_on && ch_t == 2 {
                     feat[nfe] = flat_s(uul as i32 - l32);
                     nfe += 1;
+                }
+                if self.tile27_on && ch_t == 2 {
+                    let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                    let p2_ur = if y > 0 && x + 1 < img.width as usize {
+                        f.get(xi + 1, yi - 1, 0) as i32
+                    } else { 0 };
+                    let p2_uu = if y >= 2 { f.get(xi, yi - 2, 0) as i32 } else { 0 };
+                    feat[nfe] = flat_s(p2_ur - p2_l);
+                    feat[nfe + 1] = flat_s(p2_uu - p2_l);
+                    nfe += 2;
                 }
                 let base = slot * TILE14_MAXF;
                 let mut dot = 0i32;
@@ -15657,6 +15707,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_lane!(3);
                 rm_lane!(4);
                 rm_lane!(5);
+            } else if rm_maps == 8 {
+                rm_lane!(0);
+                rm_lane!(1);
+                rm_lane!(2);
+                rm_lane!(3);
+                rm_lane!(4);
+                rm_lane!(5);
+                rm_lane!(6);
+                rm_lane!(7);
             } else if rm_maps == 7 {
                 rm_lane!(0);
                 rm_lane!(1);
@@ -15735,7 +15794,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
-        let (pr_a, pr_b, pr_c) = if n == 21 {
+        let (pr_a, pr_b, pr_c) = if n == 22 {
+            Mixer::predict_three_n22(&mut self.mixer, mixer_pred, mixer3, view)
+        } else if n == 21 {
             Mixer::predict_three_n21(&mut self.mixer, mixer_pred, mixer3, view)
         } else if n == 20 {
             Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view)
@@ -16207,7 +16268,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m1 = &mut self.mixer;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            if n_mix == 21 {
+            if n_mix == 22 {
+                Mixer::update_three_n22_shift(m1, m2, m3, bit, view, s1, s2, s3)
+            } else if n_mix == 21 {
                 Mixer::update_three_n21_shift(m1, m2, m3, bit, view, s1, s2, s3);
             } else if n_mix == 20 {
                 Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
@@ -16372,7 +16435,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let lanes = self.layout_channels.max(1) as usize;
             let x = self.cur_x as usize;
             let c = self.cur_c as usize;
-            let mut errs = [0u8; 7];
+            let mut errs = [0u8; 8];
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let cdf_ptr = self.flat_rm_cdf.as_mut_ptr();
@@ -16471,6 +16534,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile17_accum::<32>(slot, t)
                         } else {
                             self.tile15_accum::<32>(slot, t)
+                        },
+                        34 => if self.tile17_on {
+                            self.tile17_accum::<34>(slot, t)
+                        } else {
+                            self.tile15_accum::<34>(slot, t)
                         },
                         _ => {
                             let feats = self.tile14_cur_feat;
