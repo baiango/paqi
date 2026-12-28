@@ -5568,13 +5568,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             };
             if FUSED {
-                let uses = unsafe {
+                let sh = unsafe {
                     self.mixer_out
                         .as_mut()
                         .unwrap_unchecked()
-                        .bump_use_count_sel_small()
+                        .bump_use_count_lr_out_small()
                 };
-                let sh = if uses <= 2048 { 12 } else { 13 };
                 let pr = if bitpos >= 4 {
                     let logits = [
                         st!(pr_a),

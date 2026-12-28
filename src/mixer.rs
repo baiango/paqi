@@ -630,6 +630,37 @@ impl Mixer {
         }
     }
 
+    /// Small-profile branchless output-gate bump returning its update shift (12/13).
+    #[inline(always)]
+    pub fn bump_use_count_lr_out_small(&mut self) -> u32 {
+        debug_assert!(self.sel < self.uses.len());
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            let s: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                "mov {s:w}, #12",
+                "cmp {c:w}, #2048",
+                "csinc {s:w}, {s:w}, {s:w}, ls",
+                c = out(reg) c,
+                s = out(reg) s,
+                p = in(reg) self.uses.as_mut_ptr(),
+                i = in(reg) self.sel,
+                options(nostack)
+            );
+            s
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let u = self.bump_use_count_sel_small();
+            if u <= 2048 { 12 } else { 13 }
+        }
+    }
+
     /// Large-profile branchless gate count bump returning the mixer LR shift.
     #[inline(always)]
     pub fn bump_use_count_lr_large(&mut self) -> u32 {
