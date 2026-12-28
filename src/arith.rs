@@ -27,9 +27,11 @@ impl Encoder {
         debug_assert!((1..4096).contains(&p));
         let range = (self.x2 - self.x1) as u64;
         let xmid = self.x1 + ((range * p as u64) >> 12) as u32;
-        let upper = 0u32.wrapping_sub(bit);
-        self.x2 ^= (self.x2 ^ xmid) & upper;
-        self.x1 ^= (self.x1 ^ (xmid + 1)) & !upper;
+        if bit != 0 {
+            self.x2 = xmid;
+        } else {
+            self.x1 = xmid + 1;
+        }
         while (self.x1 ^ self.x2) < (1 << 24) {
             self.out.push((self.x2 >> 24) as u8);
             self.x1 <<= 8;
