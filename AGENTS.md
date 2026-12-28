@@ -13,6 +13,31 @@ Backward compatibility is **not required**.
   compatibility shims or retain legacy branches unless explicitly asked.
 - Record the source commit alongside commit-specific benchmark/results numbers.
 
+## Agent working rules
+
+- **Never push automatically.** Do not run `git push` unless the user explicitly
+  asks for that push.
+- Work only in your assigned worktree/branch. Subagents must not edit `main`
+  directly; commit verified changes in their own worktree and report the commit
+  hash for integration.
+- Do not create compatibility shims, legacy format branches, or historical
+  fixture coverage unless explicitly requested.
+- Use the single-threaded, one-thread-per-image encoder/decoder. Do not add
+  background threads, worker pools, or parallel per-image trials.
+- Do not read, copy, adapt, or port paq8px, EMMA, or other external codec code;
+  implementations must be original.
+- **No Claude- or GPT-written code.** Claude/GPT assistance is acceptable for
+  documentation only. Do not accept, generate, or copy Claude/GPT-authored code
+  into this repository; all code must be original and independently authored.
+- Before committing, run `cargo test --release`, verify exact roundtrips on the
+  relevant VN/Kodak inputs, check `git diff --check`, and leave the worktree
+  clean of temporary files. Use the configured Git identity (no author or
+  committer overrides).
+- Report exact benchmark sizes, speed/instruction counts, tests, and tradeoffs;
+  record the source commit alongside commit-specific benchmark numbers.
+- Public commit messages and docs must not include absolute `/Users/` or
+  `/private/var/` paths or temporary harness paths.
+
 ## Current targets
 
 - VN4 (4 × 1600×900 PPMs): target at most 2% below EMMA (`<= 5,040,492 B`).
