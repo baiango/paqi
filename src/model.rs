@@ -1978,7 +1978,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
-            flat_rm_half: 65536,
+            flat_rm_half: if small28 { 65536 } else { 98304 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
             flat_rm_mass: [0; 16],
@@ -2192,6 +2192,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
         let nw = self.newest_w - 1;
+        let reg = if self.small28 { 0.5 } else { 10.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -2261,7 +2262,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *augp.add(idx) = a as f64;
                         j += 1;
                     }
-                    *augp.add(off) += 0.5;
+                    *augp.add(off) += reg;
                     let ownb = (*tslot_b.add(i))
                         .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
                     let mut ab = pc.wrapping_mul(ownb);
@@ -2306,7 +2307,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *augp.add(idx) = acc as f64;
                         j += 1;
                     }
-                    *augp.add(off) += 0.5;
+                    *augp.add(off) += reg;
                     let ownb = (*tslot_b.add(i))
                         .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
                     let accb = if !pool_nb {
@@ -2358,7 +2359,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *augp.add(idx) = acc as f64;
                         j += 1;
                     }
-                    *augp.add(off) += 0.5;
+                    *augp.add(off) += reg;
                     let ownb = (*tslot_b.add(i))
                         .wrapping_add((*rslot_b.add(i)).wrapping_mul(nw));
                     let accb = if !pool_nb {
@@ -2476,7 +2477,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let skip_bg = (y as u32) & 1 != 0;
             for slot in 0..slots {
                 let ci = slot % 3;
-                if skip_bg && ci == 2 {
+                if skip_bg && (ci == 2 || ci == 0) {
                     continue;
                 }
                 match ci {
