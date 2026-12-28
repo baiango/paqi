@@ -207,7 +207,9 @@ pub struct ModelConfig {
     /// 27 = mode 26 with retuned chroma tile pooling, a fourth tile RM
     ///      context, extra second-channel blue tile features and width-22
     ///      mixer fast paths,
-    /// 28 = mode 27 with image-scale adaptive mixer/tile-window schedules).
+    /// 28 = mode 27 with image-scale adaptive mixer/tile-window schedules,
+    /// 29 = mode 28 with retuned large-image chroma pooling and an extra
+    ///      channel-2 previous-previous `lll` tile feature).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -1098,18 +1100,18 @@ const TILE14_F2: [u8; 26] = [
     16, 18, 19, 20, 26, 27, 28, 29, 30, 31,
 ];
 const TILE14_DEFAULT: [i32; 8] = [88, -48, 44, -4, 0, -40, 0, -18];
-const TILE14_GA_LEN: usize = 648;
+const TILE14_GA_LEN: usize = 684;
 const TILE14_B_LEN: usize = 36;
-const TILE14_CHOL_LEN: usize = 595;
-const TILE14_GA_OFF: [usize; 34] = [
-    0, 36, 72, 104, 136, 168, 200, 228, 256, 284, 312, 336, 360, 384, 408, 428,
-    448, 468, 488, 504, 520, 536, 552, 564, 576, 588, 600, 608, 616, 624, 632,
-    636, 640, 644,
+const TILE14_CHOL_LEN: usize = 630;
+const TILE14_GA_OFF: [usize; 35] = [
+    0, 36, 72, 108, 140, 172, 204, 236, 264, 292, 320, 348, 372, 396, 420, 444,
+    464, 484, 504, 524, 540, 556, 572, 588, 600, 612, 624, 636, 644, 652, 660,
+    668, 672, 676, 680,
 ];
-const TILE14_CHOL_OFF: [usize; 34] = [
+const TILE14_CHOL_OFF: [usize; 35] = [
     0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78, 91, 105, 120, 136, 153,
     171, 190, 210, 231, 253, 276, 300, 325, 351, 378, 406, 435, 465, 496, 528,
-    561,
+    561, 595,
 ];
 
 /// Vector integer dot product for a padded 14/17/26-feature tile row.
@@ -1187,57 +1189,57 @@ fn flat_tile14_add_14(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
+            aadd!(320, 10, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
+            aadd!(348, 11, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
+            aadd!(372, 12, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
+            aadd!(396, 13, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1301,77 +1303,77 @@ fn flat_tile14_add_17(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
+            aadd!(396, 13, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
+            aadd!(420, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
+            aadd!(444, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
+            aadd!(464, 16, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1436,84 +1438,84 @@ fn flat_tile14_add_18(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
+            aadd!(420, 14, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
+            aadd!(444, 15, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
+            aadd!(464, 16, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
+            aadd!(484, 17, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1581,107 +1583,107 @@ fn flat_tile14_add_21(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
+            aadd!(484, 17, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
+            aadd!(504, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
+            aadd!(524, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
+            aadd!(540, 20, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1750,115 +1752,115 @@ fn flat_tile14_add_22(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
+            aadd!(504, 18, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
+            aadd!(524, 19, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
+            aadd!(540, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
+            aadd!(556, 21, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1928,132 +1930,132 @@ fn flat_tile14_add_24(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
+            aadd!(540, 20, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
+            aadd!(556, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
+            aadd!(572, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
+            aadd!(588, 23, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2125,141 +2127,141 @@ fn flat_tile14_add_25(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
+            aadd!(556, 21, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
+            aadd!(572, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
+            aadd!(588, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
+            aadd!(600, 24, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2332,150 +2334,150 @@ fn flat_tile14_add_26(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
-            aadd!(188, 25, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
-            aadd!(300, 25, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
-            aadd!(396, 25, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
-            aadd!(476, 25, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
-            aadd!(540, 25, fi);
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
+            aadd!(572, 22, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
+            aadd!(588, 23, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
+            aadd!(600, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(25));
-            aadd!(588, 25, fi);
+            aadd!(612, 25, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2549,169 +2551,169 @@ fn flat_tile14_add_28(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
-            aadd!(128, 27, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
+            aadd!(132, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
-            aadd!(188, 25, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
-            aadd!(220, 26, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
+            aadd!(224, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
-            aadd!(248, 27, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
+            aadd!(256, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
-            aadd!(300, 25, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
-            aadd!(328, 26, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
+            aadd!(336, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
-            aadd!(352, 27, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
+            aadd!(364, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
-            aadd!(396, 25, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
-            aadd!(420, 26, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
+            aadd!(432, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
-            aadd!(440, 27, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
+            aadd!(456, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
-            aadd!(476, 25, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
-            aadd!(496, 26, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
+            aadd!(512, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
-            aadd!(512, 27, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
+            aadd!(532, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
-            aadd!(540, 25, fi);
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
-            aadd!(556, 26, fi);
+            aadd!(572, 22, fi);
+            aadd!(576, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
-            aadd!(568, 27, fi);
+            aadd!(588, 23, fi);
+            aadd!(592, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
+            aadd!(600, 24, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(25));
-            aadd!(588, 25, fi);
+            aadd!(612, 25, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(26));
-            aadd!(600, 26, fi);
+            aadd!(624, 26, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(27));
-            aadd!(608, 27, fi);
+            aadd!(636, 27, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2789,199 +2791,199 @@ fn flat_tile14_add_31(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
-            aadd!(128, 27, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
+            aadd!(132, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
-            aadd!(160, 28, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
+            aadd!(164, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
-            aadd!(188, 25, fi);
-            aadd!(192, 29, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
+            aadd!(196, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
-            aadd!(220, 26, fi);
-            aadd!(224, 30, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
+            aadd!(224, 26, fi);
+            aadd!(228, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
-            aadd!(248, 27, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
+            aadd!(256, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
-            aadd!(276, 28, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
+            aadd!(284, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
-            aadd!(300, 25, fi);
-            aadd!(304, 29, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
+            aadd!(312, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
-            aadd!(328, 26, fi);
-            aadd!(332, 30, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
+            aadd!(336, 26, fi);
+            aadd!(340, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
-            aadd!(352, 27, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
+            aadd!(364, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
-            aadd!(376, 28, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
+            aadd!(388, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
-            aadd!(396, 25, fi);
-            aadd!(400, 29, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
+            aadd!(412, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
-            aadd!(420, 26, fi);
-            aadd!(424, 30, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
+            aadd!(432, 26, fi);
+            aadd!(436, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
-            aadd!(440, 27, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
+            aadd!(456, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
-            aadd!(460, 28, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
+            aadd!(476, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
-            aadd!(476, 25, fi);
-            aadd!(480, 29, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
+            aadd!(496, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
-            aadd!(496, 26, fi);
-            aadd!(500, 30, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
+            aadd!(512, 26, fi);
+            aadd!(516, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
-            aadd!(512, 27, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
+            aadd!(532, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
-            aadd!(528, 28, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
+            aadd!(548, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
-            aadd!(540, 25, fi);
-            aadd!(544, 29, fi);
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
+            aadd!(564, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
-            aadd!(556, 26, fi);
-            aadd!(560, 30, fi);
+            aadd!(572, 22, fi);
+            aadd!(576, 26, fi);
+            aadd!(580, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
-            aadd!(568, 27, fi);
+            aadd!(588, 23, fi);
+            aadd!(592, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
-            aadd!(580, 28, fi);
+            aadd!(600, 24, fi);
+            aadd!(604, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(25));
-            aadd!(588, 25, fi);
-            aadd!(592, 29, fi);
+            aadd!(612, 25, fi);
+            aadd!(616, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(26));
-            aadd!(600, 26, fi);
-            aadd!(604, 30, fi);
+            aadd!(624, 26, fi);
+            aadd!(628, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(27));
-            aadd!(608, 27, fi);
+            aadd!(636, 27, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(28));
-            aadd!(616, 28, fi);
+            aadd!(644, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(29));
-            aadd!(624, 29, fi);
+            aadd!(652, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(30));
-            aadd!(632, 30, fi);
+            aadd!(660, 30, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -3059,210 +3061,210 @@ fn flat_tile14_add_32(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
-            aadd!(128, 27, fi);
-            aadd!(132, 31, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
+            aadd!(132, 27, fi);
+            aadd!(136, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
-            aadd!(160, 28, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
+            aadd!(164, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
-            aadd!(188, 25, fi);
-            aadd!(192, 29, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
+            aadd!(196, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
-            aadd!(220, 26, fi);
-            aadd!(224, 30, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
+            aadd!(224, 26, fi);
+            aadd!(228, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
-            aadd!(248, 27, fi);
-            aadd!(252, 31, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
+            aadd!(256, 27, fi);
+            aadd!(260, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
-            aadd!(276, 28, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
+            aadd!(284, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
-            aadd!(300, 25, fi);
-            aadd!(304, 29, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
+            aadd!(312, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
-            aadd!(328, 26, fi);
-            aadd!(332, 30, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
+            aadd!(336, 26, fi);
+            aadd!(340, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
-            aadd!(352, 27, fi);
-            aadd!(356, 31, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
+            aadd!(364, 27, fi);
+            aadd!(368, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
-            aadd!(376, 28, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
+            aadd!(388, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
-            aadd!(396, 25, fi);
-            aadd!(400, 29, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
+            aadd!(412, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
-            aadd!(420, 26, fi);
-            aadd!(424, 30, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
+            aadd!(432, 26, fi);
+            aadd!(436, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
-            aadd!(440, 27, fi);
-            aadd!(444, 31, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
+            aadd!(456, 27, fi);
+            aadd!(460, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
-            aadd!(460, 28, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
+            aadd!(476, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
-            aadd!(476, 25, fi);
-            aadd!(480, 29, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
+            aadd!(496, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
-            aadd!(496, 26, fi);
-            aadd!(500, 30, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
+            aadd!(512, 26, fi);
+            aadd!(516, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
-            aadd!(512, 27, fi);
-            aadd!(516, 31, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
+            aadd!(532, 27, fi);
+            aadd!(536, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
-            aadd!(528, 28, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
+            aadd!(548, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
-            aadd!(540, 25, fi);
-            aadd!(544, 29, fi);
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
+            aadd!(564, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
-            aadd!(556, 26, fi);
-            aadd!(560, 30, fi);
+            aadd!(572, 22, fi);
+            aadd!(576, 26, fi);
+            aadd!(580, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
-            aadd!(568, 27, fi);
-            aadd!(572, 31, fi);
+            aadd!(588, 23, fi);
+            aadd!(592, 27, fi);
+            aadd!(596, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
-            aadd!(580, 28, fi);
+            aadd!(600, 24, fi);
+            aadd!(604, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(25));
-            aadd!(588, 25, fi);
-            aadd!(592, 29, fi);
+            aadd!(612, 25, fi);
+            aadd!(616, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(26));
-            aadd!(600, 26, fi);
-            aadd!(604, 30, fi);
+            aadd!(624, 26, fi);
+            aadd!(628, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(27));
-            aadd!(608, 27, fi);
-            aadd!(612, 31, fi);
+            aadd!(636, 27, fi);
+            aadd!(640, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(28));
-            aadd!(616, 28, fi);
+            aadd!(644, 28, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(29));
-            aadd!(624, 29, fi);
+            aadd!(652, 29, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(30));
-            aadd!(632, 30, fi);
+            aadd!(660, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(31));
-            aadd!(636, 31, fi);
+            aadd!(668, 31, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -3343,232 +3345,232 @@ fn flat_tile14_add_34(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
         {
             let fi = vdupq_n_s32(*f.add(3));
-            aadd!(104, 3, fi);
-            aadd!(108, 7, fi);
-            aadd!(112, 11, fi);
-            aadd!(116, 15, fi);
-            aadd!(120, 19, fi);
-            aadd!(124, 23, fi);
-            aadd!(128, 27, fi);
-            aadd!(132, 31, fi);
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
+            aadd!(132, 27, fi);
+            aadd!(136, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(4));
-            aadd!(136, 4, fi);
-            aadd!(140, 8, fi);
-            aadd!(144, 12, fi);
-            aadd!(148, 16, fi);
-            aadd!(152, 20, fi);
-            aadd!(156, 24, fi);
-            aadd!(160, 28, fi);
-            aadd!(164, 32, fi);
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
+            aadd!(164, 28, fi);
+            aadd!(168, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(5));
-            aadd!(168, 5, fi);
-            aadd!(172, 9, fi);
-            aadd!(176, 13, fi);
-            aadd!(180, 17, fi);
-            aadd!(184, 21, fi);
-            aadd!(188, 25, fi);
-            aadd!(192, 29, fi);
-            aadd!(196, 33, fi);
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
+            aadd!(196, 29, fi);
+            aadd!(200, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(6));
-            aadd!(200, 6, fi);
-            aadd!(204, 10, fi);
-            aadd!(208, 14, fi);
-            aadd!(212, 18, fi);
-            aadd!(216, 22, fi);
-            aadd!(220, 26, fi);
-            aadd!(224, 30, fi);
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
+            aadd!(224, 26, fi);
+            aadd!(228, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(7));
-            aadd!(228, 7, fi);
-            aadd!(232, 11, fi);
-            aadd!(236, 15, fi);
-            aadd!(240, 19, fi);
-            aadd!(244, 23, fi);
-            aadd!(248, 27, fi);
-            aadd!(252, 31, fi);
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
+            aadd!(256, 27, fi);
+            aadd!(260, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(8));
-            aadd!(256, 8, fi);
-            aadd!(260, 12, fi);
-            aadd!(264, 16, fi);
-            aadd!(268, 20, fi);
-            aadd!(272, 24, fi);
-            aadd!(276, 28, fi);
-            aadd!(280, 32, fi);
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
+            aadd!(284, 28, fi);
+            aadd!(288, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(9));
-            aadd!(284, 9, fi);
-            aadd!(288, 13, fi);
-            aadd!(292, 17, fi);
-            aadd!(296, 21, fi);
-            aadd!(300, 25, fi);
-            aadd!(304, 29, fi);
-            aadd!(308, 33, fi);
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
+            aadd!(312, 29, fi);
+            aadd!(316, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(10));
-            aadd!(312, 10, fi);
-            aadd!(316, 14, fi);
-            aadd!(320, 18, fi);
-            aadd!(324, 22, fi);
-            aadd!(328, 26, fi);
-            aadd!(332, 30, fi);
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
+            aadd!(336, 26, fi);
+            aadd!(340, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(11));
-            aadd!(336, 11, fi);
-            aadd!(340, 15, fi);
-            aadd!(344, 19, fi);
-            aadd!(348, 23, fi);
-            aadd!(352, 27, fi);
-            aadd!(356, 31, fi);
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
+            aadd!(364, 27, fi);
+            aadd!(368, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(12));
-            aadd!(360, 12, fi);
-            aadd!(364, 16, fi);
-            aadd!(368, 20, fi);
-            aadd!(372, 24, fi);
-            aadd!(376, 28, fi);
-            aadd!(380, 32, fi);
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
+            aadd!(388, 28, fi);
+            aadd!(392, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(13));
-            aadd!(384, 13, fi);
-            aadd!(388, 17, fi);
-            aadd!(392, 21, fi);
-            aadd!(396, 25, fi);
-            aadd!(400, 29, fi);
-            aadd!(404, 33, fi);
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
+            aadd!(412, 29, fi);
+            aadd!(416, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(14));
-            aadd!(408, 14, fi);
-            aadd!(412, 18, fi);
-            aadd!(416, 22, fi);
-            aadd!(420, 26, fi);
-            aadd!(424, 30, fi);
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
+            aadd!(432, 26, fi);
+            aadd!(436, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(15));
-            aadd!(428, 15, fi);
-            aadd!(432, 19, fi);
-            aadd!(436, 23, fi);
-            aadd!(440, 27, fi);
-            aadd!(444, 31, fi);
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
+            aadd!(456, 27, fi);
+            aadd!(460, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(16));
-            aadd!(448, 16, fi);
-            aadd!(452, 20, fi);
-            aadd!(456, 24, fi);
-            aadd!(460, 28, fi);
-            aadd!(464, 32, fi);
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
+            aadd!(476, 28, fi);
+            aadd!(480, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(17));
-            aadd!(468, 17, fi);
-            aadd!(472, 21, fi);
-            aadd!(476, 25, fi);
-            aadd!(480, 29, fi);
-            aadd!(484, 33, fi);
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
+            aadd!(496, 29, fi);
+            aadd!(500, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(18));
-            aadd!(488, 18, fi);
-            aadd!(492, 22, fi);
-            aadd!(496, 26, fi);
-            aadd!(500, 30, fi);
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
+            aadd!(512, 26, fi);
+            aadd!(516, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(19));
-            aadd!(504, 19, fi);
-            aadd!(508, 23, fi);
-            aadd!(512, 27, fi);
-            aadd!(516, 31, fi);
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
+            aadd!(532, 27, fi);
+            aadd!(536, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(20));
-            aadd!(520, 20, fi);
-            aadd!(524, 24, fi);
-            aadd!(528, 28, fi);
-            aadd!(532, 32, fi);
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
+            aadd!(548, 28, fi);
+            aadd!(552, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(21));
-            aadd!(536, 21, fi);
-            aadd!(540, 25, fi);
-            aadd!(544, 29, fi);
-            aadd!(548, 33, fi);
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
+            aadd!(564, 29, fi);
+            aadd!(568, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(22));
-            aadd!(552, 22, fi);
-            aadd!(556, 26, fi);
-            aadd!(560, 30, fi);
+            aadd!(572, 22, fi);
+            aadd!(576, 26, fi);
+            aadd!(580, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(23));
-            aadd!(564, 23, fi);
-            aadd!(568, 27, fi);
-            aadd!(572, 31, fi);
+            aadd!(588, 23, fi);
+            aadd!(592, 27, fi);
+            aadd!(596, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(24));
-            aadd!(576, 24, fi);
-            aadd!(580, 28, fi);
-            aadd!(584, 32, fi);
+            aadd!(600, 24, fi);
+            aadd!(604, 28, fi);
+            aadd!(608, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(25));
-            aadd!(588, 25, fi);
-            aadd!(592, 29, fi);
-            aadd!(596, 33, fi);
+            aadd!(612, 25, fi);
+            aadd!(616, 29, fi);
+            aadd!(620, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(26));
-            aadd!(600, 26, fi);
-            aadd!(604, 30, fi);
+            aadd!(624, 26, fi);
+            aadd!(628, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(27));
-            aadd!(608, 27, fi);
-            aadd!(612, 31, fi);
+            aadd!(636, 27, fi);
+            aadd!(640, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(28));
-            aadd!(616, 28, fi);
-            aadd!(620, 32, fi);
+            aadd!(644, 28, fi);
+            aadd!(648, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(29));
-            aadd!(624, 29, fi);
-            aadd!(628, 33, fi);
+            aadd!(652, 29, fi);
+            aadd!(656, 33, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(30));
-            aadd!(632, 30, fi);
+            aadd!(660, 30, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(31));
-            aadd!(636, 31, fi);
+            aadd!(668, 31, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(32));
-            aadd!(640, 32, fi);
+            aadd!(672, 32, fi);
         }
         {
             let fi = vdupq_n_s32(*f.add(33));
-            aadd!(644, 33, fi);
+            aadd!(676, 33, fi);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -3578,6 +3580,324 @@ fn flat_tile14_add_34(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
             row_b[i] += fi * t;
             let off = TILE14_GA_OFF[i];
             for j in i..34 {
+                row_a[off + j - i] += fi * *f.add(j);
+            }
+        }
+    }
+}
+#[inline(always)]
+fn flat_tile14_add_35(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14_B_LEN], f: *const i32, t: i32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let tv = vdupq_n_s32(t);
+        let bp = row_b.as_mut_ptr();
+        let gp = row_a.as_mut_ptr();
+        macro_rules! badd {
+            ($idx:expr) => {{
+                let p = bp.add($idx);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($idx)), tv));
+            }};
+        }
+        macro_rules! aadd {
+            ($dst:expr, $j:expr, $fi:expr) => {{
+                let p = gp.add($dst);
+                vst1q_s32(p, vmlaq_s32(vld1q_s32(p), vld1q_s32(f.add($j)), $fi));
+            }};
+        }
+        badd!(0);
+        badd!(4);
+        badd!(8);
+        badd!(12);
+        badd!(16);
+        badd!(20);
+        badd!(24);
+        badd!(28);
+        badd!(32);
+        {
+            let fi = vdupq_n_s32(*f.add(0));
+            aadd!(0, 0, fi);
+            aadd!(4, 4, fi);
+            aadd!(8, 8, fi);
+            aadd!(12, 12, fi);
+            aadd!(16, 16, fi);
+            aadd!(20, 20, fi);
+            aadd!(24, 24, fi);
+            aadd!(28, 28, fi);
+            aadd!(32, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(1));
+            aadd!(36, 1, fi);
+            aadd!(40, 5, fi);
+            aadd!(44, 9, fi);
+            aadd!(48, 13, fi);
+            aadd!(52, 17, fi);
+            aadd!(56, 21, fi);
+            aadd!(60, 25, fi);
+            aadd!(64, 29, fi);
+            aadd!(68, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(2));
+            aadd!(72, 2, fi);
+            aadd!(76, 6, fi);
+            aadd!(80, 10, fi);
+            aadd!(84, 14, fi);
+            aadd!(88, 18, fi);
+            aadd!(92, 22, fi);
+            aadd!(96, 26, fi);
+            aadd!(100, 30, fi);
+            aadd!(104, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(3));
+            aadd!(108, 3, fi);
+            aadd!(112, 7, fi);
+            aadd!(116, 11, fi);
+            aadd!(120, 15, fi);
+            aadd!(124, 19, fi);
+            aadd!(128, 23, fi);
+            aadd!(132, 27, fi);
+            aadd!(136, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(4));
+            aadd!(140, 4, fi);
+            aadd!(144, 8, fi);
+            aadd!(148, 12, fi);
+            aadd!(152, 16, fi);
+            aadd!(156, 20, fi);
+            aadd!(160, 24, fi);
+            aadd!(164, 28, fi);
+            aadd!(168, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(5));
+            aadd!(172, 5, fi);
+            aadd!(176, 9, fi);
+            aadd!(180, 13, fi);
+            aadd!(184, 17, fi);
+            aadd!(188, 21, fi);
+            aadd!(192, 25, fi);
+            aadd!(196, 29, fi);
+            aadd!(200, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(6));
+            aadd!(204, 6, fi);
+            aadd!(208, 10, fi);
+            aadd!(212, 14, fi);
+            aadd!(216, 18, fi);
+            aadd!(220, 22, fi);
+            aadd!(224, 26, fi);
+            aadd!(228, 30, fi);
+            aadd!(232, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(7));
+            aadd!(236, 7, fi);
+            aadd!(240, 11, fi);
+            aadd!(244, 15, fi);
+            aadd!(248, 19, fi);
+            aadd!(252, 23, fi);
+            aadd!(256, 27, fi);
+            aadd!(260, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(8));
+            aadd!(264, 8, fi);
+            aadd!(268, 12, fi);
+            aadd!(272, 16, fi);
+            aadd!(276, 20, fi);
+            aadd!(280, 24, fi);
+            aadd!(284, 28, fi);
+            aadd!(288, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(9));
+            aadd!(292, 9, fi);
+            aadd!(296, 13, fi);
+            aadd!(300, 17, fi);
+            aadd!(304, 21, fi);
+            aadd!(308, 25, fi);
+            aadd!(312, 29, fi);
+            aadd!(316, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(10));
+            aadd!(320, 10, fi);
+            aadd!(324, 14, fi);
+            aadd!(328, 18, fi);
+            aadd!(332, 22, fi);
+            aadd!(336, 26, fi);
+            aadd!(340, 30, fi);
+            aadd!(344, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(11));
+            aadd!(348, 11, fi);
+            aadd!(352, 15, fi);
+            aadd!(356, 19, fi);
+            aadd!(360, 23, fi);
+            aadd!(364, 27, fi);
+            aadd!(368, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(12));
+            aadd!(372, 12, fi);
+            aadd!(376, 16, fi);
+            aadd!(380, 20, fi);
+            aadd!(384, 24, fi);
+            aadd!(388, 28, fi);
+            aadd!(392, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(13));
+            aadd!(396, 13, fi);
+            aadd!(400, 17, fi);
+            aadd!(404, 21, fi);
+            aadd!(408, 25, fi);
+            aadd!(412, 29, fi);
+            aadd!(416, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(14));
+            aadd!(420, 14, fi);
+            aadd!(424, 18, fi);
+            aadd!(428, 22, fi);
+            aadd!(432, 26, fi);
+            aadd!(436, 30, fi);
+            aadd!(440, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(15));
+            aadd!(444, 15, fi);
+            aadd!(448, 19, fi);
+            aadd!(452, 23, fi);
+            aadd!(456, 27, fi);
+            aadd!(460, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(16));
+            aadd!(464, 16, fi);
+            aadd!(468, 20, fi);
+            aadd!(472, 24, fi);
+            aadd!(476, 28, fi);
+            aadd!(480, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(17));
+            aadd!(484, 17, fi);
+            aadd!(488, 21, fi);
+            aadd!(492, 25, fi);
+            aadd!(496, 29, fi);
+            aadd!(500, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(18));
+            aadd!(504, 18, fi);
+            aadd!(508, 22, fi);
+            aadd!(512, 26, fi);
+            aadd!(516, 30, fi);
+            aadd!(520, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(19));
+            aadd!(524, 19, fi);
+            aadd!(528, 23, fi);
+            aadd!(532, 27, fi);
+            aadd!(536, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(20));
+            aadd!(540, 20, fi);
+            aadd!(544, 24, fi);
+            aadd!(548, 28, fi);
+            aadd!(552, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(21));
+            aadd!(556, 21, fi);
+            aadd!(560, 25, fi);
+            aadd!(564, 29, fi);
+            aadd!(568, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(22));
+            aadd!(572, 22, fi);
+            aadd!(576, 26, fi);
+            aadd!(580, 30, fi);
+            aadd!(584, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(23));
+            aadd!(588, 23, fi);
+            aadd!(592, 27, fi);
+            aadd!(596, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(24));
+            aadd!(600, 24, fi);
+            aadd!(604, 28, fi);
+            aadd!(608, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(25));
+            aadd!(612, 25, fi);
+            aadd!(616, 29, fi);
+            aadd!(620, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(26));
+            aadd!(624, 26, fi);
+            aadd!(628, 30, fi);
+            aadd!(632, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(27));
+            aadd!(636, 27, fi);
+            aadd!(640, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(28));
+            aadd!(644, 28, fi);
+            aadd!(648, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(29));
+            aadd!(652, 29, fi);
+            aadd!(656, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(30));
+            aadd!(660, 30, fi);
+            aadd!(664, 34, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(31));
+            aadd!(668, 31, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(32));
+            aadd!(672, 32, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(33));
+            aadd!(676, 33, fi);
+        }
+        {
+            let fi = vdupq_n_s32(*f.add(34));
+            aadd!(680, 34, fi);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        for i in 0..35 {
+            let fi = *f.add(i);
+            row_b[i] += fi * t;
+            let off = TILE14_GA_OFF[i];
+            for j in i..35 {
                 row_a[off + j - i] += fi * *f.add(j);
             }
         }
@@ -5470,6 +5790,7 @@ pub struct Model<
     tile26_on: bool,
     tile27_on: bool,
     tile28_on: bool,
+    tile29_on: bool,
     small28: bool,
     fit_rows: usize,
     newest_w: i32,
@@ -6360,6 +6681,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile26_on = flat_compact_on && config.flat_mode >= 26;
         let tile27_on = flat_compact_on && config.flat_mode >= 27;
         let tile28_on = flat_compact_on && config.flat_mode >= 28;
+        let tile29_on = flat_compact_on && config.flat_mode >= 29;
         let small28 = tile28_on && original_total < 2_000_000;
         let fit_rows = if tile28_on {
             if small28 { 14 } else { 11 }
@@ -6835,6 +7157,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile26_on,
             tile27_on,
             tile28_on,
+            tile29_on,
             small28,
             fit_rows,
             newest_w,
@@ -11108,7 +11431,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if self.tile27_on {
-            if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
+            if self.tile29_on && !self.small28 {
+                if ci == 0 { 4 } else if ci == 2 { 6 } else { 1 }
+            } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
         } else if ci == 0 { 8 } else if ci == 2 { 16 } else { 1 };
         let left = if ci != 1 && tx > 0 { Some(slot - 3) } else { None };
         let right = if ci != 1 && tx + 1 < ncols { Some(slot + 3) } else { None };
@@ -11232,6 +11557,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let t23 = self.tile23_on;
             let t26 = self.tile26_on;
             let t27 = self.tile27_on;
+            let t29 = self.tile29_on && !self.small28;
             for slot in 0..slots {
                 let off_a = ring_base_a + slot * TILE14_GA_LEN;
                 let off_b = ring_base_b + slot * TILE14_B_LEN;
@@ -11245,7 +11571,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     match slot % 3 {
                         0 => tile14_roll_only::<24>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
                         1 => tile14_roll_only::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                        _ => tile14_roll_only::<34>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => if t29 {
+                            tile14_roll_only::<35>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old)
+                        } else {
+                            tile14_roll_only::<34>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old)
+                        },
                     }
                 } else if t26 {
                     match slot % 3 {
@@ -11278,7 +11608,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     match slot % 3 {
                         0 => self.tile14_solve_pool::<24>(slot, ring_base_a, ring_base_b),
                         1 => self.tile14_solve_pool::<26>(slot, ring_base_a, ring_base_b),
-                        _ => self.tile14_solve_pool::<34>(slot, ring_base_a, ring_base_b),
+                        _ => if t29 {
+                            self.tile14_solve_pool::<35>(slot, ring_base_a, ring_base_b)
+                        } else {
+                            self.tile14_solve_pool::<34>(slot, ring_base_a, ring_base_b)
+                        },
                     }
                 } else if t26 {
                     match slot % 3 {
@@ -13095,8 +13429,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.tile14_cur_feat[nfe + 1] = flat_s(p2_uu - p2_l);
                     nfe += 2;
                 }
+                if self.tile29_on && !self.small28 && ch_t == 2 {
+                    let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                    let p2_lll = if x >= 3 { f.get(xi - 3, yi, 0) as i32 } else { 0 };
+                    self.tile14_cur_feat[nfe] = flat_s(p2_lll - p2_l);
+                    nfe += 1;
+                }
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
-                let dot = if self.tile27_on {
+                let dot = if self.tile29_on && !self.small28 {
+                    match ch_t {
+                        0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
+                        1 => tile14_dot::<26>(wp, &self.tile14_cur_feat),
+                        _ => tile14_dot::<35>(wp, &self.tile14_cur_feat),
+                    }
+                } else if self.tile27_on {
                     match ch_t {
                         0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
                         1 => tile14_dot::<26>(wp, &self.tile14_cur_feat),
@@ -19337,7 +19683,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     28 => flat_tile14_add_28(row_a, row_b, fp, t),
                     31 => flat_tile14_add_31(row_a, row_b, fp, t),
                     32 => flat_tile14_add_32(row_a, row_b, fp, t),
-                    _ => flat_tile14_add_34(row_a, row_b, fp, t),
+                    34 => flat_tile14_add_34(row_a, row_b, fp, t),
+                    _ => flat_tile14_add_35(row_a, row_b, fp, t),
                 }
             }
         }
