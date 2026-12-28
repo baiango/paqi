@@ -80,14 +80,12 @@ unsafe fn dot_n12(ws: *const i32, xs: *const i32) -> i64 {
         let x1 = vld1q_s32(xs.add(4));
         let w2 = vld1q_s32(ws.add(8));
         let x2 = vld1q_s32(xs.add(8));
-        let a0 = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
-        let a1 = vmull_high_s32(w0, x0);
-        let b0 = vmull_s32(vget_low_s32(w1), vget_low_s32(x1));
-        let b1 = vmull_high_s32(w1, x1);
-        let c0 = vmull_s32(vget_low_s32(w2), vget_low_s32(x2));
-        let c1 = vmull_high_s32(w2, x2);
-        let a = vaddq_s64(vaddq_s64(a0, a1), vaddq_s64(b0, b1));
-        let c = vaddq_s64(a, vaddq_s64(c0, c1));
+        let mut c = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w0), vget_low_s32(x0));
+        c = vmlal_high_s32(c, w0, x0);
+        c = vmlal_s32(c, vget_low_s32(w1), vget_low_s32(x1));
+        c = vmlal_high_s32(c, w1, x1);
+        c = vmlal_s32(c, vget_low_s32(w2), vget_low_s32(x2));
+        c = vmlal_high_s32(c, w2, x2);
         vgetq_lane_s64::<0>(c) + vgetq_lane_s64::<1>(c)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -107,9 +105,8 @@ unsafe fn dot_n4(ws: *const i32, xs: *const i32) -> i64 {
         use std::arch::aarch64::*;
         let w = vld1q_s32(ws);
         let x = vld1q_s32(xs);
-        let a0 = vmull_s32(vget_low_s32(w), vget_low_s32(x));
-        let a1 = vmull_high_s32(w, x);
-        let a = vaddq_s64(a0, a1);
+        let mut a = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w), vget_low_s32(x));
+        a = vmlal_high_s32(a, w, x);
         vgetq_lane_s64::<0>(a) + vgetq_lane_s64::<1>(a)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -131,11 +128,10 @@ unsafe fn dot_n8(ws: *const i32, xs: *const i32) -> i64 {
         let x0 = vld1q_s32(xs);
         let w1 = vld1q_s32(ws.add(4));
         let x1 = vld1q_s32(xs.add(4));
-        let a0 = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
-        let a1 = vmull_high_s32(w0, x0);
-        let b0 = vmull_s32(vget_low_s32(w1), vget_low_s32(x1));
-        let b1 = vmull_high_s32(w1, x1);
-        let a = vaddq_s64(vaddq_s64(a0, a1), vaddq_s64(b0, b1));
+        let mut a = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w0), vget_low_s32(x0));
+        a = vmlal_high_s32(a, w0, x0);
+        a = vmlal_s32(a, vget_low_s32(w1), vget_low_s32(x1));
+        a = vmlal_high_s32(a, w1, x1);
         vgetq_lane_s64::<0>(a) + vgetq_lane_s64::<1>(a)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -628,12 +624,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
                 }};
             }
             dot_step!(0);
@@ -685,12 +681,12 @@ impl Mixer {
                 let wa = vld1q_s32(pa.add(i));
                 let wb = vld1q_s32(pb.add(i));
                 let wc = vld1q_s32(pc.add(i));
-                alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                ahi = vmlal_high_s32(ahi, wa, x);
+                blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                bhi = vmlal_high_s32(bhi, wb, x);
+                clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                chi = vmlal_high_s32(chi, wc, x);
                 i += 4;
             }
             let da = vaddq_s64(alo, ahi);
@@ -744,12 +740,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
                 }};
             }
             dot_step!(0);
@@ -804,12 +800,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
                 }};
             }
             dot_step!(0);
@@ -866,12 +862,12 @@ impl Mixer {
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
                     let wc = vld1q_s32(pc.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                    chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
                 }};
             }
             dot_step!(0);
@@ -919,10 +915,10 @@ impl Mixer {
                     let xlo = vget_low_s32(x);
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
                 }};
             }
             dot_step!(0);
@@ -980,12 +976,12 @@ impl Mixer {
                 let wa = vld1q_s32(pa.add(i));
                 let wb = vld1q_s32(pb.add(i));
                 let wc = vld1q_s32(pc.add(i));
-                alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
-                clo = vaddq_s64(clo, vmull_s32(vget_low_s32(wc), xlo));
-                chi = vaddq_s64(chi, vmull_high_s32(wc, x));
+                alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                ahi = vmlal_high_s32(ahi, wa, x);
+                blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                bhi = vmlal_high_s32(bhi, wb, x);
+                clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                chi = vmlal_high_s32(chi, wc, x);
                 i += 4;
             }
             let da = vaddq_s64(alo, ahi);
@@ -1615,6 +1611,106 @@ impl Mixer {
         }
     }
 
+    /// Unrolled prediction of two width-16 mixers (small-image fast path).
+    #[inline(always)]
+    pub fn predict_two_n16(a: &mut Self, b: &mut Self, inputs: &[i32]) -> (i32, i32) {
+        debug_assert!(a.n == 16 && b.n == 16 && inputs.len() >= 16);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_ptr().add(a.sel * 16);
+            let pb = b.w.as_ptr().add(b.sel * 16);
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            macro_rules! dot_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let xlo = vget_low_s32(x);
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                }};
+            }
+            dot_step!(0);
+            dot_step!(4);
+            dot_step!(8);
+            dot_step!(12);
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let pra = a.squash_logit((dota >> 16) as i32);
+            let prb = b.squash_logit((dotb >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            (pra, prb)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (a.predict_with(inputs), b.predict_with(inputs))
+        }
+    }
+
+    /// Unrolled update of two width-16 mixers (small-image fast path).
+    #[inline(always)]
+    pub fn update_two_n16_shift(
+        a: &mut Self,
+        b: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+    ) {
+        debug_assert!(
+            a.n == 16 && b.n == 16 && inputs.len() >= 16
+                && (10..=13).contains(&sa)
+                && (10..=13).contains(&sb)
+        );
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * 16);
+            let pb = b.w.as_mut_ptr().add(b.sel * 16);
+            let va = vdupq_n_s32(ea << (13 - sa));
+            let vb = vdupq_n_s32(eb << (13 - sb));
+            macro_rules! upd_step {
+                ($i:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let wa = vld1q_s32(pa.add($i));
+                    let wb = vld1q_s32(pb.add($i));
+                    let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
+                    let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
+                    vst1q_s32(pa.add($i), na);
+                    vst1q_s32(pb.add($i), nb);
+                }};
+            }
+            upd_step!(0);
+            upd_step!(4);
+            upd_step!(8);
+            upd_step!(12);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * 16;
+            let pb = b.sel * 16;
+            for i in 0..16 {
+                let x = inputs[i];
+                a.w[pa + i] += (ea * x) >> sa;
+                b.w[pb + i] += (eb * x) >> sb;
+            }
+        }
+    }
+
     /// Unrolled prediction of two width-18 mixers (small-image fast path).
     #[inline(always)]
     pub fn predict_two_n18(a: &mut Self, b: &mut Self, inputs: &[i32]) -> (i32, i32) {
@@ -1635,10 +1731,10 @@ impl Mixer {
                     let xlo = vget_low_s32(x);
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
-                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32(wa), xlo));
-                    ahi = vaddq_s64(ahi, vmull_high_s32(wa, x));
-                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32(wb), xlo));
-                    bhi = vaddq_s64(bhi, vmull_high_s32(wb, x));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
                 }};
             }
             dot_step!(0);
