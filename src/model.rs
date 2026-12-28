@@ -5596,7 +5596,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         mout_row, &logits, enc_bit, sh, squash,
                     )
                 };
-                pr.clamp(1, 4095)
+                pr
             } else if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
@@ -5606,9 +5606,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(3) = self.flat_ext_logits[1];
                     *lp.add(4) = self.flat_ext_logits[2];
                     let logits = std::slice::from_raw_parts(lp, 5);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n5_at(mout_row, logits, squash);
-                    pr.clamp(1, 4095)
+                    self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n5_at(mout_row, logits, squash)
                 }
             } else {
                 unsafe {
@@ -5616,9 +5615,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp = st!(pr_a);
                     *lp.add(1) = st!(pr_b);
                     let logits = std::slice::from_raw_parts(lp, 2);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n5_lo2_at(mout_row, logits, squash);
-                    pr.clamp(1, 4095)
+                    self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n5_lo2_at(mout_row, logits, squash)
                 }
             }
         } else {
@@ -5699,9 +5697,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(6) = self.flat_ext_logits[2];
                     *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n8_squash_at(mout_row, logits, squash);
-                    pr.clamp(1, 4095)
+                    self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n8_squash_at(mout_row, logits, squash)
                 }
             } else {
                 unsafe {
@@ -5711,9 +5708,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(2) = l3;
                     *lp.add(3) = 0;
                     let logits = std::slice::from_raw_parts(lp, 4);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n8_lo4_squash_at(mout_row, logits, squash);
-                    pr.clamp(1, 4095)
+                    self.mixer_out.as_mut().unwrap_unchecked()
+                        .predict_n8_lo4_squash_at(mout_row, logits, squash)
                 }
             }
         }
