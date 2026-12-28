@@ -1359,6 +1359,75 @@ impl Mixer {
         }
     }
 
+    /// Unbounded fused update for three N-wide mixers. Mirrors the
+    /// specialized width-20/22 paths without weight clamping.
+    #[inline(always)]
+    pub fn update_three_const_unbounded_shift<const N: usize>(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        bit: u32,
+        inputs: &[i32],
+        sa: u32,
+        sb: u32,
+        sc: u32,
+    ) {
+        let target = bit as i32 * 4096;
+        let ea = target - a.pr;
+        let eb = target - b.pr;
+        let ec = target - c.pr;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let pa = a.w.as_mut_ptr().add(a.sel * N);
+            let pb = b.w.as_mut_ptr().add(b.sel * N);
+            let pc = c.w.as_mut_ptr().add(c.sel * N);
+            let va = vdupq_n_s32(ea);
+            let vb = vdupq_n_s32(eb);
+            let vc = vdupq_n_s32(ec);
+            let vsa = vdupq_n_s32(-(sa as i32));
+            let vsb = vdupq_n_s32(-(sb as i32));
+            let vsc = vdupq_n_s32(-(sc as i32));
+            let mut i = 0usize;
+            while i + 4 <= N {
+                let x = vld1q_s32(xp.add(i));
+                let wa = vld1q_s32(pa.add(i));
+                let wb = vld1q_s32(pb.add(i));
+                let wc = vld1q_s32(pc.add(i));
+                let da = vshlq_s32(vmulq_s32(va, x), vsa);
+                let db = vshlq_s32(vmulq_s32(vb, x), vsb);
+                let dc = vshlq_s32(vmulq_s32(vc, x), vsc);
+                vst1q_s32(pa.add(i), vaddq_s32(wa, da));
+                vst1q_s32(pb.add(i), vaddq_s32(wb, db));
+                vst1q_s32(pc.add(i), vaddq_s32(wc, dc));
+                i += 4;
+            }
+            while i < N {
+                let x = *xp.add(i);
+                let da = (ea * x) >> sa;
+                let db = (eb * x) >> sb;
+                let dc = (ec * x) >> sc;
+                *pa.add(i) = *pa.add(i) + da;
+                *pb.add(i) = *pb.add(i) + db;
+                *pc.add(i) = *pc.add(i) + dc;
+                i += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let pa = a.sel * N;
+            let pb = b.sel * N;
+            let pc = c.sel * N;
+            for i in 0..N {
+                let x = inputs[i];
+                a.w[pa + i] += (ea * x) >> sa;
+                b.w[pb + i] += (eb * x) >> sb;
+                c.w[pc + i] += (ec * x) >> sc;
+            }
+        }
+    }
+
     /// Unrolled mode-10 update for three width-20 mixers; shifts are 10..=13.
     #[inline(always)]
     pub fn update_three_n20_shift(

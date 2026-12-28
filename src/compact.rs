@@ -105,6 +105,23 @@ impl Compact16 {
         }
     }
 
+    /// Update one indexed slot with the mode-8 compact schedule.
+    #[inline(always)]
+    pub fn update_alt2_at(&mut self, idx: usize, bit: bool) {
+        const SHIFT_TBL: [u8; 16] = [2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
+        let s = unsafe { *self.slots.get_unchecked(idx) };
+        let p = (s & 0x0fff) as i32;
+        let n = (s >> 12) as usize;
+        let shift = unsafe { *SHIFT_TBL.get_unchecked(n) } as i32;
+        let target = (bit as i32) * 4095;
+        let round = 1 << (shift - 1);
+        let np = (p + ((target - p + round) >> shift)) as u16;
+        let nn = (n + 1).min(15) as u16;
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = np | (nn << 12);
+        }
+    }
+
     #[inline(always)]
     pub fn update_alt2_value(s: u16, bit: bool) -> u16 {
         let p = (s & 0x0fff) as i32;

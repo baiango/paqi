@@ -1769,6 +1769,20 @@ pub struct Model<
     flat_plateau: u8,
     flat_dep: u8,
     flat_tile_pred: i32,
+    flat_right_pred: i32,
+    flat_right2_pred: i32,
+    flat_left2_pred: i32,
+    flat_raw_up: i32,
+    flat_raw_ur: i32,
+    flat_raw_x2: i32,
+    flat_raw_wup: i32,
+    pd_ctx_a: u32,
+    pd_ctx_b: u32,
+    ctx_pred_a: Compact16,
+    ctx_pred_b: Compact16,
+    pd_idx_a: usize,
+    pd_idx_b: usize,
+    use_ext: bool,
     small28: bool,
     fit_rows: usize,
     newest_w: i32,
@@ -1809,10 +1823,10 @@ pub struct Model<
     flat_ctx5_idx: usize,
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
-    flat_rm_base: [usize; 8],
-    flat_rm_mass: [u32; 8],
-    flat_rm_upper: [u32; 8],
-    flat_rm_preds: [i32; 8],
+    flat_rm_base: [usize; 16],
+    flat_rm_mass: [u32; 16],
+    flat_rm_upper: [u32; 16],
+    flat_rm_preds: [i32; 16],
     flat_rm_err_cur: Vec<u8>,
     flat_rm_err_prev: Vec<u8>,
     flat_rm_err_prev2: Vec<u8>,
@@ -1897,8 +1911,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (e, c) in extra_ct.iter().enumerate() {
             extra_masks[e] = c.mask();
         }
+        let ctx_pred_a = Compact16::new(18);
+        let ctx_pred_b = Compact16::new(18);
         let flat_res = CounterTable::with_limit(12, 63);
-        let mixer_n = 20usize;
+        let mixer_n = if small28 { 20usize } else { 28usize };
         let lr1 = 12u32;
         let mix1_sets = if small28 { 640 } else { 1 };
         let mixer = Mixer::with_lr_scaled(mixer_n, 10, mix1_sets, lr1);
@@ -1924,6 +1940,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_plateau: 0,
             flat_dep: 0,
             flat_tile_pred: 0,
+            flat_right_pred: 0,
+            flat_right2_pred: 0,
+            flat_left2_pred: 0,
+            flat_raw_up: 0,
+            flat_raw_ur: 0,
+            flat_raw_x2: 0,
+            flat_raw_wup: 0,
+            pd_ctx_a: 0,
+            pd_ctx_b: 0,
+            ctx_pred_a,
+            ctx_pred_b,
+            pd_idx_a: 0,
+            pd_idx_b: 0,
+            use_ext: false,
             small28,
             fit_rows,
             newest_w,
@@ -1964,10 +1994,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_ctx5_idx: 0,
             flat_rm_half: 65536,
             flat_rm_cdf: Vec::new(),
-            flat_rm_base: [0; 8],
-            flat_rm_mass: [0; 8],
-            flat_rm_upper: [0; 8],
-            flat_rm_preds: [0; 8],
+            flat_rm_base: [0; 16],
+            flat_rm_mass: [0; 16],
+            flat_rm_upper: [0; 16],
+            flat_rm_preds: [0; 16],
             flat_rm_err_cur: Vec::new(),
             flat_rm_err_prev: Vec::new(),
             flat_rm_err_prev2: Vec::new(),
@@ -2122,6 +2152,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, _channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
+        self.use_ext = !self.small28 && channels == 3;
         let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
         let slots = cols * 3;
         self.tile14_w = vec![0i32; slots * TILE14_B_LEN];
@@ -2131,10 +2162,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tile14_row_b = vec![[0i32; TILE14_B_LEN]; slots];
         self.tile14_ring_a = vec![0i32; self.fit_rows * slots * TILE14_GA_LEN];
         self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_B_LEN];
-        let maps = 8usize;
-        const RM_TOTAL_ROWS: usize = 7 * 256 + 512;
+        let maps = if self.use_ext { 14usize } else { 8usize };
+        let rm_total_rows = if self.use_ext { 27648usize } else { 7 * 256 + 512 };
         self.flat_rm_cdf.clear();
-        self.flat_rm_cdf.resize(RM_TOTAL_ROWS * FLAT_RM_ROW, 0);
+        self.flat_rm_cdf.resize(rm_total_rows * FLAT_RM_ROW, 0);
         let cap = width.saturating_mul(channels).saturating_mul(maps);
         self.flat_rm_err_cur.clear();
         self.flat_rm_err_cur.resize(cap, 0);
@@ -2332,7 +2363,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte(&mut self, x: usize, y: usize, c: usize) {
+    fn flat_rm_begin_byte_small(&mut self, x: usize, y: usize, c: usize) {
         if self.flat_rm_err_cur.is_empty() {
             return;
         }
@@ -2368,9 +2399,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 && idx >= K { cur.add(idx - K) } else { zero };
-            let mut bases = [0usize; 8];
-            let mut masses = [0u32; 8];
-            let mut preds = [0i32; 8];
+            let mut bases = [0usize; 16];
+            let mut masses = [0u32; 16];
+            let mut preds = [0i32; 16];
             let mut eavgs = [0u8; 8];
             #[cfg(target_arch = "aarch64")]
             unsafe {
@@ -2442,7 +2473,235 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             rm_setup!(7);
             self.flat_rm_base = bases;
             self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 8];
+            self.flat_rm_upper = [0; 16];
+            self.flat_rm_preds = preds;
+        }
+    }
+
+    #[inline]
+    fn flat_rm_begin_byte(&mut self, x: usize, y: usize, c: usize) {
+        if !self.use_ext {
+            self.flat_rm_begin_byte_small(x, y, c);
+            return;
+        }
+        if self.flat_rm_err_cur.is_empty() {
+            return;
+        }
+        while self.flat_rm_err_y != y {
+            if self.flat_rm_err_y != usize::MAX {
+                std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
+                std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
+                self.flat_rm_err_y += 1;
+            } else {
+                self.flat_rm_err_y = y;
+            }
+            self.flat_rm_err_cur.fill(0);
+        }
+        let ext = self.use_ext;
+        let maps = if ext { 14usize } else { 8usize };
+        let lanes = self.layout_channels.max(1) as usize;
+        let width = self.layout_width;
+        let kstride = maps;
+        let step = lanes * kstride;
+        let idx = (x * lanes + c) * kstride;
+        const ZERO: [u8; 14] = [0; 14];
+        let cur = self.flat_rm_err_cur.as_ptr();
+        let prev = self.flat_rm_err_prev.as_ptr();
+        let prev2 = self.flat_rm_err_prev2.as_ptr();
+        let zero = ZERO.as_ptr();
+        unsafe {
+            let left = if x > 0 { cur.add(idx - step) } else { zero };
+            let left2 = if x > 1 { cur.add(idx - 2 * step) } else { zero };
+            let up = if y > 0 { prev.add(idx) } else { zero };
+            let up_left = if y > 0 && x > 0 { prev.add(idx - step) } else { zero };
+            let up_right = if y > 0 && x + 1 < width {
+                prev.add(idx + step)
+            } else {
+                zero
+            };
+            let up2 = if y > 1 { prev2.add(idx) } else { zero };
+            let prev_ch = if c > 0 && idx >= kstride {
+                cur.add(idx - kstride)
+            } else {
+                zero
+            };
+            let mut bases = [0usize; 16];
+            let mut masses = [0u32; 16];
+            let mut preds = [0i32; 16];
+            let mut eavgs = [0u8; 14];
+            if ext {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let l = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(left)))));
+                    let u = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up)))));
+                    let ul = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up_left)))));
+                    let ur = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up_right)))));
+                    let l2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(left2)))));
+                    let u2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(up2)))));
+                    let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
+                    acc = vaddq_u16(acc, ul);
+                    acc = vaddq_u16(acc, ur);
+                    acc = vaddq_u16(acc, l2);
+                    acc = vaddq_u16(acc, u2);
+                    vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                    for a in 8..14usize {
+                        let lv = *left.add(a) as i8 as i32;
+                        let uv = *up.add(a) as i8 as i32;
+                        let ulv = *up_left.add(a) as i8 as i32;
+                        let urv = *up_right.add(a) as i8 as i32;
+                        let l2v = *left2.add(a) as i8 as i32;
+                        let u2v = *up2.add(a) as i8 as i32;
+                        eavgs[a] = ((2 * lv.unsigned_abs()
+                            + 2 * uv.unsigned_abs()
+                            + ulv.unsigned_abs()
+                            + urv.unsigned_abs()
+                            + l2v.unsigned_abs()
+                            + u2v.unsigned_abs())
+                            >> 3)
+                            .min(255) as u8;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for a in 0..14usize {
+                    let lv = *left.add(a) as i8 as i32;
+                    let uv = *up.add(a) as i8 as i32;
+                    let ulv = *up_left.add(a) as i8 as i32;
+                    let urv = *up_right.add(a) as i8 as i32;
+                    let l2v = *left2.add(a) as i8 as i32;
+                    let u2v = *up2.add(a) as i8 as i32;
+                    eavgs[a] = ((2 * lv.unsigned_abs()
+                        + 2 * uv.unsigned_abs()
+                        + ulv.unsigned_abs()
+                        + urv.unsigned_abs()
+                        + l2v.unsigned_abs()
+                        + u2v.unsigned_abs())
+                        >> 3)
+                        .min(255) as u8;
+                }
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let l = vmovl_u8(vld1_u8(left));
+                    let u = vmovl_u8(vld1_u8(up));
+                    let ul = vmovl_u8(vld1_u8(up_left));
+                    let ur = vmovl_u8(vld1_u8(up_right));
+                    let l2 = vmovl_u8(vld1_u8(left2));
+                    let u2 = vmovl_u8(vld1_u8(up2));
+                    let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
+                    acc = vaddq_u16(acc, ul);
+                    acc = vaddq_u16(acc, ur);
+                    acc = vaddq_u16(acc, l2);
+                    acc = vaddq_u16(acc, u2);
+                    vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for a in 0..14usize {
+                    eavgs[a] = ((2 * *left.add(a) as u32
+                        + 2 * *up.add(a) as u32
+                        + *up_left.add(a) as u32
+                        + *up_right.add(a) as u32
+                        + *left2.add(a) as u32
+                        + *up2.add(a) as u32)
+                        >> 3) as u8;
+                }
+            }
+            let cq = c & 3;
+            const RM_ROW_OFF_SMALL: [usize; 8] = [0, 256, 512, 768, 1024, 1280, 1536, 1792];
+            const RM_ROW_OFF_EXT: [usize; 14] = [
+                0, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 15360, 17408, 19456,
+                21504, 23552, 25600,
+            ];
+            let row_off: &[usize] = if ext { &RM_ROW_OFF_EXT } else { &RM_ROW_OFF_SMALL };
+            let cdf_ptr = self.flat_rm_cdf.as_ptr();
+            macro_rules! rm_setup {
+                ($a:expr) => {{
+                    let a = $a;
+                    let eavg = *eavgs.get_unchecked(a) as usize;
+                    let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
+                    let p = if ext {
+                        (*prev_ch.add(a) as i8).unsigned_abs() as usize
+                    } else {
+                        *prev_ch.add(a) as usize
+                    };
+                    let mut bin = (p * 2 > eavg) as usize
+                        + (p > eavg) as usize
+                        + (p > eavg + 8) as usize;
+                    if a == 6 {
+                        bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                    }
+                    let mut h = if ext {
+                        if a == 7 {
+                            let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                            (q << 6) | (bin3 << 2) | (cq & 3)
+                        } else {
+                            (q << 5) | (bin << 2) | (cq & 3)
+                        }
+                    } else if a == 7 {
+                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                        (q << 5) | (bin3 << 2) | (cq & 3)
+                    } else {
+                        (q << 4) | (bin << 2) | (cq & 3)
+                    };
+                    if ext && a != 7 {
+                        let lv = *left.add(a) as i8 as i32;
+                        let uv = *up.add(a) as i8 as i32;
+                        let ulv = *up_left.add(a) as i8 as i32;
+                        let urv = *up_right.add(a) as i8 as i32;
+                        let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
+                        h |= sgn << 10;
+                    }
+                    let base = (*row_off.get_unchecked(a) + h) * FLAT_RM_ROW;
+                    *bases.get_unchecked_mut(a) = base;
+                    *masses.get_unchecked_mut(a) = *cdf_ptr.add(base) as u32;
+                    let pbyte = if ext && a >= 8 {
+                        match a {
+                            8 => self.flat_right2_pred,
+                            9 => self.flat_left2_pred,
+                            10 => self.flat_raw_up,
+                            11 => self.flat_raw_ur,
+                            12 => self.flat_raw_x2,
+                            _ => self.flat_raw_wup,
+                        }
+                    } else if a == 6 || a == 7 {
+                        self.flat_tile_pred
+                    } else if a == 5 {
+                        self.flat_med_ref as i32
+                    } else {
+                        *self.pred_bytes.get_unchecked(a) as i32
+                    };
+                    *preds.get_unchecked_mut(a) = pbyte;
+                }};
+            }
+            if ext {
+                rm_setup!(0);
+                rm_setup!(1);
+                rm_setup!(2);
+                rm_setup!(3);
+                rm_setup!(4);
+                rm_setup!(5);
+                rm_setup!(6);
+                rm_setup!(7);
+                rm_setup!(8);
+                rm_setup!(9);
+                rm_setup!(10);
+                rm_setup!(11);
+                rm_setup!(12);
+                rm_setup!(13);
+            } else {
+                rm_setup!(0);
+                rm_setup!(1);
+                rm_setup!(2);
+                rm_setup!(3);
+                rm_setup!(4);
+                rm_setup!(5);
+                rm_setup!(6);
+                rm_setup!(7);
+            }
+            self.flat_rm_base = bases;
+            self.flat_rm_mass = masses;
+            self.flat_rm_upper = [0; 16];
             self.flat_rm_preds = preds;
         }
     }
@@ -3508,13 +3767,134 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let sh = self.t17_shift[ch_t];
                 self.flat_tile_pred =
                     out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
+                if self.use_ext {
+                    let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
+                    let own = self.flat_tile_pred as u32;
+                    let pred_slot = |ns: usize| -> u32 {
+                        let wp = unsafe {
+                            self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
+                        };
+                        let d = match ch_t {
+                            0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
+                            1 => tile14_dot::<26>(wp, &self.tile14_cur_feat),
+                            _ => tile14_dot::<35>(wp, &self.tile14_cur_feat),
+                        };
+                        out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
+                    };
+                    let left = if tx > 0 { pred_slot(slot - 3) } else { own };
+                    let right = if tx + 1 < ncols {
+                        pred_slot(slot + 3)
+                    } else {
+                        own
+                    };
+                    let right2 = if tx + 2 < ncols {
+                        pred_slot(slot + 6)
+                    } else {
+                        right
+                    };
+                    let left2 = if tx >= 2 {
+                        pred_slot(slot - 6)
+                    } else {
+                        left
+                    };
+                    self.flat_right_pred = right as i32;
+                    self.flat_right2_pred = right2 as i32;
+                    self.flat_left2_pred = left2 as i32;
+                } else {
+                    self.flat_right_pred = self.flat_tile_pred;
+                    self.flat_right2_pred = self.flat_tile_pred;
+                    self.flat_left2_pred = self.flat_tile_pred;
+                }
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
                 self.tile14_cur_nf = nfe;
             } else {
                 self.flat_tile_pred = l32;
+                self.flat_right_pred = l32;
+                self.flat_right2_pred = l32;
+                self.flat_left2_pred = l32;
                 self.tile14_cur_nf = 0;
             }
+        }
+        if self.use_ext {
+            let sc = self.src_cache;
+            let fast_raw = f.shift == 0
+                && img.channels == 3
+                && y >= 2
+                && x + 3 < img.width as usize;
+            let rd = |dx: isize, dy: isize, pair: u8| -> i32 {
+                if fast_raw {
+                    let base = ((y as isize + dy) as usize * img.width as usize
+                        + (x as isize + dx) as usize)
+                        * 3;
+                    unsafe {
+                        let ptr = img.samples.as_ptr().add(base);
+                        let a = *ptr as i32;
+                        let b = *ptr.add(1) as i32;
+                        let cc = *ptr.add(2) as i32;
+                        match pair {
+                            0 => a,
+                            1 => (a + b) & 255,
+                            _ => (b + cc) & 255,
+                        }
+                    }
+                } else {
+                    match pair {
+                        0 => f.get(xi + dx, yi + dy, 0) as i32,
+                        1 => {
+                            ((f.get(xi + dx, yi + dy, 0)
+                                + f.get(xi + dx, yi + dy, 1))
+                                & 255) as i32
+                        }
+                        _ => {
+                            ((f.get(xi + dx, yi + dy, 1)
+                                + f.get(xi + dx, yi + dy, 2))
+                                & 255) as i32
+                        }
+                    }
+                }
+            };
+            if c == 0 {
+                self.flat_raw_up = u as i32;
+                self.flat_raw_ur = ur as i32;
+                self.flat_raw_x2 = rd(2, -1, 0);
+                self.flat_raw_wup = flat_b(2 * u as i32 - uu as i32);
+                self.pd_ctx_b = flat_b((sc.med & 255) as i32 - ((sc.med >> 8) & 255) as i32)
+                    as u32
+                    & 255;
+                self.pd_ctx_a = rd(3, -1, 0) as u32 & 255;
+            } else if c == 1 {
+                let c0 = pc_cur as i32;
+                let ru = (sc.u & 255) as i32;
+                let rur = (sc.ur & 255) as i32;
+                self.flat_raw_up = flat_b(ru - c0);
+                self.flat_raw_ur = flat_b(rur - c0);
+                self.flat_raw_x2 = flat_b(rd(2, -1, 1) - c0);
+                let ruu = rd(0, -2, 1);
+                self.flat_raw_wup = flat_b((2 * ru - ruu) - c0);
+                let mr = (sc.med & 255) as i32;
+                self.pd_ctx_b = flat_b(mr - c0) as u32 & 255;
+                self.pd_ctx_a = flat_b(rd(3, -1, 1) - c0) as u32 & 255;
+            } else {
+                let c0 = pc_cur as i32;
+                let bu = ((sc.u >> 16) & 255) as i32;
+                let bur = ((sc.ur >> 16) & 255) as i32;
+                self.flat_raw_up = flat_b(bu - c0);
+                self.flat_raw_ur = flat_b(bur - c0);
+                self.flat_raw_x2 = flat_b(rd(2, -1, 2) - c0);
+                let buu = rd(0, -2, 2);
+                self.flat_raw_wup = flat_b((2 * bu - buu) - c0);
+                let mb = ((sc.med >> 16) & 255) as i32;
+                self.pd_ctx_b = flat_b(mb - c0) as u32 & 255;
+                self.pd_ctx_a = flat_b(rd(3, -1, 2) - c0) as u32 & 255;
+            }
+        } else {
+            self.flat_raw_up = 0;
+            self.flat_raw_ur = 0;
+            self.flat_raw_x2 = 0;
+            self.flat_raw_wup = 0;
+            self.pd_ctx_a = 0;
+            self.pd_ctx_b = 0;
         }
         self.left_byte = l as u8;
         self.direct_index = aux == 0;
@@ -3715,7 +4095,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let slot = self.active_ctx[a] as usize;
             self.dense_hashes[a] = self.hashes[slot];
         }
-        self.flat_res_pbyte = self.flat_tile_pred as u8;
+        self.flat_res_pbyte = if self.use_ext {
+            self.flat_right_pred as u8
+        } else {
+            self.flat_tile_pred as u8
+        };
         self.prefix = 1;
         self.bitpos = 0;
     }
@@ -3844,30 +4228,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         {
             let half = res_half as usize;
             let rm_base = self.pred_base + 2;
+            let rm_maps = if self.use_ext { 14usize } else { 8usize };
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             let mid = ((prefix_low << shift) as i32) + res_half;
-            let mut uppers = [0u32; 8];
+            let mut uppers = [0u32; 16];
+            macro_rules! rm_upper_loop {
+                ($n:expr) => {{
+                    for a in 0..$n {
+                        let pbyte = if a == 6 || a == 7 {
+                            *self.flat_rm_preds.get_unchecked(6)
+                        } else {
+                            *self.flat_rm_preds.get_unchecked(a)
+                        };
+                        let start = ((mid - pbyte) as usize) & 255;
+                        let base = *self.flat_rm_base.get_unchecked(a);
+                        let row = cdf_ptr.add(base);
+                        let end = start + half;
+                        let upper = if end <= 256 {
+                            *row.add(start) as u32 - *row.add(end) as u32
+                        } else {
+                            *row.add(start) as u32 + *row as u32
+                                - *row.add(end - 256) as u32
+                        };
+                        *uppers.get_unchecked_mut(a) = upper;
+                        *self.flat_rm_upper.get_unchecked_mut(a) = upper;
+                    }
+                }};
+            }
             unsafe {
-                for a in 0..8usize {
-                    let pbyte = if a == 6 || a == 7 {
-                        *self.flat_rm_preds.get_unchecked(6)
-                    } else {
-                        *self.flat_rm_preds.get_unchecked(a)
-                    };
-                    let start = ((mid - pbyte) as usize) & 255;
-                    let base = *self.flat_rm_base.get_unchecked(a);
-                    let row = cdf_ptr.add(base);
-                    let end = start + half;
-                    let upper = if end <= 256 {
-                        *row.add(start) as u32 - *row.add(end) as u32
-                    } else {
-                        *row.add(start) as u32 + *row as u32 - *row.add(end - 256) as u32
-                    };
-                    *uppers.get_unchecked_mut(a) = upper;
-                    *self.flat_rm_upper.get_unchecked_mut(a) = upper;
+                if self.use_ext {
+                    rm_upper_loop!(14usize);
+                } else {
+                    rm_upper_loop!(8usize);
                 }
             }
-            let mut pvals = [0i32; 8];
+            let mut pvals = [0i32; 16];
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
@@ -3892,10 +4287,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
                 vst1q_s32(pvals.as_mut_ptr(), p0i);
                 vst1q_s32(pvals.as_mut_ptr().add(4), p1i);
+                if self.use_ext {
+                    for off in [8usize, 12usize] {
+                        let u2 = vld1q_u32(uppers.as_ptr().add(off));
+                        let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
+                        let n2 = vcvtq_f32_u32(vaddq_u32(u2, one_u));
+                        let d2 = vcvtq_f32_u32(vaddq_u32(m2, two_u));
+                        let p2i = vminq_s32(
+                            vmaxq_s32(
+                                vcvtq_s32_f32(vdivq_f32(vmulq_f32(n2, scale), d2)),
+                                lo,
+                            ),
+                            hi,
+                        );
+                        vst1q_s32(pvals.as_mut_ptr().add(off), p2i);
+                    }
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
-                for a in 0..8usize {
+                for a in 0..rm_maps {
                     let mass = unsafe { *self.flat_rm_mass.get_unchecked(a) };
                     pvals[a] = (((uppers[a] + 1) * 4096) / (mass + 2)).clamp(1, 4095) as i32;
                 }
@@ -3903,6 +4314,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 for a in 0..8usize {
                     *self.inputs.get_unchecked_mut(rm_base + a) = self.stretch_p(pvals[a]);
+                }
+                if self.use_ext {
+                    *self.inputs.get_unchecked_mut(21) = self.stretch_p(pvals[8]);
+                    *self.inputs.get_unchecked_mut(20) = self.stretch_p(pvals[9]);
+                    *self.inputs.get_unchecked_mut(22) = self.stretch_p(pvals[10]);
+                    *self.inputs.get_unchecked_mut(23) = self.stretch_p(pvals[11]);
+                    *self.inputs.get_unchecked_mut(24) = self.stretch_p(pvals[12]);
+                    *self.inputs.get_unchecked_mut(25) = self.stretch_p(pvals[13]);
+                } else if !self.small28 {
+                    for i in 20..26usize {
+                        self.inputs[i] = 0;
+                    }
                 }
             }
         }
@@ -3922,6 +4345,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.inputs[17] = 0;
             self.inputs[18] = 0;
             self.inputs[19] = 0;
+        }
+        if self.use_ext {
+            unsafe {
+                let key_a = ((self.ch) << 16)
+                    | (((prefix_byte as usize) & 255) << 8)
+                    | (self.pd_ctx_a as usize & 255);
+                let idx_a = key_a & self.ctx_pred_a.mask();
+                self.pd_idx_a = idx_a;
+                let raw_a = self.ctx_pred_a.raw_premasked(idx_a);
+                *self.inputs.get_unchecked_mut(26) = *tblp.get_unchecked(raw_a) as i32;
+                let key_b = ((self.ch) << 16)
+                    | (((prefix_byte as usize) & 255) << 8)
+                    | (self.pd_ctx_b as usize & 255);
+                let idx_b = key_b & self.ctx_pred_b.mask();
+                self.pd_idx_b = idx_b;
+                let raw_b = self.ctx_pred_b.raw_premasked(idx_b);
+                *self.inputs.get_unchecked_mut(27) = *tblp.get_unchecked(raw_b) as i32;
+            }
+        } else if !self.small28 {
+            self.inputs[26] = 0;
+            self.inputs[27] = 0;
         }
         self.inputs[self.pred_base] = -288;
         let bit = bitpos as usize;
@@ -3949,7 +4393,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
-        let (pr_a, pr_b, pr_c) = Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view);
+        let (pr_a, pr_b, pr_c) = if self.small28 {
+            Mixer::predict_three_n20(&mut self.mixer, mixer_pred, mixer3, view)
+        } else {
+            Mixer::predict_three_const::<28>(&mut self.mixer, mixer_pred, mixer3, view)
+        };
         let l3 = self.stretch_p(pr_c);
         let base_logits = [self.stretch_p(pr_a), self.stretch_p(pr_b), l3, 0];
         if bitpos >= 4 {
@@ -4056,10 +4504,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let n1 = vbslq_u32(mask, u1, d1);
             vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0);
             vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1);
+            if self.use_ext {
+                for off in [8usize, 12usize] {
+                    let u2 = vld1q_u32(self.flat_rm_upper.as_ptr().add(off));
+                    let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
+                    let d2 = vsubq_u32(m2, u2);
+                    let n2 = vbslq_u32(mask, u2, d2);
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2);
+                }
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         unsafe {
-            for a in 0..8usize {
+            let rm_maps = if self.use_ext { 14usize } else { 8usize };
+            for a in 0..rm_maps {
                 let upper = *self.flat_rm_upper.get_unchecked(a);
                 let old = *self.flat_rm_mass.get_unchecked(a);
                 *self.flat_rm_mass.get_unchecked_mut(a) = if bit != 0 {
@@ -4068,6 +4526,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     old - upper
                 };
             }
+        }
+        if self.use_ext {
+            self.ctx_pred_a.update_alt2_at(self.pd_idx_a, bit != 0);
+            self.ctx_pred_b.update_alt2_at(self.pd_idx_b, bit != 0);
         }
         let extra_on = self.ch == 1 || self.ch == 2;
         if self.bitpos >= 4 {
@@ -4119,7 +4581,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
         let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
         let _ = n_mix;
-        Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
+        if self.small28 {
+            Mixer::update_three_n20_shift(m1, m2, m3, bit, view, s1, s2, s3);
+        } else {
+            Mixer::update_three_const_unbounded_shift::<28>(
+                m1, m2, m3, bit, view, s1, s2, s3,
+            );
+        }
         let logits = self.flat_logits.as_ptr();
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
         let nlog = if self.bitpos >= 4 { 8 } else { 4 };
@@ -4180,28 +4648,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline(always)]
     fn end_byte_flat_top5(&mut self, byte: u8) {
         if !self.flat_rm_bypass && !self.flat_rm_cdf.is_empty() {
-            let maps = 8usize;
+            let ext = self.use_ext;
+            let maps = if ext { 14usize } else { 8usize };
             let lanes = self.layout_channels.max(1) as usize;
             let x = self.cur_x as usize;
             let c = self.cur_c as usize;
-            let mut errs = [0u8; 8];
+            let mut errs = [0u8; 14];
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let cdf_ptr = self.flat_rm_cdf.as_mut_ptr();
             let byte_i = byte as i32;
             let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
-            for a in 0..maps {
-                unsafe {
-                    let pred = (*preds.add(a) & 255) as usize;
-                    let r = (byte as usize + 256 - pred) & 255;
-                    if do_update {
-                        let base = *bases.add(a);
-                        let row = std::slice::from_raw_parts_mut(cdf_ptr.add(base), FLAT_RM_ROW);
-                        flat_rm_cdf_add(row, r + 1);
+            macro_rules! rm_end_loop {
+                ($n:expr, $signed:expr) => {{
+                    for a in 0..$n {
+                        unsafe {
+                            let pred = (*preds.add(a) & 255) as usize;
+                            let r = (byte as usize + 256 - pred) & 255;
+                            if do_update {
+                                let base = *bases.add(a);
+                                let row = std::slice::from_raw_parts_mut(
+                                    cdf_ptr.add(base),
+                                    FLAT_RM_ROW,
+                                );
+                                flat_rm_cdf_add(row, r + 1);
+                            }
+                            *errs.get_unchecked_mut(a) = if $signed {
+                                flat_s(byte_i - pred as i32) as i8 as u8
+                            } else {
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8
+                            };
+                        }
                     }
-                    *errs.get_unchecked_mut(a) =
-                        flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
-                }
+                }};
+            }
+            if ext {
+                rm_end_loop!(14usize, true);
+            } else {
+                rm_end_loop!(8usize, false);
             }
             let idx0 = (x * lanes + c) * maps;
             if idx0 + maps <= self.flat_rm_err_cur.len() {
