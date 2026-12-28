@@ -7,7 +7,6 @@ use std::time::Instant;
 use paqi::codec::{self, EncodeOptions};
 use paqi::image::{self, ColorMode};
 use paqi::jpeg;
-use paqi::model::Tuning;
 
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
@@ -194,8 +193,6 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
     let img = image::load(&a.input)?;
     let load_time = t0.elapsed();
     let raw_bytes = img.samples.len() * (img.bits as usize / 8);
-    // One fixed preset: the default flat-top5 model, same for every image.
-    let tuning = Tuning::level(2);
     println!(
         "input   {}  ({}x{}, {} channel{}, {} bit, {:.2} MiB)",
         a.input.display(),
@@ -207,15 +204,12 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "model   flat-top5 profile, {} contexts + 5 predictors, lr 2^-{}, count limit {}, colour {}",
-        tuning.model_mask.count_ones() + 6,
-        tuning.lr_shift,
-        tuning.limit,
+        "model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour {}",
         color_name(ColorMode::Auto.resolved(img.channels, img.bits))
     );
 
     let t1 = Instant::now();
-    let coded = codec::encode_with(&img, a.opts, suggest_ext(&a.input), tuning)?;
+    let coded = codec::encode(&img, a.opts, suggest_ext(&a.input))?;
     let enc_time = t1.elapsed();
 
     std::fs::write(&a.output, &coded).map_err(|e| format!("{}: {e}", a.output.display()))?;

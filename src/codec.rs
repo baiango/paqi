@@ -1229,10 +1229,6 @@ impl BinCounter {
         Self { yes: 1, no: 1, limit: 4096 }
     }
 
-    const fn with_limit(limit: u32) -> Self {
-        Self { yes: 1, no: 1, limit }
-    }
-
     #[inline]
     fn p(&self) -> u32 {
         let p = (4096u32 * self.yes) / (self.yes + self.no);
