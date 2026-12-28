@@ -3158,7 +3158,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte_small<const C: usize, const SMALL: bool>(
+    fn flat_rm_begin_byte_small<const C: usize, const SMALL: bool, const RGB3: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -3178,7 +3178,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.flat_rm_err_cur.fill(0);
         }
-        let lanes = self.layout_channels.max(1) as usize;
+        let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
         let width = self.layout_width;
         const K: usize = 8;
         let step = lanes * K;
@@ -3318,7 +3318,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte<const C: usize, const SMALL: bool, const EXT: bool>(
+    fn flat_rm_begin_byte<const C: usize, const SMALL: bool, const EXT: bool, const RGB3: bool>(
         &mut self,
         x: usize,
         y: usize,
@@ -3326,7 +3326,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let c = if C < 3 { C } else { c };
         if SMALL || !EXT {
-            self.flat_rm_begin_byte_small::<C, SMALL>(x, y, c);
+            self.flat_rm_begin_byte_small::<C, SMALL, RGB3>(x, y, c);
             return;
         }
         if self.flat_rm_err_cur.is_empty() {
@@ -3343,7 +3343,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_rm_err_cur.fill(0);
         }
         const MAPS: usize = 11;
-        let lanes = self.layout_channels.max(1) as usize;
+        let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
         let width = self.layout_width;
         let step = lanes * MAPS;
         let idx = (x * lanes + c) * MAPS;
@@ -5031,7 +5031,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.prefetch_row(ro.min(mout.n_sets - 1));
             }
         }
-        self.flat_rm_begin_byte::<C, SMALL, EXT>(x, y, c);
+        self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3>(x, y, c);
         let bm = self.big_mask as u32;
         if SMALL {
             self.dense_hashes[0] = self.hashes[0] & bm;
