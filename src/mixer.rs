@@ -80,13 +80,13 @@ unsafe fn dot_n12(ws: *const i32, xs: *const i32) -> i64 {
         let x1 = vld1q_s32(xs.add(4));
         let w2 = vld1q_s32(ws.add(8));
         let x2 = vld1q_s32(xs.add(8));
-        let mut c = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w0), vget_low_s32(x0));
+        let mut c = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
         c = vmlal_high_s32(c, w0, x0);
         c = vmlal_s32(c, vget_low_s32(w1), vget_low_s32(x1));
         c = vmlal_high_s32(c, w1, x1);
         c = vmlal_s32(c, vget_low_s32(w2), vget_low_s32(x2));
         c = vmlal_high_s32(c, w2, x2);
-        vgetq_lane_s64::<0>(c) + vgetq_lane_s64::<1>(c)
+        vaddvq_s64(c)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -105,9 +105,9 @@ unsafe fn dot_n4(ws: *const i32, xs: *const i32) -> i64 {
         use std::arch::aarch64::*;
         let w = vld1q_s32(ws);
         let x = vld1q_s32(xs);
-        let mut a = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w), vget_low_s32(x));
+        let mut a = vmull_s32(vget_low_s32(w), vget_low_s32(x));
         a = vmlal_high_s32(a, w, x);
-        vgetq_lane_s64::<0>(a) + vgetq_lane_s64::<1>(a)
+        vaddvq_s64(a)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -128,11 +128,11 @@ unsafe fn dot_n8(ws: *const i32, xs: *const i32) -> i64 {
         let x0 = vld1q_s32(xs);
         let w1 = vld1q_s32(ws.add(4));
         let x1 = vld1q_s32(xs.add(4));
-        let mut a = vmlal_s32(vdupq_n_s64(0), vget_low_s32(w0), vget_low_s32(x0));
+        let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
         a = vmlal_high_s32(a, w0, x0);
         a = vmlal_s32(a, vget_low_s32(w1), vget_low_s32(x1));
         a = vmlal_high_s32(a, w1, x1);
-        vgetq_lane_s64::<0>(a) + vgetq_lane_s64::<1>(a)
+        vaddvq_s64(a)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -697,12 +697,9 @@ impl Mixer {
             dot_step!(0);
             dot_step!(4);
             dot_step!(8);
-            let da = vaddq_s64(alo, ahi);
-            let db = vaddq_s64(blo, bhi);
-            let dc = vaddq_s64(clo, chi);
-            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
-            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
-            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let dota = vaddvq_s64(vaddq_s64(alo, ahi));
+            let dotb = vaddvq_s64(vaddq_s64(blo, bhi));
+            let dotc = vaddvq_s64(vaddq_s64(clo, chi));
             let pra = a.squash_logit((dota >> 16) as i32);
             let prb = b.squash_logit((dotb >> 16) as i32);
             let prc = c.squash_logit((dotc >> 16) as i32);
@@ -1799,26 +1796,31 @@ impl Mixer {
             let xp = inputs.as_ptr();
             let pa = a.w.as_ptr().add(a.sel * 16);
             let pb = b.w.as_ptr().add(b.sel * 16);
-            let mut va = vdupq_n_s64(0);
-            let mut vb = vdupq_n_s64(0);
+            let x0 = vld1q_s32(xp);
+            let x0lo = vget_low_s32(x0);
+            let wa0 = vld1q_s32(pa);
+            let wb0 = vld1q_s32(pb);
+            let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
+            let mut va1 = vmull_high_s32(wa0, x0);
+            let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
+            let mut vb1 = vmull_high_s32(wb0, x0);
             macro_rules! dot_step {
                 ($i:expr) => {{
                     let x = vld1q_s32(xp.add($i));
                     let xlo = vget_low_s32(x);
                     let wa = vld1q_s32(pa.add($i));
                     let wb = vld1q_s32(pb.add($i));
-                    va = vmlal_s32(va, vget_low_s32(wa), xlo);
-                    va = vmlal_high_s32(va, wa, x);
-                    vb = vmlal_s32(vb, vget_low_s32(wb), xlo);
-                    vb = vmlal_high_s32(vb, wb, x);
+                    va0 = vmlal_s32(va0, vget_low_s32(wa), xlo);
+                    va1 = vmlal_high_s32(va1, wa, x);
+                    vb0 = vmlal_s32(vb0, vget_low_s32(wb), xlo);
+                    vb1 = vmlal_high_s32(vb1, wb, x);
                 }};
             }
-            dot_step!(0);
             dot_step!(4);
             dot_step!(8);
             dot_step!(12);
-            let dota = vgetq_lane_s64::<0>(va) + vgetq_lane_s64::<1>(va);
-            let dotb = vgetq_lane_s64::<0>(vb) + vgetq_lane_s64::<1>(vb);
+            let dota = vaddvq_s64(vaddq_s64(va0, va1));
+            let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
             let pra = a.squash_logit((dota >> 16) as i32);
             let prb = b.squash_logit((dotb >> 16) as i32);
             a.pr = pra;

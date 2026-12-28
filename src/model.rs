@@ -2293,6 +2293,7 @@ pub struct Model<
     bitpos: u32,
     sel_base: usize,
     ch: usize,
+    extra_on: bool,
     med_q: u32,
     mix_gate: usize,
     pred_state: usize,
@@ -2515,6 +2516,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             bitpos: 0,
             sel_base: 0,
             ch: 0,
+            extra_on: false,
             med_q: 0,
             mix_gate: 0,
             pred_state: 0,
@@ -3203,11 +3205,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases.get_unchecked_mut($new) = row as usize;
-                    *masses.get_unchecked_mut($new) = if SMALL {
-                        *row as u32
-                    } else {
-                        (*row).wrapping_sub(*row.add(FLAT_RM_ROW - 1)) as u32
-                    };
+                    *masses.get_unchecked_mut($new) =
+                        (*row).wrapping_sub(*row.add(FLAT_RM_ROW - 1)) as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
                     } else if a == 5 {
@@ -3479,6 +3478,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         self.start_byte_flat_top5::<SMALL>(img, x, y, c, aux);
     }
+
 
     #[inline(always)]
     pub fn start_byte_flat_full_c_dispatch(
@@ -4300,6 +4300,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
 
         self.ch = c.min(3);
+        self.extra_on = self.ch == 1 || self.ch == 2;
         let res_act = self.flat_act as usize;
         self.flat_rescue_base = (self.ch * 32 + res_act) << 5;
         let res_act_transfer = self.flat_transfer_act as usize;
@@ -5064,7 +5065,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn predict_flat_top5<const SMALL: bool, const BP: usize>(&mut self) -> i32 {
+    fn predict_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize>(&mut self) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = if SMALL { false } else { self.use_ext };
         let prefix = self.prefix;
@@ -5158,20 +5159,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
                         let end = start + half;
-                        let upper = if SMALL {
-                            if end <= 256 {
-                                *row.add(start) as u32 - *row.add(end) as u32
-                            } else {
-                                *row.add(start) as u32 + *row as u32
-                                    - *row.add(end - 256) as u32
-                            }
-                        } else if end <= 256 {
-                            (*row.add(start)).wrapping_sub(*row.add(end)) as u32
+                        let upper = if end <= 256 {
+                            ((*row.add(start) as u32)
+                                .wrapping_sub(*row.add(end) as u32))
+                                & 0xffff
                         } else {
-                            (*row.add(start))
-                                .wrapping_add(*row)
-                                .wrapping_sub(*row.add(end - 256))
-                                .wrapping_sub(*row.add(FLAT_RM_ROW - 1)) as u32
+                            ((*row.add(start) as u32)
+                                .wrapping_add(*row as u32)
+                                .wrapping_sub(*row.add(end - 256) as u32)
+                                .wrapping_sub(*row.add(FLAT_RM_ROW - 1) as u32))
+                                & 0xffff
                         };
                         *upper_p.add($a) = upper;
                     }};
@@ -5307,7 +5304,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.ch == 1 || self.ch == 2 {
+        if EXTRA {
             unsafe {
                 if SMALL {
                     let idx = *self.extra_idx.get_unchecked(0);
@@ -5443,12 +5440,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn update_flat_top5<const SMALL: bool, const BP: usize>(&mut self, bit: u32) {
+    fn update_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize>(&mut self, bit: u32) {
         let target = bit as i32 * 65535;
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = if SMALL { false } else { self.use_ext };
         let next_prefix = (self.prefix << 1) | bit;
-        let extra_on = self.ch == 1 || self.ch == 2;
+        let extra_on = EXTRA;
         {
             let idx = self.idx.as_ptr();
             let idx5 = self.flat_ctx5_idx;
@@ -5617,7 +5614,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     pf_ext16!(1);
                     pf_ext16!(2);
                 }
-                if self.ch == 1 || self.ch == 2 {
+                if EXTRA {
                     if SMALL {
                         let idx = (self.extra_hashes[1] ^ ps) as usize;
                         self.extra_idx[0] = idx;
@@ -5708,7 +5705,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Fused eight-bit encode for the flat-top5 path. Mirrors the codec bit
     /// loop exactly, including the optional forced terminal bit.
     #[inline]
-    pub fn encode_flat_full_byte<const SMALL: bool>(
+    pub fn encode_flat_full_byte<const SMALL: bool, const EXTRA: bool>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -5724,12 +5721,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if bit != implied {
                         return false;
                     }
-                    let _ = self.predict_flat_top5::<SMALL, $k>();
-                    self.update_flat_top5::<SMALL, $k>(bit);
+                    let _ = self.predict_flat_top5::<SMALL, EXTRA, $k>();
+                    self.update_flat_top5::<SMALL, EXTRA, $k>(bit);
                 } else {
-                    let p = self.predict_flat_top5::<SMALL, $k>() as u32;
+                    let p = self.predict_flat_top5::<SMALL, EXTRA, $k>() as u32;
                     enc.encode(bit, p);
-                    self.update_flat_top5::<SMALL, $k>(bit);
+                    self.update_flat_top5::<SMALL, EXTRA, $k>(bit);
                 }
             }};
         }
@@ -5753,27 +5750,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let lanes = self.layout_channels.max(1) as usize;
             let x = self.cur_x as usize;
             let c = self.cur_c as usize;
-            let mut errs = [0u8; 14];
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
             let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
-            if ext {
-                for a in 0..11usize {
-                    unsafe {
-                        let pred = (*preds.add(a) & 255) as usize;
-                        let r = (byte as usize + 256 - pred) & 255;
-                        if do_update {
-                            let row_ptr = *bases.add(a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            if SMALL { flat_rm_cdf_add_prefix(row, r + 1); } else { flat_rm_cdf_add(row, r + 1); }
-                        }
-                        *errs.get_unchecked_mut(a) =
-                            flat_s(byte_i - pred as i32) as i8 as u8;
-                    }
-                }
-            } else if SMALL {
+            let idx0 = (x * lanes + c) * maps;
+            if SMALL {
                 const SMALL_OLD: [usize; 6] = [0, 1, 2, 3, 4, 6];
+                let in_bounds = idx0 + maps <= self.flat_rm_err_cur.len();
+                let dst = if in_bounds {
+                    unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) }
+                } else {
+                    std::ptr::null_mut()
+                };
                 for a in 0..6usize {
                     unsafe {
                         let pred = (*preds.add(a) & 255) as usize;
@@ -5781,68 +5770,65 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if do_update {
                             let row_ptr = *bases.add(a) as *mut u16;
                             let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            if SMALL { flat_rm_cdf_add_prefix(row, r + 1); } else { flat_rm_cdf_add(row, r + 1); }
+                            flat_rm_cdf_add(row, r + 1);
                         }
-                        *errs.get_unchecked_mut(*SMALL_OLD.get_unchecked(a)) =
-                            flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                        if in_bounds {
+                            *dst.add(*SMALL_OLD.get_unchecked(a)) =
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                        }
+                    }
+                }
+                if in_bounds {
+                    unsafe {
+                        *dst.add(5) = 0;
+                        *dst.add(7) = 0;
                     }
                 }
             } else {
-                for a in 0..upd_maps {
-                    unsafe {
-                        let pred = (*preds.add(a) & 255) as usize;
-                        let r = (byte as usize + 256 - pred) & 255;
-                        if do_update {
-                            let row_ptr = *bases.add(a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            if SMALL { flat_rm_cdf_add_prefix(row, r + 1); } else { flat_rm_cdf_add(row, r + 1); }
+                let mut errs = [0u8; 14];
+                if ext {
+                    for a in 0..11usize {
+                        unsafe {
+                            let pred = (*preds.add(a) & 255) as usize;
+                            let r = (byte as usize + 256 - pred) & 255;
+                            if do_update {
+                                let row_ptr = *bases.add(a) as *mut u16;
+                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add(row, r + 1);
+                            }
+                            *errs.get_unchecked_mut(a) =
+                                flat_s(byte_i - pred as i32) as i8 as u8;
                         }
-                        *errs.get_unchecked_mut(a) =
-                            flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                    }
+                } else {
+                    for a in 0..upd_maps {
+                        unsafe {
+                            let pred = (*preds.add(a) & 255) as usize;
+                            let r = (byte as usize + 256 - pred) & 255;
+                            if do_update {
+                                let row_ptr = *bases.add(a) as *mut u16;
+                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add(row, r + 1);
+                            }
+                            *errs.get_unchecked_mut(a) =
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                        }
                     }
                 }
-            }
-            let idx0 = (x * lanes + c) * maps;
-            if idx0 + maps <= self.flat_rm_err_cur.len() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        errs.as_ptr(),
-                        self.flat_rm_err_cur.as_mut_ptr().add(idx0),
-                        maps,
-                    );
+                if idx0 + maps <= self.flat_rm_err_cur.len() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            errs.as_ptr(),
+                            self.flat_rm_err_cur.as_mut_ptr().add(idx0),
+                            maps,
+                        );
+                    }
                 }
             }
             self.flat_rm_bytes = self.flat_rm_bytes.wrapping_add(1);
             if self.flat_rm_bytes >= self.flat_rm_half {
                 self.flat_rm_bytes = 0;
-                if SMALL {
-                    #[cfg(target_arch = "aarch64")]
-                    unsafe {
-                        use std::arch::aarch64::*;
-                        let n = self.flat_rm_cdf.len();
-                        let mut p = self.flat_rm_cdf.as_mut_ptr();
-                        let end = p.add(n);
-                        while p.add(32) <= end {
-                            let v0 = vld1q_u16(p);
-                            let v1 = vld1q_u16(p.add(8));
-                            let v2 = vld1q_u16(p.add(16));
-                            let v3 = vld1q_u16(p.add(24));
-                            vst1q_u16(p, vshrq_n_u16::<1>(v0));
-                            vst1q_u16(p.add(8), vshrq_n_u16::<1>(v1));
-                            vst1q_u16(p.add(16), vshrq_n_u16::<1>(v2));
-                            vst1q_u16(p.add(24), vshrq_n_u16::<1>(v3));
-                            p = p.add(32);
-                        }
-                        while p < end {
-                            *p >>= 1;
-                            p = p.add(1);
-                        }
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for v in self.flat_rm_cdf.iter_mut() {
-                        *v >>= 1;
-                    }
-                } else {
+                {
                     #[cfg(target_arch = "aarch64")]
                     unsafe {
                         use std::arch::aarch64::*;
@@ -5888,7 +5874,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if slot < self.tile14_row_a.len() {
                 let cnt = self.tile14_row_cnt[slot] as usize;
                 let idx = slot * TILE14_STRIDE + cnt;
-                self.tile14_feat_buf[idx] = self.tile14_cur_feat;
+                if SMALL {
+                    let nfe = self.tile14_cur_nf;
+                    let src = self.tile14_cur_feat.as_ptr();
+                    let dst = unsafe { self.tile14_feat_buf.as_mut_ptr().add(idx) as *mut i32 };
+                    unsafe {
+                        if nfe >= 32 {
+                            std::ptr::copy_nonoverlapping(src, dst, 32);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src, dst, 24);
+                        }
+                    }
+                } else {
+                    self.tile14_feat_buf[idx] = self.tile14_cur_feat;
+                }
                 self.tile14_t_buf[idx] = flat_s(byte as i32 - self.tile14_cur_t);
                 self.tile14_row_cnt[slot] = (cnt + 1) as u8;
             }
@@ -5899,18 +5898,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn predict(&mut self) -> i32 {
         if self.small28 {
-            self.predict_flat_top5::<true, 8>()
+            if self.extra_on {
+                self.predict_flat_top5::<true, true, 8>()
+            } else {
+                self.predict_flat_top5::<true, false, 8>()
+            }
+        } else if self.extra_on {
+            self.predict_flat_top5::<false, true, 8>()
         } else {
-            self.predict_flat_top5::<false, 8>()
+            self.predict_flat_top5::<false, false, 8>()
         }
     }
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
         if self.small28 {
-            self.update_flat_top5::<true, 8>(bit)
+            if self.extra_on {
+                self.update_flat_top5::<true, true, 8>(bit)
+            } else {
+                self.update_flat_top5::<true, false, 8>(bit)
+            }
+        } else if self.extra_on {
+            self.update_flat_top5::<false, true, 8>(bit)
         } else {
-            self.update_flat_top5::<false, 8>(bit)
+            self.update_flat_top5::<false, false, 8>(bit)
         }
     }
 
