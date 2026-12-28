@@ -3357,35 +3357,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 16];
+            let mut signs = [0u16; 16];
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
+                let vzero = vdupq_n_s16(0);
+                let vone = vdupq_n_u16(1);
                 macro_rules! abs_avg {
                     ($off:expr, $dst:expr) => {{
-                        let l = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(left.add($off))),
-                        )));
-                        let u = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(up.add($off))),
-                        )));
-                        let ul = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(up_left.add($off))),
-                        )));
-                        let ur = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(up_right.add($off))),
-                        )));
+                        let ls = vmovl_s8(vld1_s8(left.add($off) as *const i8));
+                        let us = vmovl_s8(vld1_s8(up.add($off) as *const i8));
+                        let uls = vmovl_s8(vld1_s8(up_left.add($off) as *const i8));
+                        let urs = vmovl_s8(vld1_s8(up_right.add($off) as *const i8));
                         let l2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(left2.add($off))),
+                            vld1_s8(left2.add($off) as *const i8),
                         )));
                         let u2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vreinterpret_s8_u8(vld1_u8(up2.add($off))),
+                            vld1_s8(up2.add($off) as *const i8),
                         )));
+                        let l = vreinterpretq_u16_s16(vabsq_s16(ls));
+                        let u = vreinterpretq_u16_s16(vabsq_s16(us));
+                        let ul = vreinterpretq_u16_s16(vabsq_s16(uls));
+                        let ur = vreinterpretq_u16_s16(vabsq_s16(urs));
                         let mut acc = vaddq_u16(vshlq_n_u16::<1>(l), vshlq_n_u16::<1>(u));
                         acc = vaddq_u16(acc, ul);
                         acc = vaddq_u16(acc, ur);
                         acc = vaddq_u16(acc, l2);
                         acc = vaddq_u16(acc, u2);
                         vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                        let sum = vaddq_s16(
+                            vshlq_n_s16::<1>(vaddq_s16(ls, us)),
+                            vaddq_s16(uls, urs),
+                        );
+                        let sg = vandq_u16(vcgeq_s16(sum, vzero), vone);
+                        vst1q_u16(signs.as_mut_ptr().add($off), sg);
                     }};
                 }
                 abs_avg!(0, 0);
@@ -3429,11 +3434,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         (q << 5) | (bin << 2) | (cq & 3)
                     };
                     if a != 7 {
-                        let lv = *left.add(a) as i8 as i32;
-                        let uv = *up.add(a) as i8 as i32;
-                        let ulv = *up_left.add(a) as i8 as i32;
-                        let urv = *up_right.add(a) as i8 as i32;
-                        let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
+                        let sgn = {
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                *signs.get_unchecked(a) as usize
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                let lv = *left.add(a) as i8 as i32;
+                                let uv = *up.add(a) as i8 as i32;
+                                let ulv = *up_left.add(a) as i8 as i32;
+                                let urv = *up_right.add(a) as i8 as i32;
+                                ((2 * (lv + uv) + ulv + urv) >= 0) as usize
+                            }
+                        };
                         h |= sgn << 10;
                     }
                     let base = ($rowoff + h) * FLAT_RM_ROW;
