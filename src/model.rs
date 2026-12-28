@@ -5954,7 +5954,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *dst.add(6) = 0;
                 }
                 rm_end_ext!(7, 0);
-                rm_end_ext!(8, 1);
+                rm_end_ext!(8, 0);
                 rm_end_ext!(9, 1);
                 rm_end_ext!(10, 1);
             } else {
