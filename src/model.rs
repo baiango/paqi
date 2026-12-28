@@ -3156,9 +3156,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 && idx >= K { cur.add(idx - K) } else { zero };
-            let mut bases = [0usize; 16];
-            let mut masses = [0u32; 16];
-            let mut preds = [0i32; 16];
+            let bases_p = self.flat_rm_base.as_mut_ptr();
+            let masses_p = self.flat_rm_mass.as_mut_ptr();
+            let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 8];
             #[cfg(target_arch = "aarch64")]
             unsafe {
@@ -3209,8 +3209,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
-                    *bases.get_unchecked_mut($new) = row as usize;
-                    *masses.get_unchecked_mut($new) = *row as u32;
+                    *bases_p.add($new) = row as usize;
+                    *masses_p.add($new) = *row as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
                     } else if a == 5 {
@@ -3218,7 +3218,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
-                    *preds.get_unchecked_mut($new) = pbyte;
+                    *preds_p.add($new) = pbyte;
                 }};
             }
             if SMALL {
@@ -3228,12 +3228,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(3, 3);
                 rm_setup!(4, 4);
                 rm_setup!(5, 6);
-                bases[6] = 0;
-                bases[7] = 0;
-                masses[6] = 0;
-                masses[7] = 0;
-                preds[6] = 0;
-                preds[7] = 0;
+                *bases_p.add(6) = 0;
+                *bases_p.add(7) = 0;
+                *masses_p.add(6) = 0;
+                *masses_p.add(7) = 0;
+                *preds_p.add(6) = 0;
+                *preds_p.add(7) = 0;
             } else {
                 rm_setup!(0, 0);
                 rm_setup!(1, 1);
@@ -3244,10 +3244,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(6, 6);
                 rm_setup!(7, 7);
             }
-            self.flat_rm_base = bases;
-            self.flat_rm_mass = masses;
-            self.flat_rm_upper = [0; 16];
-            self.flat_rm_preds = preds;
         }
     }
 
