@@ -3220,6 +3220,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 8];
+            let mut bins = [0u16; 8];
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
@@ -3234,7 +3235,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 acc = vaddq_u16(acc, ur);
                 acc = vaddq_u16(acc, l2);
                 acc = vaddq_u16(acc, u2);
-                vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                let eavgv = vshrq_n_u16::<3>(acc);
+                vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(eavgv));
+                let pv = vmovl_u8(vld1_u8(prev_ch));
+                let p2 = vshlq_n_u16::<1>(pv);
+                let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
+                let one = vdupq_n_u16(1);
+                let mut b = vandq_u16(vcgtq_u16(p2, eavgv), one);
+                b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), one));
+                b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), one));
+                vst1q_u16(bins.as_mut_ptr(), b);
             }
             #[cfg(not(target_arch = "aarch64"))]
             for a in 0..8usize {
@@ -3254,13 +3264,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
-                    let p = *prev_ch.add(a) as usize;
-                    let mut bin = (p * 2 > eavg) as usize
-                        + (p > eavg) as usize
-                        + (p > eavg + 8) as usize;
-                    if a == 6 {
-                        bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
-                    }
+                    let bin = {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            let mut b = *bins.get_unchecked(a) as usize;
+                            if a == 6 {
+                                b = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                            }
+                            b
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let p = *prev_ch.add(a) as usize;
+                            let mut b = (p * 2 > eavg) as usize
+                                + (p > eavg) as usize
+                                + (p > eavg + 8) as usize;
+                            if a == 6 {
+                                b = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                            }
+                            b
+                        }
+                    };
                     let h = if a == 7 {
                         let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
                         (q << 5) | (bin3 << 2) | (cq & 3)
