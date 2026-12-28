@@ -3358,6 +3358,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 16];
             let mut signs = [0u16; 16];
+            let mut bins = [0u16; 16];
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
@@ -3384,13 +3385,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         acc = vaddq_u16(acc, ur);
                         acc = vaddq_u16(acc, l2);
                         acc = vaddq_u16(acc, u2);
-                        vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(vshrq_n_u16::<3>(acc)));
+                        let eavgv = vshrq_n_u16::<3>(acc);
+                        vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(eavgv));
                         let sum = vaddq_s16(
                             vshlq_n_s16::<1>(vaddq_s16(ls, us)),
                             vaddq_s16(uls, urs),
                         );
                         let sg = vandq_u16(vcgeq_s16(sum, vzero), vone);
                         vst1q_u16(signs.as_mut_ptr().add($off), sg);
+                        let pv = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
+                            vld1_s8(prev_ch.add($off) as *const i8),
+                        )));
+                        let p2 = vshlq_n_u16::<1>(pv);
+                        let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
+                        let mut b = vandq_u16(vcgtq_u16(p2, eavgv), vone);
+                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), vone));
+                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
+                        vst1q_u16(bins.as_mut_ptr().add($off), b);
                     }};
                 }
                 abs_avg!(0, 0);
@@ -3420,13 +3431,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
-                    let p = (*prev_ch.add(a) as i8).unsigned_abs() as usize;
-                    let mut bin = (p * 2 > eavg) as usize
-                        + (p > eavg) as usize
-                        + (p > eavg + 8) as usize;
-                    if a == 6 {
-                        bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
-                    }
+                    let bin = {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            *bins.get_unchecked(a) as usize
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let p = (*prev_ch.add(a) as i8).unsigned_abs() as usize;
+                            let mut bin = (p * 2 > eavg) as usize
+                                + (p > eavg) as usize
+                                + (p > eavg + 8) as usize;
+                            if a == 6 {
+                                bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                            }
+                            bin
+                        }
+                    };
                     let mut h = if a == 7 {
                         let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
                         (q << 6) | (bin3 << 2) | (cq & 3)
