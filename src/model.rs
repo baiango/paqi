@@ -358,10 +358,7 @@ fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
             let off = c * 4;
             acc = vaddq_s32(acc, vmulq_s32(vld1q_s32(w.add(off)), vld1q_s32(fp.add(off))));
         }
-        vgetq_lane_s32::<0>(acc)
-            + vgetq_lane_s32::<1>(acc)
-            + vgetq_lane_s32::<2>(acc)
-            + vgetq_lane_s32::<3>(acc)
+        vaddvq_s32(acc)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -371,6 +368,59 @@ fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
                 d += *w.add(k) * f[k];
             }
             d
+        }
+    }
+}
+
+/// Vector dot product against four neighboring tile weight rows
+/// (left2, own, right, right2), sharing each feature load.
+#[inline(always)]
+fn tile14_dot4<const NF: usize>(
+    w0: *const i32,
+    f: &[i32; TILE14_B_LEN],
+) -> [i32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let fp = f.as_ptr();
+        let step = 3 * TILE14_B_LEN;
+        let w1 = w0.add(2 * step);
+        let w2 = w1.add(step);
+        let w3 = w2.add(step);
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut acc2 = vdupq_n_s32(0);
+        let mut acc3 = vdupq_n_s32(0);
+        for c in 0..((NF + 3) / 4) {
+            let off = c * 4;
+            let x = vld1q_s32(fp.add(off));
+            acc0 = vaddq_s32(acc0, vmulq_s32(vld1q_s32(w0.add(off)), x));
+            acc1 = vaddq_s32(acc1, vmulq_s32(vld1q_s32(w1.add(off)), x));
+            acc2 = vaddq_s32(acc2, vmulq_s32(vld1q_s32(w2.add(off)), x));
+            acc3 = vaddq_s32(acc3, vmulq_s32(vld1q_s32(w3.add(off)), x));
+        }
+        [
+            vaddvq_s32(acc0),
+            vaddvq_s32(acc1),
+            vaddvq_s32(acc2),
+            vaddvq_s32(acc3),
+        ]
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unsafe {
+            let step = 3 * TILE14_B_LEN;
+            let rows = [0usize, 2, 3, 4];
+            let mut out = [0i32; 4];
+            for (j, &mul) in rows.iter().enumerate() {
+                let w = w0.add(mul * step);
+                let mut d = 0i32;
+                for k in 0..NF {
+                    d += *w.add(k) * f[k];
+                }
+                out[j] = d;
+            }
+            out
         }
     }
 }
@@ -4452,266 +4502,165 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             } else {
-            let mut allf = [0i32; 32];
-            allf[0] = flat_s(u as i32 - l32);
-            allf[1] = flat_s(ul as i32 - l32);
-            allf[2] = flat_s(ur as i32 - l32);
-            allf[3] = flat_s(ll as i32 - l32);
-            allf[4] = flat_s(uu as i32 - l32);
-            allf[8] = flat_s(uuu as i32 - l32);
-            allf[9] = flat_s(lll as i32 - l32);
-            allf[13] = flat_s(nne as i32 - l32);
-            if SMALL || c != 0 {
-                allf[14] = flat_s(uur as i32 - l32);
-            }
-            allf[15] = flat_s(lul as i32 - l32);
-            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
-            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
-            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
-            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
-            allf[16] = flat_s(raw_gu - raw_gl);
-            allf[18] = flat_s(raw_gul - raw_gl);
-            if SMALL || c != 0 {
-                allf[19] = flat_s(raw_gur - raw_gl);
-            }
-            if SMALL || c == 2 {
-                let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
-                allf[20] = flat_s(raw_guu - raw_gl);
-            }
-            if c > 0 {
-                let pc_up = up_prev(c - 1);
-                allf[5] = flat_s(pc_cur as i32 - pc_left as i32);
-                allf[6] = flat_s(pc_left as i32 - l32);
-                allf[7] = flat_s(pc_cur as i32 - pc_up);
-                let pch = c - 1;
-                let pc_ul = if y > 0 && x > 0 { getw(-1, -1, pch) as i32 } else { 0 };
-                allf[26] = flat_s(pc_left as i32 - pc_ul);
-                allf[27] = flat_s(pc_up - pc_ul);
-                if SMALL || c != 1 {
-                    let pc_ll = if x >= 2 { getw(-2, 0, pch) as i32 } else { 0 };
-                    allf[28] = flat_s(pc_left as i32 - pc_ll);
-                }
-                let pc_uu = if y >= 2 { getw(0, -2, pch) as i32 } else { 0 };
-                allf[29] = flat_s(pc_up - pc_uu);
-            }
-            if c > 1 {
-                let pc2_up = up_prev(c - 2);
-                allf[10] = flat_s(pc2_cur as i32 - pc2_left as i32);
-                allf[11] = flat_s(pc2_left as i32 - l32);
-                allf[12] = flat_s(pc2_cur as i32 - pc2_up);
-                let p2 = c - 2;
-                let p2_ul = if y > 0 && x > 0 { getw(-1, -1, p2) as i32 } else { 0 };
-                let p2_up = if y > 0 { getw(0, -1, p2) as i32 } else { 0 };
-                allf[30] = flat_s(pc2_left as i32 - p2_ul);
-                allf[31] = flat_s(p2_up - p2_ul);
-            }
-            if c < 2 {
-                let c2l = ((((self.src_cache.l >> 16) & 255)
-                    - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
-                let c2u = ((((self.src_cache.u >> 16) & 255)
-                    - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
-                let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                    - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
-                let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                    - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
-                allf[17] = flat_s(c2l - c2u);
-                allf[21] = flat_s(c2ul - c2l);
-                allf[22] = flat_s(c2ur - c2l);
-                if SMALL || c != 1 {
-                    let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
-                    allf[23] = flat_s(c2ll - c2l);
-                }
-            }
                 unsafe {
                     let fp = self.tile14_cur_feat.as_mut_ptr();
+                    *fp.add(0) = flat_s(u as i32 - l32);
+                    *fp.add(1) = flat_s(ul as i32 - l32);
+                    *fp.add(2) = flat_s(ur as i32 - l32);
+                    *fp.add(3) = flat_s(ll as i32 - l32);
+                    *fp.add(4) = flat_s(uu as i32 - l32);
+                    *fp.add(5) = flat_s(uuu as i32 - l32);
+                    *fp.add(6) = flat_s(lll as i32 - l32);
+                    *fp.add(7) = flat_s(nne as i32 - l32);
+                    *fp.add(9) = flat_s(lul as i32 - l32);
                     match ch_t {
-                            0 => {
-                                *fp.add(0) = allf[0];
-                                *fp.add(1) = allf[1];
-                                *fp.add(2) = allf[2];
-                                *fp.add(3) = allf[3];
-                                *fp.add(4) = allf[4];
-                                *fp.add(5) = allf[8];
-                                *fp.add(6) = allf[9];
-                                *fp.add(7) = allf[13];
-                                *fp.add(8) = allf[14];
-                                *fp.add(9) = allf[15];
-                                *fp.add(10) = allf[16];
-                                *fp.add(11) = allf[18];
-                                *fp.add(12) = allf[19];
-                                *fp.add(13) = allf[20];
-                                *fp.add(14) = allf[17];
-                                *fp.add(15) = allf[21];
-                                *fp.add(16) = allf[22];
-                                *fp.add(17) = allf[23];
-                            }
-                            1 => {
-                                *fp.add(0) = allf[0];
-                                *fp.add(1) = allf[1];
-                                *fp.add(2) = allf[2];
-                                *fp.add(3) = allf[3];
-                                *fp.add(4) = allf[4];
-                                *fp.add(5) = allf[8];
-                                *fp.add(6) = allf[9];
-                                *fp.add(7) = allf[13];
-                                *fp.add(8) = allf[14];
-                                *fp.add(9) = allf[15];
-                                *fp.add(10) = allf[5];
-                                *fp.add(11) = allf[6];
-                                *fp.add(12) = allf[7];
-                                *fp.add(13) = allf[26];
-                                *fp.add(14) = allf[27];
-                                *fp.add(15) = allf[28];
-                                *fp.add(16) = allf[29];
-                                *fp.add(17) = allf[17];
-                                *fp.add(18) = allf[21];
-                                *fp.add(19) = allf[22];
-                                *fp.add(20) = allf[23];
-                            }
-                            _ => {
-                                *fp.add(0) = allf[0];
-                                *fp.add(1) = allf[1];
-                                *fp.add(2) = allf[2];
-                                *fp.add(3) = allf[3];
-                                *fp.add(4) = allf[4];
-                                *fp.add(5) = allf[8];
-                                *fp.add(6) = allf[9];
-                                *fp.add(7) = allf[13];
-                                *fp.add(8) = allf[14];
-                                *fp.add(9) = allf[15];
-                                *fp.add(10) = allf[5];
-                                *fp.add(11) = allf[6];
-                                *fp.add(12) = allf[7];
-                                *fp.add(13) = allf[10];
-                                *fp.add(14) = allf[11];
-                                *fp.add(15) = allf[12];
-                                *fp.add(16) = allf[16];
-                                *fp.add(17) = allf[18];
-                                *fp.add(18) = allf[19];
-                                *fp.add(19) = allf[20];
-                                *fp.add(20) = allf[26];
-                                *fp.add(21) = allf[27];
-                                *fp.add(22) = allf[28];
-                                *fp.add(23) = allf[29];
-                                *fp.add(24) = allf[30];
-                                *fp.add(25) = allf[31];
-                            }
+                        0 => {
+                            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
+                            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+                            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
+                            let c2l = ((((self.src_cache.l >> 16) & 255)
+                                - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                            let c2u = ((((self.src_cache.u >> 16) & 255)
+                                - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                            let c2ul = ((((self.src_cache.ul >> 16) & 255)
+                                - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                            let c2ur = ((((self.src_cache.ur >> 16) & 255)
+                                - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                            let c2ll = if x >= 2 { getw(-2, 0, 2) as i32 } else { 0 };
+                            let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
+                            let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
+                            let raw_g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
+                            *fp.add(8) = flat_s(getw(-3, -1, 0) as i32 - l32);
+                            *fp.add(10) = flat_s(raw_gu - raw_gl);
+                            *fp.add(11) = flat_s(raw_gul - raw_gl);
+                            *fp.add(12) = flat_s(getw(4, -1, 0) as i32 - l32);
+                            *fp.add(13) = flat_s(getw(7, -1, 0) as i32 - l32);
+                            *fp.add(14) = flat_s(c2l - c2u);
+                            *fp.add(15) = flat_s(c2ul - c2l);
+                            *fp.add(16) = flat_s(c2ur - c2l);
+                            *fp.add(17) = flat_s(c2ll - c2l);
+                            *fp.add(18) = flat_s(raw_gll - raw_gl);
+                            *fp.add(19) = flat_s(raw_glul - raw_gl);
+                            *fp.add(20) = flat_s(raw_guul - raw_gl);
+                            *fp.add(21) = flat_s(raw_g_l - l32);
+                            *fp.add(22) = flat_s(uul as i32 - l32);
+                            *fp.add(23) = flat_s(getw(2, -1, 0) as i32 - l32);
+                            nfe = 24;
                         }
-
-                }
-                nfe = nf;
-                {
-                    if ch_t == 0 {
-                        let raw_gll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
-                        let raw_glul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
-                        let raw_guul = if x > 0 && y >= 2 { getw(-1, -2, 1) as i32 } else { 0 };
-                        self.tile14_cur_feat[nf] = flat_s(raw_gll - raw_gl);
-                        self.tile14_cur_feat[nf + 1] = flat_s(raw_glul - raw_gl);
-                        self.tile14_cur_feat[nf + 2] = flat_s(raw_guul - raw_gl);
-                        nfe = nf + 3;
-                    } else if ch_t == 1 {
-                        self.tile14_cur_feat[nf] = flat_s(uul as i32 - l32);
-                        nfe = nf + 1;
-                    } else {
-                        let p2 = c - 2;
-                        let p2_up = up_prev(p2);
-                        let p2_ll = if x >= 2 { getw(-2, 0, p2) as i32 } else { 0 };
-                        let p2_uu = if y >= 2 { getw(0, -2, p2) as i32 } else { 0 };
-                        self.tile14_cur_feat[nf] = flat_s(pc2_left as i32 - p2_ll);
-                        self.tile14_cur_feat[nf + 1] = flat_s(p2_up - p2_uu);
-                        nfe = nf + 2;
-                    }
-                }
-                {
-                    if ch_t == 0 {
-                        let raw_g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
-                        self.tile14_cur_feat[nfe] = flat_s(raw_g_l - l32);
-                        self.tile14_cur_feat[nfe + 1] = flat_s(uul as i32 - l32);
-                        if SMALL {
-                            let c2_lx = if x > 0 { getw(-1, 0, 2) as i32 } else { 0 };
-                            let c2_lul = if x >= 2 && y > 0 { getw(-2, -1, 2) as i32 } else { 0 };
-                            self.tile14_cur_feat[nfe + 2] = flat_s(c2_lul - c2_lx);
+                        1 => {
+                            let pc_up = up_prev(0);
+                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
+                            let c2l = ((((self.src_cache.l >> 16) & 255)
+                                - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                            let c2u = ((((self.src_cache.u >> 16) & 255)
+                                - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                            let c2ul = ((((self.src_cache.ul >> 16) & 255)
+                                - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                            let c2ur = ((((self.src_cache.ur >> 16) & 255)
+                                - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                            let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
+                            let pc_ur = if y > 0 && x + 1 < img.width as usize {
+                                getw(1, -1, 0) as i32
+                            } else { 0 };
+                            let pc_lul = if x >= 2 && y > 0 { getw(-2, -1, 0) as i32 } else { 0 };
+                            let pc_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
+                            *fp.add(8) = flat_s(uur as i32 - l32);
+                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
+                            *fp.add(11) = flat_s(pc_left as i32 - l32);
+                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
+                            *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
+                            *fp.add(14) = flat_s(getw(4, -1, 1) as i32 - l32);
+                            *fp.add(15) = flat_s(getw(9, -1, 1) as i32 - l32);
+                            *fp.add(16) = flat_s(pc_up - pc_uu);
+                            *fp.add(17) = flat_s(c2l - c2u);
+                            *fp.add(18) = flat_s(c2ul - c2l);
+                            *fp.add(19) = flat_s(c2ur - c2l);
+                            *fp.add(20) = flat_s(getw(2, -1, 1) as i32 - l32);
+                            *fp.add(21) = flat_s(uul as i32 - l32);
+                            *fp.add(22) = flat_s(pc_ur - pc_l);
+                            *fp.add(23) = flat_s(pc_lul - pc_l);
+                            *fp.add(24) = flat_s(getw(-3, -1, 1) as i32 - l32);
+                            *fp.add(25) = flat_s(pc_lll - pc_l);
+                            nfe = 26;
                         }
-                        nfe += 3;
-                    } else if ch_t == 1 {
-                        let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                        let pc_ur = if y > 0 && x + 1 < img.width as usize {
-                            getw(1, -1, 0) as i32
-                        } else { 0 };
-                        let pc_lul = if x >= 2 && y > 0 {
-                            getw(-2, -1, 0) as i32
-                        } else { 0 };
-                        self.tile14_cur_feat[nfe] = flat_s(pc_ur - pc_l);
-                        self.tile14_cur_feat[nfe + 1] = flat_s(pc_lul - pc_l);
-                        nfe += if SMALL { 2 } else { 3 };
-                    }
-                }
-                if ch_t == 1 {
-                    if !SMALL {
-                        let pc_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                        let pc_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
-                        self.tile14_cur_feat[nfe] = flat_s(pc_lll - pc_l);
-                        nfe += 1;
-                    }
-                } else if ch_t == 2 {
-                    let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
-                    let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
-                    self.tile14_cur_feat[nfe] = flat_s(g_lll - g_l);
-                    nfe += 1;
-                    let rmin_g_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                    let rmin_g_lul = if x >= 2 && y > 0 {
-                        getw(-2, -1, 0) as i32
-                    } else { 0 };
-                    let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
-                        getw(1, -1, 0) as i32
-                    } else { 0 };
-                    self.tile14_cur_feat[nfe] = flat_s(rmin_g_lul - rmin_g_l);
-                    self.tile14_cur_feat[nfe + 1] = flat_s(rmin_g_ur - rmin_g_l);
-                    nfe += 2;
-                }
-                if ch_t == 2 {
-                    self.tile14_cur_feat[nfe] = flat_s(uul as i32 - l32);
-                    nfe += 1;
-                }
-                if !SMALL && ch_t == 2 {
-                    let p2_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                    let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
-                    if SMALL {
-                        let p2_ur = if y > 0 && x + 1 < img.width as usize {
-                            getw(1, -1, 0) as i32
-                        } else { 0 };
-                        self.tile14_cur_feat[nfe] = flat_s(p2_ur - p2_l);
-                        self.tile14_cur_feat[nfe + 1] = flat_s(p2_uu - p2_l);
-                        nfe += 2;
-                    } else {
-                        self.tile14_cur_feat[nfe] = flat_s(p2_uu - p2_l);
-                        nfe += 1;
-                        let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
-                        let g_lul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
-                        self.tile14_cur_feat[nfe] = flat_s(g_lul - g_l);
-                        nfe += 1;
-                    }
-                }
-                if !SMALL && ch_t == 2 {
-                    let p2_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                    let p2_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
-                    self.tile14_cur_feat[nfe] = flat_s(p2_lll - p2_l);
-                    nfe += 1;
-                }
-                if !SMALL {
-                    if ch_t == 0 {
-                        self.tile14_cur_feat[23] = flat_s(getw(2, -1, 0) as i32 - l32);
-                        self.tile14_cur_feat[12] = flat_s(getw(4, -1, 0) as i32 - l32);
-                        self.tile14_cur_feat[13] = flat_s(getw(7, -1, 0) as i32 - l32);
-                        self.tile14_cur_feat[8] = flat_s(getw(-3, -1, 0) as i32 - l32);
-                    } else if ch_t == 1 {
-                        self.tile14_cur_feat[20] = flat_s(getw(2, -1, 1) as i32 - l32);
-                        self.tile14_cur_feat[14] = flat_s(getw(4, -1, 1) as i32 - l32);
-                        self.tile14_cur_feat[15] = flat_s(getw(9, -1, 1) as i32 - l32);
-                        self.tile14_cur_feat[24] = flat_s(getw(-3, -1, 1) as i32 - l32);
+                        _ => {
+                            let pc_up = up_prev(1);
+                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ll = if x >= 2 { getw(-2, 0, 1) as i32 } else { 0 };
+                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                            let pc2_up = up_prev(0);
+                            let p2_ul = if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = if y > 0 { getw(0, -1, 0) as i32 } else { 0 };
+                            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
+                            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+                            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
+                            let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
+                            let p2_ll = if x >= 2 { getw(-2, 0, 0) as i32 } else { 0 };
+                            let p2_uu = if y >= 2 { getw(0, -2, 0) as i32 } else { 0 };
+                            let g_l = if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
+                            let g_lll = if x >= 3 { getw(-3, 0, 1) as i32 } else { 0 };
+                            let rmin_g_l = if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
+                            let rmin_g_lul = if x >= 2 && y > 0 { getw(-2, -1, 0) as i32 } else { 0 };
+                            let rmin_g_ur = if y > 0 && x + 1 < img.width as usize {
+                                getw(1, -1, 0) as i32
+                            } else { 0 };
+                            let g_lul = if x >= 2 && y > 0 { getw(-2, -1, 1) as i32 } else { 0 };
+                            let p2_lll = if x >= 3 { getw(-3, 0, 0) as i32 } else { 0 };
+                            *fp.add(8) = flat_s(uur as i32 - l32);
+                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
+                            *fp.add(11) = flat_s(pc_left as i32 - l32);
+                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
+                            *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
+                            *fp.add(14) = flat_s(pc2_left as i32 - l32);
+                            *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
+                            *fp.add(16) = flat_s(raw_gu - raw_gl);
+                            *fp.add(17) = flat_s(raw_gul - raw_gl);
+                            *fp.add(18) = flat_s(raw_gur - raw_gl);
+                            *fp.add(19) = flat_s(raw_guu - raw_gl);
+                            *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
+                            *fp.add(21) = flat_s(pc_up - pc_ul);
+                            *fp.add(22) = flat_s(pc_left as i32 - pc_ll);
+                            *fp.add(23) = flat_s(pc_up - raw_guu);
+                            *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
+                            *fp.add(25) = flat_s(p2_up - p2_ul);
+                            *fp.add(26) = flat_s(pc2_left as i32 - p2_ll);
+                            *fp.add(27) = flat_s(pc2_up - p2_uu);
+                            *fp.add(28) = flat_s(g_lll - g_l);
+                            *fp.add(29) = flat_s(rmin_g_lul - rmin_g_l);
+                            *fp.add(30) = flat_s(rmin_g_ur - rmin_g_l);
+                            *fp.add(31) = flat_s(uul as i32 - l32);
+                            *fp.add(32) = flat_s(p2_uu - rmin_g_l);
+                            *fp.add(33) = flat_s(g_lul - g_l);
+                            *fp.add(34) = flat_s(p2_lll - rmin_g_l);
+                            nfe = 35;
+                        }
                     }
                 }
             }
+                let sh = self.t17_shift[ch_t];
+                let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
+                if EXT && !SMALL && tx >= 2 && tx + 2 < ncols {
+                    let base = unsafe {
+                        self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
+                    };
+                    let d = match ch_t {
+                        0 => tile14_dot4::<24>(base, &self.tile14_cur_feat),
+                        1 => tile14_dot4::<26>(base, &self.tile14_cur_feat),
+                        _ => tile14_dot4::<35>(base, &self.tile14_cur_feat),
+                    };
+                    let bias = 1 << (sh - 1);
+                    let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
+                    let left2 = pred(d[0]);
+                    let own = pred(d[1]);
+                    let right = pred(d[2]);
+                    let right2 = pred(d[3]);
+                    self.flat_tile_pred = own;
+                    self.flat_right_pred = right;
+                    self.flat_right2_pred = right2;
+                    self.flat_left2_pred = left2;
+                } else {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
@@ -4726,11 +4675,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         _ => tile14_dot::<32>(wp, &self.tile14_cur_feat),
                     }
                 };
-                let sh = self.t17_shift[ch_t];
                 self.flat_tile_pred =
                     out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
                 if EXT {
-                    let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
                     let own = self.flat_tile_pred as u32;
                     let pred_slot = |ns: usize| -> u32 {
                         let wp = unsafe {
@@ -4766,6 +4713,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_right_pred = self.flat_tile_pred;
                     self.flat_right2_pred = self.flat_tile_pred;
                     self.flat_left2_pred = self.flat_tile_pred;
+                }
                 }
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
@@ -5140,7 +5088,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         {
             let half = res_half as usize;
-            let mid = ((prefix_low << shift) as i32) + res_half;
+            let mid = res_mid;
             let rm_maps = if SMALL {
                 6usize
             } else if ext {
@@ -5981,13 +5929,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let a = $a;
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
-                            let r = (byte as usize + 256 - pred) & 255;
                             let upd = match $mode {
                                 0 => do_update,
                                 1 => half_upd,
                                 _ => half_odd_upd,
                             };
                             if upd {
+                                let r = (byte as usize + 256 - pred) & 255;
                                 let row_ptr = *bases.add(a) as *mut u16;
                                 let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
                                 flat_rm_cdf_add(row, r + 1);
