@@ -6186,39 +6186,77 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
-                macro_rules! rm_end_small {
-                    ($a:expr, $dstidx:expr, $update:literal) => {{
-                        unsafe {
-                            let pred = (*preds.add($a) & 255) as usize;
-                            if $update {
-                                let r = (byte as usize + 256 - pred) & 255;
-                                let row_ptr = *bases.add($a) as *mut u16;
-                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                flat_rm_cdf_add(row, r + 1);
-                            }
-                            *dst.add($dstidx) =
-                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
-                        }
-                    }};
-                }
-                if do_update {
-                    rm_end_small!(0, 0, true);
-                    rm_end_small!(1, 1, true);
-                    rm_end_small!(2, 2, true);
-                    rm_end_small!(3, 3, true);
-                    rm_end_small!(4, 4, true);
-                    rm_end_small!(5, 6, true);
-                } else {
-                    rm_end_small!(0, 0, false);
-                    rm_end_small!(1, 1, false);
-                    rm_end_small!(2, 2, false);
-                    rm_end_small!(3, 3, false);
-                    rm_end_small!(4, 4, false);
-                    rm_end_small!(5, 6, false);
-                }
+                #[cfg(target_arch = "aarch64")]
                 unsafe {
-                    *dst.add(5) = 0;
-                    *dst.add(7) = 0;
+                    use std::arch::aarch64::*;
+                    let bv = vdupq_n_u32(byte as u32);
+                    let mask = vdupq_n_u32(255);
+                    let pp = preds as *const u32;
+                    let p0 = vandq_u32(vld1q_u32(pp), mask);
+                    let p1 = vandq_u32(vld1q_u32(pp.add(4)), mask);
+                    let r0 = vandq_u32(vsubq_u32(bv, p0), mask);
+                    let r1 = vandq_u32(vsubq_u32(bv, p1), mask);
+                    let z = vdupq_n_u32(0);
+                    let hi = vsetq_lane_u32::<0>(vgetq_lane_u32::<0>(r1), z);
+                    let hi = vsetq_lane_u32::<2>(vgetq_lane_u32::<1>(r1), hi);
+                    let d0 = vmovn_s32(vreinterpretq_s32_u32(r0));
+                    let d1 = vmovn_s32(vreinterpretq_s32_u32(hi));
+                    let ds = vmovn_s16(vcombine_s16(d0, d1));
+                    let abs16 = vabsq_s16(vmovl_s8(ds));
+                    vst1_u8(dst, vmovn_u16(vreinterpretq_u16_s16(abs16)));
+                    if do_update {
+                        macro_rules! rm_upd_small {
+                            ($a:expr, $r:expr) => {{
+                                let row_ptr = *bases.add($a) as *mut u16;
+                                let row =
+                                    std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add(row, $r as usize + 1);
+                            }};
+                        }
+                        rm_upd_small!(0, vgetq_lane_u32::<0>(r0));
+                        rm_upd_small!(1, vgetq_lane_u32::<1>(r0));
+                        rm_upd_small!(2, vgetq_lane_u32::<2>(r0));
+                        rm_upd_small!(3, vgetq_lane_u32::<3>(r0));
+                        rm_upd_small!(4, vgetq_lane_u32::<0>(r1));
+                        rm_upd_small!(5, vgetq_lane_u32::<1>(r1));
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    macro_rules! rm_end_small {
+                        ($a:expr, $dstidx:expr, $update:literal) => {{
+                            unsafe {
+                                let pred = (*preds.add($a) & 255) as usize;
+                                if $update {
+                                    let r = (byte as usize + 256 - pred) & 255;
+                                    let row_ptr = *bases.add($a) as *mut u16;
+                                    let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                    flat_rm_cdf_add(row, r + 1);
+                                }
+                                *dst.add($dstidx) =
+                                    flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
+                            }
+                        }};
+                    }
+                    if do_update {
+                        rm_end_small!(0, 0, true);
+                        rm_end_small!(1, 1, true);
+                        rm_end_small!(2, 2, true);
+                        rm_end_small!(3, 3, true);
+                        rm_end_small!(4, 4, true);
+                        rm_end_small!(5, 6, true);
+                    } else {
+                        rm_end_small!(0, 0, false);
+                        rm_end_small!(1, 1, false);
+                        rm_end_small!(2, 2, false);
+                        rm_end_small!(3, 3, false);
+                        rm_end_small!(4, 4, false);
+                        rm_end_small!(5, 6, false);
+                    }
+                    unsafe {
+                        *dst.add(5) = 0;
+                        *dst.add(7) = 0;
+                    }
                 }
             } else if ext {
                 #[cfg(target_arch = "aarch64")]
