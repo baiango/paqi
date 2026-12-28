@@ -5115,33 +5115,110 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *upper_p.add($a) = upper;
                     }};
                 }
+                // Derive all RM quantiser start indices with NEON subtract/mask
+                // and feed the scalar per-map row loads.
+                macro_rules! rm_upper_from_start {
+                    ($a:expr, $start:expr) => {{
+                        let start = $start;
+                        let row = *rm_base_l.add($a) as *const u16;
+                        let end = start + half;
+                        let s = *row.add(start) as u32;
+                        let upper = if end <= 256 {
+                            s - *row.add(end) as u32
+                        } else {
+                            s + *row as u32 - *row.add(end - 256) as u32
+                        };
+                        *upper_p.add($a) = upper;
+                    }};
+                }
                 if SMALL {
-                    rm_upper_lane!(0);
-                    rm_upper_lane!(1);
-                    rm_upper_lane!(2);
-                    rm_upper_lane!(3);
-                    rm_upper_lane!(4);
-                    rm_upper_lane!(5);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        let midv = vdupq_n_u32(mid as u32);
+                        let maskv = vdupq_n_u32(255);
+                        let pp = preds_p as *const u32;
+                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
+                        rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
+                        rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
+                        rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
+                        rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
+                        rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        rm_upper_lane!(0);
+                        rm_upper_lane!(1);
+                        rm_upper_lane!(2);
+                        rm_upper_lane!(3);
+                        rm_upper_lane!(4);
+                        rm_upper_lane!(5);
+                    }
                 } else if ext {
-                    rm_upper_lane!(0);
-                    rm_upper_lane!(1);
-                    rm_upper_lane!(2);
-                    rm_upper_lane!(3);
-                    rm_upper_lane!(4);
-                    rm_upper_lane!(5);
-                    rm_upper_lane!(7);
-                    rm_upper_lane!(8);
-                    rm_upper_lane!(9);
-                    rm_upper_lane!(10);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        let midv = vdupq_n_u32(mid as u32);
+                        let maskv = vdupq_n_u32(255);
+                        let pp = preds_p as *const u32;
+                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
+                        let p2 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(8))), maskv);
+                        rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
+                        rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
+                        rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
+                        rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
+                        rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
+                        rm_upper_from_start!(7, vgetq_lane_u32::<3>(p1) as usize);
+                        rm_upper_from_start!(8, vgetq_lane_u32::<0>(p2) as usize);
+                        rm_upper_from_start!(9, vgetq_lane_u32::<1>(p2) as usize);
+                        rm_upper_from_start!(10, vgetq_lane_u32::<2>(p2) as usize);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        rm_upper_lane!(0);
+                        rm_upper_lane!(1);
+                        rm_upper_lane!(2);
+                        rm_upper_lane!(3);
+                        rm_upper_lane!(4);
+                        rm_upper_lane!(5);
+                        rm_upper_lane!(7);
+                        rm_upper_lane!(8);
+                        rm_upper_lane!(9);
+                        rm_upper_lane!(10);
+                    }
                 } else {
-                    rm_upper_lane!(0);
-                    rm_upper_lane!(1);
-                    rm_upper_lane!(2);
-                    rm_upper_lane!(3);
-                    rm_upper_lane!(4);
-                    rm_upper_lane!(5);
-                    rm_upper_lane!(6);
-                    rm_upper_lane!(7);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        let midv = vdupq_n_u32(mid as u32);
+                        let maskv = vdupq_n_u32(255);
+                        let pp = preds_p as *const u32;
+                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
+                        rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
+                        rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
+                        rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
+                        rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
+                        rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
+                        rm_upper_from_start!(6, vgetq_lane_u32::<2>(p1) as usize);
+                        rm_upper_from_start!(7, vgetq_lane_u32::<3>(p1) as usize);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        rm_upper_lane!(0);
+                        rm_upper_lane!(1);
+                        rm_upper_lane!(2);
+                        rm_upper_lane!(3);
+                        rm_upper_lane!(4);
+                        rm_upper_lane!(5);
+                        rm_upper_lane!(6);
+                        rm_upper_lane!(7);
+                    }
                 }
             }
             #[cfg(target_arch = "aarch64")]
