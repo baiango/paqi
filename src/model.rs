@@ -5016,8 +5016,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.prefetch_use_count(self.out_coarse_base);
                 mout.prefetch_uses(self.out_coarse_base);
                 mout.prefetch_use_count(self.out_fine_base);
-                mout.prefetch_row(self.out_fine_base);
-                mout.prefetch_row((self.out_fine_base + 7).min(10239));
+                mout.prefetch_row_5(self.out_fine_base);
+                mout.prefetch_row_5((self.out_fine_base + 7).min(10239));
             } else {
                 let mp = self.mixer_pred.as_ref().unwrap_unchecked();
                 mp.prefetch_uses(self.sel2_base);
@@ -5028,7 +5028,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let r3 = (base << 4) | ((self.left_byte as usize) >> 4);
                 let ro = (base << 4) | (((self.flat_tile_pred as usize) >> 4) & 15);
                 m3.prefetch_row_24(r3.min(m3.n_sets - 1));
-                mout.prefetch_row(ro.min(mout.n_sets - 1));
+                mout.prefetch_row_8(ro.min(mout.n_sets - 1));
             }
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3>(x, y, c);

@@ -524,6 +524,28 @@ impl Mixer {
         }
     }
 
+    /// Prefetch a width-8 gate row without runtime width checks.
+    #[inline(always)]
+    pub fn prefetch_row_8(&self, sel: usize) {
+        debug_assert!(sel < self.n_sets && self.n == 8);
+        let base = sel * 8;
+        unsafe {
+            let p = self.w.as_ptr().add(base);
+            crate::tables::prefetch_l1_ptr(p as *const u32);
+            crate::tables::prefetch_l1_ptr(p.add(7) as *const u32);
+        }
+    }
+
+    /// Prefetch a width-5 gate row without runtime width checks.
+    #[inline(always)]
+    pub fn prefetch_row_5(&self, sel: usize) {
+        debug_assert!(sel < self.n_sets && self.n == 5);
+        let base = sel * 5;
+        unsafe {
+            crate::tables::prefetch_l1_ptr(self.w.as_ptr().add(base) as *const u32);
+        }
+    }
+
     /// Prefetch a width-16 gate row without the runtime width checks.
     #[inline(always)]
     pub fn prefetch_row_16(&self, sel: usize) {
