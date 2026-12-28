@@ -15670,10 +15670,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let rm_base = self.pred_base + 7;
             let rm_maps = self.flat_rm_maps;
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
-            macro_rules! rm_lane {
-                ($a:expr) => {{
-                    let pbyte = unsafe { *self.flat_rm_preds.get_unchecked($a) };
-                    let start = ((((prefix_low << shift) as i32) + res_half - pbyte) as usize) & 255;
+            macro_rules! rm_lane_start {
+                ($a:expr, $start:expr) => {{
+                    let start = $start;
                     let base = unsafe { *self.flat_rm_base.get_unchecked($a) };
                     let row = unsafe { cdf_ptr.add(base) };
                     let end = start + half;
@@ -15692,6 +15691,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *self.flat_rm_upper.get_unchecked_mut($a) = upper;
                         *self.inputs.get_unchecked_mut(rm_base + $a) = self.stretch_p(p1);
                     }
+                }};
+            }
+            macro_rules! rm_lane {
+                ($a:expr) => {{
+                    let pbyte = unsafe { *self.flat_rm_preds.get_unchecked($a) };
+                    let start = ((((prefix_low << shift) as i32) + res_half - pbyte) as usize) & 255;
+                    rm_lane_start!($a, start);
                 }};
             }
             if rm_maps == 5 {
@@ -15714,8 +15720,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_lane!(3);
                 rm_lane!(4);
                 rm_lane!(5);
-                rm_lane!(6);
-                rm_lane!(7);
+                let tile_pbyte = unsafe { *self.flat_rm_preds.get_unchecked(6) };
+                let tile_start =
+                    ((((prefix_low << shift) as i32) + res_half - tile_pbyte) as usize) & 255;
+                rm_lane_start!(6, tile_start);
+                rm_lane_start!(7, tile_start);
             } else if rm_maps == 7 {
                 rm_lane!(0);
                 rm_lane!(1);
@@ -16157,7 +16166,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                     }};
                 }
-                if rm_maps == 6 {
+                if rm_maps == 8 {
+                    rm_mass_upd!(0);
+                    rm_mass_upd!(1);
+                    rm_mass_upd!(2);
+                    rm_mass_upd!(3);
+                    rm_mass_upd!(4);
+                    rm_mass_upd!(5);
+                    rm_mass_upd!(6);
+                    rm_mass_upd!(7);
+                } else if rm_maps == 6 {
                     rm_mass_upd!(0);
                     rm_mass_upd!(1);
                     rm_mass_upd!(2);
