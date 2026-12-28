@@ -3531,11 +3531,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         c: usize,
         aux: u32,
     ) {
+        macro_rules! call_c {
+            ($k:expr, $cv:expr) => {{
+                if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+                    if SMALL || x + 9 < img.width as usize {
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true>(
+                            img, x, y, $cv, aux,
+                        )
+                    } else {
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false>(
+                            img, x, y, $cv, aux,
+                        )
+                    }
+                } else {
+                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false>(
+                        img, x, y, $cv, aux,
+                    )
+                }
+            }};
+        }
         match c {
-            0 => self.start_byte_flat_top5_impl::<0, SMALL, EXT>(img, x, y, 0, aux),
-            1 => self.start_byte_flat_top5_impl::<1, SMALL, EXT>(img, x, y, 1, aux),
-            2 => self.start_byte_flat_top5_impl::<2, SMALL, EXT>(img, x, y, 2, aux),
-            _ => self.start_byte_flat_top5_impl::<255, SMALL, EXT>(img, x, y, c, aux),
+            0 => call_c!(0, 0),
+            1 => call_c!(1, 1),
+            2 => call_c!(2, 2),
+            _ => call_c!(255, c),
         }
     }
 
@@ -3548,7 +3567,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         y: usize,
         aux: u32,
     ) {
-        self.start_byte_flat_top5_impl::<C, SMALL, EXT>(img, x, y, C, aux);
+        if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+            if SMALL || x + 9 < img.width as usize {
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true>(
+                    img, x, y, C, aux,
+                )
+            } else {
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false>(
+                    img, x, y, C, aux,
+                )
+            }
+        } else {
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false>(
+                img, x, y, C, aux,
+            )
+        }
     }
 
 
@@ -3571,7 +3604,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(never)]
-    fn start_byte_flat_top5_impl<const C: usize, const SMALL: bool, const EXT: bool>(
+    fn start_byte_flat_top5_impl<
+        const C: usize,
+        const SMALL: bool,
+        const EXT: bool,
+        const INT: bool,
+        const FEAT: bool,
+    >(
         &mut self,
         img: &ImageData,
         x: usize,
@@ -3594,12 +3633,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let f = Frame::new(img);
         let (xi, yi) = (x as isize, y as isize);
-        let interior = f.shift == 0 && x >= 4 && y >= 4 && x + 2 < img.width as usize;
-        let feat_interior = if SMALL {
-            interior
-        } else {
-            interior && x + 9 < img.width as usize
-        };
+        let interior = INT;
+        let feat_interior = FEAT;
         let stride = img.width as usize * img.channels as usize;
         let chn = img.channels as isize;
         let base_row = unsafe {
@@ -4797,7 +4832,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if EXT {
             let sc = self.src_cache;
-            let fast_raw = f.shift == 0
+            let fast_raw = (INT || f.shift == 0)
                 && img.channels == 3
                 && y >= 2
                 && x + 3 < img.width as usize;
