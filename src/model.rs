@@ -4055,12 +4055,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx0 = ((raw as u32) & *masks) as usize;
             *self.idx.get_unchecked_mut(0) = idx0 as u32;
             ct[0].prefetch_premasked(idx0);
-            let n_dense = if SMALL { 5usize } else { 6usize };
-            for a in 1..n_dense {
-                let slot = *self.active_ctx.get_unchecked(a) as usize;
-                let idx = ((*self.hashes.get_unchecked(slot) ^ ps) & *masks.add(a)) as usize;
-                *self.idx.get_unchecked_mut(a) = idx as u32;
-                ct.get_unchecked(a).prefetch_premasked(idx);
+            macro_rules! pf_ctx_dense {
+                ($a:expr, $slot:expr) => {{
+                    let idx = ((*self.hashes.get_unchecked($slot) ^ ps)
+                        & *masks.add($a)) as usize;
+                    *self.idx.get_unchecked_mut($a) = idx as u32;
+                    ct.get_unchecked($a).prefetch_premasked(idx);
+                }};
+            }
+            if SMALL {
+                pf_ctx_dense!(1, 4);
+                pf_ctx_dense!(2, 7);
+                pf_ctx_dense!(3, 8);
+                pf_ctx_dense!(4, 13);
+            } else {
+                pf_ctx_dense!(1, 4);
+                pf_ctx_dense!(2, 5);
+                pf_ctx_dense!(3, 7);
+                pf_ctx_dense!(4, 8);
+                pf_ctx_dense!(5, 13);
             }
             if !SMALL {
                 let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
@@ -4074,12 +4087,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_idx[0] = idx as u32;
                     self.extra_ct[0].prefetch_premasked(idx);
                 } else {
-                    for e in 0..3usize {
-                        let idx = ((*self.extra_hashes.get_unchecked(e) ^ ps)
-                            & *self.extra_masks.get_unchecked(e)) as usize;
-                        *self.extra_idx.get_unchecked_mut(e) = idx as u32;
-                        self.extra_ct.get_unchecked(e).prefetch_premasked(idx);
+                    macro_rules! pf_extra {
+                        ($e:expr) => {{
+                            let idx = ((*self.extra_hashes.get_unchecked($e) ^ ps)
+                                & *self.extra_masks.get_unchecked($e)) as usize;
+                            *self.extra_idx.get_unchecked_mut($e) = idx as u32;
+                            self.extra_ct.get_unchecked($e).prefetch_premasked(idx);
+                        }};
                     }
+                    pf_extra!(0);
+                    pf_extra!(1);
+                    pf_extra!(2);
                 }
             }
         }
@@ -4977,9 +4995,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         self.flat_rm_begin_byte::<SMALL, EXT>(x, y, c);
-        for a in 0..self.n_active_ctx {
-            let slot = self.active_ctx[a] as usize;
-            self.dense_hashes[a] = self.hashes[slot] & self.big_mask as u32;
+        let bm = self.big_mask as u32;
+        if SMALL {
+            self.dense_hashes[0] = self.hashes[0] & bm;
+            self.dense_hashes[1] = self.hashes[4] & bm;
+            self.dense_hashes[2] = self.hashes[7] & bm;
+            self.dense_hashes[3] = self.hashes[8] & bm;
+            self.dense_hashes[4] = self.hashes[13] & bm;
+        } else {
+            self.dense_hashes[0] = self.hashes[1] & bm;
+            self.dense_hashes[1] = self.hashes[4] & bm;
+            self.dense_hashes[2] = self.hashes[5] & bm;
+            self.dense_hashes[3] = self.hashes[7] & bm;
+            self.dense_hashes[4] = self.hashes[8] & bm;
+            self.dense_hashes[5] = self.hashes[13] & bm;
         }
         self.flat_res_pbyte = if EXT {
             self.flat_right_pred as u8
