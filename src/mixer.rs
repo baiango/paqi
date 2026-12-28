@@ -2310,11 +2310,8 @@ impl Mixer {
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
-            let d = match lr_shift {
-                12 => vshrq_n_s32::<12>(vmulq_s32(verr, x)),
-                13 => vshrq_n_s32::<13>(vmulq_s32(verr, x)),
-                sh => vshlq_s32(vmulq_s32(verr, x), vdupq_n_s32(-(sh as i32))),
-            };
+            let vsh = vdupq_n_s32(-(lr_shift as i32));
+            let d = vshlq_s32(vmulq_s32(verr, x), vsh);
             vst1q_s32(wp, vaddq_s32(w, d));
             *wp.add(4) += (err * logits[4]) >> lr_shift;
             pr
