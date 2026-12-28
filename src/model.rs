@@ -2407,7 +2407,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             small28,
             fit_rows,
             flat_res_pbyte: 0,
-            t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 12] },
+            t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 11] },
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
@@ -2452,7 +2452,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
-            flat_rm_half: if small28 { 98304 } else { 94208 },
+            flat_rm_half: if small28 { 98304 } else { 97280 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
             flat_rm_mass: [0; 16],
@@ -2668,14 +2668,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            match ci { 0 => 12, 1 => 25, _ => 20 }
+            match ci { 0 => 12, 1 => 25, _ => 19 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL { 40.0 } else { 10.0 };
+        let ridge = if SMALL { 40.0 } else { 9.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -3063,7 +3063,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for slot in 0..slots {
             let ci = slot % 3;
             let sm = self.solve_mask[ci];
-            if sm != 0 && (y as u32 & sm) != 0 {
+            let yy = if self.small28 {
+                y as u32
+            } else {
+                (y as u32) + if ci == 2 { 2 } else { 0 }
+            };
+            if sm != 0 && (yy & sm) != 0 {
                 continue;
             }
             if self.small28 {
@@ -5763,7 +5768,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
             let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
-            let half_upd = do_update && ((self.flat_rm_bytes & 1) == 0);
+            let odd_byte = (self.flat_rm_bytes & 1) != 0;
+            let half_upd = do_update && !odd_byte;
+            let half_odd_upd = do_update && odd_byte;
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
@@ -5795,12 +5802,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if ext {
                 macro_rules! rm_end_ext {
-                    ($a:expr, $halfmap:expr) => {{
+                    ($a:expr, $mode:expr) => {{
                         let a = $a;
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
                             let r = (byte as usize + 256 - pred) & 255;
-                            if if $halfmap { half_upd } else { do_update } {
+                            let upd = match $mode {
+                                0 => do_update,
+                                1 => half_upd,
+                                _ => half_odd_upd,
+                            };
+                            if upd {
                                 let row_ptr = *bases.add(a) as *mut u16;
                                 let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
                                 flat_rm_cdf_add(row, r + 1);
@@ -5809,19 +5821,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }};
                 }
-                rm_end_ext!(0, true);
-                rm_end_ext!(1, true);
-                rm_end_ext!(2, true);
-                rm_end_ext!(3, false);
-                rm_end_ext!(4, true);
-                rm_end_ext!(5, true);
+                rm_end_ext!(0, 1);
+                rm_end_ext!(1, 2);
+                rm_end_ext!(2, 1);
+                rm_end_ext!(3, 0);
+                rm_end_ext!(4, 2);
+                rm_end_ext!(5, 2);
                 unsafe {
                     *dst.add(6) = 0;
                 }
-                rm_end_ext!(7, false);
-                rm_end_ext!(8, true);
-                rm_end_ext!(9, false);
-                rm_end_ext!(10, false);
+                rm_end_ext!(7, 0);
+                rm_end_ext!(8, 1);
+                rm_end_ext!(9, 0);
+                rm_end_ext!(10, 0);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
@@ -6072,7 +6084,7 @@ mod tests {
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(2_000_000);
         assert!(!large.small28);
         assert_eq!(large.fit_rows, 9);
-        assert_eq!(large.t17_shift, [10, 11, 12]);
+        assert_eq!(large.t17_shift, [10, 11, 11]);
 
         let (w, h) = (8usize, 4usize);
         let samples: Vec<u16> = (0..w * h * 3)
