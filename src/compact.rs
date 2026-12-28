@@ -14,10 +14,46 @@ impl Compact16 {
     pub fn new(bits: u32) -> Self {
         let bits = bits.clamp(8, 24);
         let size = 1usize << bits;
-        Self {
-            slots: vec![2048u16; size],
-            mask: size - 1,
+        let mut slots: Vec<u16> = Vec::with_capacity(size);
+        unsafe {
+            let ptr = slots.as_mut_ptr();
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let pat = vdupq_n_u16(2048);
+                let mut i = 0usize;
+                while i + 32 <= size {
+                    vst1q_u16(ptr.add(i), pat);
+                    vst1q_u16(ptr.add(i + 8), pat);
+                    vst1q_u16(ptr.add(i + 16), pat);
+                    vst1q_u16(ptr.add(i + 24), pat);
+                    i += 32;
+                }
+                while i + 8 <= size {
+                    vst1q_u16(ptr.add(i), pat);
+                    i += 8;
+                }
+                while i < size {
+                    *ptr.add(i) = 2048;
+                    i += 1;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut i = 0usize;
+                while i + 4 <= size {
+                    let p = ptr.add(i) as *mut u64;
+                    *p = 0x0800_0800_0800_0800u64;
+                    i += 4;
+                }
+                while i < size {
+                    *ptr.add(i) = 2048;
+                    i += 1;
+                }
+            }
+            slots.set_len(size);
         }
+        Self { slots, mask: size - 1 }
     }
 
     #[inline(always)]

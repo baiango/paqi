@@ -24,6 +24,16 @@ pub const N_MODELS_V11: usize = 26;
 /// mixer. Newly allocated fine gates learn quickly, then settle to the base
 /// 2^-12 rate.
 #[inline]
+fn flat_top5_lr_m1_v24(uses: u16) -> u32 {
+    if uses <= 2048 { 10 } else { 11 }
+}
+
+#[inline]
+fn flat_top5_lr_m3_v24(uses: u16) -> u32 {
+    if uses <= 1024 { 10 } else if uses <= 4096 { 11 } else { 12 }
+}
+
+#[inline]
 fn flat_top5_lr_shift(uses: u16) -> u32 {
     if uses <= 2048 {
         10
@@ -189,7 +199,9 @@ pub struct ModelConfig {
     /// 21 = mode 20 with neighbouring-tile Gram pooling for chroma channels
     ///      and tile-prediction high bits in the tile residual-map context,
     /// 22 = mode 21 with extra causal chroma/previous-channel tile features,
-    /// 23 = mode 22 with further long-reach chroma tile features).
+    /// 23 = mode 22 with further long-reach chroma tile features,
+    /// 24 = mode 23 with tuned table/RM budgets, global red-channel mixer gate
+    ///      sharing and adjusted mixer learning-rate schedules).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2514,6 +2526,7 @@ pub struct Model<
     tile21_on: bool,
     tile22_on: bool,
     tile23_on: bool,
+    tile24_on: bool,
     rescenter: bool,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -3397,6 +3410,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile21_on = flat_compact_on && config.flat_mode >= 21;
         let tile22_on = flat_compact_on && config.flat_mode >= 22;
         let tile23_on = flat_compact_on && config.flat_mode >= 23;
+        let tile24_on = flat_compact_on && config.flat_mode >= 24;
         let tile_cw = if tile_row_local { 4 } else { 1 };
         let tile_aw = 1;
         let tile_ridge = 0.5;
@@ -3425,7 +3439,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_rm_half: u32 = 65536;
         let exp_ctxbits: u32 = 19;
         let exp_c5bits: u32 = 18;
-        let exp_extbits: u32 = 18;
+        let exp_extbits: u32 = if tile24_on { 22 } else { 18 };
         let exp_c13bits: u32 = 21;
 
         if config.kind == crate::codec::KIND_FLAT_V2
@@ -3478,6 +3492,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             table_bits[8] = cap;
             table_bits[12] = cap;
             table_bits[13] = cap;
+        }
+        if tile24_on {
+            table_bits[4] = 22;
+            table_bits[5] = 22;
+            table_bits[7] = 22;
+            table_bits[8] = 22;
+            table_bits[13] = 22;
         }
         let n_preds = NP;
         let n_inputs = NI;
@@ -3664,7 +3685,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mix1_sets = if flat_v21 && !flat_v22 {
             8192
         } else if flat_mix_v3 {
-            if flat_model_v10 { 640 } else { 512 }
+            if tile24_on { 10 } else if flat_model_v10 { 640 } else { 512 }
         } else {
             4 * 4 * 4 * 16 * 8
         };
@@ -3751,7 +3772,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             None
         };
         let flat_c5_16 = if flat_v21 && flat_model_v7 {
-            Some(Compact16::new((cap.min(19) + 1).min(24)))
+            let c5bits = if tile24_on { 22 } else { 19 };
+            Some(Compact16::new((cap.min(c5bits) + 1).min(24)))
         } else {
             None
         };
@@ -3849,9 +3871,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile21_on,
             tile22_on,
             tile23_on,
+            tile24_on,
             rescenter: tile18_on,
             flat_res_pbyte: 0,
-            t17_shift: if tile18_on {
+            t17_shift: if tile24_on {
+                [10, 10, 12]
+            } else if tile18_on {
                 [10, 9, 12]
             } else {
                 [TILE14_SHIFT; 3]
@@ -8268,7 +8293,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if have_old {
                 for i in 0..N {
                     let base = i * TILE14_MAXF;
-                    let mut j = 0usize;
+                    let mut j = i & !3;
                     while j + 4 <= N {
                         let v = vld1q_s32(row_a.add(base + j));
                         let old = vld1q_s32(ring_a.add(base + j));
@@ -8297,7 +8322,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 for i in 0..N {
                     let base = i * TILE14_MAXF;
-                    let mut j = 0usize;
+                    let mut j = i & !3;
                     while j + 4 <= N {
                         let v = vld1q_s32(row_a.add(base + j));
                         let t = vld1q_s32(tot_a.add(base + j));
@@ -8401,8 +8426,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for i in 0..nf {
             for j in 0..=i {
                 let mut sum = aug[i][j];
-                for k in 0..j {
-                    sum -= chol[i][k] * chol[j][k];
+                let rowa = chol[i].as_ptr();
+                let rowb = chol[j].as_ptr();
+                let mut k = 0usize;
+                unsafe {
+                    while k + 4 <= j {
+                        sum -= *rowa.add(k) * *rowb.add(k);
+                        sum -= *rowa.add(k + 1) * *rowb.add(k + 1);
+                        sum -= *rowa.add(k + 2) * *rowb.add(k + 2);
+                        sum -= *rowa.add(k + 3) * *rowb.add(k + 3);
+                        k += 4;
+                    }
+                    while k < j {
+                        sum -= *rowa.add(k) * *rowb.add(k);
+                        k += 1;
+                    }
                 }
                 if i == j {
                     chol[i][i] = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
@@ -8414,16 +8452,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut yv = [0f64; TILE14_MAXF];
         for i in 0..nf {
             let mut sum = aug[i][nf];
-            for k in 0..i {
-                sum -= chol[i][k] * yv[k];
+            let rowi = chol[i].as_ptr();
+            let mut k = 0usize;
+            unsafe {
+                while k + 4 <= i {
+                    sum -= *rowi.add(k) * yv[k];
+                    sum -= *rowi.add(k + 1) * yv[k + 1];
+                    sum -= *rowi.add(k + 2) * yv[k + 2];
+                    sum -= *rowi.add(k + 3) * yv[k + 3];
+                    k += 4;
+                }
+                while k < i {
+                    sum -= *rowi.add(k) * yv[k];
+                    k += 1;
+                }
             }
             yv[i] = sum / chol[i][i];
         }
         let mut wv = [0f64; TILE14_MAXF];
         for i in (0..nf).rev() {
             let mut sum = yv[i];
-            for k in (i + 1)..nf {
-                sum -= chol[k][i] * wv[k];
+            let mut k = i + 1;
+            unsafe {
+                while k + 4 <= nf {
+                    sum -= chol[k][i] * wv[k];
+                    sum -= chol[k + 1][i] * wv[k + 1];
+                    sum -= chol[k + 2][i] * wv[k + 2];
+                    sum -= chol[k + 3][i] * wv[k + 3];
+                    k += 4;
+                }
+                while k < nf {
+                    sum -= chol[k][i] * wv[k];
+                    k += 1;
+                }
             }
             wv[i] = sum / chol[i][i];
         }
@@ -8579,7 +8640,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *bp.add(i) = (*bp.add(i)).wrapping_add(fi * t);
                     let vf = vdupq_n_s32(fi);
                     let base = ap.add(i * TILE14_MAXF);
-                    let mut j = 0usize;
+                    let mut j = i & !3;
                     while j + 8 <= N {
                         let x0 = vld1q_s32(fp.add(j));
                         let w0 = vld1q_s32(base.add(j));
@@ -15607,7 +15668,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let coarse = self.out_coarse_base + bit;
             // SAFETY: flat-top5 models always allocate the output mixer.
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-            out_sel = mout.backoff_sel(fine, coarse, 8);
+            out_sel = mout.backoff_sel(fine, coarse, if self.tile24_on { 0 } else { 8 });
         } else {
             let ch = self.ch;
             let gate_state = (self.sel_base >> 2) & 3;
@@ -16093,7 +16154,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if self.flat_mix_v3 {
             let u1 = self.mixer.bump_use_count_sel();
             let s1 = if uni_flag {
-                flat_top5_lr_shift(u1)
+                if self.tile24_on { flat_top5_lr_m1_v24(u1) } else { flat_top5_lr_shift(u1) }
             } else if v21_flag {
                 flat_v21_lr1(u1)
             } else {
@@ -16103,7 +16164,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 .bump_use_count_sel();
             let s2 = if ALL || self.flat_v3 {
                 if self.flat_model_v7 {
-                    lr_profile(m2_uses, 2560, 8192) + 1
+                    if self.tile24_on {
+                        lr_profile(m2_uses, 1280, 8192) + 1
+                    } else {
+                        lr_profile(m2_uses, 2560, 8192) + 1
+                    }
                 } else {
                     lr_profile(m2_uses, 2048, 4096)
                 }
@@ -16113,7 +16178,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let u3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() }
                 .bump_use_count_sel();
             let s3 = if uni_flag {
-                flat_top5_lr_shift(u3)
+                if self.tile24_on { flat_top5_lr_m3_v24(u3) } else { flat_top5_lr_shift(u3) }
             } else if v21_flag {
                 flat_v21_lr3(u3)
             } else {
@@ -16160,7 +16225,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let nlog = if self.bitpos >= 4 { 8 } else { 4 };
             if self.flat_mix_v3 {
                 let uses = mout.bump_use_count_sel();
-                let threshold = if self.flat_model_v7 { 1536 } else { 4096 };
+                let threshold = if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
                 let sh = if uses <= threshold { 12 } else { 13 };
                 if nlog == 8 {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
@@ -16176,7 +16241,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if self.flat_mix_v3 {
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let uses = mout.bump_use_count_sel();
-            let threshold = if self.flat_model_v7 { 1536 } else { 4096 };
+            let threshold = if self.tile24_on { 512 } else if self.flat_model_v7 { 1536 } else { 4096 };
             let sh = if uses <= threshold { 12 } else { 13 };
             let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
             mout.update_n4_shift(bit, slice, sh);
