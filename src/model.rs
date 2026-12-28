@@ -2689,7 +2689,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            match ci { 0 => 12, 1 => 25, _ => 19 }
+            match ci { 0 => 8, 1 => 20, _ => 10 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
@@ -3081,28 +3081,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 },
             }
         }
-        for slot in 0..slots {
-            let ci = slot % 3;
-            let sm = self.solve_mask[ci];
-            let yy = if self.small28 {
-                y as u32
-            } else {
-                (y as u32) + if ci == 2 { 2 } else { 0 }
-            };
-            if sm != 0 && (yy & sm) != 0 {
-                continue;
-            }
-            if self.small28 {
+        if self.small28 {
+            for slot in 0..slots {
+                let ci = slot % 3;
+                let sm = self.solve_mask[ci];
+                if sm != 0 && (y as u32 & sm) != 0 {
+                    continue;
+                }
                 match ci {
                     0 | 1 => self.tile14_solve_pool::<24, true>(slot, ring_base_a, ring_base_b),
                     _ => self.tile14_solve_pool::<32, true>(slot, ring_base_a, ring_base_b),
                 }
-            } else {
-                match ci {
-                    0 => self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b),
-                    1 => self.tile14_solve_pool::<26, false>(slot, ring_base_a, ring_base_b),
-                    _ => self.tile14_solve_pool::<35, false>(slot, ring_base_a, ring_base_b),
-                }
+            }
+        } else {
+            let cols = slots / 3;
+            let mut tx = y & 1;
+            while tx < cols {
+                let slot = tx * 3;
+                self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
+                tx += 2;
+            }
+            let mut tx = (3usize.wrapping_sub(y)) & 3;
+            while tx < cols {
+                let slot = tx * 3;
+                self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
+                tx += 4;
             }
         }
     }
@@ -4687,12 +4691,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.tile14_cur_feat[23] = flat_s(getw(2, -1, 0) as i32 - l32);
                         self.tile14_cur_feat[12] = flat_s(getw(4, -1, 0) as i32 - l32);
                         self.tile14_cur_feat[13] = flat_s(getw(7, -1, 0) as i32 - l32);
-                        self.tile14_cur_feat[8] = flat_s(getw(-4, -1, 0) as i32 - l32);
+                        self.tile14_cur_feat[8] = flat_s(getw(-3, -1, 0) as i32 - l32);
                     } else if ch_t == 1 {
                         self.tile14_cur_feat[20] = flat_s(getw(2, -1, 1) as i32 - l32);
                         self.tile14_cur_feat[14] = flat_s(getw(4, -1, 1) as i32 - l32);
                         self.tile14_cur_feat[15] = flat_s(getw(9, -1, 1) as i32 - l32);
-                        self.tile14_cur_feat[24] = flat_s(getw(-4, -1, 1) as i32 - l32);
+                        self.tile14_cur_feat[24] = flat_s(getw(-3, -1, 1) as i32 - l32);
                     }
                 }
             }
