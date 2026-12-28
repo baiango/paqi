@@ -37,6 +37,14 @@ impl Encoder {
         }
     }
 
+    #[inline(always)]
+    pub fn encode_byte_probs(&mut self, byte: u8, probs: &[u16; 8]) {
+        for k in 0..8usize {
+            let bit = ((byte >> (7 - k)) & 1) as u32;
+            self.encode(bit, probs[k] as u32);
+        }
+    }
+
     /// Flush the coder. Four bytes are written though only the first two are
     /// strictly needed; the decoder simply ignores the surplus.
     pub fn finish(mut self) -> Vec<u8> {

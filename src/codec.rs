@@ -1433,13 +1433,19 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             for c in 0..3usize {
                 let byte = img.samples[px + c] as u8;
                 model.start_byte_flat_full_c::<SMALL, EXT>(img, x, y, c, 0);
-                let ok = if c == 0 {
-                    model.encode_flat_full_byte::<SMALL, EXT, false>(enc, byte, false, 0)
+                if SMALL {
+                    let ok = if c == 0 {
+                        model.encode_flat_full_byte::<SMALL, EXT, false>(enc, byte, false, 0)
+                    } else {
+                        model.encode_flat_full_byte::<SMALL, EXT, true>(enc, byte, false, 0)
+                    };
+                    if !ok {
+                        return Err("internal error: forced terminal bit mismatch".into());
+                    }
+                } else if c == 0 {
+                    model.encode_flat_full_byte_fast::<SMALL, EXT, false>(enc, byte);
                 } else {
-                    model.encode_flat_full_byte::<SMALL, EXT, true>(enc, byte, false, 0)
-                };
-                if !ok {
-                    return Err("internal error: forced terminal bit mismatch".into());
+                    model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
                 }
                 model.end_byte_fast::<SMALL, EXT>(byte);
             }

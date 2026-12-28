@@ -5850,6 +5850,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         true
     }
 
+    #[inline]
+    pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        let mut probs = [0u16; 8];
+        macro_rules! bit_step {
+            ($k:expr) => {{
+                let bit = ((byte >> (7 - $k)) & 1) as u32;
+                probs[$k] = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>() as u16;
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
+            }};
+        }
+        bit_step!(0);
+        bit_step!(1);
+        bit_step!(2);
+        bit_step!(3);
+        bit_step!(4);
+        bit_step!(5);
+        bit_step!(6);
+        bit_step!(7);
+        enc.encode_byte_probs(byte, &probs);
+    }
+
     /// Fused eight-bit encode for the flat-top5 path. Mirrors the codec bit
     /// loop exactly, including the optional forced terminal bit.
     #[inline]
