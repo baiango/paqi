@@ -41,10 +41,26 @@ impl Encoder {
 
     #[inline(always)]
     pub fn encode_byte_probs(&mut self, byte: u8, probs: &[u16; 8]) {
+        let mut x1 = self.x1;
+        let mut x2 = self.x2;
         for k in 0..8usize {
             let bit = ((byte >> (7 - k)) & 1) as u32;
-            self.encode(bit, probs[k] as u32);
+            let p = probs[k] as u32;
+            let range = (x2 - x1) as u64;
+            let xmid = x1 + ((range * p as u64) >> 12) as u32;
+            if bit != 0 {
+                x2 = xmid;
+            } else {
+                x1 = xmid + 1;
+            }
+            while (x1 ^ x2) < (1 << 24) {
+                self.out.push((x2 >> 24) as u8);
+                x1 <<= 8;
+                x2 = (x2 << 8) | 255;
+            }
         }
+        self.x1 = x1;
+        self.x2 = x2;
     }
 
     /// Flush the coder. Four bytes are written though only the first two are
