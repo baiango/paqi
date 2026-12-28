@@ -157,8 +157,6 @@ fn update_weights_n8(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
         macro_rules! upd8 {
             ($sh:expr) => {{
                 let verr = vdupq_n_s32(err);
-                let vlo = vdupq_n_s32(-(1 << 22));
-                let vhi = vdupq_n_s32(1 << 22);
                 let wp = ws.as_mut_ptr();
                 let xp = xs.as_ptr();
                 let w0 = vld1q_s32(wp);
@@ -167,8 +165,8 @@ fn update_weights_n8(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
                 let x1 = vld1q_s32(xp.add(4));
                 let d0 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x0));
                 let d1 = vshrq_n_s32::<$sh>(vmulq_s32(verr, x1));
-                let n0 = vminq_s32(vmaxq_s32(vaddq_s32(w0, d0), vlo), vhi);
-                let n1 = vminq_s32(vmaxq_s32(vaddq_s32(w1, d1), vlo), vhi);
+                let n0 = vaddq_s32(w0, d0);
+                let n1 = vaddq_s32(w1, d1);
                 vst1q_s32(wp, n0);
                 vst1q_s32(wp.add(4), n1);
             }};
@@ -197,14 +195,12 @@ fn update_weights_n4_prefix(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32)
         macro_rules! upd4 {
             ($sh:expr) => {{
                 let verr = vdupq_n_s32(err);
-                let vlo = vdupq_n_s32(-(1 << 22));
-                let vhi = vdupq_n_s32(1 << 22);
                 let wp = ws.as_mut_ptr();
                 let xp = xs.as_ptr();
                 let w = vld1q_s32(wp);
                 let x = vld1q_s32(xp);
                 let d = vshrq_n_s32::<$sh>(vmulq_s32(verr, x));
-                let n = vminq_s32(vmaxq_s32(vaddq_s32(w, d), vlo), vhi);
+                let n = vaddq_s32(w, d);
                 vst1q_s32(wp, n);
             }};
         }
@@ -361,6 +357,22 @@ impl Mixer {
             pr: 2048,
             lr_shift: lr_shift.clamp(8, 24),
         }
+    }
+
+    /// Prefetch a gate row's usage counters.
+    #[inline(always)]
+    pub fn prefetch_uses(&self, sel: usize) {
+        debug_assert!(sel < self.uses.len());
+        let p = unsafe { self.uses.as_ptr().add(sel) } as *const u32;
+        crate::tables::prefetch_l1_ptr(p);
+    }
+
+    /// Prefetch a gate row's warmup counter.
+    #[inline(always)]
+    pub fn prefetch_use_count(&self, sel: usize) {
+        debug_assert!(sel < self.use_count.len());
+        let p = unsafe { self.use_count.as_ptr().add(sel) } as *const u32;
+        crate::tables::prefetch_l1_ptr(p);
     }
 
     /// Prefetch a gate row's weights ahead of the next prediction/update.
@@ -1314,9 +1326,9 @@ impl Mixer {
                     let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
                     let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
                     let nc = vsraq_n_s32::<13>(wc, vmulq_s32(vc, x));
-                    vst1q_s32(pa.add($i), vminq_s32(vmaxq_s32(na, vlo), vhi));
-                    vst1q_s32(pb.add($i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
-                    vst1q_s32(pc.add($i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                    vst1q_s32(pa.add($i), na);
+                    vst1q_s32(pb.add($i), nb);
+                    vst1q_s32(pc.add($i), nc);
                 }};
             }
             upd_step!(0);
@@ -1390,9 +1402,9 @@ impl Mixer {
                     let na = vsraq_n_s32::<13>(wa, vmulq_s32(va, x));
                     let nb = vsraq_n_s32::<13>(wb, vmulq_s32(vb, x));
                     let nc = vsraq_n_s32::<13>(wc, vmulq_s32(vc, x));
-                    vst1q_s32(pa.add($i), vminq_s32(vmaxq_s32(na, vlo), vhi));
-                    vst1q_s32(pb.add($i), vminq_s32(vmaxq_s32(nb, vlo), vhi));
-                    vst1q_s32(pc.add($i), vminq_s32(vmaxq_s32(nc, vlo), vhi));
+                    vst1q_s32(pa.add($i), na);
+                    vst1q_s32(pb.add($i), nb);
+                    vst1q_s32(pc.add($i), nc);
                 }};
             }
             upd_step!(0);
