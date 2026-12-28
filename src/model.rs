@@ -5411,8 +5411,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
-            let p1 = self.mixer.row_ptr_mut(sel, 24);
-            let p2 = mixer_pred.row_ptr_mut(sel2, 24);
+            let p1 = if BP == 0 {
+                self.mixer.row_ptr_mut(sel, 24)
+            } else if BP < 8 {
+                self.m1_row
+            } else {
+                self.mixer.row_ptr_mut(sel, 24)
+            };
+            let p2 = if BP == 0 {
+                mixer_pred.row_ptr_mut(sel2, 24)
+            } else if BP < 8 {
+                unsafe { self.m2_row.add(24) }
+            } else {
+                mixer_pred.row_ptr_mut(sel2, 24)
+            };
             let p3 = mixer3.row_ptr_mut(sel3, 24);
             self.m1_row = p1;
             self.m2_row = p2;
