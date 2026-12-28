@@ -2697,7 +2697,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            match ci { 0 => 10, 1 => 19, _ => 10 }
+            match ci { 0 => 8, 1 => 19, _ => 10 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
@@ -3103,14 +3103,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else {
             let cols = slots / 3;
-            let mut tx = y & 1;
+            let mut tx = (y & 1) ^ 1;
             while tx < cols {
                 let slot = tx * 3;
                 self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
                 self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
                 tx += 2;
             }
-            let mut tx = (3usize.wrapping_sub(y)) & 3;
+            let mut tx = (3usize.wrapping_add(y)) & 3;
             while tx < cols {
                 let slot = tx * 3;
                 self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
@@ -5954,7 +5954,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *dst.add(6) = 0;
                 }
                 rm_end_ext!(7, 0);
-                rm_end_ext!(8, 0);
+                rm_end_ext!(8, 1);
                 rm_end_ext!(9, 1);
                 rm_end_ext!(10, 1);
             } else {
