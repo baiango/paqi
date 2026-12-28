@@ -5940,10 +5940,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
                             let r = (byte as usize + 256 - pred) & 255;
-                            let upd = match $mode {
-                                0 => do_update,
-                                1 => half_upd,
-                                _ => half_odd_upd,
+                            let upd = if c == 2 && (a == 2 || a == 9 || a == 10) {
+                                do_update
+                            } else {
+                                match $mode {
+                                    0 => do_update,
+                                    1 => half_upd,
+                                    _ => half_odd_upd,
+                                }
                             };
                             if upd {
                                 let row_ptr = *bases.add(a) as *mut u16;
