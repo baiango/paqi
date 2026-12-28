@@ -554,9 +554,6 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
         h.bits
     );
     println!("colour    {}", color_name(h.color));
-    if h.planar {
-        println!("layout    16-bit planar (independent high/low byte planes)");
-    }
     println!(
         "model     {} contexts + {} predictors, lr 2^-{}, count limit {}, tables {:+}",
         h.tuning.model_mask.count_ones(),
