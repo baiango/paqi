@@ -1432,11 +1432,11 @@ fn encode_rgb_flat_stream<const SMALL: bool>(
             let px = row_off + x * 3;
             for c in 0..3usize {
                 let byte = img.samples[px + c] as u8;
-                model.start_byte_flat_full_c(img, x, y, c, 0);
+                model.start_byte_flat_full_c::<SMALL>(img, x, y, c, 0);
                 if !model.encode_flat_full_byte::<SMALL>(enc, byte, false, 0) {
                     return Err("internal error: forced terminal bit mismatch".into());
                 }
-                model.end_byte_fast(byte);
+                model.end_byte_fast::<SMALL>(byte);
             }
         }
     }
@@ -1618,7 +1618,7 @@ fn decode_stream(
             for x in 0..w {
                 let px = row_off + x * 3;
                 for c in 0..3usize {
-                    model.start_byte_flat_full_c(img, x, y, c, 0);
+                    model.start_byte_flat_full_c_dispatch(img, x, y, c, 0);
                     let mut byte = 0u8;
                     for _ in 0..8 {
                         let p = model.predict() as u32;
