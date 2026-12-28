@@ -207,7 +207,9 @@ pub struct ModelConfig {
     /// 27 = mode 26 with retuned chroma tile pooling, a fourth tile RM
     ///      context, extra second-channel blue tile features and width-22
     ///      mixer fast paths,
-    /// 28 = mode 27 with image-scale adaptive mixer/tile-window schedules).
+    /// 28 = mode 27 with image-scale adaptive mixer/tile-window schedules,
+    /// 29 = mode 28 with retuned large-image chroma pooling and an extra
+    ///      channel-2 previous-previous `lll` tile feature).
     pub flat_mode: u8,
     /// Optional table-capacity hint in samples (zero uses image size).
     pub capacity_bytes: usize,
@@ -2537,6 +2539,7 @@ pub struct Model<
     tile26_on: bool,
     tile27_on: bool,
     tile28_on: bool,
+    tile29_on: bool,
     small28: bool,
     fit_rows: usize,
     newest_w: i32,
@@ -3429,7 +3432,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tile26_on = flat_compact_on && config.flat_mode >= 26;
         let tile27_on = flat_compact_on && config.flat_mode >= 27;
         let tile28_on = flat_compact_on && config.flat_mode >= 28;
+        let tile29_on = flat_compact_on && config.flat_mode >= 29;
         let small28 = tile28_on && original_total < 2_000_000;
+        let large29 = tile29_on && !small28;
         let fit_rows = if tile28_on {
             if small28 { 14 } else { 11 }
         } else {
@@ -3906,6 +3911,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile26_on,
             tile27_on,
             tile28_on,
+            tile29_on,
             small28,
             fit_rows,
             newest_w,
@@ -8400,7 +8406,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let nf = if self.tile27_on {
-            match ci { 0 => 24, 1 => 26, _ => 34 }
+            match ci { 0 => 24, 1 => 26, _ => if self.tile29_on && !self.small28 { 35 } else { 34 } }
         } else if self.tile23_on {
             match ci { 0 => 24, 1 => 26, _ => if self.tile26_on { 32 } else { 31 } }
         } else if self.tile22_on {
@@ -8416,7 +8422,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         };
         let pc: i32 = if self.tile27_on {
-            if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
+            if self.tile29_on && !self.small28 {
+                if ci == 0 { 4 } else if ci == 2 { 6 } else { 1 }
+            } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 }
         } else if ci == 0 { 8 } else if ci == 2 { 16 } else { 1 };
         let nw = self.newest_w - 1;
         let mut chol_un = std::mem::MaybeUninit::<[[f64; TILE14_MAXF]; TILE14_MAXF]>::uninit();
@@ -8604,7 +8612,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     match slot % 3 {
                         0 => Self::tile19_roll_slot::<24>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
                         1 => Self::tile19_roll_slot::<26>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
-                        _ => Self::tile19_roll_slot::<34>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old),
+                        _ => if self.tile29_on && !self.small28 {
+                            Self::tile19_roll_slot::<35>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old)
+                        } else {
+                            Self::tile19_roll_slot::<34>(row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old)
+                        },
                     }
                 } else if self.tile23_on {
                     match slot % 3 {
@@ -10397,6 +10409,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     feat[nfe] = flat_s(p2_ur - p2_l);
                     feat[nfe + 1] = flat_s(p2_uu - p2_l);
                     nfe += 2;
+                }
+                if self.tile29_on && !self.small28 && ch_t == 2 {
+                    let p2_l = if x > 0 { f.get(xi - 1, yi, 0) as i32 } else { 0 };
+                    let p2_lll = if x >= 3 { f.get(xi - 3, yi, 0) as i32 } else { 0 };
+                    feat[nfe] = flat_s(p2_lll - p2_l);
+                    nfe += 1;
                 }
                 let base = slot * TILE14_MAXF;
                 let mut dot = 0i32;
@@ -16598,6 +16616,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile17_accum::<34>(slot, t)
                         } else {
                             self.tile15_accum::<34>(slot, t)
+                        },
+                        35 => if self.tile17_on {
+                            self.tile17_accum::<35>(slot, t)
+                        } else {
+                            self.tile15_accum::<35>(slot, t)
                         },
                         _ => {
                             let feats = self.tile14_cur_feat;
