@@ -385,6 +385,52 @@ impl Mixer {
         }
     }
 
+    /// Prefetch a width-16 gate row without the runtime width checks.
+    #[inline(always)]
+    pub fn prefetch_row_16(&self, sel: usize) {
+        debug_assert!(sel < self.n_sets && self.n == 16);
+        let base = sel * 16;
+        unsafe {
+            crate::tables::prefetch_l1_ptr(self.w.as_ptr().add(base) as *const u32);
+            crate::tables::prefetch_l1_ptr(self.w.as_ptr().add(base + 15) as *const u32);
+        }
+    }
+
+    /// Small-profile coarse-to-fine gate warmup with fixed threshold and width.
+    #[inline(always)]
+    pub fn backoff_sel_small(&mut self, fine: usize, coarse: usize) -> usize {
+        if fine == coarse {
+            return fine;
+        }
+        let c = unsafe { *self.use_count.get_unchecked(fine) };
+        if c < 1024 {
+            let nc = c + 1;
+            unsafe {
+                *self.use_count.get_unchecked_mut(fine) = nc;
+            }
+            if nc == 1024 {
+                let fb = fine * 5;
+                let cb = coarse * 5;
+                unsafe {
+                    let p = self.w.as_mut_ptr();
+                    let v0 = *p.add(cb);
+                    let v1 = *p.add(cb + 1);
+                    let v2 = *p.add(cb + 2);
+                    let v3 = *p.add(cb + 3);
+                    let v4 = *p.add(cb + 4);
+                    *p.add(fb) = v0;
+                    *p.add(fb + 1) = v1;
+                    *p.add(fb + 2) = v2;
+                    *p.add(fb + 3) = v3;
+                    *p.add(fb + 4) = v4;
+                }
+            }
+            coarse
+        } else {
+            fine
+        }
+    }
+
     /// Zero one input lane's weights across every gate row.
     pub fn zero_lane(&mut self, lane: usize) {
         let n = self.n;

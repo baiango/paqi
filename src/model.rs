@@ -4916,8 +4916,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if SMALL {
                 let m3 = self.mixer3.as_ref().unwrap_unchecked();
                 m3.prefetch_uses(self.sel3_base);
-                m3.prefetch_row(self.sel3_base);
-                self.mixer.prefetch_uses(self.mix_gate.min(self.mixer.n_sets - 1));
+                m3.prefetch_row_16(self.sel3_base);
+                if SMALL {
+                    self.mixer.prefetch_uses(self.mix_gate);
+                } else {
+                    self.mixer.prefetch_uses(self.mix_gate.min(self.mixer.n_sets - 1));
+                }
                 mout.prefetch_use_count(self.out_coarse_base);
                 mout.prefetch_uses(self.out_coarse_base);
                 mout.prefetch_use_count(self.out_fine_base);
@@ -5284,15 +5288,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let sel3;
         let out_sel;
         {
-            let n1 = self.mixer.n_sets - 1;
-            sel = (self.mix_gate + bit).min(n1);
+            sel = if SMALL {
+                self.mix_gate + bit
+            } else {
+                let n1 = self.mixer.n_sets - 1;
+                (self.mix_gate + bit).min(n1)
+            };
             sel2 = self.sel2_base + bit;
             sel3 = self.sel3_base + bit;
             let fine = self.out_fine_base + bit;
             let coarse = self.out_coarse_base + bit;
             // SAFETY: flat-top5 models always allocate the output mixer.
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-            out_sel = mout.backoff_sel(fine, coarse, if SMALL { 1024 } else { 0 });
+            out_sel = if SMALL {
+                mout.backoff_sel_small(fine, coarse)
+            } else {
+                mout.backoff_sel(fine, coarse, 0)
+            };
         }
         self.mixer.sel = sel;
         // SAFETY: flat-top5 models always allocate all three extra mixers.
@@ -5565,7 +5577,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.mixer3
                         .as_ref()
                         .unwrap_unchecked()
-                        .prefetch_row(sel3_next);
+                        .prefetch_row_16(sel3_next);
                 } else {
                     let sel2_next = self.sel2_base + next_bit as usize;
                     self.mixer_pred
