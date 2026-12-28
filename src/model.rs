@@ -5847,8 +5847,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }};
                 }
                 rm_end_ext!(0, 1);
-                rm_end_ext!(1, 2);
-                rm_end_ext!(2, 1);
+                rm_end_ext!(1, 0);
+                rm_end_ext!(2, 0);
                 rm_end_ext!(3, 0);
                 rm_end_ext!(4, 2);
                 rm_end_ext!(5, 2);
@@ -5856,7 +5856,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *dst.add(6) = 0;
                 }
                 rm_end_ext!(7, 0);
-                rm_end_ext!(8, 1);
+                rm_end_ext!(8, 0);
                 rm_end_ext!(9, 0);
                 rm_end_ext!(10, 0);
             } else {
