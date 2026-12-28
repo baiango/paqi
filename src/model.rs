@@ -1968,7 +1968,7 @@ fn tile14_chol_solve<const NF: usize>(
     }
 }
 const FLAT_RM_ROW: usize = 257;
-const FLAT_RM_TAIL_MASK: [u16; 64] = [
+const FLAT_RM_TAIL_MASK: [u16; 72] = [
     0, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 0, 0, 0, 0, 0, 0,
@@ -1977,6 +1977,7 @@ const FLAT_RM_TAIL_MASK: [u16; 64] = [
     1, 1, 1, 1, 1, 0, 0, 0,
     1, 1, 1, 1, 1, 1, 0, 0,
     1, 1, 1, 1, 1, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
 ];
 /// Companded local-error quantisation for the V21 residual map context.
 const FLAT_RM_Q: [u8; 256] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
@@ -2003,6 +2004,12 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         use std::arch::aarch64::*;
         let one = vdupq_n_u16(1);
         let ptr = row.as_mut_ptr();
+        if len <= 8 {
+            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
+            let v = vld1q_u16(ptr);
+            vst1q_u16(ptr, vaddq_u16(v, mask));
+            return;
+        }
         let mut i = 0usize;
         while i + 64 <= len {
             let p0 = ptr.add(i);
@@ -5435,8 +5442,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let p3 = unsafe {
                 self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
             };
-            self.m1_row = p1;
-            self.m3_row = p3;
+            if !FUSED {
+                self.m1_row = p1;
+                self.m3_row = p3;
+            }
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 5)
             };
@@ -5456,12 +5465,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let s1 = flat_top5_lr_shift(u1);
                 let u3 = mixer3.bump_use_count_sel();
                 let s3 = flat_top5_lr_shift(u3);
-                let (pr_a, pr_b) = Mixer::predict_update_two_n16_raw(
+                Mixer::predict_update_two_n16_raw(
                     p1, p3, view, enc_bit, s1, s3, squash,
-                );
-                self.mixer.pr = pr_a;
-                mixer3.pr = pr_b;
-                (pr_a, pr_b)
+                )
             } else {
                 Mixer::predict_two_n16_raw(
                     &mut self.mixer,
@@ -5522,7 +5528,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m1_row = p1;
             }
             self.m2_row = p2;
-            self.m3_row = p3;
+            if !FUSED {
+                self.m3_row = p3;
+            }
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
             };
@@ -5542,16 +5550,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let uses = mixer_pred.bump_use_count_sel();
                 let s2 = lr_profile(uses, 1280, 8192) + 1;
                 Mixer::predict_update_three_n24_raw(
-                    &mut self.mixer,
-                    mixer_pred,
-                    mixer3,
-                    p1,
-                    p2,
-                    p3,
-                    view,
-                    enc_bit,
-                    s2,
-                    squash,
+                    p1, p2, p3, view, enc_bit, s2, squash,
                 )
             } else {
                 Mixer::predict_three_n24_raw(

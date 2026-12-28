@@ -2169,9 +2169,6 @@ impl Mixer {
     /// registers so the update does not reload them after the dot product.
     #[inline(always)]
     pub fn predict_update_three_n24_raw(
-        a: &mut Self,
-        b: &mut Self,
-        c: &mut Self,
         pa: *mut i32,
         pb: *mut i32,
         pc: *mut i32,
@@ -2265,9 +2262,6 @@ impl Mixer {
             let pra = squash_at(squash, (dota >> 16) as i32);
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let prc = squash_at(squash, (dotc >> 16) as i32);
-            a.pr = pra;
-            b.pr = prb;
-            c.pr = prc;
             let target = bit as i32 * 4096;
             let va = vdupq_n_s32(target - pra);
             let vb = vdupq_n_s32(target - prb);
@@ -2335,11 +2329,18 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let (pra, prb, prc) = (
-                a.predict_with(inputs),
-                b.predict_with(inputs),
-                c.predict_with(inputs),
-            );
+            let mut dota = 0i64;
+            let mut dotb = 0i64;
+            let mut dotc = 0i64;
+            for i in 0..24usize {
+                let x = inputs[i] as i64;
+                dota += (*pa.add(i) as i64) * x;
+                dotb += (*pb.add(i) as i64) * x;
+                dotc += (*pc.add(i) as i64) * x;
+            }
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
             let target = bit as i32 * 4096;
             let ea = target - pra;
             let eb = target - prb;
