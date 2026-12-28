@@ -2452,7 +2452,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
-            flat_rm_half: if small28 { 98304 } else { 94208 },
+            flat_rm_half: if small28 { 98304 } else { 131072 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
             flat_rm_mass: [0; 16],
@@ -5762,8 +5762,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
-            let do_update = self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0;
-            let half_upd = do_update && ((self.flat_rm_bytes & 1) == 0);
+            let do_update = if SMALL {
+                self.rm_skip == 0 || (self.flat_rm_bytes & self.rm_skip) == 0
+            } else {
+                true
+            };
+            let half_upd = if SMALL { false } else { (self.flat_rm_bytes & 1) == 0 };
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
