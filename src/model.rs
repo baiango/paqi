@@ -3248,8 +3248,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte<const SMALL: bool>(&mut self, x: usize, y: usize, c: usize) {
-        if SMALL || !self.use_ext {
+    fn flat_rm_begin_byte<const SMALL: bool, const EXT: bool>(
+        &mut self,
+        x: usize,
+        y: usize,
+        c: usize,
+    ) {
+        if SMALL || !EXT {
             self.flat_rm_begin_byte_small::<SMALL>(x, y, c);
             return;
         }
@@ -3410,7 +3415,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     /// Dedicated start-of-byte path for the flat-top5 profile.
     #[inline]
-    fn start_byte_flat_top5<const SMALL: bool>(
+    fn start_byte_flat_top5<const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
         x: usize,
@@ -3419,16 +3424,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         match c {
-            0 => self.start_byte_flat_top5_impl::<0, SMALL>(img, x, y, 0, aux),
-            1 => self.start_byte_flat_top5_impl::<1, SMALL>(img, x, y, 1, aux),
-            2 => self.start_byte_flat_top5_impl::<2, SMALL>(img, x, y, 2, aux),
-            _ => self.start_byte_flat_top5_impl::<255, SMALL>(img, x, y, c, aux),
+            0 => self.start_byte_flat_top5_impl::<0, SMALL, EXT>(img, x, y, 0, aux),
+            1 => self.start_byte_flat_top5_impl::<1, SMALL, EXT>(img, x, y, 1, aux),
+            2 => self.start_byte_flat_top5_impl::<2, SMALL, EXT>(img, x, y, 2, aux),
+            _ => self.start_byte_flat_top5_impl::<255, SMALL, EXT>(img, x, y, c, aux),
         }
     }
 
     /// Channel-specialized dispatch for the fused/fast flat-top5 encode loop.
     #[inline(always)]
-    pub fn start_byte_flat_full_c<const SMALL: bool>(
+    pub fn start_byte_flat_full_c<const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
         x: usize,
@@ -3436,7 +3441,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         c: usize,
         aux: u32,
     ) {
-        self.start_byte_flat_top5::<SMALL>(img, x, y, c, aux);
+        self.start_byte_flat_top5::<SMALL, EXT>(img, x, y, c, aux);
     }
 
 
@@ -3450,14 +3455,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         if self.small28 {
-            self.start_byte_flat_top5::<true>(img, x, y, c, aux);
+            self.start_byte_flat_top5::<true, false>(img, x, y, c, aux);
+        } else if self.use_ext {
+            self.start_byte_flat_top5::<false, true>(img, x, y, c, aux);
         } else {
-            self.start_byte_flat_top5::<false>(img, x, y, c, aux);
+            self.start_byte_flat_top5::<false, false>(img, x, y, c, aux);
         }
     }
 
     #[inline(never)]
-    fn start_byte_flat_top5_impl<const C: usize, const SMALL: bool>(
+    fn start_byte_flat_top5_impl<const C: usize, const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
         x: usize,
@@ -4717,7 +4724,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let sh = self.t17_shift[ch_t];
                 self.flat_tile_pred =
                     out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
-                if !SMALL && self.use_ext {
+                if EXT {
                     let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
                     let own = self.flat_tile_pred as u32;
                     let pred_slot = |ns: usize| -> u32 {
@@ -4766,7 +4773,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.tile14_cur_nf = 0;
             }
         }
-        if !SMALL && self.use_ext {
+        if EXT {
             let sc = self.src_cache;
             let fast_raw = f.shift == 0
                 && img.channels == 3
@@ -4978,12 +4985,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.prefetch_row(ro.min(mout.n_sets - 1));
             }
         }
-        self.flat_rm_begin_byte::<SMALL>(x, y, c);
+        self.flat_rm_begin_byte::<SMALL, EXT>(x, y, c);
         for a in 0..self.n_active_ctx {
             let slot = self.active_ctx[a] as usize;
             self.dense_hashes[a] = self.hashes[slot] & self.big_mask as u32;
         }
-        self.flat_res_pbyte = if !SMALL && self.use_ext {
+        self.flat_res_pbyte = if EXT {
             self.flat_right_pred as u8
         } else {
             self.flat_tile_pred as u8
@@ -5042,9 +5049,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn predict_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize>(&mut self) -> i32 {
+    fn predict_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize, const EXT: bool>(
+        &mut self,
+    ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
-        let ext = if SMALL { false } else { self.use_ext };
+        let ext = EXT;
         let prefix = self.prefix;
         let prefix_byte = prefix & 255;
         let tblp = self.stretch_padded;
@@ -5454,10 +5463,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn update_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize>(&mut self, bit: u32) {
+    fn update_flat_top5<const SMALL: bool, const EXTRA: bool, const BP: usize, const EXT: bool>(
+        &mut self,
+        bit: u32,
+    ) {
         let target = bit as i32 * 65535;
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
-        let ext = if SMALL { false } else { self.use_ext };
+        let ext = EXT;
         let next_prefix = (self.prefix << 1) | bit;
         let extra_on = EXTRA;
         {
@@ -5836,7 +5848,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Fused eight-bit encode for the flat-top5 path. Mirrors the codec bit
     /// loop exactly, including the optional forced terminal bit.
     #[inline]
-    pub fn encode_flat_full_byte<const SMALL: bool, const EXTRA: bool>(
+    pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -5852,12 +5864,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if bit != implied {
                         return false;
                     }
-                    let _ = self.predict_flat_top5::<SMALL, EXTRA, $k>();
-                    self.update_flat_top5::<SMALL, EXTRA, $k>(bit);
+                    let _ = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>();
+                    self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
                 } else {
-                    let p = self.predict_flat_top5::<SMALL, EXTRA, $k>() as u32;
+                    let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT>() as u32;
                     enc.encode(bit, p);
-                    self.update_flat_top5::<SMALL, EXTRA, $k>(bit);
+                    self.update_flat_top5::<SMALL, EXTRA, $k, EXT>(bit);
                 }
             }};
         }
@@ -5873,9 +5885,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn end_byte_flat_top5<const SMALL: bool>(&mut self, byte: u8) {
+    fn end_byte_flat_top5<const SMALL: bool, const EXT: bool>(&mut self, byte: u8) {
         if !self.flat_rm_bypass && !self.flat_rm_cdf.is_empty() {
-            let ext = if SMALL { false } else { self.use_ext };
+            let ext = EXT;
             let maps = if ext { 11usize } else { 8usize };
             let upd_maps = if SMALL { 6usize } else { maps };
             let lanes = self.layout_channels.max(1) as usize;
@@ -6031,14 +6043,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn predict(&mut self) -> i32 {
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8>()
+                self.predict_flat_top5::<true, true, 8, false>()
             } else {
-                self.predict_flat_top5::<true, false, 8>()
+                self.predict_flat_top5::<true, false, 8, false>()
+            }
+        } else if self.use_ext {
+            if self.extra_on {
+                self.predict_flat_top5::<false, true, 8, true>()
+            } else {
+                self.predict_flat_top5::<false, false, 8, true>()
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8>()
+            self.predict_flat_top5::<false, true, 8, false>()
         } else {
-            self.predict_flat_top5::<false, false, 8>()
+            self.predict_flat_top5::<false, false, 8, false>()
         }
     }
 
@@ -6046,14 +6064,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn update(&mut self, bit: u32) {
         if self.small28 {
             if self.extra_on {
-                self.update_flat_top5::<true, true, 8>(bit)
+                self.update_flat_top5::<true, true, 8, false>(bit)
             } else {
-                self.update_flat_top5::<true, false, 8>(bit)
+                self.update_flat_top5::<true, false, 8, false>(bit)
+            }
+        } else if self.use_ext {
+            if self.extra_on {
+                self.update_flat_top5::<false, true, 8, true>(bit)
+            } else {
+                self.update_flat_top5::<false, false, 8, true>(bit)
             }
         } else if self.extra_on {
-            self.update_flat_top5::<false, true, 8>(bit)
+            self.update_flat_top5::<false, true, 8, false>(bit)
         } else {
-            self.update_flat_top5::<false, false, 8>(bit)
+            self.update_flat_top5::<false, false, 8, false>(bit)
         }
     }
 
@@ -6102,16 +6126,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
         if self.small28 {
-            self.end_byte_flat_top5::<true>(byte);
+            self.end_byte_flat_top5::<true, false>(byte);
+        } else if self.use_ext {
+            self.end_byte_flat_top5::<false, true>(byte);
         } else {
-            self.end_byte_flat_top5::<false>(byte);
+            self.end_byte_flat_top5::<false, false>(byte);
         }
     }
 
     /// Fast end-of-byte path for the fused flat-top5 encode loop.
     #[inline(always)]
-    pub fn end_byte_fast<const SMALL: bool>(&mut self, byte: u8) {
-        self.end_byte_flat_top5::<SMALL>(byte);
+    pub fn end_byte_fast<const SMALL: bool, const EXT: bool>(&mut self, byte: u8) {
+        self.end_byte_flat_top5::<SMALL, EXT>(byte);
     }
 }
 
