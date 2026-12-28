@@ -5313,9 +5313,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let n = self.mixer.n;
         let view = unsafe { self.inputs.get_unchecked(..n) };
         if SMALL {
+            let squash = self.mixer.squash_table();
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             mixer3.sel = sel3;
-            let (pr_a, pr_b) = Mixer::predict_two_n16(&mut self.mixer, mixer3, view);
+            let (pr_a, pr_b) = Mixer::predict_two_n16(&mut self.mixer, mixer3, view, squash);
             if bitpos >= 4 {
                 unsafe {
                     let lp = self.flat_logits.as_mut_ptr();
@@ -5325,7 +5326,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(3) = self.flat_ext_logits[1];
                     *lp.add(4) = self.flat_ext_logits[2];
                     let logits = std::slice::from_raw_parts(lp, 5);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5(logits);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5(logits, squash);
                     pr.clamp(1, 4095)
                 }
             } else {
@@ -5334,7 +5335,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp = self.stretch_p(pr_a);
                     *lp.add(1) = self.stretch_p(pr_b);
                     let logits = std::slice::from_raw_parts(lp, 2);
-                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5_lo2(logits);
+                    let pr = self.mixer_out.as_mut().unwrap_unchecked().predict_n5_lo2(logits, squash);
                     pr.clamp(1, 4095)
                 }
             }

@@ -18,6 +18,13 @@ pub struct Mixer {
 }
 
 #[inline(always)]
+fn squash_at(tbl: &'static [i16; 4096], x: i32) -> i32 {
+    let idx = (x.clamp(-2047, 2047) + 2048) as usize;
+    // SAFETY: the clamp keeps `idx` in 0..4096.
+    unsafe { *tbl.get_unchecked(idx) as i32 }
+}
+
+#[inline(always)]
 fn dot_i64(ws: &[i32], xs: &[i32]) -> i64 {
     let n = ws.len().min(xs.len());
     #[cfg(target_arch = "aarch64")]
@@ -355,6 +362,11 @@ impl Mixer {
         }
     }
 
+    #[inline(always)]
+    pub fn squash_table(&self) -> &'static [i16; 4096] {
+        self.squash_tbl
+    }
+
     /// Prefetch a gate row's usage counters.
     #[inline(always)]
     pub fn prefetch_uses(&self, sel: usize) {
@@ -535,9 +547,7 @@ impl Mixer {
 
     #[inline(always)]
     fn squash_logit(&self, x: i32) -> i32 {
-        let idx = (x.clamp(-2047, 2047) + 2048) as usize;
-        // SAFETY: the clamp keeps `idx` in 0..4096.
-        unsafe { *self.squash_tbl.get_unchecked(idx) as i32 }
+        squash_at(self.squash_tbl, x)
     }
 
     /// Dot-product prediction using a borrowed input slice without copying it
@@ -601,26 +611,26 @@ impl Mixer {
     }
 
     #[inline(always)]
-    pub fn predict_n5(&mut self, inputs: &[i32]) -> i32 {
+    pub fn predict_n5(&mut self, inputs: &[i32], squash: &'static [i16; 4096]) -> i32 {
         debug_assert!(self.n == 5 && inputs.len() >= 5);
         let ws = unsafe { self.w.as_ptr().add(self.sel * 5) };
         let dot = unsafe {
             dot_n4(ws, inputs.as_ptr())
                 + (*ws.add(4) as i64) * (*inputs.as_ptr().add(4) as i64)
         };
-        self.pr = self.squash_logit((dot >> 16) as i32);
+        self.pr = squash_at(squash, (dot >> 16) as i32);
         self.pr
     }
 
     #[inline(always)]
-    pub fn predict_n5_lo2(&mut self, inputs: &[i32]) -> i32 {
+    pub fn predict_n5_lo2(&mut self, inputs: &[i32], squash: &'static [i16; 4096]) -> i32 {
         debug_assert!(self.n == 5 && inputs.len() >= 2);
         let dot = unsafe {
             let ws = self.w.as_ptr().add(self.sel * 5);
             let xp = inputs.as_ptr();
             (*ws as i64) * (*xp as i64) + (*ws.add(1) as i64) * (*xp.add(1) as i64)
         };
-        self.pr = self.squash_logit((dot >> 16) as i32);
+        self.pr = squash_at(squash, (dot >> 16) as i32);
         self.pr
     }
 
@@ -1791,7 +1801,7 @@ impl Mixer {
 
     /// Unrolled prediction of two width-16 mixers (small-image fast path).
     #[inline(always)]
-    pub fn predict_two_n16(a: &mut Self, b: &mut Self, inputs: &[i32]) -> (i32, i32) {
+    pub fn predict_two_n16(a: &mut Self, b: &mut Self, inputs: &[i32], squash: &'static [i16; 4096]) -> (i32, i32) {
         debug_assert!(a.n == 16 && b.n == 16 && inputs.len() >= 16);
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1824,8 +1834,8 @@ impl Mixer {
             dot_step!(12);
             let dota = vaddvq_s64(vaddq_s64(va0, va1));
             let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
-            let pra = a.squash_logit((dota >> 16) as i32);
-            let prb = b.squash_logit((dotb >> 16) as i32);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
             a.pr = pra;
             b.pr = prb;
             (pra, prb)
