@@ -6197,28 +6197,38 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *dst.add(7) = 0;
                 }
             } else if ext {
-                macro_rules! rm_res_ext {
-                    ($a:expr) => {{
-                        unsafe {
-                            let pred = (*preds.add($a) & 255) as usize;
-                            *dst.add($a) =
-                                ((byte as usize + 256 - pred) & 255) as u8;
-                        }
-                    }};
-                }
-                rm_res_ext!(0);
-                rm_res_ext!(1);
-                rm_res_ext!(2);
-                rm_res_ext!(3);
-                rm_res_ext!(4);
-                rm_res_ext!(5);
+                #[cfg(target_arch = "aarch64")]
                 unsafe {
+                    use std::arch::aarch64::*;
+                    let bv = vdupq_n_u32(byte as u32);
+                    let mask = vdupq_n_u32(255);
+                    let pp = preds as *const u32;
+                    let p0 = vandq_u32(vld1q_u32(pp), mask);
+                    let p1 = vandq_u32(vld1q_u32(pp.add(4)), mask);
+                    let p2 = vandq_u32(vld1q_u32(pp.add(8)), mask);
+                    let r0 = vandq_u32(vsubq_u32(bv, p0), mask);
+                    let r1 = vandq_u32(vsubq_u32(bv, p1), mask);
+                    let r2 = vandq_u32(vsubq_u32(bv, p2), mask);
+                    let v0 = vmovn_u16(vcombine_u16(vmovn_u32(r0), vmovn_u32(r1)));
+                    let s0 = vextq_u32::<3>(r0, r1);
+                    let s1 = vextq_u32::<3>(r1, r2);
+                    let v1 = vmovn_u16(vcombine_u16(vmovn_u32(s0), vmovn_u32(s1)));
+                    vst1_u8(dst, v0);
+                    vst1_u8(dst.add(3), v1);
                     *dst.add(6) = 0;
                 }
-                rm_res_ext!(7);
-                rm_res_ext!(8);
-                rm_res_ext!(9);
-                rm_res_ext!(10);
+                #[cfg(not(target_arch = "aarch64"))]
+                unsafe {
+                    for a in 0..11usize {
+                        if a == 6 {
+                            *dst.add(a) = 0;
+                        } else {
+                            let pred = (*preds.add(a) & 255) as usize;
+                            *dst.add(a) =
+                                ((byte as usize + 256 - pred) & 255) as u8;
+                        }
+                    }
+                }
                 macro_rules! rm_upd_ext {
                     ($a:expr) => {{
                         unsafe {
