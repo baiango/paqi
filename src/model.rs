@@ -2703,7 +2703,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ci = slot % 3;
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
-            match ci { 0 => 8, 1 => 19, _ => 10 }
+            match ci { 0 => 8, 1 => 18, _ => 10 }
         } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
@@ -5909,6 +5909,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let odd_byte = (self.flat_rm_bytes & 1) != 0;
             let half_upd = if SMALL { false } else { !odd_byte };
             let half_odd_upd = if SMALL { false } else { odd_byte };
+            let frac_upd = if SMALL {
+                false
+            } else {
+                ((self.flat_rm_bytes.wrapping_add(2)) & 7) < 3
+            };
             let idx0 = (x * lanes + c) * maps;
             let dst = unsafe { self.flat_rm_err_cur.as_mut_ptr().add(idx0) };
             if SMALL {
@@ -5940,13 +5945,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if ext {
                 macro_rules! rm_end_ext {
-                    ($a:expr, $mode:expr) => {{
+                    ($a:expr, $mode:expr, $fracmap:expr) => {{
                         let a = $a;
                         unsafe {
                             let pred = (*preds.add(a) & 255) as usize;
                             let r = (byte as usize + 256 - pred) & 255;
-                            let upd = if c == 2 && (a == 2 || a == 9 || a == 10) {
-                                do_update
+                            let upd = if $fracmap {
+                                frac_upd
                             } else {
                                 match $mode {
                                     0 => do_update,
@@ -5963,19 +5968,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }};
                 }
-                rm_end_ext!(0, 1);
-                rm_end_ext!(1, 2);
-                rm_end_ext!(2, 1);
-                rm_end_ext!(3, 2);
-                rm_end_ext!(4, 2);
-                rm_end_ext!(5, 2);
+                rm_end_ext!(0, 1, true);
+                rm_end_ext!(1, 2, true);
+                rm_end_ext!(2, 1, false);
+                rm_end_ext!(3, 2, false);
+                rm_end_ext!(4, 2, true);
+                rm_end_ext!(5, 2, true);
                 unsafe {
                     *dst.add(6) = 0;
                 }
-                rm_end_ext!(7, 0);
-                rm_end_ext!(8, 1);
-                rm_end_ext!(9, 1);
-                rm_end_ext!(10, 1);
+                rm_end_ext!(7, 0, false);
+                rm_end_ext!(8, 1, true);
+                rm_end_ext!(9, 1, false);
+                rm_end_ext!(10, 1, false);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
