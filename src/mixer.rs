@@ -403,6 +403,43 @@ fn update_weights(ws: &mut [i32], xs: &[i32], err: i32, lr_shift: u32) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn update_three_n24_large_const<const SB: i32>(
+    pa: *mut i32,
+    pb: *mut i32,
+    pc: *mut i32,
+    xp: *const i32,
+    ea: i32,
+    eb: i32,
+    ec: i32,
+) {
+    use std::arch::aarch64::*;
+    let va = vdupq_n_s32(ea);
+    let vb = vdupq_n_s32(eb);
+    let vc = vdupq_n_s32(ec);
+    macro_rules! upd_step {
+        ($i:expr) => {{
+            let x = vld1q_s32(xp.add($i));
+            let wa = vld1q_s32(pa.add($i));
+            let wb = vld1q_s32(pb.add($i));
+            let wc = vld1q_s32(pc.add($i));
+            let na = vsraq_n_s32::<11>(wa, vmulq_s32(va, x));
+            let nb = vsraq_n_s32::<SB>(wb, vmulq_s32(vb, x));
+            let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+            vst1q_s32(pa.add($i), na);
+            vst1q_s32(pb.add($i), nb);
+            vst1q_s32(pc.add($i), nc);
+        }};
+    }
+    upd_step!(0);
+    upd_step!(4);
+    upd_step!(8);
+    upd_step!(12);
+    upd_step!(16);
+    upd_step!(20);
+}
+
 impl Mixer {
     pub fn new(n: usize, n_sets: usize) -> Self {
         Self::with_lr(n, n_sets, 14)
@@ -472,6 +509,18 @@ impl Mixer {
         if self.n >= 8 {
             let last = unsafe { self.w.as_ptr().add(base + self.n - 1) } as *const u32;
             crate::tables::prefetch_l1_ptr(last);
+        }
+    }
+
+    /// Prefetch a width-24 gate row without runtime width checks.
+    #[inline(always)]
+    pub fn prefetch_row_24(&self, sel: usize) {
+        debug_assert!(sel < self.n_sets && self.n == 24);
+        let base = sel * 24;
+        unsafe {
+            let p = self.w.as_ptr().add(base);
+            crate::tables::prefetch_l1_ptr(p as *const u32);
+            crate::tables::prefetch_l1_ptr(p.add(23) as *const u32);
         }
     }
 
@@ -1984,32 +2033,39 @@ impl Mixer {
         let ec = target - pr_c;
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let va = vdupq_n_s32(ea);
-            let vb = vdupq_n_s32(eb);
-            let vc = vdupq_n_s32(ec);
-            let vsb = vdupq_n_s32(-(sb as i32));
-            macro_rules! upd_step {
-                ($i:expr) => {{
-                    let x = vld1q_s32(xp.add($i));
-                    let wa = vld1q_s32(pa.add($i));
-                    let wb = vld1q_s32(pb.add($i));
-                    let wc = vld1q_s32(pc.add($i));
-                    let na = vsraq_n_s32::<11>(wa, vmulq_s32(va, x));
-                    let nb = vaddq_s32(wb, vshlq_s32(vmulq_s32(vb, x), vsb));
-                    let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
-                    vst1q_s32(pa.add($i), na);
-                    vst1q_s32(pb.add($i), nb);
-                    vst1q_s32(pc.add($i), nc);
-                }};
+            match sb {
+                11 => update_three_n24_large_const::<11>(pa, pb, pc, xp, ea, eb, ec),
+                12 => update_three_n24_large_const::<12>(pa, pb, pc, xp, ea, eb, ec),
+                13 => update_three_n24_large_const::<13>(pa, pb, pc, xp, ea, eb, ec),
+                _ => {
+                    use std::arch::aarch64::*;
+                    let va = vdupq_n_s32(ea);
+                    let vb = vdupq_n_s32(eb);
+                    let vc = vdupq_n_s32(ec);
+                    let vsb = vdupq_n_s32(-(sb as i32));
+                    macro_rules! upd_step {
+                        ($i:expr) => {{
+                            let x = vld1q_s32(xp.add($i));
+                            let wa = vld1q_s32(pa.add($i));
+                            let wb = vld1q_s32(pb.add($i));
+                            let wc = vld1q_s32(pc.add($i));
+                            let na = vsraq_n_s32::<11>(wa, vmulq_s32(va, x));
+                            let nb = vaddq_s32(wb, vshlq_s32(vmulq_s32(vb, x), vsb));
+                            let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                            vst1q_s32(pa.add($i), na);
+                            vst1q_s32(pb.add($i), nb);
+                            vst1q_s32(pc.add($i), nc);
+                        }};
+                    }
+                    upd_step!(0);
+                    upd_step!(4);
+                    upd_step!(8);
+                    upd_step!(12);
+                    upd_step!(16);
+                    upd_step!(20);
+                }
             }
-            upd_step!(0);
-            upd_step!(4);
-            upd_step!(8);
-            upd_step!(12);
-            upd_step!(16);
-            upd_step!(20);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

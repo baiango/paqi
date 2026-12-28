@@ -4928,13 +4928,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 let mp = self.mixer_pred.as_ref().unwrap_unchecked();
                 mp.prefetch_uses(self.sel2_base);
-                mp.prefetch_row(self.sel2_base);
+                mp.prefetch_row_24(self.sel2_base);
                 let m3 = self.mixer3.as_ref().unwrap_unchecked();
                 let mout = self.mixer_out.as_ref().unwrap_unchecked();
                 let base = (self.ch << 8) | 1;
                 let r3 = (base << 4) | ((self.left_byte as usize) >> 4);
                 let ro = (base << 4) | (((self.flat_tile_pred as usize) >> 4) & 15);
-                m3.prefetch_row(r3.min(m3.n_sets - 1));
+                m3.prefetch_row_24(r3.min(m3.n_sets - 1));
                 mout.prefetch_row(ro.min(mout.n_sets - 1));
             }
         }
@@ -5106,11 +5106,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
                         let end = start + half;
+                        let s = *row.add(start) as u32;
                         let upper = if end <= 256 {
-                            *row.add(start) as u32 - *row.add(end) as u32
+                            s - *row.add(end) as u32
                         } else {
-                            *row.add(start) as u32 + *row as u32
-                                - *row.add(end - 256) as u32
+                            s + *row as u32 - *row.add(end - 256) as u32
                         };
                         *upper_p.add($a) = upper;
                     }};
@@ -5374,7 +5374,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mixer_pred.row_ptr_mut(sel2, 24)
             };
             let p3 = mixer3.row_ptr_mut(sel3, 24);
-            self.m1_row = p1;
+            if BP == 0 || BP >= 8 {
+                self.m1_row = p1;
+            }
             self.m2_row = p2;
             self.m3_row = p3;
             let mout_row = unsafe {
@@ -5736,11 +5738,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                     }
-                    let sel2_next = self.sel2_base + next_bit as usize;
-                    self.mixer_pred
-                        .as_ref()
-                        .unwrap_unchecked()
-                        .prefetch_row(sel2_next);
+                    let next_row = self.m2_row.add(24);
+                    crate::tables::prefetch_l1_ptr(next_row as *const u32);
+                    crate::tables::prefetch_l1_ptr(next_row.add(23) as *const u32);
                 }
             }
         }
