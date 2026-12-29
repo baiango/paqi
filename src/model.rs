@@ -5427,7 +5427,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
                         let s = *row.add(start) as u32;
-                        let upper = if BP < 2 || (BP >= 8 && bitpos < 2) {
+                        let upper = if BP < 2 {
+                            let h = 128usize >> BP;
+                            if start < 288 - h {
+                                s.wrapping_sub(
+                                    (row.add(start + h) as *const u16).read_unaligned() as u32,
+                                ) & 0xffff
+                            } else {
+                                s + *row as u32 - *row.add(start + h - 256) as u32
+                            }
+                        } else if BP >= 8 && bitpos < 2 {
                             let end = start + half;
                             if end <= 256 {
                                 s - *row.add(end) as u32
@@ -5447,7 +5456,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
                         let s = *row.add(start) as u32;
-                        let upper = if BP < 2 || (BP >= 8 && bitpos < 2) {
+                        let upper = if BP < 2 {
+                            let h = 128usize >> BP;
+                            if start < 288 - h {
+                                s.wrapping_sub(
+                                    (row.add(start + h) as *const u16).read_unaligned() as u32,
+                                ) & 0xffff
+                            } else {
+                                s + *row as u32 - *row.add(start + h - 256) as u32
+                            }
+                        } else if BP >= 8 && bitpos < 2 {
                             let end = start + half;
                             if end <= 256 {
                                 s - *row.add(end) as u32
