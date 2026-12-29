@@ -2579,7 +2579,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Neighbours are fully decoded; the current pixel's unknown bytes are
     /// never read. Raw rows are accumulated as pixels finish.
     #[inline(always)]
-    fn fill_source_cache(
+    fn fill_source_cache<const INT: bool, const RGB3: bool>(
         &mut self,
         f: &Frame,
         x: usize,
@@ -2592,8 +2592,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.raw_prev.resize(w, 0);
             self.raw_cur.resize(w, 0);
         }
-        let ch = f.ch;
-        if interior && x >= 5 && ch >= 3 {
+        let ch = if RGB3 { 3usize } else { f.ch };
+        let fast = (INT || interior) && (INT || x >= 5) && (RGB3 || ch >= 3);
+        if fast {
             let idx = (y * w + x - 1) * ch;
             let ptr = f.img.samples.as_ptr();
             let l = unsafe {
@@ -2634,7 +2635,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             std::mem::swap(&mut self.raw_prev, &mut self.raw_cur);
         }
         let l = if x > 0 {
-            let lv = if interior && x >= 5 && ch >= 3 {
+            let lv = if fast {
                 let idx = (y * w + x - 1) * ch;
                 let ptr = f.img.samples.as_ptr();
                 unsafe {
@@ -3522,7 +3523,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         macro_rules! call_c {
             ($k:expr, $cv:expr) => {{
-                if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+                if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
                     if SMALL || x + 9 < img.width as usize {
                         self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false>(
                             img, x, y, $cv, aux,
@@ -3555,7 +3556,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         x: usize,
         y: usize,
     ) {
-        if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
+        if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
             if SMALL || x + 9 < img.width as usize {
                 self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true>(
                     img, x, y, C, 0,
@@ -3666,7 +3667,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             uur,
         } = nb;
         if c == 0 {
-            self.fill_source_cache(&f, x, y, interior, l);
+            self.fill_source_cache::<INT, RGB3>(&f, x, y, interior, l);
         }
         let (pc_cur, pc_left) = if c > 0 {
             if interior {
@@ -5092,7 +5093,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             0
         };
-        self.fill_source_cache(&f, x, y, interior, l);
+        self.fill_source_cache::<false, false>(&f, x, y, interior, l);
     }
 
     /// Prepare to code one byte of the sample at (x, y, channel `c`).
