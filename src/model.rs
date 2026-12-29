@@ -6002,8 +6002,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let i0 = vandq_u32(veorq_u32(h0, vps), m0);
                         vst1q_u32(self.idx.as_mut_ptr(), i0);
                         let h1 = vld1q_u32(self.dense_hashes.as_ptr().add(4));
-                        let m1 = vld1q_u32(self.flat_masks.as_ptr().add(4));
-                        let i1 = vandq_u32(veorq_u32(h1, vps), m1);
+                        let i1 = veorq_u32(h1, vps);
                         vst1q_u32(self.idx.as_mut_ptr().add(4), i1);
                         pf_slot!(*ct_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
                         pf_slot!(*ct_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
@@ -6019,7 +6018,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             pf_slot!(*ct_ptrs.get_unchecked(a), idx);
                         }
                     }
-                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5_mask;
+                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
                     self.flat_ctx5_idx = idx5;
                     crate::tables::prefetch_l1_ptr(c5_slots.add(idx5) as *const u32);
                     if next_bit >= 4 {
@@ -6033,8 +6032,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 }};
                             }
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
-                            let m = vld1q_u32(self.flat_ext_masks.as_ptr());
-                            let ix = vandq_u32(veorq_u32(h, vps), m);
+                            let ix = veorq_u32(h, vps);
                             vst1q_u32(self.flat_ext_idx.as_mut_ptr(), ix);
                             pf_slot!(*self.ext_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
                             pf_slot!(*self.ext_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
@@ -6060,8 +6058,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 }};
                             }
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
-                            let m = vld1q_u32(self.extra_masks.as_ptr());
-                            let ix = vandq_u32(veorq_u32(h, vps), m);
+                            let ix = veorq_u32(h, vps);
                             vst1q_u32(self.extra_idx.as_mut_ptr(), ix);
                             pf_slot!(*self.extra_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
                             pf_slot!(*self.extra_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
