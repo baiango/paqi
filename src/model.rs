@@ -2417,6 +2417,8 @@ struct FlatTablePtrs {
     dense_large_v: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     dense_h13: u32,
+    #[cfg(target_arch = "aarch64")]
+    preds8_v: std::arch::aarch64::uint8x16_t,
 }
 
 /// Cached large-path first mixer weight row across the eight fused bits.
@@ -5728,7 +5730,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         use std::arch::aarch64::*;
                         let starts = vsubq_u8(
                             vdupq_n_u8(mid as u8),
-                            vld1q_u8(preds8_p),
+                            ptrs.preds8_v,
                         );
                         rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
@@ -5760,7 +5762,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         use std::arch::aarch64::*;
                         let starts = vsubq_u8(
                             vdupq_n_u8(mid as u8),
-                            vld1q_u8(preds8_p),
+                            ptrs.preds8_v,
                         );
                         rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
@@ -6755,6 +6757,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             },
             #[cfg(target_arch = "aarch64")]
             dense_h13: self.dense_hashes[5],
+            #[cfg(target_arch = "aarch64")]
+            preds8_v: unsafe {
+                std::arch::aarch64::vld1q_u8(self.flat_rm_preds8.as_ptr())
+            },
         }
     }
 
