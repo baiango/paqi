@@ -55,7 +55,9 @@ fn randomised_flat_top5_roundtrips() {
             assert_eq!(header.flat_mode, codec::CURRENT_FLAT_MODE);
             assert!(matches!(
                 header.color,
-                paqi::ColorMode::Diff | paqi::ColorMode::DiffAlt
+                paqi::ColorMode::Diff
+                    | paqi::ColorMode::DiffAlt
+                    | paqi::ColorMode::RawBGR
             ));
         }
     }

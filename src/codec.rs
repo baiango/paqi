@@ -185,7 +185,9 @@ fn validate_current_header(
             }
         }
         KIND_FLAT_V2 => {
-            if (color != ColorMode::Diff && color != ColorMode::DiffAlt)
+            if (color != ColorMode::Diff
+                && color != ColorMode::DiffAlt
+                && color != ColorMode::RawBGR)
                 || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires RGB/RGBA Diff".into());
@@ -1187,7 +1189,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     if score_alt < score_cur - 0.8 {
         ColorMode::DiffAlt
     } else {
-        ColorMode::Diff
+        ColorMode::RawBGR
     }
 }
 

@@ -33,6 +33,8 @@ pub enum ColorMode {
     Diff,
     /// Store B-R, G-R, R as wrapping differences.
     DiffAlt,
+    /// Store B, G, R without channel differencing.
+    RawBGR,
 }
 
 impl ColorMode {
@@ -42,6 +44,7 @@ impl ColorMode {
             ColorMode::None => 1,
             ColorMode::Diff => 2,
             ColorMode::DiffAlt => 3,
+            ColorMode::RawBGR => 4,
         }
     }
 
@@ -50,6 +53,7 @@ impl ColorMode {
             1 => ColorMode::None,
             2 => ColorMode::Diff,
             3 => ColorMode::DiffAlt,
+            4 => ColorMode::RawBGR,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -96,6 +100,11 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
                 px[2] = r as u16;
             }
         }
+        ColorMode::RawBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                px.swap(0, 2);
+            }
+        }
         _ => {}
     }
 }
@@ -124,6 +133,11 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
                 px[0] = r as u16;
                 px[1] = ((gr + r) & mask) as u16;
                 px[2] = ((br + r) & mask) as u16;
+            }
+        }
+        ColorMode::RawBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                px.swap(0, 2);
             }
         }
         _ => {}
