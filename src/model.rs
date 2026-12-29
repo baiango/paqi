@@ -2534,6 +2534,7 @@ unsafe fn flat_rm_large_advance(
 }
 
 /// Per-byte context indices carried in locals across the fused bit steps.
+#[derive(Clone, Copy)]
 struct FlatBitState {
     idx: [u32; 8],
     ext_idx: [u32; 4],
@@ -2684,19 +2685,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             [1, 4, 5, 7, 8, 13]
         };
         let n_active_ctx = if small28 { 5usize } else { 6usize };
-        let table_bits = [17u32, 22, 22, 22, 22, 22];
-        let compact_tables: Vec<Compact16> = table_bits
-            .iter()
-            .take(if small28 { 5 } else { 6 })
-            .map(|&b| Compact16::new_sched((b.min(cap) + 1).min(24), sched))
-            .collect();
+        let table_bits = [17u32, 23, 23, 23, 23, 23];
+        let compact_tables: Vec<Compact16> = if small28 {
+            let real0 = Compact16::new_sched((table_bits[0].min(cap) + 1).min(24), sched);
+            let real4 = Compact16::new_sched((table_bits[4].min(cap) + 1).min(24), sched);
+            vec![
+                real0,
+                Compact16::new_sched(8, sched),
+                Compact16::new_sched(8, sched),
+                Compact16::new_sched(8, sched),
+                real4,
+            ]
+        } else {
+            table_bits
+                .iter()
+                .take(6)
+                .map(|&b| Compact16::new_sched((b.min(cap) + 1).min(24), sched))
+                .collect()
+        };
         let mut flat_masks = [0u32; N_MODELS_V11];
         for (i, c) in compact_tables.iter().enumerate() {
             flat_masks[i] = c.mask() as u32;
         }
         let flat_ext16: Vec<Compact16> = if small28 {
             (0..3)
-                .map(|_| Compact16::new_sched((cap.min(23) + 1).min(24), sched))
+                .map(|_| Compact16::new_sched((cap.min(18) + 1).min(24), sched))
                 .collect()
         } else {
             Vec::new()
@@ -2705,22 +2718,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (e, c) in flat_ext16.iter().enumerate() {
             flat_ext_masks[e] = c.mask() as u32;
         }
-        let mut flat_c5_16 = if small28 {
-            None
-        } else {
-            Some(Compact16::new_sched((cap.min(23) + 1).min(24), sched))
-        };
+        let mut flat_c5_16: Option<Compact16> = None;
         let (c5_slots_ptr, c5_slots_mut) = if let Some(c5) = flat_c5_16.as_mut() {
             (c5.slots_ptr(), c5.slots_ptr_mut())
         } else {
             (std::ptr::null(), std::ptr::null_mut())
         };
-        let extra_ct: Vec<Compact16> = (0..if small28 { 1 } else { 3 })
-            .map(|_| Compact16::new_sched((cap.min(23) + 1).min(24), sched))
+        let extra_ct: Vec<Compact16> = (0..1)
+            .map(|_| {
+                let b = if small28 { cap.min(19) } else { cap.min(22) };
+                Compact16::new_sched((b + 1).min(24), sched)
+            })
             .collect();
         let mut extra_masks = [0u32; 4];
-        for (e, c) in extra_ct.iter().enumerate() {
-            extra_masks[e] = c.mask() as u32;
+        if let Some(c) = extra_ct.first() {
+            let m = c.mask() as u32;
+            if small28 { extra_masks[0] = m; } else { extra_masks[2] = m; }
         }
         let mut compact_tables = compact_tables;
         let mut flat_ext16 = flat_ext16;
@@ -2738,10 +2751,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut extra_ptrs = [std::ptr::null::<u16>(); 3];
         let mut extra_mut_ptrs = [std::ptr::null_mut::<u16>(); 3];
         for (e, c) in extra_ct.iter_mut().enumerate() {
-            extra_ptrs[e] = c.slots_ptr();
-            extra_mut_ptrs[e] = c.slots_ptr_mut();
+            let slot = if small28 { e } else { 2 };
+            extra_ptrs[slot] = c.slots_ptr();
+            extra_mut_ptrs[slot] = c.slots_ptr_mut();
         }
-        let big_mask = compact_tables[1].mask();
+        let big_mask = if small28 {
+            let mut m = flat_masks[4];
+            m = m.min(extra_masks[0]);
+            for e in 0..3usize { m = m.min(flat_ext_masks[e]); }
+            m as usize
+        } else {
+            let mut m = flat_masks[1];
+            for a in 2..6usize { m = m.min(flat_masks[a]); }
+            m = m.min(extra_masks[2]);
+            m as usize
+        };
         let mut salts = build_prefix_salts();
         for s in salts.iter_mut() {
             *s &= big_mask as u32;
@@ -4205,25 +4229,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 0x5EED_1234,
             )
         };
-        if c > 0 {
-            let rsh = c.min(3) as u32 * 8;
-            let raw_l = (self.src_cache.l >> rsh) & 0xff;
-            let q = if c == 2 {
-                (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4) as u32
+        if !SMALL {
+            if c > 0 {
+                let rsh = c.min(3) as u32 * 8;
+                let raw_l = (self.src_cache.l >> rsh) & 0xff;
+                let q = if c == 2 {
+                    (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4) as u32
+                } else {
+                    (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
+                };
+                h8 = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
             } else {
-                (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
-            };
-            h8 = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
-        } else {
-            let sh = c.min(3) as u32 * 8 + 4;
-            let rl = (self.src_cache.l >> sh) & 15;
-            let ru = (self.src_cache.u >> sh) & 15;
-            let rul = (self.src_cache.ul >> sh) & 15;
-            let rur = (self.src_cache.ur >> sh) & 15;
-            let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
-            let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
-            let base_spatial = mix2(mix2(pair_a, pair_b), salt);
-            h8 = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
+                let sh = c.min(3) as u32 * 8 + 4;
+                let rl = (self.src_cache.l >> sh) & 15;
+                let ru = (self.src_cache.u >> sh) & 15;
+                let rul = (self.src_cache.ul >> sh) & 15;
+                let rur = (self.src_cache.ur >> sh) & 15;
+                let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
+                let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
+                let base_spatial = mix2(mix2(pair_a, pair_b), salt);
+                h8 = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
+            }
         }
         // V21 unified directional cross-channel delta contexts (slots 4/5/7).
         let raw_l = self.src_cache.l;
@@ -4259,37 +4285,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let cur_dh = flat_s(l as i32 - ll as i32) as u32;
         let cur_dv = flat_s(u as i32 - uu as i32) as u32;
-        if c >= 2 {
-            h4 = mix2(
-                mix2(salt ^ 0x1111_0003, l),
-                mix2(pdh, 0x1234 | 0x10000),
-            );
-        }
-        if c > 0 {
-            h7 = mix2(
-                mix2(salt ^ 0x1111_0006, ur),
-                mix2(pdur, 0x4567 | 0x10000),
-            );
-        }
         if !SMALL {
+            if c >= 2 {
+                h4 = mix2(
+                    mix2(salt ^ 0x1111_0003, l),
+                    mix2(pdh, 0x1234 | 0x10000),
+                );
+            }
+            if c > 0 {
+                h7 = mix2(
+                    mix2(salt ^ 0x1111_0006, ur),
+                    mix2(pdur, 0x4567 | 0x10000),
+                );
+            }
             h5 = mix2(
                 salt ^ 0x1000_005F,
                 ((gl as u32) << 8) | bgl as u32,
             );
-        }
-        if c == 0 {
-            let raw_g_l = (self.src_cache.l >> 8) & 255;
-            h4 = mix2(
-                salt ^ 0x2222_0003,
-                ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
-            );
-            let key7 = (((l >> 4) as u32) << 12)
-                | (((u >> 4) as u32) << 8)
-                | (((ul >> 4) as u32) << 4)
-                | ((ur >> 4) as u32);
-            h7 = mix2(salt ^ 0x2222_0006, key7);
-        } else if c == 1 {
-            h4 = mix2(salt, (pc_cur << 8) | l);
+            if c == 0 {
+                let raw_g_l = (self.src_cache.l >> 8) & 255;
+                h4 = mix2(
+                    salt ^ 0x2222_0003,
+                    ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
+                );
+                let key7 = (((l >> 4) as u32) << 12)
+                    | (((u >> 4) as u32) << 8)
+                    | (((ul >> 4) as u32) << 4)
+                    | ((ur >> 4) as u32);
+                h7 = mix2(salt ^ 0x2222_0006, key7);
+            } else if c == 1 {
+                h4 = mix2(salt, (pc_cur << 8) | l);
+            }
         }
         let has_prev2 = c > 1;
         let (p2dh, p2dv, pdul) = if has_prev {
@@ -4370,6 +4396,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.flat_ext_hashes = [0; 4];
         }
+        if SMALL {
+            self.flat_ext_hashes[0] &= self.flat_ext_masks[0];
+            self.flat_ext_hashes[1] &= self.flat_ext_masks[1];
+            self.flat_ext_hashes[2] &= self.flat_ext_masks[2];
+        }
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
         if c == 0 {
@@ -4410,14 +4441,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // V21 fifth context in the match input lane: previous channel's
         // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
         // channel for red and blue, red for green).
-        if SMALL {
-            self.flat_ctx5_hash = 0;
-        } else {
-            self.flat_ctx5_hash = mix2(
-                salt ^ 0x1000_0062,
-                ((gu as u32) << 8) | bgu as u32,
-            ) & self.big_mask as u32;
-        }
+        self.flat_ctx5_hash = 0;
         if c == 1 || c == 2 {
             let pch = c - 1;
             let pc_up = if interior {
@@ -4442,51 +4466,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     ur & 255
                 };
-                if !SMALL {
-                    self.extra_hashes[0] = mix2(
-                        salt ^ 0x5555_0018,
-                        mix2(
-                            ((pc_u >> 3) << 8) | (pc_l >> 3),
-                            (l & 255) >> 3,
-                        ),
-                    ) & bm;
-                }
-                self.extra_hashes[1] = mix2(
-                    salt ^ 0x8888_0002,
-                    ((pc_u >> 2) << 16) | ((pc_ur >> 2) << 8) | ((ur & 255) >> 2),
-                ) & bm;
-                if !SMALL {
+                if SMALL {
+                    self.extra_hashes[1] = mix2(
+                        salt ^ 0x8888_0002,
+                        ((pc_u >> 2) << 16) | ((pc_ur >> 2) << 8) | ((ur & 255) >> 2),
+                    ) & self.extra_masks[0];
+                } else {
                     self.extra_hashes[2] = mix2(
                         salt ^ 0x5555_000A,
                         ((pc_u >> 2) << 16) | ((pc_up >> 2) << 8) | ((u & 255) >> 2),
-                    ) & bm;
+                    ) & self.extra_masks[2];
                 }
             } else {
                 let pc2_u = pc2_cur & 255;
                 let pc2_l = pc2_left & 255;
-                if !SMALL {
-                    self.extra_hashes[0] = mix2(
-                        salt ^ 0x3333_000B,
-                        (pc_u << 16) | (pc_l << 8) | (l & 255),
-                    ) & bm;
-                }
-                self.extra_hashes[1] = mix2(
-                    salt ^ 0x3333_000C,
-                    (pc2_u << 16) | (pc2_l << 8) | (l & 255),
-                ) & bm;
-                if !SMALL {
+                if SMALL {
+                    self.extra_hashes[1] = mix2(
+                        salt ^ 0x3333_000C,
+                        (pc2_u << 16) | (pc2_l << 8) | (l & 255),
+                    ) & self.extra_masks[0];
+                } else {
                     self.extra_hashes[2] = mix2(
                         salt ^ 0x3333_001E,
                         (pc_u << 16) | (pc_up << 8) | (u & 255),
-                    ) & bm;
+                    ) & self.extra_masks[2];
                 }
             }
         }
-        h4 &= bm;
-        h5 &= bm;
-        h7 &= bm;
-        h8 &= bm;
-        h13 &= bm;
+        if SMALL {
+            h4 = 0;
+            h5 = 0;
+            h7 = 0;
+            h8 = 0;
+            h13 &= self.flat_masks[4] as u32;
+        } else {
+            h4 &= self.flat_masks[1] as u32;
+            h5 &= self.flat_masks[2] as u32;
+            h7 &= self.flat_masks[3] as u32;
+            h8 &= self.flat_masks[4] as u32;
+            h13 &= self.flat_masks[5] as u32;
+        }
         let pb = 1u32;
         let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
         let raw = self.direct_base | (pb << 8);
@@ -4512,28 +4531,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pf_ctx_dense!(4, h8);
                 pf_ctx_dense!(5, h13);
             }
-            if !SMALL {
-                let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
-                let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
-                self.flat_ctx5_idx = idx5;
-                c5.prefetch_premasked::<SMALL>(idx5);
-            }
             if c == 1 || c == 2 {
                 if SMALL {
                     let idx = (self.extra_hashes[1] ^ ps) as usize;
                     self.extra_idx[0] = idx as u32;
                     self.extra_ct[0].prefetch_premasked::<SMALL>(idx);
                 } else {
-                    macro_rules! pf_extra {
-                        ($e:expr) => {{
-                            let idx = (*self.extra_hashes.get_unchecked($e) ^ ps) as usize;
-                            *self.extra_idx.get_unchecked_mut($e) = idx as u32;
-                            self.extra_ct.get_unchecked($e).prefetch_premasked::<SMALL>(idx);
-                        }};
-                    }
-                    pf_extra!(0);
-                    pf_extra!(1);
-                    pf_extra!(2);
+                    let idx = (self.extra_hashes[2] ^ ps) as usize;
+                    self.extra_idx[2] = idx as u32;
+                    self.extra_ct[0].prefetch_premasked::<SMALL>(idx);
                 }
             }
             // Prefetch the first ext-table lines before the bit loop; every
@@ -5463,9 +5469,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
-            self.dense_hashes[1] = h4;
-            self.dense_hashes[2] = h7;
-            self.dense_hashes[3] = h8;
             self.dense_hashes[4] = h13;
         } else {
             self.dense_hashes[1] = h4;
@@ -5575,8 +5578,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pf_c!(3);
                 pf_c!(4);
                 pf_c!(5);
-                let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
-                crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
             }
             if bitpos >= 4 {
                 macro_rules! pf_e {
@@ -5634,7 +5635,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pfg!(*ct.add(3), *self.dense_hashes.get_unchecked(3));
                 pfg!(*ct.add(4), *self.dense_hashes.get_unchecked(4));
                 pfg!(*ct.add(5), *self.dense_hashes.get_unchecked(5));
-                pfg!(ptrs.c5, ptrs.ctx5_hash);
             }
             pfg!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
             pfg!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
@@ -5710,7 +5710,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pfp!(*ct.add(3), *self.dense_hashes.get_unchecked(3));
                 pfp!(*ct.add(4), *self.dense_hashes.get_unchecked(4));
                 pfp!(*ct.add(5), *self.dense_hashes.get_unchecked(5));
-                pfp!(ptrs.c5, ptrs.ctx5_hash);
             }
             pfp!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
             pfp!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
@@ -5881,14 +5880,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ext_lane_get!(0);
                 ext_lane_get!(1);
                 ext_lane_get!(2);
-            }
-        }
-        if !SMALL {
-            let idx5 = state.ctx5_idx;
-            let raw5 = unsafe { (*ptrs.c5.add(idx5) & 0x0fff) as usize };
-            unsafe {
-                *self.inputs.get_unchecked_mut(6) =
-                    *tblp.get_unchecked(raw5) as i32;
             }
         }
         let prefix_low = prefix ^ (1u32 << bitpos);
@@ -6339,7 +6330,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inp.add(12) = st!(vgetq_lane_s32::<3>(p0i));
                     *inp.add(13) = st!(vgetq_lane_s32::<0>(p1i));
                     *inp.add(14) = st!(vgetq_lane_s32::<3>(p1i));
-                    *inp.add(20) = st!(vgetq_lane_s32::<1>(p1i));
+                    *inp.add(6) = st!(vgetq_lane_s32::<1>(p1i));
                     if ext {
                         let off = 8usize;
                         let u2 = vmovl_u16(vget_low_u16(upper_hi));
@@ -6441,7 +6432,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *self.inputs.get_unchecked_mut(16) = st!(pvals[9]);
                             *self.inputs.get_unchecked_mut(17) = st!(pvals[8]);
                             *self.inputs.get_unchecked_mut(18) = st!(pvals[10]);
-                            *self.inputs.get_unchecked_mut(20) = st!(pvals[5]);
+                            *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
                         } else {
                             *self.inputs.get_unchecked_mut(14) = 0;
                             *self.inputs.get_unchecked_mut(16) = 0;
@@ -6781,7 +6772,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                 );
             }
-            let view = unsafe { self.inputs.get_unchecked(..24usize) };
+            let view = unsafe { self.inputs.get_unchecked(..20usize) };
             if CACHED {
                 let s2 = Mixer::bump_use_count_lr_large_ptr(mix_cache.uses2, sel2);
                 let bit = Mixer::decode_update_three_n24_n8::<BP>(
@@ -6871,7 +6862,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *lp = l0;
                             *lp.add(1) = l1;
                             *lp.add(2) = l3;
-                            *lp.add(3) = (l0 + l1 - l3).clamp(-256, 256);
+                            *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-448, 448);
                             let logits = std::slice::from_raw_parts(lp, 4);
                             self.mixer_out.as_mut().unwrap_unchecked()
                                 .predict_n4_squash_at(mout_row, logits, squash)
@@ -6887,7 +6878,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *lp = l0;
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
-                        *lp.add(3) = (l0 + l1 - l3).clamp(-448, 448);
+                        *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-640, 640);
                         let logits = std::slice::from_raw_parts(lp, 4);
                         self.mixer_out.as_mut().unwrap_unchecked()
                             .predict_n4_squash_at(mout_row, logits, squash)
@@ -6922,6 +6913,124 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let target = bit as i32 * 65535;
         let ext = EXT;
         let extra_on = EXTRA;
+        let mut next_state = *state;
+        if bitpos < 7 {
+            let pb = next_prefix & 255;
+            let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+            let raw = ptrs.direct_base | (pb << 8);
+            let next_bit = bitpos + 1;
+            if SMALL {
+                let mask0 = ptrs.mask0;
+                unsafe {
+                    macro_rules! pf_ptr {
+                        ($p:expr, $idx:expr) => {{
+                            if !CACHED && !FUSED {
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr(ptr);
+                            }
+                        }};
+                    }
+                    let idx0 = ((raw as u32) & mask0) as usize;
+                    next_state.idx[0] = idx0 as u32;
+                    let i4 = ((*self.dense_hashes.get_unchecked(4) ^ ps) & 0xffff_ffff) as usize;
+                    next_state.idx[4] = i4 as u32;
+                    pf_ptr!(*ptrs.ct.get_unchecked(4), i4);
+                    if next_bit >= 4 {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            use std::arch::aarch64::*;
+                            let vps = vdupq_n_u32(ps);
+                            let h = ptrs.flat_ext_hashes_v;
+                            let ix = veorq_u32(h, vps);
+                            vst1q_u32(next_state.ext_idx.as_mut_ptr(), ix);
+                            pf_ptr!(
+                                *ptrs.ext.get_unchecked(0),
+                                vgetq_lane_u32::<0>(ix) as usize
+                            );
+                            pf_ptr!(
+                                *ptrs.ext.get_unchecked(1),
+                                vgetq_lane_u32::<1>(ix) as usize
+                            );
+                            pf_ptr!(
+                                *ptrs.ext.get_unchecked(2),
+                                vgetq_lane_u32::<2>(ix) as usize
+                            );
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            macro_rules! pf_ext16 {
+                                ($e:expr) => {{
+                                    let idx =
+                                        (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
+                                    next_state.ext_idx[$e] = idx as u32;
+                                    pf_ptr!(*ptrs.ext.get_unchecked($e), idx);
+                                }};
+                            }
+                            pf_ext16!(0);
+                            pf_ext16!(1);
+                            pf_ext16!(2);
+                        }
+                    }
+                    if EXTRA {
+                        let idx = (ptrs.extra_hash1 ^ ps) as usize;
+                        next_state.extra_idx[0] = idx as u32;
+                        pf_ptr!(*ptrs.extra.get_unchecked(0), idx);
+                    }
+                }
+            } else {
+                unsafe {
+                    macro_rules! pf_slot {
+                        ($p:expr, $idx:expr) => {{
+                            if !CACHED && !FUSED {
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            }
+                        }};
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    let vps = {
+                        use std::arch::aarch64::*;
+                        vdupq_n_u32(ps)
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        macro_rules! pf_ptr {
+                            ($p:expr, $idx:expr) => {{
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            }};
+                        }
+                        next_state.idx[0] = raw;
+                        let i0 = veorq_u32(ptrs.dense_large_v, vps);
+                        vst1q_u32(next_state.idx.as_mut_ptr().add(1), i0);
+                        let i5 = ptrs.dense_h13 ^ ps;
+                        next_state.idx[5] = i5 as u32;
+                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<0>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<1>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<2>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<3>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(5), i5 as usize);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        self.dense_hashes[0] = raw ^ ps;
+                        for a in 0..6usize {
+                            let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
+                            next_state.idx[a] = idx as u32;
+                            pf_slot!(*ptrs.ct.get_unchecked(a), idx);
+                        }
+                    }
+                    if EXTRA {
+                        let idx = (self.extra_hashes[2] ^ ps) as usize;
+                        next_state.extra_idx[2] = idx as u32;
+                        pf_slot!(*ptrs.extra.get_unchecked(2), idx);
+                    }
+                }
+            }
+        }
+
+
         {
             let idx = state.idx.as_ptr();
             let idx5 = state.ctx5_idx;
@@ -6974,25 +7083,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if ext {
                 let ct = ptrs.ct.as_ptr();
-                let c5 = ptrs.c5;
                 let ctxa = ptrs.ctxa;
                 unsafe {
-                    Compact16::update_alt2_eight_ptrs(
+                    Compact16::update_alt2_seven_ptrs(
                         ct,
-                        c5,
                         ctxa,
                         idx,
-                        idx5,
                         pd_idx_a,
                         target12,
                         &crate::compact::SCHED_LARGE,
                     );
                 }
             } else {
-                let ct = unsafe { self.flat_ct.as_mut().unwrap_unchecked() };
-                let c5 = unsafe { self.flat_c5_16.as_mut().unwrap_unchecked() };
                 unsafe {
-                    Compact16::update_alt2_seven(ct, c5, idx, idx5, target12);
+                    Compact16::update_alt2_six_ptrs(
+                        ptrs.ct.as_ptr(),
+                        ptrs.ct.as_ptr().add(3),
+                        idx,
+                        idx.add(3),
+                        target12,
+                        &crate::compact::SCHED_LARGE,
+                    );
                 }
             }
         }
@@ -7096,155 +7207,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 );
             }
         }
-        if bitpos < 7 {
-            let pb = next_prefix & 255;
-            let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
-            let raw = ptrs.direct_base | (pb << 8);
-            let next_bit = bitpos + 1;
-            if SMALL {
-                let mask0 = ptrs.mask0;
-                unsafe {
-                    macro_rules! pf_ptr {
-                        ($p:expr, $idx:expr) => {{
-                            if !CACHED && !FUSED {
-                                let ptr = ($p as *const u16).add($idx) as *const u32;
-                                crate::tables::prefetch_l1_ptr(ptr);
-                            }
-                        }};
-                    }
-                    let idx0 = ((raw as u32) & mask0) as usize;
-                    state.idx[0] = idx0 as u32;
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        use std::arch::aarch64::*;
-                        let vps = vdupq_n_u32(ps);
-                        let h = ptrs.dense_small;
-                        let ix = veorq_u32(h, vps);
-                        vst1q_u32(state.idx.as_mut_ptr().add(1), ix);
-                        pf_ptr!(
-                            *ptrs.ct.get_unchecked(1),
-                            vgetq_lane_u32::<0>(ix) as usize
-                        );
-                        pf_ptr!(
-                            *ptrs.ct.get_unchecked(2),
-                            vgetq_lane_u32::<1>(ix) as usize
-                        );
-                        pf_ptr!(
-                            *ptrs.ct.get_unchecked(3),
-                            vgetq_lane_u32::<2>(ix) as usize
-                        );
-                        pf_ptr!(
-                            *ptrs.ct.get_unchecked(4),
-                            vgetq_lane_u32::<3>(ix) as usize
-                        );
-                        if next_bit >= 4 {
-                            let h = ptrs.flat_ext_hashes_v;
-                            let ix = veorq_u32(h, vps);
-                            vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
-                            pf_ptr!(
-                                *ptrs.ext.get_unchecked(0),
-                                vgetq_lane_u32::<0>(ix) as usize
-                            );
-                            pf_ptr!(
-                                *ptrs.ext.get_unchecked(1),
-                                vgetq_lane_u32::<1>(ix) as usize
-                            );
-                            pf_ptr!(
-                                *ptrs.ext.get_unchecked(2),
-                                vgetq_lane_u32::<2>(ix) as usize
-                            );
-                        }
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        macro_rules! pf_ctx {
-                            ($a:expr) => {{
-                                let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
-                                state.idx[$a] = idx as u32;
-                                pf_ptr!(*ptrs.ct.get_unchecked($a), idx);
-                            }};
-                        }
-                        pf_ctx!(1);
-                        pf_ctx!(2);
-                        pf_ctx!(3);
-                        pf_ctx!(4);
-                        if next_bit >= 4 {
-                            macro_rules! pf_ext16 {
-                                ($e:expr) => {{
-                                    let idx =
-                                        (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
-                                    state.ext_idx[$e] = idx as u32;
-                                    pf_ptr!(*ptrs.ext.get_unchecked($e), idx);
-                                }};
-                            }
-                            pf_ext16!(0);
-                            pf_ext16!(1);
-                            pf_ext16!(2);
-                        }
-                    }
-                    if EXTRA {
-                        let idx = (ptrs.extra_hash1 ^ ps) as usize;
-                        state.extra_idx[0] = idx as u32;
-                        pf_ptr!(*ptrs.extra.get_unchecked(0), idx);
-                    }
-                }
-            } else {
-                unsafe {
-                    macro_rules! pf_slot {
-                        ($p:expr, $idx:expr) => {{
-                            if !CACHED && !FUSED {
-                                let ptr = ($p as *const u16).add($idx) as *const u32;
-                                crate::tables::prefetch_l1_ptr_nomem(ptr);
-                            }
-                        }};
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    let vps = {
-                        use std::arch::aarch64::*;
-                        vdupq_n_u32(ps)
-                    };
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        use std::arch::aarch64::*;
-                        macro_rules! pf_ptr {
-                            ($p:expr, $idx:expr) => {{
-                                let ptr = ($p as *const u16).add($idx) as *const u32;
-                                crate::tables::prefetch_l1_ptr_nomem(ptr);
-                            }};
-                        }
-                        state.idx[0] = raw;
-                        let i0 = veorq_u32(ptrs.dense_large_v, vps);
-                        vst1q_u32(state.idx.as_mut_ptr().add(1), i0);
-                        let i5 = ptrs.dense_h13 ^ ps;
-                        state.idx[5] = i5 as u32;
-                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<0>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<1>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<2>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<3>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(5), i5 as usize);
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        self.dense_hashes[0] = raw ^ ps;
-                        for a in 0..6usize {
-                            let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
-                            state.idx[a] = idx as u32;
-                            pf_slot!(*ptrs.ct.get_unchecked(a), idx);
-                        }
-                    }
-                    let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
-                    state.ctx5_idx = idx5;
-                    if !CACHED && !FUSED {
-                        crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
-                    }
-                    if EXTRA {
-                        let idx = (self.extra_hashes[2] ^ ps) as usize;
-                        state.extra_idx[2] = idx as u32;
-                        pf_slot!(*ptrs.extra.get_unchecked(2), idx);
-                    }
-                }
-            }
-        }
+        *state = next_state;
     }
 
     #[inline(always)]
@@ -7281,7 +7244,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.prefix = next_prefix;
             self.bitpos = bitpos + 1;
         }
-        let n_mix = if SMALL { 16usize } else { 24usize };
+        let n_mix = if SMALL { 8usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
         let m1 = &mut self.mixer;
         let _ = n_mix;

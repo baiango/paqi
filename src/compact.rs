@@ -9,7 +9,7 @@ pub const SCHED_LARGE: [u8; 16] = [
     254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 251,
 ];
 pub const SCHED_SMALL: [u8; 16] = [
-    255, 255, 254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 253, 251,
+    255, 255, 255, 254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 251,
 ];
 
 pub struct Compact16 {
@@ -1025,6 +1025,62 @@ impl Compact16 {
             }
             let s = *c5.add(idx5);
             *c5.add(idx5) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            let s = *extra.add(idxe);
+            *extra.add(idxe) = Self::update_alt2_value_sched(s, target == 4095, sched);
+        }
+    }
+
+    /// Pointer-based update of six first-level contexts and one extra table.
+    #[inline(always)]
+    pub unsafe fn update_alt2_seven_ptrs(
+        ct: *const *mut u16,
+        extra: *mut u16,
+        idx: *const u32,
+        idxe: usize,
+        target: u16,
+        sched: &[u8; 16],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let p0 = *ct.add(0);
+            let p1 = *ct.add(1);
+            let p2 = *ct.add(2);
+            let p3 = *ct.add(3);
+            let p4 = *ct.add(4);
+            let p5 = *ct.add(5);
+            let i0 = *idx.add(0) as usize;
+            let i1 = *idx.add(1) as usize;
+            let i2 = *idx.add(2) as usize;
+            let i3 = *idx.add(3) as usize;
+            let i4 = *idx.add(4) as usize;
+            let i5 = *idx.add(5) as usize;
+            let z4 = vdup_n_u16(0);
+            let mut lo = vld1_lane_u16::<0>(p0.add(i0), z4);
+            lo = vld1_lane_u16::<1>(p1.add(i1), lo);
+            lo = vld1_lane_u16::<2>(p2.add(i2), lo);
+            lo = vld1_lane_u16::<3>(p3.add(i3), lo);
+            let mut hi = vld1_lane_u16::<0>(p4.add(i4), z4);
+            hi = vld1_lane_u16::<1>(p5.add(i5), hi);
+            hi = vld1_lane_u16::<2>(extra.add(idxe), hi);
+            let s = vcombine_u16(lo, hi);
+            let out = Self::update_alt2_vec(s, target, sched);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, extra.add(idxe), out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for k in 0..6usize {
+                let p = *ct.add(k);
+                let i = *idx.add(k) as usize;
+                let s = *p.add(i);
+                *p.add(i) = Self::update_alt2_value_sched(s, target == 4095, sched);
+            }
             let s = *extra.add(idxe);
             *extra.add(idxe) = Self::update_alt2_value_sched(s, target == 4095, sched);
         }
