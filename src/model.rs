@@ -1964,7 +1964,7 @@ fn tile14_chol_solve<const NF: usize>(
         for i in 0..NF {
             let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
             let mut j = 0;
-            while j <= i {
+            while j < i {
                 let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
                 let mut sum = *augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j));
                 let mut k = 0;
@@ -1979,13 +1979,23 @@ fn tile14_chol_solve<const NF: usize>(
                     sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(ljoff + k), sum);
                     k += 1;
                 }
-                if i == j {
-                    *cp.add(lioff + i) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
-                } else {
-                    *cp.add(lioff + j) = sum / *cp.add(ljoff + j);
-                }
+                *cp.add(lioff + j) = sum / *cp.add(ljoff + j);
                 j += 1;
             }
+            let mut sum = *augp.add(*TILE14_GA_OFF.get_unchecked(i));
+            let mut k = 0;
+            while k + 4 <= i {
+                sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(lioff + k), sum);
+                sum = (-(*cp.add(lioff + k + 1))).mul_add(*cp.add(lioff + k + 1), sum);
+                sum = (-(*cp.add(lioff + k + 2))).mul_add(*cp.add(lioff + k + 2), sum);
+                sum = (-(*cp.add(lioff + k + 3))).mul_add(*cp.add(lioff + k + 3), sum);
+                k += 4;
+            }
+            while k < i {
+                sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(lioff + k), sum);
+                k += 1;
+            }
+            *cp.add(lioff + i) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
         }
         let yp = y.as_mut_ptr() as *mut f64;
         for i in 0..NF {
