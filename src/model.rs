@@ -5649,8 +5649,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($a:expr, $start:expr) => {{
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
-                        let s = *row.add(start);
                         let upper = if BP < 2 {
+                            let s = *row.add(start);
                             let h = 128usize >> BP;
                             if start < 288 - h {
                                 s.wrapping_sub(
@@ -5660,7 +5660,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 s.wrapping_add(*row.add(FLAT_RM_R0_OFF))
                                     .wrapping_sub(*row.add(start + h - 256))
                             }
+                        } else if !SMALL && BP == 7 {
+                            let v = (row.add(start) as *const u32).read_unaligned();
+                            (v as u16).wrapping_sub((v >> 16) as u16)
+                        } else if !SMALL && BP == 6 {
+                            let v = (row.add(start) as *const u64).read_unaligned();
+                            (v as u16).wrapping_sub((v >> 32) as u16)
                         } else if BP >= 8 && bitpos < 2 {
+                            let s = *row.add(start);
                             let end = start + half;
                             if end <= 256 {
                                 s.wrapping_sub(*row.add(end))
@@ -5669,6 +5676,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     .wrapping_sub(*row.add(end - 256))
                             }
                         } else {
+                            let s = *row.add(start);
                             s.wrapping_sub(*row.add(start + half))
                         };
                         rm_upper_put_small!($a, upper);
