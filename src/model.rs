@@ -2554,7 +2554,6 @@ pub struct Model<
     tile14_row_b: Vec<[i32; TILE14_B_LEN]>,
     tile14_ring_a: Vec<i32>,
     tile14_ring_b: Vec<i32>,
-    tile14_cur_feat: [i32; TILE14_B_LEN],
     tile14_cur_t: i32,
     tile14_cur_slot: usize,
     tile14_cur_nf: usize,
@@ -2789,7 +2788,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_row_b: Vec::new(),
             tile14_ring_a: Vec::new(),
             tile14_ring_b: Vec::new(),
-            tile14_cur_feat: [0; TILE14_B_LEN],
             tile14_cur_t: 0,
             tile14_cur_slot: 0,
             tile14_cur_nf: 0,
@@ -4856,14 +4854,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 _ => 26,
             };
             let mut nfe = nf;
-            let fp = if SMALL {
-                self.tile14_cur_feat.as_mut_ptr()
-            } else {
-                unsafe {
-                    let fidx = slot * TILE14_STRIDE
-                        + *self.tile14_row_cnt.get_unchecked(slot) as usize;
-                    self.tile14_feat_buf.as_mut_ptr().add(fidx) as *mut i32
-                }
+            let fp = unsafe {
+                let fidx = slot * TILE14_STRIDE
+                    + *self.tile14_row_cnt.get_unchecked(slot) as usize;
+                self.tile14_feat_buf.as_mut_ptr().add(fidx) as *mut i32
             };
             if c < 3 {
             if SMALL {
@@ -7600,16 +7594,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
                 let idx = slot * TILE14_STRIDE + cnt;
-                if SMALL {
-                    let nfe = self.tile14_cur_nf;
-                    let src = self.tile14_cur_feat.as_ptr();
-                    let dst = self.tile14_feat_buf.as_mut_ptr().add(idx) as *mut i32;
-                    if nfe >= 32 {
-                        std::ptr::copy_nonoverlapping(src, dst, 32);
-                    } else {
-                        std::ptr::copy_nonoverlapping(src, dst, 24);
-                    }
-                }
                 *self.tile14_t_buf.as_mut_ptr().add(idx) =
                     flat_s(byte as i32 - self.tile14_cur_t);
                 *self.tile14_row_cnt.as_mut_ptr().add(slot) = (cnt + 1) as u8;
