@@ -2195,6 +2195,157 @@ impl Mixer {
         }
     }
 
+    /// Width-24 large prediction using a cached first weight row.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn predict_three_n24_cached_a(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        pa: &[std::arch::aarch64::int32x4_t; 6],
+        pb: *const i32,
+        pc: *const i32,
+        inputs: &[i32],
+        squash: &'static [i16; 4096],
+    ) -> (i32, i32, i32) {
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            macro_rules! dot_step {
+                ($i:expr, $j:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let xlo = vget_low_s32(x);
+                    let wa = pa[$j];
+                    let wb = vld1q_s32(pb.add($i));
+                    let wc = vld1q_s32(pc.add($i));
+                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
+                    ahi = vmlal_high_s32(ahi, wa, x);
+                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
+                    bhi = vmlal_high_s32(bhi, wb, x);
+                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
+                    chi = vmlal_high_s32(chi, wc, x);
+                }};
+            }
+            dot_step!(0, 0);
+            dot_step!(4, 1);
+            dot_step!(8, 2);
+            dot_step!(12, 3);
+            dot_step!(16, 4);
+            dot_step!(20, 5);
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn update_three_n24_large_const_cached_a<const SB: i32>(
+        pa: &mut [std::arch::aarch64::int32x4_t; 6],
+        pb: *mut i32,
+        pc: *mut i32,
+        xp: *const i32,
+        ea: i32,
+        eb: i32,
+        ec: i32,
+    ) {
+        use std::arch::aarch64::*;
+        let va = vdupq_n_s32(ea);
+        let vb = vdupq_n_s32(eb);
+        let vc = vdupq_n_s32(ec);
+        macro_rules! upd_step {
+            ($i:expr, $j:expr) => {{
+                let x = vld1q_s32(xp.add($i));
+                let wa = pa[$j];
+                let wb = vld1q_s32(pb.add($i));
+                let wc = vld1q_s32(pc.add($i));
+                let na = vsraq_n_s32::<11>(wa, vmulq_s32(va, x));
+                let nb = vsraq_n_s32::<SB>(wb, vmulq_s32(vb, x));
+                let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                pa[$j] = na;
+                vst1q_s32(pb.add($i), nb);
+                vst1q_s32(pc.add($i), nc);
+            }};
+        }
+        upd_step!(0, 0);
+        upd_step!(4, 1);
+        upd_step!(8, 2);
+        upd_step!(12, 3);
+        upd_step!(16, 4);
+        upd_step!(20, 5);
+    }
+
+    /// Width-24 large update using a cached first weight row.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn update_three_n24_large_shift_cached_a(
+        pa: &mut [std::arch::aarch64::int32x4_t; 6],
+        pb: *mut i32,
+        pc: *mut i32,
+        pr_a: i32,
+        pr_b: i32,
+        pr_c: i32,
+        bit: u32,
+        inputs: &[i32],
+        sb: u32,
+    ) {
+        let target = bit as i32 * 4096;
+        let ea = target - pr_a;
+        let eb = target - pr_b;
+        let ec = target - pr_c;
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            match sb {
+                11 => Self::update_three_n24_large_const_cached_a::<11>(pa, pb, pc, xp, ea, eb, ec),
+                12 => Self::update_three_n24_large_const_cached_a::<12>(pa, pb, pc, xp, ea, eb, ec),
+                13 => Self::update_three_n24_large_const_cached_a::<13>(pa, pb, pc, xp, ea, eb, ec),
+                _ => {
+                    let va = vdupq_n_s32(ea);
+                    let vb = vdupq_n_s32(eb);
+                    let vc = vdupq_n_s32(ec);
+                    let vsb = vdupq_n_s32(-(sb as i32));
+                    macro_rules! upd_step {
+                        ($i:expr, $j:expr) => {{
+                            let x = vld1q_s32(xp.add($i));
+                            let wa = pa[$j];
+                            let wb = vld1q_s32(pb.add($i));
+                            let wc = vld1q_s32(pc.add($i));
+                            let na = vsraq_n_s32::<11>(wa, vmulq_s32(va, x));
+                            let nb = vaddq_s32(wb, vshlq_s32(vmulq_s32(vb, x), vsb));
+                            let nc = vsraq_n_s32::<12>(wc, vmulq_s32(vc, x));
+                            pa[$j] = na;
+                            vst1q_s32(pb.add($i), nb);
+                            vst1q_s32(pc.add($i), nc);
+                        }};
+                    }
+                    upd_step!(0, 0);
+                    upd_step!(4, 1);
+                    upd_step!(8, 2);
+                    upd_step!(12, 3);
+                    upd_step!(16, 4);
+                    upd_step!(20, 5);
+                }
+            }
+        }
+    }
+
     /// Width-24 large update using precomputed weight row pointers.
     #[inline(always)]
     pub fn update_three_n24_large_shift_raw(

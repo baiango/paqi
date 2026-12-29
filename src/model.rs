@@ -6183,16 +6183,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     )
                 }
             } else {
-                Mixer::predict_three_n24_raw(
-                    &mut self.mixer,
-                    mixer_pred,
-                    mixer3,
-                    p1,
-                    p2,
-                    p3,
-                    view,
-                    squash,
-                )
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if SMALL {
+                        Mixer::predict_three_n24_raw(
+                            &mut self.mixer,
+                            mixer_pred,
+                            mixer3,
+                            p1,
+                            p2,
+                            p3,
+                            view,
+                            squash,
+                        )
+                    } else {
+                        Mixer::predict_three_n24_cached_a(
+                            &mut self.mixer,
+                            mixer_pred,
+                            mixer3,
+                            &mix_cache.pa,
+                            p2,
+                            p3,
+                            view,
+                            squash,
+                        )
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let _ = &mix_cache;
+                    Mixer::predict_three_n24_raw(
+                        &mut self.mixer,
+                        mixer_pred,
+                        mixer3,
+                        p1,
+                        p2,
+                        p3,
+                        view,
+                        squash,
+                    )
+                }
             };
             let l3 = st!(pr_c);
             let l0 = st!(pr_a);
@@ -7232,7 +7262,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn update_flat_mixers_nonfused<const SMALL: bool, const BP: usize>(&mut self, bit: u32) {
+    fn update_flat_mixers_nonfused<const SMALL: bool, const BP: usize>(
+        &mut self,
+        bit: u32,
+        mix_cache: &mut FlatMixerCache,
+    ) {
         let bitpos = BP as u32;
         let n_mix = if SMALL { 16usize } else { 24usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
@@ -7252,12 +7286,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pr_a = m1.pr;
             let pr_b = m2.pr;
             let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-            let p1 = self.m1_row;
             let p2 = self.m2_row;
             let p3 = self.m3_row;
-            Mixer::update_three_n24_large_shift_raw(
-                p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
-            );
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = &mix_cache;
+                Mixer::update_three_n24_large_shift_cached_a(
+                    &mut mix_cache.pa, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = &mix_cache;
+                let p1 = self.m1_row;
+                Mixer::update_three_n24_large_shift_raw(
+                    p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+                );
+            }
         }
         let logits = self.flat_logits.as_ptr();
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
@@ -7308,7 +7353,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs();
         let mut state = self.flat_bit_state();
-        let mut mix_cache = FlatMixerCache::zero();
+        let mut mix_cache = if SMALL {
+            FlatMixerCache::zero()
+        } else {
+            self.load_flat_mixer_cache()
+        };
         let mut rm_cache = FlatRmCache::zero();
         let c5_mask = if SMALL {
             0
@@ -7341,7 +7390,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     &ptrs,
                     c5_mask,
                 );
-                self.update_flat_mixers_nonfused::<SMALL, $k>(bit);
+                self.update_flat_mixers_nonfused::<SMALL, $k>(bit, &mut mix_cache);
                 prefix = next_prefix;
                 byte = (byte << 1) | bit as u8;
             }};
@@ -7354,6 +7403,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
+        if !SMALL {
+            self.store_flat_mixer_cache(&mix_cache);
+        }
         byte
     }
 
@@ -7376,7 +7428,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs();
         let mut state = self.flat_bit_state();
-        let mut mix_cache = FlatMixerCache::zero();
+        let mut mix_cache = if self.small28 {
+            FlatMixerCache::zero()
+        } else {
+            self.load_flat_mixer_cache()
+        };
         let mut rm_cache = FlatRmCache::zero();
         let c5_mask = match self.flat_c5_16.as_ref() {
             Some(c5) => c5.mask(),
