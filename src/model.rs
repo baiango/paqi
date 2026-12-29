@@ -2276,7 +2276,7 @@ struct FlatTablePtrs {
 
 /// Cached large-path first mixer weight row across the eight fused bits.
 #[cfg(target_arch = "aarch64")]
-type FlatMixerRow24 = [std::arch::aarch64::int32x4_t; 6];
+type FlatMixerRow24 = [std::arch::aarch64::int32x4_t; 5];
 #[cfg(not(target_arch = "aarch64"))]
 type FlatMixerRow24 = [i32; 1];
 
@@ -2311,7 +2311,7 @@ impl FlatMixerCache {
         unsafe {
             use std::arch::aarch64::*;
             FlatMixerCache {
-                pa: [vdupq_n_s32(0); 6],
+                pa: [vdupq_n_s32(0); 5],
                 m1_base: std::ptr::null_mut(),
                 m2_row: std::ptr::null_mut(),
                 m3_base: std::ptr::null_mut(),
@@ -2734,7 +2734,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut flat_res = CounterTable::with_limit(12, 63);
         let res_slots_ptr = flat_res.slots_ptr_mut();
         let res_update_row = flat_res.update_row_ptr();
-        let mixer_n = if small28 { 8usize } else { 24usize };
+        let mixer_n = if small28 { 8usize } else { 20usize };
         let lr1 = 12u32;
         let mix1_sets = if small28 { 640 } else { 1 };
         let mixer_init = if small28 { 5 } else { 10 };
@@ -6659,26 +6659,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let p1 = if cached_large {
                 unsafe { mix_cache.m1_base }
             } else if BP == 0 {
-                self.mixer.row_ptr_mut(sel, 24)
+                self.mixer.row_ptr_mut(sel, 20)
             } else if BP < 8 {
                 self.m1_row
             } else {
-                self.mixer.row_ptr_mut(sel, 24)
+                self.mixer.row_ptr_mut(sel, 20)
             };
             let p2 = if cached_large {
-                unsafe { mix_cache.m2_row.add(BP * 24) }
+                unsafe { mix_cache.m2_row.add(BP * 20) }
             } else if BP == 0 {
                 let p = unsafe {
-                    self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 24)
+                    self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 20)
                 };
                 if FUSED { mix_cache.m2_row = p; } else { self.m2_row = p; }
                 p
             } else if BP < 8 {
                 let p = unsafe {
                     if FUSED {
-                        mix_cache.m2_row.add(24)
+                        mix_cache.m2_row.add(20)
                     } else {
-                        self.m2_row.add(24)
+                        self.m2_row.add(20)
                     }
                 };
                 if FUSED {
@@ -6689,16 +6689,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p
             } else {
                 let p = unsafe {
-                    self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 24)
+                    self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(sel2, 20)
                 };
                 if !FUSED { self.m2_row = p; }
                 p
             };
             let p3 = if FUSED || CACHED {
-                unsafe { mix_cache.m3_base.add((prefix as usize) * 384) }
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 320) }
             } else {
                 unsafe {
-                    self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 24)
+                    self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 20)
                 }
             };
             #[cfg(target_arch = "aarch64")]
@@ -7231,7 +7231,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.prefix = next_prefix;
             self.bitpos = bitpos + 1;
         }
-        let n_mix = if SMALL { 8usize } else { 24usize };
+        let n_mix = if SMALL { 8usize } else { 20usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
         let m1 = &mut self.mixer;
         let _ = n_mix;
@@ -7332,7 +7332,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let p = self.mixer.row_ptr(0, 24);
+            let p = self.mixer.row_ptr(0, 20);
             let ch_shift = self.ch << 12;
             let left_hi = (self.left_byte as usize) >> 4;
             let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
@@ -7343,7 +7343,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vld1q_s32(p.add(8)),
                     vld1q_s32(p.add(12)),
                     vld1q_s32(p.add(16)),
-                    vld1q_s32(p.add(20)),
                 ],
                 m1_base: std::ptr::null_mut(),
                 m2_row: std::ptr::null_mut(),
@@ -7352,7 +7351,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 24),
+                    .add((ch_shift | left_hi) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
@@ -7378,7 +7377,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 24),
+                    .add((ch_shift | left_hi) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
@@ -7418,18 +7417,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 cache.uses2 = mp.uses_raw_ptr();
                 cache.m2_row = mp
                     .row_base_ptr()
-                    .add(self.sel2_base * 24);
+                    .add(self.sel2_base * 20);
                 #[cfg(target_arch = "aarch64")]
                 {
                     use std::arch::aarch64::*;
-                    let p = self.mixer.row_ptr(0, 24);
+                    let p = self.mixer.row_ptr(0, 20);
                     cache.pa = [
                         vld1q_s32(p),
                         vld1q_s32(p.add(4)),
                         vld1q_s32(p.add(8)),
                         vld1q_s32(p.add(12)),
                         vld1q_s32(p.add(16)),
-                        vld1q_s32(p.add(20)),
                     ];
                 }
                 let ch_shift = self.ch << 12;
@@ -7440,7 +7438,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 24);
+                    .add((ch_shift | left_hi) * 20);
                 cache.mout_base = self
                     .mixer_out
                     .as_ref()
@@ -7467,7 +7465,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 .as_ref()
                 .unwrap()
                 .row_base_ptr()
-                .add(self.sel2_base * 24);
+                .add(self.sel2_base * 20);
         }
         cache.large_s2 = self
             .mixer_pred
@@ -7634,13 +7632,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let p = self.mixer.row_ptr_mut(0, 24);
+            let p = self.mixer.row_ptr_mut(0, 20);
             vst1q_s32(p, cache.pa[0]);
             vst1q_s32(p.add(4), cache.pa[1]);
             vst1q_s32(p.add(8), cache.pa[2]);
             vst1q_s32(p.add(12), cache.pa[3]);
             vst1q_s32(p.add(16), cache.pa[4]);
-            vst1q_s32(p.add(20), cache.pa[5]);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

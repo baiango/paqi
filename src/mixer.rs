@@ -437,11 +437,10 @@ unsafe fn update_three_n24_large_const<const SB: i32>(
     upd_step!(8);
     upd_step!(12);
     upd_step!(16);
-    upd_step!(20);
 }
 
 #[cfg(target_arch = "aarch64")]
-type Row24Cache = [std::arch::aarch64::int32x4_t; 6];
+type Row24Cache = [std::arch::aarch64::int32x4_t; 5];
 #[cfg(not(target_arch = "aarch64"))]
 type Row24Cache = [i32; 1];
 
@@ -761,7 +760,7 @@ impl Mixer {
             let mut dota = 0i64;
             let mut dotb = 0i64;
             let mut dotc = 0i64;
-            for i in 0..24usize {
+            for i in 0..20usize {
                 let x = inputs[i] as i64;
                 dota += (*pa.add(i) as i64) * x;
                 dotb += (*pb.add(i) as i64) * x;
@@ -1671,14 +1670,14 @@ impl Mixer {
         inputs: &[i32],
         squash: &'static [i16; 4096],
     ) -> (i32, i32, i32) {
-        debug_assert!(a.n == 24 && b.n == 24 && c.n == 24 && inputs.len() >= 24);
+        debug_assert!(a.n == 20 && b.n == 20 && c.n == 20 && inputs.len() >= 20);
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let pa = a.w.as_ptr().add(a.sel * 24);
-            let pb = b.w.as_ptr().add(b.sel * 24);
-            let pc = c.w.as_ptr().add(c.sel * 24);
+            let pa = a.w.as_ptr().add(a.sel * 20);
+            let pb = b.w.as_ptr().add(b.sel * 20);
+            let pc = c.w.as_ptr().add(c.sel * 20);
             let mut alo = vdupq_n_s64(0);
             let mut ahi = vdupq_n_s64(0);
             let mut blo = vdupq_n_s64(0);
@@ -1705,8 +1704,7 @@ impl Mixer {
             dot_step!(8);
             dot_step!(12);
             dot_step!(16);
-            dot_step!(20);
-            let da = vaddq_s64(alo, ahi);
+                        let da = vaddq_s64(alo, ahi);
             let db = vaddq_s64(blo, bhi);
             let dc = vaddq_s64(clo, chi);
             let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
@@ -2050,7 +2048,6 @@ impl Mixer {
             dot_step!(8);
             dot_step!(12);
             dot_step!(16);
-            dot_step!(20);
             let da = vaddq_s64(alo, ahi);
             let db = vaddq_s64(blo, bhi);
             let dc = vaddq_s64(clo, chi);
@@ -2613,7 +2610,7 @@ impl Mixer {
         inputs: &[i32],
         sb: u32,
     ) {
-        debug_assert!(a.n == 24 && b.n == 24 && c.n == 24 && inputs.len() >= 24);
+        debug_assert!(a.n == 20 && b.n == 20 && c.n == 20 && inputs.len() >= 20);
         let target = bit as i32 * 4096;
         let ea = target - a.pr;
         let eb = target - b.pr;
@@ -2622,9 +2619,9 @@ impl Mixer {
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let pa = a.w.as_mut_ptr().add(a.sel * 24);
-            let pb = b.w.as_mut_ptr().add(b.sel * 24);
-            let pc = c.w.as_mut_ptr().add(c.sel * 24);
+            let pa = a.w.as_mut_ptr().add(a.sel * 20);
+            let pb = b.w.as_mut_ptr().add(b.sel * 20);
+            let pc = c.w.as_mut_ptr().add(c.sel * 20);
             let va = vdupq_n_s32(ea);
             let vb = vdupq_n_s32(eb);
             let vc = vdupq_n_s32(ec);
@@ -2648,14 +2645,13 @@ impl Mixer {
             upd_step!(8);
             upd_step!(12);
             upd_step!(16);
-            upd_step!(20);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let pa = a.sel * 24;
-            let pb = b.sel * 24;
-            let pc = c.sel * 24;
-            for i in 0..24 {
+            let pa = a.sel * 20;
+            let pb = b.sel * 20;
+            let pc = c.sel * 20;
+            for i in 0..20 {
                 let x = inputs[i];
                 a.w[pa + i] += (ea * x) >> 11;
                 b.w[pb + i] += (eb * x) >> sb;
@@ -2671,7 +2667,7 @@ impl Mixer {
         a: &mut Self,
         b: &mut Self,
         c: &mut Self,
-        pa: &[std::arch::aarch64::int32x4_t; 6],
+        pa: &[std::arch::aarch64::int32x4_t; 5],
         pb: *const i32,
         pc: *const i32,
         inputs: &[i32],
@@ -2706,7 +2702,6 @@ impl Mixer {
             dot_step!(8, 2);
             dot_step!(12, 3);
             dot_step!(16, 4);
-            dot_step!(20, 5);
             let da = vaddq_s64(alo, ahi);
             let db = vaddq_s64(blo, bhi);
             let dc = vaddq_s64(clo, chi);
@@ -2726,7 +2721,7 @@ impl Mixer {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn update_three_n24_large_const_cached_a<const SB: i32>(
-        pa: &mut [std::arch::aarch64::int32x4_t; 6],
+        pa: &mut [std::arch::aarch64::int32x4_t; 5],
         pb: *mut i32,
         pc: *mut i32,
         xp: *const i32,
@@ -2757,14 +2752,13 @@ impl Mixer {
         upd_step!(8, 2);
         upd_step!(12, 3);
         upd_step!(16, 4);
-        upd_step!(20, 5);
     }
 
     /// Width-24 large update using a cached first weight row.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     pub fn update_three_n24_large_shift_cached_a(
-        pa: &mut [std::arch::aarch64::int32x4_t; 6],
+        pa: &mut [std::arch::aarch64::int32x4_t; 5],
         pb: *mut i32,
         pc: *mut i32,
         pr_a: i32,
@@ -2809,8 +2803,7 @@ impl Mixer {
                     upd_step!(8, 2);
                     upd_step!(12, 3);
                     upd_step!(16, 4);
-                    upd_step!(20, 5);
-                }
+                            }
             }
         }
     }
@@ -2864,13 +2857,12 @@ impl Mixer {
                     upd_step!(8);
                     upd_step!(12);
                     upd_step!(16);
-                    upd_step!(20);
                 }
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            for i in 0..24usize {
+            for i in 0..20usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> 11;
                 *pb.add(i) += (eb * x) >> sb;
@@ -3173,17 +3165,6 @@ impl Mixer {
             bhi = vmlal_high_s32(bhi, wb4, x4);
             clo = vmlal_s32(clo, vget_low_s32(wc4), x4lo);
             chi = vmlal_high_s32(chi, wc4, x4);
-            let x5 = vld1q_s32(xp.add(20));
-            let x5lo = vget_low_s32(x5);
-            let wa5 = vld1q_s32(pa.add(20));
-            let wb5 = vld1q_s32(pb.add(20));
-            let wc5 = vld1q_s32(pc.add(20));
-            alo = vmlal_s32(alo, vget_low_s32(wa5), x5lo);
-            ahi = vmlal_high_s32(ahi, wa5, x5);
-            blo = vmlal_s32(blo, vget_low_s32(wb5), x5lo);
-            bhi = vmlal_high_s32(bhi, wb5, x5);
-            clo = vmlal_s32(clo, vget_low_s32(wc5), x5lo);
-            chi = vmlal_high_s32(chi, wc5, x5);
             let da = vaddq_s64(alo, ahi);
             let db = vaddq_s64(blo, bhi);
             let dc = vaddq_s64(clo, chi);
@@ -3202,25 +3183,21 @@ impl Mixer {
             let na2 = vsraq_n_s32::<11>(wa2, vmulq_s32(va, x2));
             let na3 = vsraq_n_s32::<11>(wa3, vmulq_s32(va, x3));
             let na4 = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x4));
-            let na5 = vsraq_n_s32::<11>(wa5, vmulq_s32(va, x5));
             let nc0 = vsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
             let nc1 = vsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
             let nc2 = vsraq_n_s32::<12>(wc2, vmulq_s32(vc, x2));
             let nc3 = vsraq_n_s32::<12>(wc3, vmulq_s32(vc, x3));
             let nc4 = vsraq_n_s32::<12>(wc4, vmulq_s32(vc, x4));
-            let nc5 = vsraq_n_s32::<12>(wc5, vmulq_s32(vc, x5));
             vst1q_s32(pa.add(0), na0);
             vst1q_s32(pa.add(4), na1);
             vst1q_s32(pa.add(8), na2);
             vst1q_s32(pa.add(12), na3);
             vst1q_s32(pa.add(16), na4);
-            vst1q_s32(pa.add(20), na5);
             vst1q_s32(pc.add(0), nc0);
             vst1q_s32(pc.add(4), nc1);
             vst1q_s32(pc.add(8), nc2);
             vst1q_s32(pc.add(12), nc3);
             vst1q_s32(pc.add(16), nc4);
-            vst1q_s32(pc.add(20), nc5);
             match sb {
                 11 => {
                     vst1q_s32(pb.add(0), vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0)));
@@ -3228,7 +3205,6 @@ impl Mixer {
                     vst1q_s32(pb.add(8), vsraq_n_s32::<11>(wb2, vmulq_s32(vb, x2)));
                     vst1q_s32(pb.add(12), vsraq_n_s32::<11>(wb3, vmulq_s32(vb, x3)));
                     vst1q_s32(pb.add(16), vsraq_n_s32::<11>(wb4, vmulq_s32(vb, x4)));
-                    vst1q_s32(pb.add(20), vsraq_n_s32::<11>(wb5, vmulq_s32(vb, x5)));
                 }
                 12 => {
                     vst1q_s32(pb.add(0), vsraq_n_s32::<12>(wb0, vmulq_s32(vb, x0)));
@@ -3236,7 +3212,6 @@ impl Mixer {
                     vst1q_s32(pb.add(8), vsraq_n_s32::<12>(wb2, vmulq_s32(vb, x2)));
                     vst1q_s32(pb.add(12), vsraq_n_s32::<12>(wb3, vmulq_s32(vb, x3)));
                     vst1q_s32(pb.add(16), vsraq_n_s32::<12>(wb4, vmulq_s32(vb, x4)));
-                    vst1q_s32(pb.add(20), vsraq_n_s32::<12>(wb5, vmulq_s32(vb, x5)));
                 }
                 13 => {
                     vst1q_s32(pb.add(0), vsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0)));
@@ -3244,7 +3219,6 @@ impl Mixer {
                     vst1q_s32(pb.add(8), vsraq_n_s32::<13>(wb2, vmulq_s32(vb, x2)));
                     vst1q_s32(pb.add(12), vsraq_n_s32::<13>(wb3, vmulq_s32(vb, x3)));
                     vst1q_s32(pb.add(16), vsraq_n_s32::<13>(wb4, vmulq_s32(vb, x4)));
-                    vst1q_s32(pb.add(20), vsraq_n_s32::<13>(wb5, vmulq_s32(vb, x5)));
                 }
                 _ => {
                     let vsb = vdupq_n_s32(-(sb as i32));
@@ -3253,7 +3227,6 @@ impl Mixer {
                     vst1q_s32(pb.add(8), vaddq_s32(wb2, vshlq_s32(vmulq_s32(vb, x2), vsb)));
                     vst1q_s32(pb.add(12), vaddq_s32(wb3, vshlq_s32(vmulq_s32(vb, x3), vsb)));
                     vst1q_s32(pb.add(16), vaddq_s32(wb4, vshlq_s32(vmulq_s32(vb, x4), vsb)));
-                    vst1q_s32(pb.add(20), vaddq_s32(wb5, vshlq_s32(vmulq_s32(vb, x5), vsb)));
                 }
             }
             (pra, prb, prc)
@@ -3263,7 +3236,7 @@ impl Mixer {
             let mut dota = 0i64;
             let mut dotb = 0i64;
             let mut dotc = 0i64;
-            for i in 0..24usize {
+            for i in 0..20usize {
                 let x = inputs[i] as i64;
                 dota += (*pa.add(i) as i64) * x;
                 dotb += (*pb.add(i) as i64) * x;
@@ -3276,7 +3249,7 @@ impl Mixer {
             let ea = target - pra;
             let eb = target - prb;
             let ec = target - prc;
-            for i in 0..24usize {
+            for i in 0..20usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> 11;
                 *pb.add(i) += (eb * x) >> sb;
@@ -3290,7 +3263,7 @@ impl Mixer {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     pub fn predict_update_three_n24_cached_a(
-        pa: &mut [std::arch::aarch64::int32x4_t; 6],
+        pa: &mut [std::arch::aarch64::int32x4_t; 5],
         pb: *mut i32,
         pc: *mut i32,
         inputs: &[i32],
