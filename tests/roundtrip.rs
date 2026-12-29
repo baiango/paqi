@@ -124,7 +124,7 @@ fn current_format_rejects_legacy_and_unsupported_inputs() {
 #[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
-    for mode in [ColorMode::None, ColorMode::Diff] {
+    for mode in [ColorMode::None, ColorMode::Diff, ColorMode::DiffAlt] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
         color_inverse(&mut t, mode);

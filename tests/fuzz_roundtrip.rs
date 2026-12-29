@@ -53,7 +53,10 @@ fn randomised_flat_top5_roundtrips() {
         );
         if header.kind == 8 {
             assert_eq!(header.flat_mode, codec::CURRENT_FLAT_MODE);
-            assert_eq!(header.color, paqi::ColorMode::Diff);
+            assert!(matches!(
+                header.color,
+                paqi::ColorMode::Diff | paqi::ColorMode::DiffAlt
+            ));
         }
     }
 }
