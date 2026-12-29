@@ -2438,6 +2438,7 @@ struct FlatMixerCache {
     m2_row: *mut i32,
     m3_base: *mut i32,
     mout_base: *mut i32,
+    uses2: *mut u16,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -2447,6 +2448,7 @@ struct FlatMixerCache {
     m2_row: *mut i32,
     m3_base: *mut i32,
     mout_base: *mut i32,
+    uses2: *mut u16,
 }
 
 impl FlatMixerCache {
@@ -2461,6 +2463,7 @@ impl FlatMixerCache {
                 m2_row: std::ptr::null_mut(),
                 m3_base: std::ptr::null_mut(),
                 mout_base: std::ptr::null_mut(),
+                uses2: std::ptr::null_mut(),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -2471,6 +2474,7 @@ impl FlatMixerCache {
                 m2_row: std::ptr::null_mut(),
                 m3_base: std::ptr::null_mut(),
                 mout_base: std::ptr::null_mut(),
+                uses2: std::ptr::null_mut(),
             }
         }
     }
@@ -5815,7 +5819,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vmovl_u16(vget_low_u16(upper_lo)),
                     vmovl_u16(vget_high_u16(upper_lo)),
                 );
-                if CACHED {
+                if CACHED && !SMALL {
                     rm_cache.upper_lo = upper_lo;
                     rm_cache.upper_hi = upper_hi;
                 }
@@ -6026,6 +6030,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 out_sel = shifted | tile_q;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        macro_rules! update_cached_rm_mass {
+            ($bit:expr) => {{
+                if BP < 7 {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let mask = vdupq_n_u32(0u32.wrapping_sub($bit));
+                        let u0 = vmovl_u16(vget_low_u16(upper_lo));
+                        let u1 = vmovl_u16(vget_high_u16(upper_lo));
+                        let m0 = rm_cache.mass[0];
+                        let m1 = rm_cache.mass[1];
+                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                        if ext {
+                            let u2 = vmovl_u16(vget_low_u16(upper_hi));
+                            let m2 = rm_cache.mass[2];
+                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                        }
+                    }
+                }
+            }};
+        }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL {
             if !FUSED && !CACHED {
@@ -6115,6 +6141,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     sh,
                     unsafe { dec.unwrap_unchecked() },
                 );
+                #[cfg(target_arch = "aarch64")]
+                update_cached_rm_mass!(bit);
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
                     bit,
@@ -6283,12 +6311,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
             if CACHED {
-                let s2 = unsafe {
-                    self.mixer_pred
-                        .as_mut()
-                        .unwrap_unchecked()
-                        .bump_use_count_lr_large_at(sel2)
-                };
+                let s2 = Mixer::bump_use_count_lr_large_ptr(mix_cache.uses2, sel2);
                 let bit = Mixer::decode_update_three_n24_n8::<BP>(
                     p1,
                     p2,
@@ -6506,7 +6529,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 use std::arch::aarch64::*;
                 if CACHED {
-                    if BP < 7 {
+                    if !SMALL && BP < 7 {
                         let cache = rm_cache;
                         let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
                         let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
@@ -6977,6 +7000,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .unwrap_unchecked()
                     .row_base_ptr()
                     .add((ch_shift | tile_q) * 8),
+                uses2: std::ptr::null_mut(),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7000,6 +7024,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .unwrap_unchecked()
                     .row_base_ptr()
                     .add((ch_shift | tile_q) * 8),
+                uses2: std::ptr::null_mut(),
             }
         }
     }
@@ -7026,10 +7051,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .row_base_ptr();
             } else {
                 cache.m1_base = self.mixer.row_base_ptr();
-                cache.m2_row = self
-                    .mixer_pred
-                    .as_ref()
-                    .unwrap_unchecked()
+                let mp = self.mixer_pred.as_ref().unwrap_unchecked();
+                cache.uses2 = mp.uses_raw_ptr();
+                cache.m2_row = mp
                     .row_base_ptr()
                     .add(self.sel2_base * 24);
                 #[cfg(target_arch = "aarch64")]

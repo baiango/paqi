@@ -446,6 +446,45 @@ type Row24Cache = [std::arch::aarch64::int32x4_t; 6];
 type Row24Cache = [i32; 1];
 
 impl Mixer {
+    #[inline(always)]
+    pub fn uses_raw_ptr(&self) -> *mut u16 {
+        self.uses.as_ptr() as *mut u16
+    }
+
+    #[inline(always)]
+    pub fn bump_use_count_lr_large_ptr(uses: *mut u16, sel: usize) -> u32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            let sh: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                "mov {sh:w}, #11",
+                "csinc {sh:w}, {sh:w}, {sh:w}, lo",
+                "cmp {c:w}, #1280",
+                "csinc {sh:w}, {sh:w}, {sh:w}, ls",
+                c = out(reg) c,
+                sh = out(reg) sh,
+                p = in(reg) uses,
+                i = in(reg) sel,
+                options(nostack)
+            );
+            sh
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let c = uses.add(sel);
+            if *c < 8193 {
+                *c += 1;
+            }
+            let u = *c as u16;
+            if u <= 1280 { 11 } else if u <= 8192 { 12 } else { 13 }
+        }
+    }
+
     /// Decode-fused small mixer chain: two width-16 gates and the width-5
     /// output gate. The bit is decoded after the output probability and all
     /// weight rows are updated in place without reloading them.
@@ -704,14 +743,8 @@ impl Mixer {
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
-                vst1q_s32(
-                    pout,
-                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
-                );
-                vst1q_s32(
-                    pout.add(4),
-                    vaddq_s32(wout1, vshrq_n_s32::<13>(vmulq_s32(verr, xout1))),
-                );
+                vst1q_s32(pout, vsraq_n_s32::<13>(wout0, vmulq_s32(verr, xout0)));
+                vst1q_s32(pout.add(4), vsraq_n_s32::<13>(wout1, vmulq_s32(verr, xout1)));
                 bit
             } else {
                 let mut xout0 = vdupq_n_s32(0);
@@ -725,10 +758,7 @@ impl Mixer {
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
-                vst1q_s32(
-                    pout,
-                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
-                );
+                vst1q_s32(pout, vsraq_n_s32::<13>(wout0, vmulq_s32(verr, xout0)));
                 bit
             };
             let target = bit as i32 * 4096;
