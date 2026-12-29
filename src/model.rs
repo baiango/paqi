@@ -4323,12 +4323,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ct = self.flat_ct.as_ref().unwrap_unchecked();
             let idx0 = ((raw as u32) & *masks) as usize;
             *self.idx.get_unchecked_mut(0) = idx0 as u32;
-            ct[0].prefetch_premasked(idx0);
+            ct[0].prefetch_premasked::<SMALL>(idx0);
             macro_rules! pf_ctx_dense {
                 ($a:expr, $slot:expr) => {{
                     let idx = ($slot ^ ps) as usize;
                     *self.idx.get_unchecked_mut($a) = idx as u32;
-                    ct.get_unchecked($a).prefetch_premasked(idx);
+                    ct.get_unchecked($a).prefetch_premasked::<SMALL>(idx);
                 }};
             }
             if SMALL {
@@ -4347,19 +4347,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
                 let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
                 self.flat_ctx5_idx = idx5;
-                c5.prefetch_premasked(idx5);
+                c5.prefetch_premasked::<SMALL>(idx5);
             }
             if c == 1 || c == 2 {
                 if SMALL {
                     let idx = (self.extra_hashes[1] ^ ps) as usize;
                     self.extra_idx[0] = idx as u32;
-                    self.extra_ct[0].prefetch_premasked(idx);
+                    self.extra_ct[0].prefetch_premasked::<SMALL>(idx);
                 } else {
                     macro_rules! pf_extra {
                         ($e:expr) => {{
                             let idx = (*self.extra_hashes.get_unchecked($e) ^ ps) as usize;
                             *self.extra_idx.get_unchecked_mut($e) = idx as u32;
-                            self.extra_ct.get_unchecked($e).prefetch_premasked(idx);
+                            self.extra_ct.get_unchecked($e).prefetch_premasked::<SMALL>(idx);
                         }};
                     }
                     pf_extra!(0);
@@ -6416,7 +6416,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     macro_rules! pf_slot {
                         ($p:expr, $idx:expr) => {{
                             let ptr = ($p as *const u16).add($idx) as *const u32;
-                            crate::tables::prefetch_l1_ptr(ptr);
+                            crate::tables::prefetch_l1_ptr_nomem(ptr);
                         }};
                     }
                     self.dense_hashes[0] = raw ^ ps;
@@ -6431,7 +6431,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         macro_rules! pf_ptr {
                             ($p:expr, $idx:expr) => {{
                                 let ptr = ($p as *const u16).add($idx) as *const u32;
-                                crate::tables::prefetch_l1_ptr(ptr);
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }};
                         }
                         let h0 = vld1q_u32(self.dense_hashes.as_ptr());
@@ -6457,7 +6457,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
                     state.ctx5_idx = idx5;
-                    crate::tables::prefetch_l1_ptr(ptrs.c5.add(idx5) as *const u32);
+                    crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
                     if next_bit >= 4 {
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -6465,7 +6465,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             macro_rules! pf_ptr {
                                 ($p:expr, $idx:expr) => {{
                                     let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr(ptr);
+                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
                                 }};
                             }
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
@@ -6491,7 +6491,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             macro_rules! pf_ptr {
                                 ($p:expr, $idx:expr) => {{
                                     let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr(ptr);
+                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
                                 }};
                             }
                             let h = vld1q_u32(self.extra_hashes.as_ptr());

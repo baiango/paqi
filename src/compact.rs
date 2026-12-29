@@ -150,10 +150,14 @@ impl Compact16 {
     }
 
     #[inline(always)]
-    pub fn prefetch_premasked(&self, idx: usize) {
+    pub fn prefetch_premasked<const SMALL: bool>(&self, idx: usize) {
         debug_assert!(idx < self.slots.len());
         let ptr = unsafe { self.slots.as_ptr().add(idx) as *const u32 };
-        crate::tables::prefetch_l1_ptr(ptr);
+        if SMALL {
+            crate::tables::prefetch_l1_ptr(ptr);
+        } else {
+            crate::tables::prefetch_l1_ptr_nomem(ptr);
+        }
     }
 
     #[inline(always)]
