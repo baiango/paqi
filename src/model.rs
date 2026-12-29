@@ -6426,7 +6426,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
-        self.store_flat_bit_state(&state);
         enc.encode_byte_probs(byte, &probs);
     }
 
@@ -6482,7 +6481,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
-        self.store_flat_bit_state(&state);
     }
 
     #[inline(always)]
