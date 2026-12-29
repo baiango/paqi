@@ -482,6 +482,11 @@ impl Mixer {
         unsafe { self.w.as_mut_ptr().add(sel * width) }
     }
 
+    #[inline(always)]
+    pub fn row_base_ptr(&self) -> *mut i32 {
+        self.w.as_ptr() as *mut i32
+    }
+
     /// Prefetch a gate row's usage counters.
     #[inline(always)]
     pub fn prefetch_uses(&self, sel: usize) {
