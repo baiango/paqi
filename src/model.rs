@@ -1653,242 +1653,237 @@ fn tile14_roll_only<const NF: usize>(
     }
 }
 
+/// Deterministic integer Cholesky for the causal tile predictor.
+///
+/// The factor L is held in Q49 (fits in i64 for the tile Gram range).
+/// Product terms keep the top 64 bits of the signed 128-bit product, giving
+/// a Q34 scale for the Gram matrix; this matches f64 accuracy while using
+/// `smulh`-friendly integer arithmetic. Solved vectors use Q40 in i128.
+const TILE14_CHOL_SHIFT: u32 = 49;
+const TILE14_GRAM_SHIFT: u32 = TILE14_CHOL_SHIFT * 2 - 64;
+const TILE14_VEC_SHIFT: u32 = 40;
+const TILE14_RHS_SHIFT: u32 = TILE14_CHOL_SHIFT + TILE14_VEC_SHIFT;
+/// Fixed-point equivalent of the old 1e-6 fallback pivot (Q49).
+const TILE14_FP_PIVOT_MIN: i64 = 562_949_953;
+
+#[inline(always)]
+fn tile14_mulhi(a: i64, b: i64) -> i64 {
+    (((a as i128) * (b as i128)) >> 64) as i64
+}
+
+#[inline(always)]
+fn tile14_make_recip(den: i64) -> (u64, u32) {
+    debug_assert!(den > 0);
+    let d = den as u64;
+    let lz = d.leading_zeros();
+    let bits = 64 - lz;
+    debug_assert!(bits >= 3);
+    let norm = d << lz;
+    if norm == 1u64 << 63 {
+        return (u64::MAX, bits - 1);
+    }
+    let dh = norm >> 32;
+    let mut q1 = (1u64 << 63) / dh;
+    let target95 = 1u128 << 95;
+    while (norm as u128) * (q1 as u128) > target95 {
+        q1 -= 1;
+    }
+    let r0 = q1 << 32;
+    let p = (norm as u128) * (r0 as u128);
+    let err = (1u128 << 127) - p;
+    let e_hi = (err >> 64) as u64;
+    let e_lo = err as u64;
+    let p_lo = (r0 as u128) * (e_lo as u128);
+    let q = (r0 as u128) * (e_hi as u128);
+    let mut r = r0 + (((q + (p_lo >> 64)) >> 63) as u64);
+    let target127 = 1u128 << 127;
+    let mut prod = (r as u128) * (norm as u128);
+    while prod > target127 {
+        r -= 1;
+        prod = (r as u128) * (norm as u128);
+    }
+    let mut rem = target127 - prod;
+    let nd = norm as u128;
+    while rem >= nd {
+        r += 1;
+        rem -= nd;
+    }
+    (r, bits - 1)
+}
+
+/// Divide `abs_sum << 64` by a positive denominator and round to nearest
+/// (ties away from zero) using the precomputed reciprocal.
+#[inline(always)]
+fn tile14_div_shift64(abs_sum: u64, rec: (u64, u32)) -> u64 {
+    debug_assert!(rec.1 >= 1 && rec.1 < 64);
+    let prod = (abs_sum as u128) * (rec.0 as u128);
+    let mut lo = prod as u64;
+    let mut hi = (prod >> 64) as u64;
+    let s = rec.1;
+    let half = 1u64 << (s - 1);
+    let (l2, carry) = lo.overflowing_add(half);
+    lo = l2;
+    hi = hi.wrapping_add(carry as u64);
+    (lo >> s) | (hi << (64 - s))
+}
+
+/// Divide an arbitrary signed i128 by a positive denominator and round to
+/// nearest (ties away from zero), using the same reciprocal representation.
+#[inline(always)]
+fn tile14_div_round(num: i128, rec: (u64, u32)) -> i128 {
+    debug_assert!(rec.1 >= 1 && rec.1 < 64);
+    let neg = num < 0;
+    let n = num.unsigned_abs();
+    let r = rec.0 as u128;
+    let lowp = (n as u64 as u128) * r;
+    let p = ((n >> 64) as u64 as u128) * r + (lowp >> 64);
+    let mut lo = p as u64;
+    let mut hi = (p >> 64) as u64;
+    let s = rec.1;
+    let half = 1u64 << (s - 1);
+    let (l2, carry) = lo.overflowing_add(half);
+    lo = l2;
+    hi = hi.wrapping_add(carry as u64);
+    let q_lo = (hi << (64 - s)) | (lo >> s);
+    let q_hi = hi >> s;
+    let q = ((q_hi as u128) << 64) | (q_lo as u128);
+    if neg { -(q as i128) } else { q as i128 }
+}
+
+#[inline(always)]
+fn tile14_isqrt_round(n: u128) -> u128 {
+    let r = n.isqrt();
+    let lo = n - r * r;
+    let up = r + 1;
+    let hi = up * up - n;
+    if hi < lo { up } else { r }
+}
+
 #[inline(always)]
 fn tile14_chol_solve<const NF: usize>(
-    aug: *const f64,
-    rhs: *const f64,
+    aug: *const i32,
+    rhs: *const i32,
     w_out: &mut [i32],
     shift: i32,
 ) {
-    let mut chol = std::mem::MaybeUninit::<[f64; TILE14_CHOL_LEN]>::uninit();
-    let mut y = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-    let mut wv = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
+    let mut chol = std::mem::MaybeUninit::<[i64; TILE14_CHOL_LEN]>::uninit();
+    let mut inv = std::mem::MaybeUninit::<[(u64, u32); TILE14_MAXF]>::uninit();
+    let mut y = std::mem::MaybeUninit::<[i128; TILE14_MAXF]>::uninit();
+    let mut wv = std::mem::MaybeUninit::<[i128; TILE14_MAXF]>::uninit();
     unsafe {
         let augp = aug;
         let rhsp = rhs;
-        let cp = chol.as_mut_ptr() as *mut f64;
+        let cp = chol.as_mut_ptr() as *mut i64;
+        let invp = inv.as_mut_ptr() as *mut (u64, u32);
         for i in 0..NF {
             let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
             let mut j = 0;
             while j < i {
                 let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
-                let mut sum = *augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j));
+                let mut sum =
+                    (*augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j)) as i64)
+                        << TILE14_GRAM_SHIFT;
                 let mut k = 0;
                 while k + 4 <= j {
-                    sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(ljoff + k), sum);
-                    sum = (-(*cp.add(lioff + k + 1))).mul_add(*cp.add(ljoff + k + 1), sum);
-                    sum = (-(*cp.add(lioff + k + 2))).mul_add(*cp.add(ljoff + k + 2), sum);
-                    sum = (-(*cp.add(lioff + k + 3))).mul_add(*cp.add(ljoff + k + 3), sum);
+                    sum -= tile14_mulhi(*cp.add(lioff + k), *cp.add(ljoff + k));
+                    sum -= tile14_mulhi(*cp.add(lioff + k + 1), *cp.add(ljoff + k + 1));
+                    sum -= tile14_mulhi(*cp.add(lioff + k + 2), *cp.add(ljoff + k + 2));
+                    sum -= tile14_mulhi(*cp.add(lioff + k + 3), *cp.add(ljoff + k + 3));
                     k += 4;
                 }
                 while k < j {
-                    sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(ljoff + k), sum);
+                    sum -= tile14_mulhi(*cp.add(lioff + k), *cp.add(ljoff + k));
                     k += 1;
                 }
-                *cp.add(lioff + j) = sum / *cp.add(ljoff + j);
+                let q = tile14_div_shift64(sum.unsigned_abs(), *invp.add(j));
+                *cp.add(lioff + j) = if sum < 0 { -(q as i64) } else { q as i64 };
                 j += 1;
             }
-            let mut sum = *augp.add(*TILE14_GA_OFF.get_unchecked(i));
+            let mut sum =
+                (*augp.add(*TILE14_GA_OFF.get_unchecked(i)) as i64) << TILE14_GRAM_SHIFT;
             let mut k = 0;
             while k + 4 <= i {
-                sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(lioff + k), sum);
-                sum = (-(*cp.add(lioff + k + 1))).mul_add(*cp.add(lioff + k + 1), sum);
-                sum = (-(*cp.add(lioff + k + 2))).mul_add(*cp.add(lioff + k + 2), sum);
-                sum = (-(*cp.add(lioff + k + 3))).mul_add(*cp.add(lioff + k + 3), sum);
+                let l0 = *cp.add(lioff + k);
+                let l1 = *cp.add(lioff + k + 1);
+                let l2 = *cp.add(lioff + k + 2);
+                let l3 = *cp.add(lioff + k + 3);
+                sum -= tile14_mulhi(l0, l0);
+                sum -= tile14_mulhi(l1, l1);
+                sum -= tile14_mulhi(l2, l2);
+                sum -= tile14_mulhi(l3, l3);
                 k += 4;
             }
             while k < i {
-                sum = (-(*cp.add(lioff + k))).mul_add(*cp.add(lioff + k), sum);
+                let l = *cp.add(lioff + k);
+                sum -= tile14_mulhi(l, l);
                 k += 1;
             }
-            *cp.add(lioff + i) = if sum > 1e-12 { sum.sqrt() } else { 1e-6 };
+            let diag = if sum > 0 {
+                tile14_isqrt_round((sum as u128) << 64) as i64
+            } else {
+                TILE14_FP_PIVOT_MIN
+            };
+            *cp.add(lioff + i) = diag;
+            *invp.add(i) = tile14_make_recip(diag);
         }
-        let yp = y.as_mut_ptr() as *mut f64;
+        let yp = y.as_mut_ptr() as *mut i128;
         for i in 0..NF {
-            let mut sum = *rhsp.add(i);
+            let mut sum = (*rhsp.add(i) as i128) << TILE14_RHS_SHIFT;
             let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
             let mut k = 0;
             while k + 4 <= i {
-                sum = (-(*cp.add(lioff + k))).mul_add(*yp.add(k), sum);
-                sum = (-(*cp.add(lioff + k + 1))).mul_add(*yp.add(k + 1), sum);
-                sum = (-(*cp.add(lioff + k + 2))).mul_add(*yp.add(k + 2), sum);
-                sum = (-(*cp.add(lioff + k + 3))).mul_add(*yp.add(k + 3), sum);
+                sum -= (*cp.add(lioff + k) as i128) * *yp.add(k);
+                sum -= (*cp.add(lioff + k + 1) as i128) * *yp.add(k + 1);
+                sum -= (*cp.add(lioff + k + 2) as i128) * *yp.add(k + 2);
+                sum -= (*cp.add(lioff + k + 3) as i128) * *yp.add(k + 3);
                 k += 4;
             }
             while k < i {
-                sum = (-(*cp.add(lioff + k))).mul_add(*yp.add(k), sum);
+                sum -= (*cp.add(lioff + k) as i128) * *yp.add(k);
                 k += 1;
             }
-            *yp.add(i) = sum / *cp.add(lioff + i);
+            *yp.add(i) = tile14_div_round(sum, *invp.add(i));
         }
-        let wvp = wv.as_mut_ptr() as *mut f64;
+        let wvp = wv.as_mut_ptr() as *mut i128;
         let mut i = NF;
         while i > 0 {
             i -= 1;
-            let mut sum = *yp.add(i);
+            let mut sum = *yp.add(i) << TILE14_CHOL_SHIFT;
             let mut k = i + 1;
             while k + 4 <= NF {
-                sum = (-(*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i))).mul_add(*wvp.add(k), sum);
-                sum = (-(*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i))).mul_add(*wvp.add(k + 1), sum);
-                sum = (-(*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i))).mul_add(*wvp.add(k + 2), sum);
-                sum = (-(*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i))).mul_add(*wvp.add(k + 3), sum);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
+                    * *wvp.add(k);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) as i128)
+                    * *wvp.add(k + 1);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) as i128)
+                    * *wvp.add(k + 2);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) as i128)
+                    * *wvp.add(k + 3);
                 k += 4;
             }
             while k < NF {
-                sum = (-(*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i))).mul_add(*wvp.add(k), sum);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
+                    * *wvp.add(k);
                 k += 1;
             }
-            *wvp.add(i) = sum / *cp.add(*TILE14_CHOL_OFF.get_unchecked(i) + i);
+            *wvp.add(i) = tile14_div_round(sum, *invp.add(i));
         }
-        let scale = (1i64 << shift) as f64;
-        let lo = -(TILE14_CLAMP as f64);
-        let hi = TILE14_CLAMP as f64;
+        let limit = (TILE14_CLAMP as i128) << (TILE14_VEC_SHIFT + 1);
+        let half = 1i128 << (TILE14_VEC_SHIFT - 1);
         let wp = w_out.as_mut_ptr();
         for k in 0..NF {
-            *wp.add(k) = (*wvp.add(k) * scale).round().clamp(lo, hi) as i32;
+            let clamped = (*wvp.add(k)).clamp(-limit, limit);
+            let scaled = clamped << shift;
+            let rounded = if scaled >= 0 {
+                (scaled + half) >> TILE14_VEC_SHIFT
+            } else {
+                -(((-scaled) + half) >> TILE14_VEC_SHIFT)
+            };
+            *wp.add(k) = rounded
+                .clamp(-(TILE14_CLAMP as i128), TILE14_CLAMP as i128)
+                as i32;
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-fn tile14_chol_solve_pair<const NF: usize>(
-    aug_a: *const f64,
-    rhs_a: *const f64,
-    aug_b: *const f64,
-    rhs_b: *const f64,
-    w_a: *mut i32,
-    w_b: *mut i32,
-    shift: i32,
-) {
-    use std::arch::aarch64::*;
-    let mut chol = std::mem::MaybeUninit::<[float64x2_t; TILE14_CHOL_LEN]>::uninit();
-    let mut y = std::mem::MaybeUninit::<[float64x2_t; TILE14_MAXF]>::uninit();
-    let mut wv = std::mem::MaybeUninit::<[float64x2_t; TILE14_MAXF]>::uninit();
-    unsafe {
-        let cp = chol.as_mut_ptr() as *mut float64x2_t;
-        let yp = y.as_mut_ptr() as *mut float64x2_t;
-        let wvp = wv.as_mut_ptr() as *mut float64x2_t;
-        for i in 0..NF {
-            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
-            let mut j = 0;
-            while j < i {
-                let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
-                let off = *TILE14_GA_OFF.get_unchecked(j) + (i - j);
-                let mut sum = vld1q_f64_pair(*aug_a.add(off), *aug_b.add(off));
-                let mut k = 0;
-                while k + 4 <= j {
-                    let v0 = *cp.add(lioff + k);
-                    let r0 = *cp.add(ljoff + k);
-                    sum = vfmaq_f64(sum, vnegq_f64(v0), r0);
-                    let v1 = *cp.add(lioff + k + 1);
-                    let r1 = *cp.add(ljoff + k + 1);
-                    sum = vfmaq_f64(sum, vnegq_f64(v1), r1);
-                    let v2 = *cp.add(lioff + k + 2);
-                    let r2 = *cp.add(ljoff + k + 2);
-                    sum = vfmaq_f64(sum, vnegq_f64(v2), r2);
-                    let v3 = *cp.add(lioff + k + 3);
-                    let r3 = *cp.add(ljoff + k + 3);
-                    sum = vfmaq_f64(sum, vnegq_f64(v3), r3);
-                    k += 4;
-                }
-                while k < j {
-                    let v = *cp.add(lioff + k);
-                    let r = *cp.add(ljoff + k);
-                    sum = vfmaq_f64(sum, vnegq_f64(v), r);
-                    k += 1;
-                }
-                *cp.add(lioff + j) = vdivq_f64(sum, *cp.add(ljoff + j));
-                j += 1;
-            }
-            let off = *TILE14_GA_OFF.get_unchecked(i);
-            let mut sum = vld1q_f64_pair(*aug_a.add(off), *aug_b.add(off));
-            let mut k = 0;
-            while k + 4 <= i {
-                let v0 = *cp.add(lioff + k);
-                sum = vfmaq_f64(sum, vnegq_f64(v0), v0);
-                let v1 = *cp.add(lioff + k + 1);
-                sum = vfmaq_f64(sum, vnegq_f64(v1), v1);
-                let v2 = *cp.add(lioff + k + 2);
-                sum = vfmaq_f64(sum, vnegq_f64(v2), v2);
-                let v3 = *cp.add(lioff + k + 3);
-                sum = vfmaq_f64(sum, vnegq_f64(v3), v3);
-                k += 4;
-            }
-            while k < i {
-                let v = *cp.add(lioff + k);
-                sum = vfmaq_f64(sum, vnegq_f64(v), v);
-                k += 1;
-            }
-            let eps = vdupq_n_f64(1e-12);
-            let small = vdupq_n_f64(1e-6);
-            let root = vsqrtq_f64(sum);
-            let mask = vcgtq_f64(sum, eps);
-            *cp.add(lioff + i) = vbslq_f64(mask, root, small);
-        }
-        for i in 0..NF {
-            let off = *TILE14_GA_OFF.get_unchecked(i);
-            let mut sum = vld1q_f64_pair(*rhs_a.add(i), *rhs_b.add(i));
-            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
-            let mut k = 0;
-            while k + 4 <= i {
-                sum = vfmaq_f64(sum, vnegq_f64(*cp.add(lioff + k)), *yp.add(k));
-                sum = vfmaq_f64(sum, vnegq_f64(*cp.add(lioff + k + 1)), *yp.add(k + 1));
-                sum = vfmaq_f64(sum, vnegq_f64(*cp.add(lioff + k + 2)), *yp.add(k + 2));
-                sum = vfmaq_f64(sum, vnegq_f64(*cp.add(lioff + k + 3)), *yp.add(k + 3));
-                k += 4;
-            }
-            while k < i {
-                sum = vfmaq_f64(sum, vnegq_f64(*cp.add(lioff + k)), *yp.add(k));
-                k += 1;
-            }
-            *yp.add(i) = vdivq_f64(sum, *cp.add(lioff + i));
-        }
-        let mut i = NF;
-        while i > 0 {
-            i -= 1;
-            let mut sum = *yp.add(i);
-            let mut k = i + 1;
-            while k + 4 <= NF {
-                let c0 = *cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i);
-                let c1 = *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i);
-                let c2 = *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i);
-                let c3 = *cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i);
-                sum = vfmaq_f64(sum, vnegq_f64(c0), *wvp.add(k));
-                sum = vfmaq_f64(sum, vnegq_f64(c1), *wvp.add(k + 1));
-                sum = vfmaq_f64(sum, vnegq_f64(c2), *wvp.add(k + 2));
-                sum = vfmaq_f64(sum, vnegq_f64(c3), *wvp.add(k + 3));
-                k += 4;
-            }
-            while k < NF {
-                let c = *cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i);
-                sum = vfmaq_f64(sum, vnegq_f64(c), *wvp.add(k));
-                k += 1;
-            }
-            *wvp.add(i) = vdivq_f64(sum, *cp.add(*TILE14_CHOL_OFF.get_unchecked(i) + i));
-        }
-        let scale = (1i64 << shift) as f64;
-        let losc = -(TILE14_CLAMP as f64);
-        let hisc = TILE14_CLAMP as f64;
-        for k in 0..NF {
-            let v = *wvp.add(k);
-            let a = vgetq_lane_f64::<0>(v);
-            let b = vgetq_lane_f64::<1>(v);
-            *w_a.add(k) =
-                (a * scale).round().clamp(losc, hisc) as i32;
-            *w_b.add(k) =
-                (b * scale).round().clamp(losc, hisc) as i32;
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn vld1q_f64_pair(a: f64, b: f64) -> std::arch::aarch64::float64x2_t {
-    use std::arch::aarch64::*;
-    let mut v = vdupq_n_f64(a);
-    v = vsetq_lane_f64::<1>(b, v);
-    v
 }
 
 const FLAT_RM_ROW: usize = 304;
@@ -2993,15 +2988,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn tile14_build_pool<const NF: usize, const SMALL: bool>(
-        &self,
+    fn tile14_solve_pool<const NF: usize, const SMALL: bool>(
+        &mut self,
         slot: usize,
         ring_base_a: usize,
         ring_base_b: usize,
-        augp: *mut f64,
-        rhsp: *mut f64,
     ) {
-let slots = self.tile14_w.len() / TILE14_B_LEN;
+        let slots = self.tile14_w.len() / TILE14_B_LEN;
         let ncols = slots / 3;
         let ci = slot % 3;
         let tx = slot / 3;
@@ -3011,7 +3004,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
-        let ridge = if SMALL { 40.0 } else { 8.0 };
+        let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
+        let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
+        let ridge = if SMALL { 40i32 } else { 8i32 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -3025,6 +3020,8 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             let ra = right.map(|ns| ((*tot_a.add(ns)).as_ptr(), ring_a.add(ring_base_a + ns * TILE14_GA_LEN)));
             let lb = left.map(|ns| ((*tot_b.add(ns)).as_ptr(), ring_b.add(ring_base_b + ns * TILE14_B_LEN)));
             let rb = right.map(|ns| ((*tot_b.add(ns)).as_ptr(), ring_b.add(ring_base_b + ns * TILE14_B_LEN)));
+            let augp = aug.as_mut_ptr() as *mut i32;
+            let rhsp = rhs.as_mut_ptr() as *mut i32;
             #[cfg(target_arch = "aarch64")]
             {
                 use std::arch::aarch64::*;
@@ -3043,10 +3040,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                 vld1q_s32(tslot_a.add(idx)),
                                 vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
                             );
-                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                            vst1q_f64(augp.add(idx), lo);
-                            vst1q_f64(augp.add(idx + 2), hi);
+                            vst1q_s32(augp.add(idx), own);
                             j += 4;
                         }
                         if j < NF && row_len >= 4 {
@@ -3055,16 +3049,13 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                 vld1q_s32(tslot_a.add(idx)),
                                 vmulq_s32(vld1q_s32(rslot_a.add(idx)), vnw),
                             );
-                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                            vst1q_f64(augp.add(idx), lo);
-                            vst1q_f64(augp.add(idx + 2), hi);
+                            vst1q_s32(augp.add(idx), own);
                         } else {
                             while j < NF {
                                 let idx = off + (j - i);
                                 let own = (*tslot_a.add(idx))
                                     .wrapping_add((*rslot_a.add(idx)).wrapping_mul(2));
-                                *augp.add(idx) = own as f64;
+                                *augp.add(idx) = own;
                                 j += 1;
                             }
                         }
@@ -3076,10 +3067,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             vld1q_s32(tslot_b.add(i)),
                             vmulq_s32(vld1q_s32(rslot_b.add(i)), vnw),
                         );
-                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                        vst1q_f64(rhsp.add(i), lo);
-                        vst1q_f64(rhsp.add(i + 2), hi);
+                        vst1q_s32(rhsp.add(i), own);
                         i += 4;
                     }
                     if i < NF && NF >= 4 {
@@ -3088,15 +3076,12 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             vld1q_s32(tslot_b.add(idx)),
                             vmulq_s32(vld1q_s32(rslot_b.add(idx)), vnw),
                         );
-                        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(own)));
-                        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(own)));
-                        vst1q_f64(rhsp.add(idx), lo);
-                        vst1q_f64(rhsp.add(idx + 2), hi);
+                        vst1q_s32(rhsp.add(idx), own);
                     } else {
                         while i < NF {
                             let own = (*tslot_b.add(i))
                                 .wrapping_add((*rslot_b.add(i)).wrapping_mul(2));
-                            *rhsp.add(i) = own as f64;
+                            *rhsp.add(i) = own;
                             i += 1;
                         }
                     }
@@ -3133,10 +3118,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                 vaddq_s32(c, d)
                             };
                             let acc = vaddq_s32(vmlaq_s32(z, own, vpc), vaddq_s32(lpart, rpart));
-                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
-                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
-                            vst1q_f64(augp.add(idx), lo);
-                            vst1q_f64(augp.add(idx + 2), hi);
+                            vst1q_s32(augp.add(idx), acc);
                         }};
                     }
                     for i in 0..NF {
@@ -3175,7 +3157,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                     } else {
                                         t3.wrapping_add(r3)
                                     });
-                                    *augp.add(idx) = a as f64;
+                                    *augp.add(idx) = a;
                                     j += 1;
                                 }
                             }
@@ -3207,10 +3189,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                 vaddq_s32(c, d)
                             };
                             let acc = vaddq_s32(vmlaq_s32(z, ownb, vpc), vaddq_s32(lpart, rpart));
-                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
-                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
-                            vst1q_f64(rhsp.add(idx), lo);
-                            vst1q_f64(rhsp.add(idx + 2), hi);
+                            vst1q_s32(rhsp.add(idx), acc);
                         }};
                     }
                     let mut ri = 0usize;
@@ -3246,7 +3225,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                                 } else {
                                     t3.wrapping_add(r3)
                                 });
-                                *rhsp.add(i) = ab as f64;
+                                *rhsp.add(i) = ab;
                                 ri += 1;
                             }
                         }
@@ -3290,7 +3269,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             }
                             a
                         };
-                        *augp.add(idx) = acc as f64;
+                        *augp.add(idx) = acc;
                         j += 1;
                     }
                     *augp.add(off) += ridge;
@@ -3324,92 +3303,19 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         }
                         a
                     };
-                    *rhsp.add(i) = accb as f64;
+                    *rhsp.add(i) = accb;
                 }
             }
         }
-    }
-
-    #[inline(always)]
-    fn tile14_solve_pool<const NF: usize, const SMALL: bool>(
-        &mut self,
-        slot: usize,
-        ring_base_a: usize,
-        ring_base_b: usize,
-    ) {
-        let mut aug = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
-        let mut rhs = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let augp = aug.as_mut_ptr() as *mut f64;
-        let rhsp = rhs.as_mut_ptr() as *mut f64;
-        self.tile14_build_pool::<NF, SMALL>(
-            slot, ring_base_a, ring_base_b, augp, rhsp,
-        );
-        let ci = slot % 3;
         let base = slot * TILE14_B_LEN;
         let sh = self.t17_shift[ci];
         tile14_chol_solve::<NF>(
-            augp as *const f64,
-            rhsp as *const f64,
+            aug.as_ptr() as *const i32,
+            rhs.as_ptr() as *const i32,
             &mut self.tile14_w[base..base + TILE14_B_LEN],
             sh,
         );
     }
-
-    #[inline(always)]
-    fn tile14_solve_pool_pair<const NF: usize, const SMALL: bool>(
-        &mut self,
-        slot_a: usize,
-        slot_b: usize,
-        ring_base_a: usize,
-        ring_base_b: usize,
-    ) {
-        debug_assert_eq!(slot_a % 3, slot_b % 3);
-        let mut aug_a = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
-        let mut rhs_a = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let mut aug_b = std::mem::MaybeUninit::<[f64; TILE14_GA_LEN]>::uninit();
-        let mut rhs_b = std::mem::MaybeUninit::<[f64; TILE14_MAXF]>::uninit();
-        let aug_ap = aug_a.as_mut_ptr() as *mut f64;
-        let rhs_ap = rhs_a.as_mut_ptr() as *mut f64;
-        let aug_bp = aug_b.as_mut_ptr() as *mut f64;
-        let rhs_bp = rhs_b.as_mut_ptr() as *mut f64;
-        self.tile14_build_pool::<NF, SMALL>(slot_a, ring_base_a, ring_base_b, aug_ap, rhs_ap);
-        self.tile14_build_pool::<NF, SMALL>(slot_b, ring_base_a, ring_base_b, aug_bp, rhs_bp);
-        let ci = slot_a % 3;
-        let base_a = slot_a * TILE14_B_LEN;
-        let base_b = slot_b * TILE14_B_LEN;
-        let sh = self.t17_shift[ci];
-        #[cfg(target_arch = "aarch64")]
-        {
-            let wp = self.tile14_w.as_mut_ptr();
-            unsafe {
-                tile14_chol_solve_pair::<NF>(
-                    aug_ap as *const f64,
-                    rhs_ap as *const f64,
-                    aug_bp as *const f64,
-                    rhs_bp as *const f64,
-                    wp.add(base_a),
-                    wp.add(base_b),
-                    sh,
-                );
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            tile14_chol_solve::<NF>(
-                aug_ap as *const f64,
-                rhs_ap as *const f64,
-                &mut self.tile14_w[base_a..base_a + TILE14_B_LEN],
-                sh,
-            );
-            tile14_chol_solve::<NF>(
-                aug_bp as *const f64,
-                rhs_bp as *const f64,
-                &mut self.tile14_w[base_b..base_b + TILE14_B_LEN],
-                sh,
-            );
-        }
-    }
-
 
     fn tile14_begin_row<const SMALL: bool>(&mut self, y: usize) {
         let slots = self.tile14_w.len() / TILE14_B_LEN;
@@ -3437,14 +3343,12 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 let ci = slot % 3;
                 let (nf, list) = Self::tile14_nf(ci);
                 let base = slot * TILE14_B_LEN;
-                let scale = (1i64 << self.t17_shift[ci]) as f64;
+                let sh = self.t17_shift[ci];
                 for k in 0..nf {
                     let id = list[k] as usize;
                     let dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
-                    self.tile14_w[base + k] = ((dv as f64) * scale / 256.0)
-                        .round()
-                        .clamp(-(TILE14_CLAMP as f64), TILE14_CLAMP as f64)
-                        as i32;
+                    self.tile14_w[base + k] =
+                        (dv << (sh - 8)).clamp(-TILE14_CLAMP, TILE14_CLAMP);
                 }
             }
             return;
@@ -3519,37 +3423,20 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             }
         }
         if SMALL {
-            if (y as u32 & self.solve_mask[0]) == 0 {
-                let cols = slots / 3;
-                for tx in 0..cols {
-                    let slot = tx * 3;
-                    self.tile14_solve_pool_pair::<24, true>(
-                        slot, slot + 1, ring_base_a, ring_base_b,
-                    );
+            for slot in 0..slots {
+                let ci = slot % 3;
+                let sm = self.solve_mask[ci];
+                if sm != 0 && (y as u32 & sm) != 0 {
+                    continue;
                 }
-                let mut tx = 0usize;
-                while tx + 1 < cols {
-                    let slot = tx * 3 + 2;
-                    self.tile14_solve_pool_pair::<32, true>(
-                        slot, slot + 3, ring_base_a, ring_base_b,
-                    );
-                    tx += 2;
-                }
-                if tx < cols {
-                    let slot = tx * 3 + 2;
-                    self.tile14_solve_pool::<32, true>(slot, ring_base_a, ring_base_b);
+                match ci {
+                    0 | 1 => self.tile14_solve_pool::<24, true>(slot, ring_base_a, ring_base_b),
+                    _ => self.tile14_solve_pool::<32, true>(slot, ring_base_a, ring_base_b),
                 }
             }
         } else {
             let cols = slots / 3;
             let mut tx = (y & 1) ^ 1;
-            while tx + 2 < cols {
-                let a = tx * 3;
-                let b = (tx + 2) * 3;
-                self.tile14_solve_pool_pair::<24, false>(a, b, ring_base_a, ring_base_b);
-                self.tile14_solve_pool_pair::<26, false>(a + 1, b + 1, ring_base_a, ring_base_b);
-                tx += 4;
-            }
             while tx < cols {
                 let slot = tx * 3;
                 self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
@@ -3557,12 +3444,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 tx += 2;
             }
             let mut tx = (3usize.wrapping_add(y)) & 3;
-            while tx + 4 < cols {
-                let a = tx * 3 + 2;
-                let b = (tx + 4) * 3 + 2;
-                self.tile14_solve_pool_pair::<35, false>(a, b, ring_base_a, ring_base_b);
-                tx += 8;
-            }
             while tx < cols {
                 let slot = tx * 3;
                 self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
@@ -8253,6 +8134,31 @@ mod tests {
                     seen1[idx] = true;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tile14_reciprocal_is_exact() {
+        let check = |den: i64| {
+            let (r, s) = tile14_make_recip(den);
+            let bits = 64 - (den as u64).leading_zeros();
+            assert_eq!(s, bits - 1);
+            let expect = ((1u128 << (bits + 63)) / (den as u128)).min(u64::MAX as u128) as u64;
+            assert_eq!(r, expect, "den {den}");
+        };
+        for bits in 3..64u32 {
+            let base = 1i64 << (bits - 1);
+            check(base);
+            check(base + 1);
+            check(((1i64 << bits) - 1).max(base));
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..4096 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let den = ((seed >> 1) as i64).max(1);
+            check(den);
         }
     }
 
