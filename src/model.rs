@@ -2296,6 +2296,10 @@ struct FlatTablePtrs {
     extra: [*mut u16; 3],
     c5: *mut u16,
     ctxa: *mut u16,
+    direct_base: u32,
+    mask0: u32,
+    ctx5_hash: u32,
+    extra_hash1: u32,
 }
 
 /// Per-byte context indices carried in locals across the fused bit steps.
@@ -6051,10 +6055,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if bitpos < 7 {
             let pb = next_prefix & 255;
             let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
-            let raw = self.direct_base | (pb << 8);
+            let raw = ptrs.direct_base | (pb << 8);
             let next_bit = bitpos + 1;
             if SMALL {
-                let mask0 = self.flat_masks[0];
+                let mask0 = ptrs.mask0;
                 unsafe {
                     macro_rules! pf_ptr {
                         ($p:expr, $idx:expr) => {{
@@ -6133,7 +6137,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                     if EXTRA {
-                        let idx = (self.extra_hashes[1] ^ ps) as usize;
+                        let idx = (ptrs.extra_hash1 ^ ps) as usize;
                         state.extra_idx[0] = idx as u32;
                         pf_ptr!(*ptrs.extra.get_unchecked(0), idx);
                     }
@@ -6182,7 +6186,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             pf_slot!(*ptrs.ct.get_unchecked(a), idx);
                         }
                     }
-                    let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
+                    let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
                     state.ctx5_idx = idx5;
                     crate::tables::prefetch_l1_ptr(ptrs.c5.add(idx5) as *const u32);
                     if next_bit >= 4 {
@@ -6354,6 +6358,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             extra: self.extra_mut_ptrs,
             c5: self.c5_slots_mut,
             ctxa: self.ctx_a_slots_mut,
+            direct_base: self.direct_base,
+            mask0: self.flat_masks[0],
+            ctx5_hash: self.flat_ctx5_hash,
+            extra_hash1: self.extra_hashes[1],
         }
     }
 
