@@ -1426,13 +1426,18 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
     w: usize,
     h: usize,
 ) -> Result<(), String> {
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if img.samples.len() < need {
+        return Err("image sample buffer is too short".into());
+    }
+    let samples = img.samples.as_ptr();
     for y in 0..h {
         let row_off = y * w * 3;
         for x in 0..w {
             let px = row_off + x * 3;
             macro_rules! encode_channel {
                 ($c:expr, $extra:expr) => {{
-                    let byte = img.samples[px + $c] as u8;
+                    let byte = unsafe { *samples.add(px + $c) as u8 };
                     model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y);
                     model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
                     model.end_byte_fast::<SMALL, EXT, $c>(byte, x);

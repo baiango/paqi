@@ -327,11 +327,11 @@ const TILE14_CHOL_OFF: [usize; 35] = [
 
 /// Vector integer dot product for a padded 14/17/26-feature tile row.
 #[inline(always)]
-fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
+fn tile14_dot<const NF: usize>(w: *const i32, f: *const i32) -> i32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        let fp = f.as_ptr();
+        let fp = f;
         let mut acc = vdupq_n_s32(0);
         for c in 0..((NF + 3) / 4) {
             let off = c * 4;
@@ -344,7 +344,7 @@ fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
         unsafe {
             let mut d = 0i32;
             for k in 0..NF {
-                d += *w.add(k) * f[k];
+                d += *w.add(k) * *f.add(k);
             }
             d
         }
@@ -356,12 +356,12 @@ fn tile14_dot<const NF: usize>(w: *const i32, f: &[i32; TILE14_B_LEN]) -> i32 {
 #[inline(always)]
 fn tile14_dot4<const NF: usize>(
     w0: *const i32,
-    f: &[i32; TILE14_B_LEN],
+    f: *const i32,
 ) -> [i32; 4] {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        let fp = f.as_ptr();
+        let fp = f;
         let step = 3 * TILE14_B_LEN;
         let w1 = w0.add(2 * step);
         let w2 = w1.add(step);
@@ -395,7 +395,7 @@ fn tile14_dot4<const NF: usize>(
                 let w = w0.add(mul * step);
                 let mut d = 0i32;
                 for k in 0..NF {
-                    d += *w.add(k) * f[k];
+                    d += *w.add(k) * *f.add(k);
                 }
                 out[j] = d;
             }
@@ -4569,10 +4569,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 _ => 26,
             };
             let mut nfe = nf;
+            let feat_buf_ok = !SMALL && slot < self.tile14_row_a.len();
+            let fp = if feat_buf_ok {
+                let fidx = slot * TILE14_STRIDE + self.tile14_row_cnt[slot] as usize;
+                unsafe { self.tile14_feat_buf.as_mut_ptr().add(fidx) as *mut i32 }
+            } else {
+                self.tile14_cur_feat.as_mut_ptr()
+            };
             if c < 3 {
             if SMALL {
                 unsafe {
-                    let fp = self.tile14_cur_feat.as_mut_ptr();
                     *fp.add(0) = flat_s(u as i32 - l32);
                     *fp.add(1) = flat_s(ul as i32 - l32);
                     *fp.add(2) = flat_s(ur as i32 - l32);
@@ -4701,7 +4707,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else {
                 unsafe {
-                    let fp = self.tile14_cur_feat.as_mut_ptr();
                     *fp.add(0) = flat_s(u as i32 - l32);
                     *fp.add(1) = flat_s(ul as i32 - l32);
                     *fp.add(2) = flat_s(ur as i32 - l32);
@@ -4844,9 +4849,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
                     let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, &self.tile14_cur_feat),
-                        1 => tile14_dot4::<26>(base, &self.tile14_cur_feat),
-                        _ => tile14_dot4::<35>(base, &self.tile14_cur_feat),
+                        0 => tile14_dot4::<24>(base, fp),
+                        1 => tile14_dot4::<26>(base, fp),
+                        _ => tile14_dot4::<35>(base, fp),
                     };
                     let bias = 1 << (sh - 1);
                     let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
@@ -4862,15 +4867,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
-                        1 => tile14_dot::<26>(wp, &self.tile14_cur_feat),
-                        _ => tile14_dot::<35>(wp, &self.tile14_cur_feat),
+                        0 => tile14_dot::<24>(wp, fp),
+                        1 => tile14_dot::<26>(wp, fp),
+                        _ => tile14_dot::<35>(wp, fp),
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
-                        1 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
-                        _ => tile14_dot::<32>(wp, &self.tile14_cur_feat),
+                        0 => tile14_dot::<24>(wp, fp),
+                        1 => tile14_dot::<24>(wp, fp),
+                        _ => tile14_dot::<32>(wp, fp),
                     }
                 };
                 self.flat_tile_pred =
@@ -4882,9 +4887,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, &self.tile14_cur_feat),
-                            1 => tile14_dot::<26>(wp, &self.tile14_cur_feat),
-                            _ => tile14_dot::<35>(wp, &self.tile14_cur_feat),
+                            0 => tile14_dot::<24>(wp, fp),
+                            1 => tile14_dot::<26>(wp, fp),
+                            _ => tile14_dot::<35>(wp, fp),
                         };
                         out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
                     };
@@ -5527,7 +5532,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *inp.add(21) = st!(vgetq_lane_s32::<0>(p2i));
                         *inp.add(20) = st!(vgetq_lane_s32::<1>(p2i));
                         *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
-                        if FUSED {
+                        if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
                             vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
                         }
@@ -5537,7 +5542,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                if FUSED {
+                if FUSED && BP < 7 {
                     let n0b = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
                     let n1b = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
                     vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
@@ -6700,8 +6705,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             std::ptr::copy_nonoverlapping(src, dst, 24);
                         }
                     }
-                } else {
-                    self.tile14_feat_buf[idx] = self.tile14_cur_feat;
                 }
                 self.tile14_t_buf[idx] = flat_s(byte as i32 - self.tile14_cur_t);
                 self.tile14_row_cnt[slot] = (cnt + 1) as u8;
