@@ -2357,7 +2357,6 @@ pub struct Model<
     direct_base: u32,
     flat_transfer_act: u8,
     flat_blue_route: u8,
-    flat_sel2_code: u8,
     sel2_base: usize,
     sel3_base: usize,
     out_fine_base: usize,
@@ -2381,8 +2380,6 @@ pub struct Model<
     big_mask: usize,
     flat_res_idx: usize,
     flat_res_base: usize,
-    flat_rescue_base: usize,
-    flat_rescue_base_transfer: usize,
     flat_res: Option<CounterTable>,
     flat_ctx5_hash: u32,
     flat_ctx5_idx: usize,
@@ -2594,7 +2591,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             direct_base: 0,
             flat_transfer_act: 0,
             flat_blue_route: 0,
-            flat_sel2_code: 0,
             sel2_base: 0,
             sel3_base: 0,
             out_fine_base: 0,
@@ -2618,8 +2614,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             big_mask,
             flat_res_idx: 0,
             flat_res_base: 0,
-            flat_rescue_base: 0,
-            flat_rescue_base_transfer: 0,
             flat_res: Some(flat_res),
             flat_ctx5_hash: 0,
             flat_ctx5_idx: 0,
@@ -4552,10 +4546,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
         self.ch = c.min(3);
         self.extra_on = self.ch == 1 || self.ch == 2;
-        let res_act = self.flat_act as usize;
-        self.flat_rescue_base = (self.ch * 32 + res_act) << 5;
-        let res_act_transfer = self.flat_transfer_act as usize;
-        self.flat_rescue_base_transfer = (self.ch * 32 + res_act_transfer) << 5;
         let gate_state = if AUX0 || aux == 0 {
             let raw_high = if RGB3 || channels >= 3 {
                 self.src_cache.raw_high
@@ -5017,7 +5007,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     code = 7;
                 }
             }
-            self.flat_sel2_code = code as u8;
             let act_sel = code >> 1;
             let dep_sel = code & 1;
             let gs = (self.sel_base >> 2) & 3;
@@ -5125,13 +5114,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
-            self.dense_hashes[0] = 0;
             self.dense_hashes[1] = h4;
             self.dense_hashes[2] = h7;
             self.dense_hashes[3] = h8;
             self.dense_hashes[4] = h13;
         } else {
-            self.dense_hashes[0] = 0;
             self.dense_hashes[1] = h4;
             self.dense_hashes[2] = h5;
             self.dense_hashes[3] = h7;
