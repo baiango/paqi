@@ -5097,12 +5097,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         enc_bit: u32,
         prefix: u32,
         next_prefix: u32,
+        tblp: &'static [i16; 4097],
+        tbl: &'static [i16; 4096],
+        squash_in: &'static [i16; 4096],
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
+        let tblp = if SMALL { tblp } else { self.stretch_padded };
+        let tbl = if SMALL { tbl } else { self.stretch_tbl };
         let prefix_byte = prefix & 255;
-        let tblp = self.stretch_padded;
-        let tbl = self.stretch_tbl;
         let mut res_idx_cur = 0usize;
         let mut pd_idx_cur = 0usize;
         macro_rules! st {
@@ -5492,7 +5495,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe { self.mixer3.as_mut().unwrap_unchecked() }.sel = sel3;
                 unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
             }
-            let squash = self.mixer.squash_table();
+            let squash = if SMALL { squash_in } else { self.mixer.squash_table() };
             let p1 = self.mixer.row_ptr_mut(sel, 16);
             let p3 = unsafe {
                 self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
@@ -5588,7 +5591,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         } else {
-            let squash = self.mixer.squash_table();
+            let squash = if SMALL { squash_in } else { self.mixer.squash_table() };
             let p1 = if BP == 0 {
                 self.mixer.row_ptr_mut(sel, 24)
             } else if BP < 8 {
@@ -6141,13 +6144,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let mut probs = [0u16; 8];
         let mut prefix = self.prefix;
+        let tblp = self.stretch_padded;
+        let tbl = self.stretch_tbl;
+        let squash_tbl = self.mixer.squash_table();
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 probs[$k] = self
                     .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
-                        bit, prefix, next_prefix,
+                        bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6173,12 +6179,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
     ) {
         let mut prefix = self.prefix;
+        let tblp = self.stretch_padded;
+        let tbl = self.stretch_tbl;
+        let squash_tbl = self.mixer.squash_table();
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
-                    bit, prefix, next_prefix,
+                    bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6432,22 +6441,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn predict(&mut self) -> i32 {
         let prefix = self.prefix;
+        let tblp = self.stretch_padded;
+        let tbl = self.stretch_tbl;
+        let squash_tbl = self.mixer.squash_table();
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false, false>(0, prefix, 0)
+                self.predict_flat_top5::<true, true, 8, false, false>(
+                    0, prefix, 0, tblp, tbl, squash_tbl,
+                )
             } else {
-                self.predict_flat_top5::<true, false, 8, false, false>(0, prefix, 0)
+                self.predict_flat_top5::<true, false, 8, false, false>(
+                    0, prefix, 0, tblp, tbl, squash_tbl,
+                )
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true, false>(0, prefix, 0)
+                self.predict_flat_top5::<false, true, 8, true, false>(
+                    0, prefix, 0, tblp, tbl, squash_tbl,
+                )
             } else {
-                self.predict_flat_top5::<false, false, 8, true, false>(0, prefix, 0)
+                self.predict_flat_top5::<false, false, 8, true, false>(
+                    0, prefix, 0, tblp, tbl, squash_tbl,
+                )
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false, false>(0, prefix, 0)
+            self.predict_flat_top5::<false, true, 8, false, false>(
+                0, prefix, 0, tblp, tbl, squash_tbl,
+            )
         } else {
-            self.predict_flat_top5::<false, false, 8, false, false>(0, prefix, 0)
+            self.predict_flat_top5::<false, false, 8, false, false>(
+                0, prefix, 0, tblp, tbl, squash_tbl,
+            )
         }
     }
 
