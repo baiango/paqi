@@ -5485,6 +5485,114 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
+    fn prefetch_flat_next<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const EXT: bool,
+    >(
+        &self,
+        bitpos: u32,
+        pb: u8,
+        ptrs: &FlatTablePtrs,
+    ) {
+        let pb = pb as u32;
+        let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+        unsafe {
+            let ct = ptrs.ct.as_ptr();
+            if SMALL {
+                let idx0 = ((ptrs.direct_base | (pb << 8)) as usize) & ptrs.mask0 as usize;
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ct.add(0) as *const u16).add(idx0) as *const u32,
+                );
+                macro_rules! pf_c {
+                    ($a:expr) => {{
+                        let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
+                        crate::tables::prefetch_l1_ptr_nomem(
+                            (*ct.add($a) as *const u16).add(idx) as *const u32,
+                        );
+                    }};
+                }
+                pf_c!(1);
+                pf_c!(2);
+                pf_c!(3);
+                pf_c!(4);
+            } else {
+                macro_rules! pf_c {
+                    ($a:expr) => {{
+                        let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
+                        crate::tables::prefetch_l1_ptr_nomem(
+                            (*ct.add($a) as *const u16).add(idx) as *const u32,
+                        );
+                    }};
+                }
+                pf_c!(1);
+                pf_c!(2);
+                pf_c!(3);
+                pf_c!(4);
+                pf_c!(5);
+                let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
+                crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
+            }
+            if bitpos >= 4 {
+                macro_rules! pf_e {
+                    ($e:expr) => {{
+                        let idx = (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
+                        crate::tables::prefetch_l1_ptr_nomem(
+                            (*ptrs.ext.get_unchecked($e) as *const u16).add(idx)
+                                as *const u32,
+                        );
+                    }};
+                }
+                pf_e!(0);
+                pf_e!(1);
+                pf_e!(2);
+            }
+            if EXTRA {
+                if SMALL {
+                    let idx = (ptrs.extra_hash1 ^ ps) as usize;
+                    crate::tables::prefetch_l1_ptr_nomem(
+                        (*ptrs.extra.get_unchecked(0) as *const u16).add(idx)
+                            as *const u32,
+                    );
+                } else {
+                    macro_rules! pf_x {
+                        ($e:expr) => {{
+                            let idx = (*self.extra_hashes.get_unchecked($e) ^ ps) as usize;
+                            crate::tables::prefetch_l1_ptr_nomem(
+                                (*ptrs.extra.get_unchecked($e) as *const u16).add(idx)
+                                    as *const u32,
+                            );
+                        }};
+                    }
+                    pf_x!(0);
+                    pf_x!(1);
+                    pf_x!(2);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn prefetch_flat_byte<const SMALL: bool, const EXTRA: bool, const EXT: bool>(
+        &self,
+        byte: u8,
+        ptrs: &FlatTablePtrs,
+    ) {
+        let mut prefix = 1u32;
+        let mut k = 0u32;
+        while k < 7 {
+            let bit = ((byte >> (7 - k)) & 1) as u32;
+            prefix = (prefix << 1) | bit;
+            self.prefetch_flat_next::<SMALL, EXTRA, EXT>(
+                k + 1,
+                (prefix & 255) as u8,
+                ptrs,
+            );
+            k += 1;
+        }
+    }
+
+    #[inline(always)]
     fn predict_flat_top5<'a,
         const SMALL: bool,
         const EXTRA: bool,
@@ -5522,6 +5630,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tblp = tblp;
         let tbl = tbl;
         let prefix_byte = prefix & 255;
+        if bitpos < 7 {
+            if CACHED {
+                let p0 = prefix << 1;
+                self.prefetch_flat_next::<SMALL, EXTRA, EXT>(
+                    bitpos + 1, (p0 & 255) as u8, ptrs,
+                );
+                self.prefetch_flat_next::<SMALL, EXTRA, EXT>(
+                    bitpos + 1, ((p0 | 1) & 255) as u8, ptrs,
+                );
+            }
+        }
         let mut res_idx_cur = 0usize;
         let mut res_raw_cur = 0u32;
         let mut pd_idx_cur = 0usize;
@@ -6647,8 +6766,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     macro_rules! pf_ptr {
                         ($p:expr, $idx:expr) => {{
-                            let ptr = ($p as *const u16).add($idx) as *const u32;
-                            crate::tables::prefetch_l1_ptr(ptr);
+                            if !FUSED && !CACHED {
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr(ptr);
+                            }
                         }};
                     }
                     let idx0 = ((raw as u32) & mask0) as usize;
@@ -6731,8 +6852,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     macro_rules! pf_slot {
                         ($p:expr, $idx:expr) => {{
-                            let ptr = ($p as *const u16).add($idx) as *const u32;
-                            crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            if !FUSED && !CACHED {
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            }
                         }};
                     }
                     #[cfg(target_arch = "aarch64")]
@@ -6771,15 +6894,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
                     state.ctx5_idx = idx5;
-                    crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
+                    if !FUSED && !CACHED {
+                        crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
+                    }
                     if next_bit >= 4 {
                         #[cfg(target_arch = "aarch64")]
                         {
                             use std::arch::aarch64::*;
                             macro_rules! pf_ptr {
                                 ($p:expr, $idx:expr) => {{
-                                    let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    if !FUSED && !CACHED {
+                                        let ptr = ($p as *const u16).add($idx) as *const u32;
+                                        crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    }
                                 }};
                             }
                             let h = ptrs.flat_ext_hashes_v;
@@ -6804,8 +6931,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             use std::arch::aarch64::*;
                             macro_rules! pf_ptr {
                                 ($p:expr, $idx:expr) => {{
-                                    let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    if !FUSED && !CACHED {
+                                        let ptr = ($p as *const u16).add($idx) as *const u32;
+                                        crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    }
                                 }};
                             }
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
@@ -7205,7 +7334,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_ctx5_idx = state.ctx5_idx;
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
@@ -7299,6 +7428,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
+        self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -7367,6 +7497,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
+        self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
