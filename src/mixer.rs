@@ -502,9 +502,6 @@ impl Mixer {
         ext_logits: &[i32; 3],
         stretch: &'static [i16; 4096],
         squash: &'static [i16; 4096],
-        sa_exp: u32,
-        sb_exp: u32,
-        out_shift: u32,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u32 {
         debug_assert!(inputs.len() >= 8);
@@ -522,8 +519,6 @@ impl Mixer {
             let x1lo = vget_low_s32(x1);
             let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
             let mut va1 = vmull_high_s32(wa0, x0);
-            let mut va2 = vmull_s32(vget_low_s32(wa1), x1lo);
-            let mut va3 = vmull_high_s32(wa1, x1);
             let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
             let mut vb1 = vmull_high_s32(wb0, x0);
             va0 = vmlal_s32(va0, vget_low_s32(wa1), x1lo);
@@ -537,26 +532,25 @@ impl Mixer {
             let l0 = *stretch.get_unchecked(pra as usize) as i32;
             let l1 = *stretch.get_unchecked(prb as usize) as i32;
             let (p, bit, err) = if BP >= 4 {
-                let w0 = *pout as i64;
-                let w1 = *pout.add(1) as i64;
-                let w2 = *pout.add(2) as i64;
-                let w3 = *pout.add(3) as i64;
-                let w4 = *pout.add(4) as i64;
-                let e0 = ext_logits[0] as i64;
-                let e1 = ext_logits[1] as i64;
-                let e2 = ext_logits[2] as i64;
-                let dot = ((w0 * l0 as i64 + w1 * l1 as i64)
-                    + (w2 * e0 + w3 * e1))
-                    + w4 * e2;
+                let mut xout = vdupq_n_s32(0);
+                xout = vsetq_lane_s32::<0>(l0, xout);
+                xout = vsetq_lane_s32::<1>(l1, xout);
+                xout = vsetq_lane_s32::<2>(ext_logits[0], xout);
+                xout = vsetq_lane_s32::<3>(ext_logits[1], xout);
+                let wout = vld1q_s32(pout);
+                let mut acc = vmull_s32(vget_low_s32(wout), vget_low_s32(xout));
+                acc = vmlal_high_s32(acc, wout, xout);
+                let dot = vaddvq_s64(acc)
+                    + (*pout.add(4) as i64) * (ext_logits[2] as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
-                let sh = out_shift as u32;
-                *pout = (*pout).wrapping_add((err * l0) >> sh);
-                *pout.add(1) = (*pout.add(1)).wrapping_add((err * l1) >> sh);
-                *pout.add(2) = (*pout.add(2)).wrapping_add((err * ext_logits[0]) >> sh);
-                *pout.add(3) = (*pout.add(3)).wrapping_add((err * ext_logits[1]) >> sh);
-                *pout.add(4) = (*pout.add(4)).wrapping_add((err * ext_logits[2]) >> sh);
+                let verr = vdupq_n_s32(err);
+                vst1q_s32(
+                    pout,
+                    vsraq_n_s32::<13>(wout, vmulq_s32(verr, xout)),
+                );
+                *pout.add(4) += (err * ext_logits[2]) >> 13;
                 (p, bit, err)
             } else {
                 let dot = (*pout as i64) * (l0 as i64)
@@ -564,20 +558,20 @@ impl Mixer {
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
-                *pout += (err * l0) >> out_shift;
-                *pout.add(1) += (err * l1) >> out_shift;
+                *pout += (err * l0) >> 13;
+                *pout.add(1) += (err * l1) >> 13;
                 (p, bit, err)
             };
             let _ = (p, err);
             let target = bit as i32 * 4096;
             let ea = target - pra;
             let eb = target - prb;
-            let va = vdupq_n_s32(ea << sa_exp);
-            let vb = vdupq_n_s32(eb << sb_exp);
-            vst1q_s32(pa, vsraq_n_s32::<13>(wa0, vmulq_s32(va, x0)));
-            vst1q_s32(pb, vsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0)));
-            vst1q_s32(pa.add(4), vsraq_n_s32::<13>(wa1, vmulq_s32(va, x1)));
-            vst1q_s32(pb.add(4), vsraq_n_s32::<13>(wb1, vmulq_s32(vb, x1)));
+            let va = vdupq_n_s32(ea);
+            let vb = vdupq_n_s32(eb);
+            vst1q_s32(pa, vsraq_n_s32::<11>(wa0, vmulq_s32(va, x0)));
+            vst1q_s32(pb, vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0)));
+            vst1q_s32(pa.add(4), vsraq_n_s32::<11>(wa1, vmulq_s32(va, x1)));
+            vst1q_s32(pb.add(4), vsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1)));
             bit
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -603,7 +597,7 @@ impl Mixer {
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
                 for i in 0..5usize {
-                    *pout.add(i) += (err * logits[i]) >> out_shift;
+                    *pout.add(i) += (err * logits[i]) >> 13;
                 }
                 (p, bit)
             } else {
@@ -612,8 +606,8 @@ impl Mixer {
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
-                *pout += (err * l0) >> out_shift;
-                *pout.add(1) += (err * l1) >> out_shift;
+                *pout += (err * l0) >> 13;
+                *pout.add(1) += (err * l1) >> 13;
                 (p, bit)
             };
             let _ = p;
@@ -622,8 +616,8 @@ impl Mixer {
             let eb = target - prb;
             for i in 0..8usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> (13 - sa_exp);
-                *pb.add(i) += (eb * x) >> (13 - sb_exp);
+                *pa.add(i) += (ea * x) >> 11;
+                *pb.add(i) += (eb * x) >> 11;
             }
             bit
         }
@@ -872,6 +866,11 @@ impl Mixer {
     #[inline(always)]
     pub fn squash_table(&self) -> &'static [i16; 4096] {
         self.squash_tbl
+    }
+
+    #[inline(always)]
+    pub fn set_squash_table(&mut self, tbl: &'static [i16; 4096]) {
+        self.squash_tbl = tbl;
     }
 
     #[inline(always)]
@@ -2924,8 +2923,6 @@ impl Mixer {
         pb: *mut i32,
         inputs: &[i32],
         bit: u32,
-        sa_exp: u32,
-        sb_exp: u32,
         squash: &'static [i16; 4096],
     ) -> (i32, i32) {
         #[cfg(target_arch = "aarch64")]
@@ -2942,8 +2939,6 @@ impl Mixer {
             let wb1 = vld1q_s32(pb.add(4));
             let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
             let mut va1 = vmull_high_s32(wa0, x0);
-            let mut va2 = vmull_s32(vget_low_s32(wa1), x1lo);
-            let mut va3 = vmull_high_s32(wa1, x1);
             let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
             let mut vb1 = vmull_high_s32(wb0, x0);
             va0 = vmlal_s32(va0, vget_low_s32(wa1), x1lo);
@@ -2955,12 +2950,12 @@ impl Mixer {
             let pra = squash_at(squash, (dota >> 16) as i32);
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let target = bit as i32 * 4096;
-            let ca = vdupq_n_s32((target - pra) << sa_exp);
-            let cb = vdupq_n_s32((target - prb) << sb_exp);
-            vst1q_s32(pa, vsraq_n_s32::<13>(wa0, vmulq_s32(ca, x0)));
-            vst1q_s32(pb, vsraq_n_s32::<13>(wb0, vmulq_s32(cb, x0)));
-            vst1q_s32(pa.add(4), vsraq_n_s32::<13>(wa1, vmulq_s32(ca, x1)));
-            vst1q_s32(pb.add(4), vsraq_n_s32::<13>(wb1, vmulq_s32(cb, x1)));
+            let ca = vdupq_n_s32(target - pra);
+            let cb = vdupq_n_s32(target - prb);
+            vst1q_s32(pa, vsraq_n_s32::<11>(wa0, vmulq_s32(ca, x0)));
+            vst1q_s32(pb, vsraq_n_s32::<11>(wb0, vmulq_s32(cb, x0)));
+            vst1q_s32(pa.add(4), vsraq_n_s32::<11>(wa1, vmulq_s32(ca, x1)));
+            vst1q_s32(pb.add(4), vsraq_n_s32::<11>(wb1, vmulq_s32(cb, x1)));
             (pra, prb)
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -2978,8 +2973,8 @@ impl Mixer {
             let eb = target - prb;
             for i in 0..8usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> (13 - sa_exp);
-                *pb.add(i) += (eb * x) >> (13 - sb_exp);
+                *pa.add(i) += (ea * x) >> 11;
+                *pb.add(i) += (eb * x) >> 11;
             }
             (pra, prb)
         }
@@ -3081,7 +3076,6 @@ impl Mixer {
         e1: i32,
         e2: i32,
         bit: u32,
-        lr_shift: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
         #[cfg(target_arch = "aarch64")]
@@ -3099,10 +3093,8 @@ impl Mixer {
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
-            let vsh = vdupq_n_s32(-(lr_shift as i32));
-            let d = vshlq_s32(vmulq_s32(verr, x), vsh);
-            vst1q_s32(wp, vaddq_s32(w, d));
-            *wp.add(4) += (err * e2) >> lr_shift;
+            vst1q_s32(wp, vsraq_n_s32::<13>(w, vmulq_s32(verr, x)));
+            *wp.add(4) += (err * e2) >> 13;
             pr
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -3115,7 +3107,7 @@ impl Mixer {
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             for i in 0..5usize {
-                *wp.add(i) += (err * logits[i]) >> lr_shift;
+                *wp.add(i) += (err * logits[i]) >> 13;
             }
             pr
         }
@@ -3128,15 +3120,14 @@ impl Mixer {
         l0: i32,
         l1: i32,
         bit: u32,
-        lr_shift: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
         unsafe {
             let dot = (*wp as i64) * (l0 as i64) + (*wp.add(1) as i64) * (l1 as i64);
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
-            *wp += (err * l0) >> lr_shift;
-            *wp.add(1) += (err * l1) >> lr_shift;
+            *wp += (err * l0) >> 13;
+            *wp.add(1) += (err * l1) >> 13;
             pr
         }
     }

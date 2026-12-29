@@ -46,6 +46,39 @@ fn build_stretch_padded() -> [i16; 4097] {
 /// the clamped 1..=4095 stretch lookup without a per-call branch.
 pub static STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_stretch_padded);
 
+fn build_flat_squash() -> [i16; 4096] {
+    let mut t = [0i16; 4096];
+    for (i, slot) in t.iter_mut().enumerate() {
+        let x = i as f64 - 2048.0;
+        let p = 4096.0 / (1.0 + libm::exp(-x / 244.0));
+        *slot = p.round().clamp(1.0, 4095.0) as i16;
+    }
+    t
+}
+
+fn build_flat_stretch() -> [i16; 4096] {
+    let mut t = [0i16; 4096];
+    for (p, slot) in t.iter_mut().enumerate() {
+        let pf = p.clamp(1, 4095) as f64;
+        let x = libm::log(pf / (4096.0 - pf)) * 244.0;
+        *slot = x.round().clamp(-2047.0, 2047.0) as i16;
+    }
+    t
+}
+
+fn build_flat_stretch_padded() -> [i16; 4097] {
+    let stretch = LazyLock::force(&FLAT_STRETCH);
+    let mut t = [0i16; 4097];
+    for i in 0..=4096usize {
+        t[i] = stretch[i.clamp(1, 4095)];
+    }
+    t
+}
+
+pub static FLAT_SQUASH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_squash);
+pub static FLAT_STRETCH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_stretch);
+pub static FLAT_STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_flat_stretch_padded);
+
 /// Map a logit (scaled by 256) to a 12 bit probability.
 #[inline]
 pub fn squash(x: i32) -> i32 {
