@@ -3195,29 +3195,75 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                         *augp.add(off) += ridge;
-                        let t = *tslot_b.add(i);
-                        let r = *rslot_b.add(i);
-                        let ownb = if SMALL {
-                            t.wrapping_add(r.wrapping_mul(2))
+                    }
+                    macro_rules! solve_rhs_vec {
+                        ($idx:expr) => {{
+                            let idx = $idx;
+                            let t = vld1q_s32(tslot_b.add(idx));
+                            let r = vld1q_s32(rslot_b.add(idx));
+                            let ownb = if SMALL {
+                                vaddq_s32(t, vaddq_s32(r, r))
+                            } else {
+                                vaddq_s32(t, r)
+                            };
+                            let a = vld1q_s32(ltb.add(idx));
+                            let b = vld1q_s32(lrb.add(idx));
+                            let lpart = if SMALL {
+                                vaddq_s32(a, vaddq_s32(b, b))
+                            } else {
+                                vaddq_s32(a, b)
+                            };
+                            let c = vld1q_s32(rtb.add(idx));
+                            let d = vld1q_s32(rrb.add(idx));
+                            let rpart = if SMALL {
+                                vaddq_s32(c, vaddq_s32(d, d))
+                            } else {
+                                vaddq_s32(c, d)
+                            };
+                            let acc = vaddq_s32(vmlaq_s32(z, ownb, vpc), vaddq_s32(lpart, rpart));
+                            let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
+                            let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
+                            vst1q_f64(rhsp.add(idx), lo);
+                            vst1q_f64(rhsp.add(idx + 2), hi);
+                        }};
+                    }
+                    let mut ri = 0usize;
+                    while ri + 4 <= NF {
+                        solve_rhs_vec!(ri);
+                        ri += 4;
+                    }
+                    if ri < NF {
+                        if NF >= 4 {
+                            solve_rhs_vec!(NF - 4);
                         } else {
-                            t.wrapping_add(r)
-                        };
-                        let mut ab = pc.wrapping_mul(ownb);
-                        let t2 = *ltb.add(i);
-                        let r2 = *lrb.add(i);
-                        ab = ab.wrapping_add(if SMALL {
-                            t2.wrapping_add(r2.wrapping_mul(2))
-                        } else {
-                            t2.wrapping_add(r2)
-                        });
-                        let t3 = *rtb.add(i);
-                        let r3 = *rrb.add(i);
-                        ab = ab.wrapping_add(if SMALL {
-                            t3.wrapping_add(r3.wrapping_mul(2))
-                        } else {
-                            t3.wrapping_add(r3)
-                        });
-                        *rhsp.add(i) = ab as f64;
+                            while ri < NF {
+                                let i = ri;
+                                let t = *tslot_b.add(i);
+                                let r = *rslot_b.add(i);
+                                let ownb = if SMALL {
+                                    t.wrapping_add(r.wrapping_mul(2))
+                                } else {
+                                    t.wrapping_add(r)
+                                };
+                                let mut ab = pc.wrapping_mul(ownb);
+                                let t2 = *ltb.add(i);
+                                let r2 = *lrb.add(i);
+                                ab = ab.wrapping_add(if SMALL {
+                                    t2.wrapping_add(r2.wrapping_mul(2))
+                                } else {
+                                    t2.wrapping_add(r2)
+                                });
+                                let t3 = *rtb.add(i);
+                                let r3 = *rrb.add(i);
+                                ab = ab.wrapping_add(if SMALL {
+                                    t3.wrapping_add(r3.wrapping_mul(2))
+                                } else {
+                                    t3.wrapping_add(r3)
+                                });
+                                *rhsp.add(i) = ab as f64;
+                                ri += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -7222,7 +7268,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if self.tile14_cur_nf > 0 {
+        if RGB3 || self.tile14_cur_nf > 0 {
             let slot = self.tile14_cur_slot;
             unsafe {
                 let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
