@@ -258,6 +258,16 @@ const fn flat_s(v: i32) -> i32 {
     v as i8 as i32
 }
 
+#[inline(always)]
+fn src_ch0(p: u32) -> u32 {
+    ((p & 0xff).wrapping_sub((p >> 8) & 0xff)) & 0xff
+}
+
+#[inline(always)]
+fn src_ch1(p: u32) -> u32 {
+    (p >> 8) & 0xff
+}
+
 const fn flat_res_mag_lut() -> [u8; 256] {
     let mut out = [0u8; 256];
     let mut a = 0usize;
@@ -2094,7 +2104,7 @@ unsafe fn tile14_solve_yw_wide<const NF: usize>(
     let yp = y.as_mut_ptr() as *mut i128;
     for i in 0..NF {
         let mut sum = (*rhsp.add(i) as i128) << TILE14_RHS_SHIFT;
-        let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
+        let lioff = i * NF;
         let mut k = 0;
         while k + 4 <= i {
             sum -= (*cp.add(lioff + k) as i128) * *yp.add(k);
@@ -2116,17 +2126,14 @@ unsafe fn tile14_solve_yw_wide<const NF: usize>(
         let mut sum = *yp.add(i) << TILE14_CHOL_SHIFT;
         let mut k = i + 1;
         while k + 4 <= NF {
-            sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128) * *wvp.add(k);
-            sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) as i128)
-                * *wvp.add(k + 1);
-            sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) as i128)
-                * *wvp.add(k + 2);
-            sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) as i128)
-                * *wvp.add(k + 3);
+            sum -= (*cp.add(k * NF + i) as i128) * *wvp.add(k);
+            sum -= (*cp.add((k + 1) * NF + i) as i128) * *wvp.add(k + 1);
+            sum -= (*cp.add((k + 2) * NF + i) as i128) * *wvp.add(k + 2);
+            sum -= (*cp.add((k + 3) * NF + i) as i128) * *wvp.add(k + 3);
             k += 4;
         }
         while k < NF {
-            sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128) * *wvp.add(k);
+            sum -= (*cp.add(k * NF + i) as i128) * *wvp.add(k);
             k += 1;
         }
         *wvp.add(i) = tile14_div_round(sum, *invp.add(i));
@@ -2154,7 +2161,7 @@ fn tile14_chol_solve<const NF: usize>(
     w_out: &mut [i32],
     shift: i32,
 ) {
-    let mut chol = std::mem::MaybeUninit::<[i64; TILE14_CHOL_LEN]>::uninit();
+    let mut chol = std::mem::MaybeUninit::<[i64; TILE14_MAXF * TILE14_MAXF]>::uninit();
     let mut inv = std::mem::MaybeUninit::<[(u64, u32); TILE14_MAXF]>::uninit();
     let mut y = std::mem::MaybeUninit::<[i64; TILE14_MAXF]>::uninit();
     let mut wv = std::mem::MaybeUninit::<[i64; TILE14_MAXF]>::uninit();
@@ -2164,10 +2171,10 @@ fn tile14_chol_solve<const NF: usize>(
         let cp = chol.as_mut_ptr() as *mut i64;
         let invp = inv.as_mut_ptr() as *mut (u64, u32);
         for i in 0..NF {
-            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
+            let lioff = i * NF;
             let mut j = 0;
             while j < i {
-                let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
+                let ljoff = j * NF;
                 let mut sum =
                     (*augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j)) as i64)
                         << TILE14_GRAM_SHIFT;
@@ -2218,7 +2225,7 @@ fn tile14_chol_solve<const NF: usize>(
         let mut overflow = false;
         for i in 0..NF {
             let mut sum = (*rhsp.add(i) as i128) << TILE14_RHS_SHIFT;
-            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
+            let lioff = i * NF;
             let mut k = 0;
             while k + 4 <= i {
                 sum -= (*cp.add(lioff + k) as i128) * (*yp.add(k) as i128);
@@ -2246,19 +2253,14 @@ fn tile14_chol_solve<const NF: usize>(
                 let mut sum = (*yp.add(i) as i128) << TILE14_CHOL_SHIFT;
                 let mut k = i + 1;
                 while k + 4 <= NF {
-                    sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
-                        * (*wvp.add(k) as i128);
-                    sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) as i128)
-                        * (*wvp.add(k + 1) as i128);
-                    sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) as i128)
-                        * (*wvp.add(k + 2) as i128);
-                    sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) as i128)
-                        * (*wvp.add(k + 3) as i128);
+                    sum -= (*cp.add(k * NF + i) as i128) * (*wvp.add(k) as i128);
+                    sum -= (*cp.add((k + 1) * NF + i) as i128) * (*wvp.add(k + 1) as i128);
+                    sum -= (*cp.add((k + 2) * NF + i) as i128) * (*wvp.add(k + 2) as i128);
+                    sum -= (*cp.add((k + 3) * NF + i) as i128) * (*wvp.add(k + 3) as i128);
                     k += 4;
                 }
                 while k < NF {
-                    sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
-                        * (*wvp.add(k) as i128);
+                    sum -= (*cp.add(k * NF + i) as i128) * (*wvp.add(k) as i128);
                     k += 1;
                 }
                 let v = tile14_div_round(sum, *invp.add(i));
@@ -3273,7 +3275,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn tile14_solve_pool<const NF: usize, const SMALL: bool>(
         &mut self,
         slot: usize,
@@ -3878,15 +3880,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(0, 0);
                 rm_setup!(1, 1);
                 rm_setup!(2, 2);
-                rm_setup!(3, 3);
                 rm_setup!(4, 4);
                 rm_setup!(5, 6);
-                *bases_p.add(6) = 0;
-                *bases_p.add(7) = 0;
-                *masses_p.add(6) = 0;
-                *masses_p.add(7) = 0;
-                *preds_p.add(6) = 0;
-                *preds_p.add(7) = 0;
             } else {
                 rm_setup!(0, 0);
                 rm_setup!(1, 1);
@@ -4084,7 +4079,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             rm_setup!(2, 2, 4096);
             rm_setup!(3, 3, 6144);
             rm_setup!(4, 4, 8192);
-            rm_setup!(5, 5, 10240);
             rm_setup!(7, 7, 14336);
             rm_setup!(8, 8, 15360);
             rm_setup!(9, 9, 17408);
@@ -4277,14 +4271,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.fill_source_cache::<INT, RGB3>(&f, x, y, interior, l);
         }
         let (pc_cur, pc_left) = if c > 0 {
-            if interior {
-                (
-                    getw(0, 0, c - 1),
-                    getw(-1, 0, c - 1),
-                )
+            let cur = getw(0, 0, c - 1);
+            let left = if INT {
+                let sl = self.src_cache.l;
+                if c == 1 { src_ch0(sl) } else { src_ch1(sl) }
             } else {
-                (getw(0, 0, c - 1), getw(-1, 0, c - 1))
-            }
+                getw(-1, 0, c - 1)
+            };
+            (cur, left)
         } else {
             (l, ul)
         };
@@ -4294,14 +4288,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             0
         };
         let (pc2_cur, pc2_left) = if c > 1 {
-            if interior {
-                (
-                    getw(0, 0, c - 2),
-                    getw(-1, 0, c - 2),
-                )
+            let cur = getw(0, 0, c - 2);
+            let left = if INT {
+                src_ch0(self.src_cache.l)
             } else {
-                (getw(0, 0, c - 2), getw(-1, 0, c - 2))
-            }
+                getw(-1, 0, c - 2)
+            };
+            (cur, left)
         } else {
             (l, ul)
         };
@@ -4465,8 +4458,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let has_prev = c > 0;
         let (pdh, pdv, pdur) = if has_prev {
             let pch = c - 1;
-            let pc_up = getw(0, -1, pch) & 0xff;
-            let pc_ur = getw(1, -1, pch) & 0xff;
+            let pc_up = if INT {
+                let u = self.src_cache.u;
+                if c == 1 { src_ch0(u) } else { src_ch1(u) }
+            } else {
+                getw(0, -1, pch) & 0xff
+            };
+            let pc_ur = if INT {
+                let ur = self.src_cache.ur;
+                if c == 1 { src_ch0(ur) } else { src_ch1(ur) }
+            } else {
+                getw(1, -1, pch) & 0xff
+            };
             (
                 flat_s(pc_cur as i32 - pc_left as i32) as u32,
                 flat_s(pc_cur as i32 - pc_up as i32) as u32,
@@ -4635,16 +4638,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if c == 1 || c == 2 {
             let pch = c - 1;
             let pc_up = if interior {
-                let chn = channels;
-                let idx = ((y - 1) * img.width as usize + x) * chn + pch;
-                unsafe { *img.samples.get_unchecked(idx) as u32 }
+                if INT {
+                    let u = self.src_cache.u;
+                    if c == 1 { src_ch0(u) } else { src_ch1(u) }
+                } else {
+                    let chn = channels;
+                    let idx = ((y - 1) * img.width as usize + x) * chn + pch;
+                    unsafe { *img.samples.get_unchecked(idx) as u32 }
+                }
             } else {
                 getw(0, -1, pch) as u32
             };
             let pc_u = pc_cur & 255;
             let pc_l = pc_left & 255;
             if c == 1 {
-                let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
+                let pc_ur = if INT {
+                    src_ch0(self.src_cache.ur)
+                } else if y > 0 && x + 1 < img.width as usize {
                     getw(1, -1, 0) as u32
                 } else {
                     ur & 255
@@ -4909,11 +4919,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p16 = c8(l32 + green_dd.signum()) as u32;
             }
         }
+        let sc = self.src_cache;
         let up_prev = |pch: usize| -> i32 {
             if interior {
-                let chn = channels;
-                let idx = ((y - 1) * img.width as usize + x) * chn + pch;
-                unsafe { *img.samples.get_unchecked(idx) as i32 }
+                if INT {
+                    let u = sc.u;
+                    if pch == 0 {
+                        src_ch0(u) as i32
+                    } else if pch == 1 {
+                        src_ch1(u) as i32
+                    } else {
+                        let chn = channels;
+                        let idx = ((y - 1) * img.width as usize + x) * chn + pch;
+                        unsafe { *img.samples.get_unchecked(idx) as i32 }
+                    }
+                } else {
+                    let chn = channels;
+                    let idx = ((y - 1) * img.width as usize + x) * chn + pch;
+                    unsafe { *img.samples.get_unchecked(idx) as i32 }
+                }
             } else {
                 getw(0, -1, pch) as i32
             }
@@ -4975,7 +4999,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 best_cost_out = 0;
                 l
             } else {
-                let (g_u, g_ur, g_ul, d_u, d_ur, d_ul) = if interior {
+                let (g_u, g_ur, g_ul, d_u, d_ur, d_ul) = if INT {
+                    let (u, ur, ul) = (sc.u, sc.ur, sc.ul);
+                    (
+                        src_ch1(u) as i32,
+                        src_ch1(ur) as i32,
+                        src_ch1(ul) as i32,
+                        src_ch0(u) as i32,
+                        src_ch0(ur) as i32,
+                        src_ch0(ul) as i32,
+                    )
+                } else if interior {
                     let chn = channels;
                     let row = ((y - 1) * img.width as usize + x) * chn;
                     unsafe {
@@ -5142,7 +5176,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
@@ -5159,7 +5193,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(19) = flat_s(c2ur - c2l);
                             *fp.add(20) = flat_s(c2ll - c2l);
                             *fp.add(21) = flat_s(uul as i32 - l32);
-                            let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
+                            let pc_ur = if INT {
+                                src_ch0(self.src_cache.ur) as i32
+                            } else if y > 0 && x + 1 < img.width as usize {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) {
@@ -5174,7 +5210,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
                             *fp.add(11) = flat_s(pc_left as i32 - l32);
                             *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
@@ -5185,8 +5221,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
                             *fp.add(14) = flat_s(pc2_left as i32 - l32);
                             *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
-                            let p2_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
-                            let p2_up = if (INT || y > 0) { getw(0, -1, 0) as i32 } else { 0 };
+                            let p2_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = pc2_up;
                             *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
                             *fp.add(25) = flat_s(p2_up - p2_ul);
                             let sc = self.src_cache;
@@ -5208,7 +5244,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
-                            let rmin_g_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
+                            let rmin_g_ur = if INT {
+                                src_ch0(self.src_cache.ur) as i32
+                            } else if y > 0 && x + 1 < img.width as usize {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             *fp.add(29) = flat_s(rmin_g_lul - pc2_left as i32);
@@ -5266,7 +5304,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         1 => {
                             let pc_up = up_prev(0);
-                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                            let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             let c2l = ((((self.src_cache.l >> 16) & 255)
                                 - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
@@ -5277,7 +5315,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let c2ur = ((((self.src_cache.ur >> 16) & 255)
                                 - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
                             let pc_l = if (INT || x > 0) { getw(-1, 0, 0) as i32 } else { 0 };
-                            let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
+                            let pc_ur = if INT {
+                                src_ch0(self.src_cache.ur) as i32
+                            } else if y > 0 && x + 1 < img.width as usize {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
@@ -5303,23 +5343,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         _ => {
                             let pc_up = up_prev(1);
-                            let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
+                            let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
                             let pc2_up = up_prev(0);
-                            let p2_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
-                            let p2_up = if (INT || y > 0) { getw(0, -1, 0) as i32 } else { 0 };
+                            let p2_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
+                            let p2_up = pc2_up;
                             let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
                             let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
                             let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
                             let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
                             let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            let g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
+                            let g_l = if INT { src_ch1(self.src_cache.l) as i32 } else if x > 0 { getw(-1, 0, 1) as i32 } else { 0 };
                             let g_lll = if (INT || x >= 3) { getw(-3, 0, 1) as i32 } else { 0 };
-                            let rmin_g_l = if (INT || x > 0) { getw(-1, 0, 0) as i32 } else { 0 };
+                            let rmin_g_l = if INT { src_ch0(self.src_cache.l) as i32 } else if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
                             let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
-                            let rmin_g_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
+                            let rmin_g_ur = if INT {
+                                src_ch0(self.src_cache.ur) as i32
+                            } else if y > 0 && x + 1 < img.width as usize {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             let g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
@@ -5978,7 +6020,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         sel2_base: usize,
         state: &mut FlatBitState,
         ptrs: &FlatTablePtrs,
-        c5_mask: usize,
         mix_cache: &mut FlatMixerCache,
         rm_cache: &mut FlatRmCache,
         dec: Option<&'a mut crate::arith::Decoder<'_>>,
@@ -6071,7 +6112,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bias_pos = if SMALL { 5usize } else { 7usize };
         let res_pos = bias_pos + 1;
         let rm_base = bias_pos + 2;
-        let extra_base = if SMALL { 14usize } else { 17usize };
         if !SMALL {
             let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
@@ -6608,7 +6648,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     res_upd,
                     state,
                     ptrs,
-                    c5_mask,
                     rm_cache,
                 );
             }
@@ -6654,7 +6693,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     res_upd,
                     state,
                     ptrs,
-                    c5_mask,
                     rm_cache,
                 );
                 bit as i32
@@ -6804,7 +6842,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     res_upd,
                     state,
                     ptrs,
-                    c5_mask,
                     rm_cache,
                 );
             }
@@ -6836,7 +6873,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     res_upd,
                     state,
                     ptrs,
-                    c5_mask,
                     rm_cache,
                 );
                 bit as i32
@@ -6945,7 +6981,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         res_upd: *const u32,
         state: &mut FlatBitState,
         ptrs: &FlatTablePtrs,
-        c5_mask: usize,
         rm_cache: &mut FlatRmCache,
     ) {
         let target = bit as i32 * 65535;
@@ -7348,10 +7383,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ptrs = self.flat_table_ptrs();
             let mut state = self.flat_bit_state();
             let mut rm_cache = FlatRmCache::zero();
-            let c5_mask = match self.flat_c5_16.as_ref() {
-                Some(c5) => c5.mask(),
-                None => 0,
-            };
             self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false>(
                 bit,
                 bitpos,
@@ -7363,7 +7394,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.res_update_row,
                 &mut state,
                 &ptrs,
-                c5_mask,
                 &mut rm_cache,
             );
             self.store_flat_bit_state(&state);
@@ -7761,18 +7791,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut state = self.flat_bit_state();
         let mut mix_cache = self.load_flat_decode_mixer_cache::<SMALL>();
         let mut rm_cache = self.load_flat_rm_cache_decode::<SMALL>();
-        let c5_mask = if SMALL {
-            0
-        } else {
-            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
-        };
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
                     Some(&mut *dec),
                 ) as u32;
                 prefix = (prefix << 1) | bit;
@@ -7826,11 +7851,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.load_flat_rm_r0_only()
         };
-        let c5_mask = if SMALL {
-            0
-        } else {
-            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
-        };
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -7841,7 +7861,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                        &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                        &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -7895,11 +7915,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.load_flat_rm_r0_only()
         };
-        let c5_mask = if SMALL {
-            0
-        } else {
-            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
-        };
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -7909,7 +7924,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -8190,24 +8205,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.load_flat_mixer_cache()
         };
         let mut rm_cache = self.load_flat_rm_r0_only();
-        let c5_mask = match self.flat_c5_16.as_ref() {
-            Some(c5) => c5.mask(),
-            None => 0,
-        };
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             }
         } else if self.use_ext {
@@ -8216,14 +8227,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             }
         } else if self.extra_on {
@@ -8231,14 +8242,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache, None,
+                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
             )
         }
     }
