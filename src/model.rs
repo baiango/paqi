@@ -311,6 +311,7 @@ const TILE14_F2: [u8; 26] = [
 ];
 const TILE14_DEFAULT: [i32; 8] = [88, -48, 44, -4, 0, -40, 0, -18];
 const TILE14_GA_LEN: usize = 684;
+static TILE14_ZERO: [i32; TILE14_GA_LEN] = [0; TILE14_GA_LEN];
 const TILE14_B_LEN: usize = 36;
 const TILE14_CHOL_LEN: usize = 630;
 const TILE14_GA_OFF: [usize; 35] = [
@@ -2940,8 +2941,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     let vpc = vdupq_n_s32(pc);
                     let z = vdupq_n_s32(0);
-                    let lv_a = la.map(|(tp, rp)| (tp, rp));
-                    let rv_a = ra.map(|(tp, rp)| (tp, rp));
+                    let zp = TILE14_ZERO.as_ptr();
+                    let (lta, lra) = la.unwrap_or((zp, zp));
+                    let (rta, rra) = ra.unwrap_or((zp, zp));
+                    let (ltb, lrb) = lb.unwrap_or((zp, zp));
+                    let (rtb, rrb) = rb.unwrap_or((zp, zp));
                     for i in 0..NF {
                         let off = *TILE14_GA_OFF.get_unchecked(i);
                         let len = NF - i;
@@ -2955,27 +2959,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else {
                                 vaddq_s32(ta, ra_)
                             };
-                            let mut acc = vmlaq_s32(z, own, vpc);
-                            if let Some((tp, rp)) = lv_a {
-                                let a = vld1q_s32(tp.add(idx));
-                                let b = vld1q_s32(rp.add(idx));
-                                let part = if SMALL {
-                                    vaddq_s32(a, vaddq_s32(b, b))
-                                } else {
-                                    vaddq_s32(a, b)
-                                };
-                                acc = vaddq_s32(acc, part);
-                            }
-                            if let Some((tp, rp)) = rv_a {
-                                let a = vld1q_s32(tp.add(idx));
-                                let b = vld1q_s32(rp.add(idx));
-                                let part = if SMALL {
-                                    vaddq_s32(a, vaddq_s32(b, b))
-                                } else {
-                                    vaddq_s32(a, b)
-                                };
-                                acc = vaddq_s32(acc, part);
-                            }
+                            let a = vld1q_s32(lta.add(idx));
+                            let b = vld1q_s32(lra.add(idx));
+                            let lpart = if SMALL {
+                                vaddq_s32(a, vaddq_s32(b, b))
+                            } else {
+                                vaddq_s32(a, b)
+                            };
+                            let c = vld1q_s32(rta.add(idx));
+                            let d = vld1q_s32(rra.add(idx));
+                            let rpart = if SMALL {
+                                vaddq_s32(c, vaddq_s32(d, d))
+                            } else {
+                                vaddq_s32(c, d)
+                            };
+                            let acc = vaddq_s32(vmlaq_s32(z, own, vpc), vaddq_s32(lpart, rpart));
                             let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc)));
                             let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(acc)));
                             vst1q_f64(augp.add(idx), lo);
@@ -2992,24 +2990,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 t.wrapping_add(r)
                             };
                             let mut a = pc.wrapping_mul(own);
-                            if let Some((tp, rp)) = la {
-                                let t2 = *tp.add(idx);
-                                let r2 = *rp.add(idx);
-                                a = a.wrapping_add(if SMALL {
-                                    t2.wrapping_add(r2.wrapping_mul(2))
-                                } else {
-                                    t2.wrapping_add(r2)
-                                });
-                            }
-                            if let Some((tp, rp)) = ra {
-                                let t2 = *tp.add(idx);
-                                let r2 = *rp.add(idx);
-                                a = a.wrapping_add(if SMALL {
-                                    t2.wrapping_add(r2.wrapping_mul(2))
-                                } else {
-                                    t2.wrapping_add(r2)
-                                });
-                            }
+                            let t2 = *lta.add(idx);
+                            let r2 = *lra.add(idx);
+                            a = a.wrapping_add(if SMALL {
+                                t2.wrapping_add(r2.wrapping_mul(2))
+                            } else {
+                                t2.wrapping_add(r2)
+                            });
+                            let t3 = *rta.add(idx);
+                            let r3 = *rra.add(idx);
+                            a = a.wrapping_add(if SMALL {
+                                t3.wrapping_add(r3.wrapping_mul(2))
+                            } else {
+                                t3.wrapping_add(r3)
+                            });
                             *augp.add(idx) = a as f64;
                             j += 1;
                         }
@@ -3022,24 +3016,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             t.wrapping_add(r)
                         };
                         let mut ab = pc.wrapping_mul(ownb);
-                        if let Some((tp, rp)) = lb {
-                            let t2 = *tp.add(i);
-                            let r2 = *rp.add(i);
-                            ab = ab.wrapping_add(if SMALL {
-                                t2.wrapping_add(r2.wrapping_mul(2))
-                            } else {
-                                t2.wrapping_add(r2)
-                            });
-                        }
-                        if let Some((tp, rp)) = rb {
-                            let t2 = *tp.add(i);
-                            let r2 = *rp.add(i);
-                            ab = ab.wrapping_add(if SMALL {
-                                t2.wrapping_add(r2.wrapping_mul(2))
-                            } else {
-                                t2.wrapping_add(r2)
-                            });
-                        }
+                        let t2 = *ltb.add(i);
+                        let r2 = *lrb.add(i);
+                        ab = ab.wrapping_add(if SMALL {
+                            t2.wrapping_add(r2.wrapping_mul(2))
+                        } else {
+                            t2.wrapping_add(r2)
+                        });
+                        let t3 = *rtb.add(i);
+                        let r3 = *rrb.add(i);
+                        ab = ab.wrapping_add(if SMALL {
+                            t3.wrapping_add(r3.wrapping_mul(2))
+                        } else {
+                            t3.wrapping_add(r3)
+                        });
                         *rhsp.add(i) = ab as f64;
                     }
                 }
