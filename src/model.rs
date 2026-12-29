@@ -5720,16 +5720,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         .bump_use_count_lr_out_small_at(out_sel)
                 };
                 let pr = if bitpos >= 4 {
-                    let logits = [
-                        st!(pr_a),
-                        st!(pr_b),
-                        ext_logits[0],
-                        ext_logits[1],
-                        ext_logits[2],
-                    ];
-                    Mixer::predict_update_n5_raw(
-                        mout_row, &logits, enc_bit, sh, squash,
-                    )
+                    unsafe {
+                        let lp = self.flat_logits.as_mut_ptr();
+                        *lp = st!(pr_a);
+                        *lp.add(1) = st!(pr_b);
+                        *lp.add(2) = ext_logits[0];
+                        *lp.add(3) = ext_logits[1];
+                        *lp.add(4) = ext_logits[2];
+                        let logits = std::slice::from_raw_parts(lp, 5);
+                        Mixer::predict_update_n5_raw(
+                            mout_row, logits, enc_bit, sh, squash,
+                        )
+                    }
                 } else {
                     let logits = [st!(pr_a), st!(pr_b)];
                     Mixer::predict_update_n5_lo2_raw(

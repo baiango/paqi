@@ -2424,7 +2424,7 @@ impl Mixer {
     #[inline(always)]
     pub fn predict_update_n5_raw(
         wp: *mut i32,
-        logits: &[i32; 5],
+        logits: &[i32],
         bit: u32,
         lr_shift: u32,
         squash: &'static [i16; 4096],
