@@ -7703,21 +7703,24 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
-        let pf_p1 = 2u32 | (((byte >> 7) & 1) as u32);
-        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
-            pf_p1, 1, pd_base, &ptrs,
-        );
+        let mut pf_p = 2u32 | (((byte >> 7) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 1, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 6) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 2, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 5) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 3, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 4) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 4, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 3) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 5, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 2) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 6, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 1) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 7, pd_base, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                if $k <= 5 {
-                    let np2 = (next_prefix << 1)
-                        | (((byte >> (6 - $k)) & 1) as u32);
-                    self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
-                        np2, ($k as u32) + 2, pd_base, &ptrs,
-                    );
-                }
                 probs[$k] = self
                     .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
@@ -7782,21 +7785,24 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
-        let pf_p1 = 2u32 | (((byte >> 7) & 1) as u32);
-        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
-            pf_p1, 1, pd_base, &ptrs,
-        );
+        let mut pf_p = 2u32 | (((byte >> 7) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 1, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 6) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 2, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 5) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 3, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 4) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 4, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 3) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 5, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 2) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 6, pd_base, &ptrs);
+        pf_p = (pf_p << 1) | (((byte >> 1) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(pf_p, 7, pd_base, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                if $k <= 5 {
-                    let np2 = (next_prefix << 1)
-                        | (((byte >> (6 - $k)) & 1) as u32);
-                    self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
-                        np2, ($k as u32) + 2, pd_base, &ptrs,
-                    );
-                }
                 let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
