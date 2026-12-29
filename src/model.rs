@@ -5033,8 +5033,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.flat_tile_pred as u8
         };
-        self.prefix = 1;
-        self.bitpos = 0;
+        if !(RGB3 && SMALL) {
+            self.prefix = 1;
+            self.bitpos = 0;
+        }
     }
 
     /// Lightweight start for a byte whose eight bits are fully recovered by
@@ -6179,7 +6181,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
     ) {
         let mut probs = [0u16; 8];
-        let mut prefix = self.prefix;
+        let mut prefix = if SMALL { 1 } else { self.prefix };
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
