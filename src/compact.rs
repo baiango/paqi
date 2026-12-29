@@ -217,11 +217,10 @@ impl Compact16 {
         let sh8 = vqtbl1q_u8(tbl, idx);
         let shift_u = vandq_u16(vreinterpretq_u16_u8(sh8), vdupq_n_u16(0x00ff));
         let shift_i = vreinterpretq_s16_u16(shift_u);
-        let round = vshlq_u16(one, vsubq_s16(shift_i, vreinterpretq_s16_u16(one)));
         let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
         let pi = vreinterpretq_s16_u16(p);
-        let diff = vaddq_s16(vsubq_s16(ti, pi), vreinterpretq_s16_u16(round));
-        let delta = vshlq_s16(diff, vnegq_s16(shift_i));
+        let diff = vsubq_s16(ti, pi);
+        let delta = vrshlq_s16(diff, vnegq_s16(shift_i));
         let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
         let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
         vorrq_u16(np, vshlq_n_u16::<12>(nn))
