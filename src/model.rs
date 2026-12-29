@@ -5974,7 +5974,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p
             };
             let p3 = if FUSED {
-                unsafe { mix_cache.m3_base.add(sel3 * 24) }
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 384) }
             } else {
                 unsafe {
                     self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 24)
@@ -5991,7 +5991,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m3_row = p3;
             }
             let mout_row = if FUSED {
-                unsafe { mix_cache.mout_base.add(out_sel * 8) }
+                unsafe { mix_cache.mout_base.add((prefix as usize) * 128) }
             } else {
                 unsafe {
                     self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
@@ -6580,6 +6580,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe {
             use std::arch::aarch64::*;
             let p = self.mixer.row_ptr(0, 24);
+            let ch_shift = self.ch << 12;
+            let left_hi = (self.left_byte as usize) >> 4;
+            let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
             FlatMixerCache {
                 pa: [
                     vld1q_s32(p),
@@ -6590,16 +6593,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vld1q_s32(p.add(20)),
                 ],
                 m2_row: std::ptr::null_mut(),
-                m3_base: self.mixer3.as_ref().unwrap_unchecked().row_base_ptr(),
-                mout_base: self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr(),
+                m3_base: self
+                    .mixer3
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .row_base_ptr()
+                    .add((ch_shift | left_hi) * 24),
+                mout_base: self
+                    .mixer_out
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .row_base_ptr()
+                    .add((ch_shift | tile_q) * 8),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         unsafe {
+            let ch_shift = self.ch << 12;
+            let left_hi = (self.left_byte as usize) >> 4;
+            let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
             FlatMixerCache {
                 m2_row: std::ptr::null_mut(),
-                m3_base: self.mixer3.as_ref().unwrap_unchecked().row_base_ptr(),
-                mout_base: self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr(),
+                m3_base: self
+                    .mixer3
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .row_base_ptr()
+                    .add((ch_shift | left_hi) * 24),
+                mout_base: self
+                    .mixer_out
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .row_base_ptr()
+                    .add((ch_shift | tile_q) * 8),
             }
         }
     }
