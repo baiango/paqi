@@ -6219,6 +6219,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const FULL: bool,
         const C: usize,
+        const RGB3: bool,
     >(
         &mut self,
         byte: u8,
@@ -6228,7 +6229,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ext = EXT;
             let maps = if ext { 11usize } else { 8usize };
             let upd_maps = if SMALL { 6usize } else { maps };
-            let lanes = self.layout_channels.max(1) as usize;
+            let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
             let x = x_cur;
             let c = if C < 3 { C } else { self.cur_c as usize };
             let preds = self.flat_rm_preds.as_ptr();
@@ -6535,11 +6536,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn end_byte(&mut self, byte: u8) {
         let x = self.cur_x as usize;
         if self.small28 {
-            self.end_byte_flat_top5::<true, false, false, 3>(byte, x);
+            self.end_byte_flat_top5::<true, false, false, 3, false>(byte, x);
         } else if self.use_ext {
-            self.end_byte_flat_top5::<false, true, false, 3>(byte, x);
+            self.end_byte_flat_top5::<false, true, false, 3, false>(byte, x);
         } else {
-            self.end_byte_flat_top5::<false, false, false, 3>(byte, x);
+            self.end_byte_flat_top5::<false, false, false, 3, false>(byte, x);
         }
     }
 
@@ -6550,7 +6551,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
         x: usize,
     ) {
-        self.end_byte_flat_top5::<SMALL, EXT, true, C>(byte, x);
+        self.end_byte_flat_top5::<SMALL, EXT, true, C, true>(byte, x);
     }
 }
 
