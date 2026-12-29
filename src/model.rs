@@ -3912,21 +3912,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    pub fn start_byte_flat_decode_c<const C: usize, const SMALL: bool, const EXT: bool>(
-        &mut self,
-        img: &ImageData,
-        x: usize,
-        y: usize,
-        interior: bool,
-        feat: bool,
-    ) {
-        self.start_byte_flat_full_c_flags::<C, SMALL, EXT>(img, x, y, interior, feat);
-        self.extra_on = self.ch == 1 || self.ch == 2;
-        self.prefix = 1;
-        self.bitpos = 0;
-    }
-
-    #[inline(always)]
     pub fn start_byte_flat_full_c_flags<const C: usize, const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
@@ -7244,6 +7229,132 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 *self.tile14_row_cnt.as_mut_ptr().add(slot) = (cnt + 1) as u8;
             }
         }
+    }
+
+    #[inline(always)]
+    fn update_flat_mixers_nonfused<const SMALL: bool, const BP: usize>(&mut self, bit: u32) {
+        let bitpos = BP as u32;
+        let n_mix = if SMALL { 16usize } else { 24usize };
+        let view = unsafe { self.inputs.get_unchecked(..n_mix) };
+        let m1 = &mut self.mixer;
+        if SMALL {
+            let p1 = self.m1_row;
+            let p3 = self.m3_row;
+            let pr_a = m1.pr;
+            let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+            let s1 = m1.bump_use_count_lr_exp_small();
+            let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
+            let s3 = m3.bump_use_count_lr_exp_small();
+            Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
+        } else {
+            let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
+            let s2 = m2.bump_use_count_lr_large();
+            let pr_a = m1.pr;
+            let pr_b = m2.pr;
+            let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+            let p1 = self.m1_row;
+            let p2 = self.m2_row;
+            let p3 = self.m3_row;
+            Mixer::update_three_n24_large_shift_raw(
+                p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+            );
+        }
+        let logits = self.flat_logits.as_ptr();
+        let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
+        let sh = if SMALL {
+            let uses = mout.bump_use_count_sel();
+            if uses <= 2048 { 12 } else { 13 }
+        } else {
+            13
+        };
+        if SMALL {
+            let wp = self.mout_row;
+            if bitpos >= 4 {
+                let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
+                mout.update_n5_shift_at(wp, bit, slice, sh);
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
+                mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
+            }
+        } else if bitpos >= 4 {
+            let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
+            let wp = self.mout_row;
+            mout.update_n8_shift_at(wp, bit, slice, sh);
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
+            let wp = self.mout_row;
+            mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
+        }
+    }
+
+    /// Decode one byte with shared per-byte table pointers and bit state.
+    #[inline]
+    pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        dec: &mut crate::arith::Decoder,
+    ) -> u8 {
+        let tblp = self.stretch_padded;
+        let tbl = self.stretch_tbl;
+        let squash_tbl = self.mixer.squash_table();
+        let res_pbyte = self.flat_res_pbyte;
+        let res_bin = self.flat_bin_table;
+        let res_base = self.flat_res_base;
+        let res_slots = self.res_slots_ptr;
+        let res_upd = self.res_update_row;
+        let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
+        let ch_shift = self.ch << 12;
+        let left_hi = (self.left_byte as usize) >> 4;
+        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let sel2_base = self.sel2_base;
+        let ptrs = self.flat_table_ptrs();
+        let mut state = self.flat_bit_state();
+        let mut mix_cache = FlatMixerCache::zero();
+        let mut rm_cache = FlatRmCache::zero();
+        let c5_mask = if SMALL {
+            0
+        } else {
+            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
+        };
+        let mut prefix = 1u32;
+        let mut byte = 0u8;
+        macro_rules! bit_step {
+            ($k:expr) => {{
+                let p = self
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, false>(
+                        0, prefix, 0, tblp, tbl, squash_tbl,
+                        res_pbyte, res_bin, res_base, res_slots, res_upd,
+                        pd_base, ch_shift, left_hi, tile_q, sel2_base,
+                        &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
+                    ) as u32;
+                let bit = dec.decode(p);
+                let next_prefix = (prefix << 1) | bit;
+                self.update_flat_contexts::<SMALL, EXTRA, $k, EXT, false>(
+                    bit,
+                    $k as u32,
+                    next_prefix,
+                    self.flat_res_idx,
+                    0,
+                    self.pd_idx_a,
+                    self.res_slots_ptr,
+                    self.res_update_row,
+                    &mut state,
+                    &ptrs,
+                    c5_mask,
+                );
+                self.update_flat_mixers_nonfused::<SMALL, $k>(bit);
+                prefix = next_prefix;
+                byte = (byte << 1) | bit as u8;
+            }};
+        }
+        bit_step!(0);
+        bit_step!(1);
+        bit_step!(2);
+        bit_step!(3);
+        bit_step!(4);
+        bit_step!(5);
+        bit_step!(6);
+        bit_step!(7);
+        byte
     }
 
     /// Probability (12 bit) that the next bit is 1.

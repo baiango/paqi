@@ -1647,26 +1647,20 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             let interior = row_interior && x >= 5 && x + 2 < w;
             let feat = SMALL || x + 9 < w;
             macro_rules! decode_channel {
-                ($c:expr) => {{
-                    model.start_byte_flat_decode_c::<$c, SMALL, EXT>(
+                ($c:expr, $extra:expr) => {{
+                    model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
                         img, x, y, interior, feat,
                     );
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
+                    let byte = model.decode_flat_full_byte::<SMALL, EXT, $extra>(dec);
                     model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
                     unsafe {
                         *samples.add(px + $c) = byte as u16;
                     }
                 }};
             }
-            decode_channel!(0);
-            decode_channel!(1);
-            decode_channel!(2);
+            decode_channel!(0, false);
+            decode_channel!(1, true);
+            decode_channel!(2, true);
         }
     }
     Ok(())
