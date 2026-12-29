@@ -3125,7 +3125,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         );
     }
 
-    fn tile14_begin_row(&mut self, y: usize) {
+    fn tile14_begin_row<const SMALL: bool>(&mut self, y: usize) {
         let slots = self.tile14_w.len() / TILE14_B_LEN;
         if slots == 0 {
             return;
@@ -3163,7 +3163,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             return;
         }
-        let large_flush = !self.small28;
+        let large_flush = !SMALL;
         for slot in 0..slots {
             let cnt = self.tile14_row_cnt[slot] as usize;
             if cnt > 0 {
@@ -3193,7 +3193,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let have_old = prev >= self.fit_rows;
         let ring_base_a = ring_idx * slots * TILE14_GA_LEN;
         let ring_base_b = ring_idx * slots * TILE14_B_LEN;
-        let large = !self.small28;
+        let large = !SMALL;
         for slot in 0..slots {
             let off_a = ring_base_a + slot * TILE14_GA_LEN;
             let off_b = ring_base_b + slot * TILE14_B_LEN;
@@ -3227,7 +3227,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 },
             }
         }
-        if self.small28 {
+        if SMALL {
             for slot in 0..slots {
                 let ci = slot % 3;
                 let sm = self.solve_mask[ci];
@@ -3726,7 +3726,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_rm_bypass = false;
         }
         if !INT && x == 0 && c == 0 {
-            self.tile14_begin_row(y);
+            self.tile14_begin_row::<SMALL>(y);
         }
         let channels = if RGB3 { 3usize } else { img.channels as usize };
         let mut f = Frame::new(img);
