@@ -5409,9 +5409,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        let (mut upper0, mut upper1, mut upper2) = unsafe {
+        let (mut upper_lo, mut upper_hi, mut upper0, mut upper1, mut upper2) = unsafe {
             use std::arch::aarch64::*;
             (
+                vdupq_n_u16(0),
+                vdupq_n_u16(0),
                 vdupq_n_u32(0),
                 vdupq_n_u32(0),
                 vdupq_n_u32(0),
@@ -5431,33 +5433,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let rm_base_l = self.flat_rm_base.as_ptr();
                 let preds_p = self.flat_rm_preds.as_ptr();
                 let upper_p = self.flat_rm_upper.as_mut_ptr();
-                macro_rules! rm_upper_put {
+                macro_rules! rm_upper_put_small {
                     ($a:expr, $v:expr) => {{
                         let v = $v;
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            if FUSED {
-                                use std::arch::aarch64::*;
-                                match $a {
-                                    0 => upper0 = vsetq_lane_u32::<0>(v, upper0),
-                                    1 => upper0 = vsetq_lane_u32::<1>(v, upper0),
-                                    2 => upper0 = vsetq_lane_u32::<2>(v, upper0),
-                                    3 => upper0 = vsetq_lane_u32::<3>(v, upper0),
-                                    4 => upper1 = vsetq_lane_u32::<0>(v, upper1),
-                                    5 => upper1 = vsetq_lane_u32::<1>(v, upper1),
-                                    6 => upper1 = vsetq_lane_u32::<2>(v, upper1),
-                                    7 => upper1 = vsetq_lane_u32::<3>(v, upper1),
-                                    8 => upper2 = vsetq_lane_u32::<0>(v, upper2),
-                                    9 => upper2 = vsetq_lane_u32::<1>(v, upper2),
-                                    10 => upper2 = vsetq_lane_u32::<2>(v, upper2),
-                                    _ => upper2 = vsetq_lane_u32::<3>(v, upper2),
-                                }
-                            } else {
-                                *upper_p.add($a) = v;
-                            }
+                        use std::arch::aarch64::*;
+                        match $a {
+                            0 => upper_lo = vsetq_lane_u16::<0>(v, upper_lo),
+                            1 => upper_lo = vsetq_lane_u16::<1>(v, upper_lo),
+                            2 => upper_lo = vsetq_lane_u16::<2>(v, upper_lo),
+                            3 => upper_lo = vsetq_lane_u16::<3>(v, upper_lo),
+                            4 => upper_lo = vsetq_lane_u16::<4>(v, upper_lo),
+                            5 => upper_lo = vsetq_lane_u16::<5>(v, upper_lo),
+                            6 => upper_lo = vsetq_lane_u16::<6>(v, upper_lo),
+                            7 => upper_lo = vsetq_lane_u16::<7>(v, upper_lo),
+                            8 => upper_hi = vsetq_lane_u16::<0>(v, upper_hi),
+                            9 => upper_hi = vsetq_lane_u16::<1>(v, upper_hi),
+                            10 => upper_hi = vsetq_lane_u16::<2>(v, upper_hi),
+                            _ => upper_hi = vsetq_lane_u16::<3>(v, upper_hi),
                         }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
+                    }};
+                }
+                macro_rules! rm_upper_put_large {
+                    ($a:expr, $v:expr) => {{
+                        let v = $v;
+                        if FUSED {
+                            use std::arch::aarch64::*;
+                            match $a {
+                                0 => upper0 = vsetq_lane_u32::<0>(v, upper0),
+                                1 => upper0 = vsetq_lane_u32::<1>(v, upper0),
+                                2 => upper0 = vsetq_lane_u32::<2>(v, upper0),
+                                3 => upper0 = vsetq_lane_u32::<3>(v, upper0),
+                                4 => upper1 = vsetq_lane_u32::<0>(v, upper1),
+                                5 => upper1 = vsetq_lane_u32::<1>(v, upper1),
+                                6 => upper1 = vsetq_lane_u32::<2>(v, upper1),
+                                7 => upper1 = vsetq_lane_u32::<3>(v, upper1),
+                                8 => upper2 = vsetq_lane_u32::<0>(v, upper2),
+                                9 => upper2 = vsetq_lane_u32::<1>(v, upper2),
+                                10 => upper2 = vsetq_lane_u32::<2>(v, upper2),
+                                _ => upper2 = vsetq_lane_u32::<3>(v, upper2),
+                            }
+                        } else {
                             *upper_p.add($a) = v;
                         }
                     }};
@@ -5467,27 +5482,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let pbyte = *preds_p.add($a);
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
+                        let end = start + half;
                         let s = *row.add(start) as u32;
-                        let upper = if BP < 2 {
-                            let h = 128usize >> BP;
-                            if start < 288 - h {
-                                s.wrapping_sub(
-                                    (row.add(start + h) as *const u16).read_unaligned() as u32,
-                                ) & 0xffff
-                            } else {
-                                s + *row as u32 - *row.add(start + h - 256) as u32
-                            }
-                        } else if BP >= 8 && bitpos < 2 {
-                            let end = start + half;
-                            if end <= 256 {
-                                s - *row.add(end) as u32
-                            } else {
-                                s + *row as u32 - *row.add(end - 256) as u32
-                            }
+                        let upper = if end <= 256 {
+                            s - *row.add(end) as u32
                         } else {
-                            s.wrapping_sub(*row.add(start + half) as u32) & 0xffff
+                            s + *row as u32 - *row.add(end - 256) as u32
                         };
-                        rm_upper_put!($a, upper);
+                        *upper_p.add($a) = upper;
                     }};
                 }
                 // Derive all RM quantiser start indices with NEON subtract/mask
@@ -5496,27 +5498,51 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($a:expr, $start:expr) => {{
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
-                        let s = *row.add(start) as u32;
-                        let upper = if BP < 2 {
-                            let h = 128usize >> BP;
-                            if start < 288 - h {
-                                s.wrapping_sub(
-                                    (row.add(start + h) as *const u16).read_unaligned() as u32,
-                                ) & 0xffff
+                        if SMALL && FUSED {
+                            let s = *row.add(start);
+                            let upper = if BP < 2 {
+                                let h = 128usize >> BP;
+                                if start < 288 - h {
+                                    s.wrapping_sub(
+                                        (row.add(start + h) as *const u16).read_unaligned(),
+                                    )
+                                } else {
+                                    s.wrapping_add(*row).wrapping_sub(*row.add(start + h - 256))
+                                }
+                            } else if BP >= 8 && bitpos < 2 {
+                                let end = start + half;
+                                if end <= 256 {
+                                    s.wrapping_sub(*row.add(end))
+                                } else {
+                                    s.wrapping_add(*row).wrapping_sub(*row.add(end - 256))
+                                }
                             } else {
-                                s + *row as u32 - *row.add(start + h - 256) as u32
-                            }
-                        } else if BP >= 8 && bitpos < 2 {
-                            let end = start + half;
-                            if end <= 256 {
-                                s - *row.add(end) as u32
-                            } else {
-                                s + *row as u32 - *row.add(end - 256) as u32
-                            }
+                                s.wrapping_sub(*row.add(start + half))
+                            };
+                            rm_upper_put_small!($a, upper);
                         } else {
-                            s.wrapping_sub(*row.add(start + half) as u32) & 0xffff
-                        };
-                        rm_upper_put!($a, upper);
+                            let s = *row.add(start) as u32;
+                            let upper = if BP < 2 {
+                                let h = 128usize >> BP;
+                                if start < 288 - h {
+                                    s.wrapping_sub(
+                                        (row.add(start + h) as *const u16).read_unaligned() as u32,
+                                    ) & 0xffff
+                                } else {
+                                    s + *row as u32 - *row.add(start + h - 256) as u32
+                                }
+                            } else if BP >= 8 && bitpos < 2 {
+                                let end = start + half;
+                                if end <= 256 {
+                                    s - *row.add(end) as u32
+                                } else {
+                                    s + *row as u32 - *row.add(end - 256) as u32
+                                }
+                            } else {
+                                s.wrapping_sub(*row.add(start + half) as u32) & 0xffff
+                            };
+                            rm_upper_put_large!($a, upper);
+                        }
                     }};
                 }
                 if SMALL {
@@ -5618,8 +5644,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let lo = vdupq_n_s32(1);
                 let hi = vdupq_n_s32(4095);
                 let mask = vdupq_n_u32(0u32.wrapping_sub(enc_bit));
-                let u0 = if FUSED { upper0 } else { vld1q_u32(self.flat_rm_upper.as_ptr()) };
-                let u1 = if FUSED { upper1 } else { vld1q_u32(self.flat_rm_upper.as_ptr().add(4)) };
+                let (u0, u1) = if FUSED {
+                    if SMALL {
+                        (
+                            vmovl_u16(vget_low_u16(upper_lo)),
+                            vmovl_u16(vget_high_u16(upper_lo)),
+                        )
+                    } else {
+                        (upper0, upper1)
+                    }
+                } else {
+                    (
+                        vld1q_u32(self.flat_rm_upper.as_ptr()),
+                        vld1q_u32(self.flat_rm_upper.as_ptr().add(4)),
+                    )
+                };
                 let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
                 let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
                 let n0 = vcvtq_f32_u32(vaddq_u32(u0, one_u));
@@ -5650,7 +5689,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
-                        let u2 = if FUSED { upper2 } else { vld1q_u32(self.flat_rm_upper.as_ptr().add(off)) };
+                        let u2 = if FUSED {
+                            if SMALL {
+                                vmovl_u16(vget_low_u16(upper_hi))
+                            } else {
+                                upper2
+                            }
+                        } else {
+                            vld1q_u32(self.flat_rm_upper.as_ptr().add(off))
+                        };
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
                         let n2 = vcvtq_f32_u32(vaddq_u32(u2, one_u));
                         let d2 = vcvtq_f32_u32(vaddq_u32(m2, two_u));
