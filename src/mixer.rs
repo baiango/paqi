@@ -824,6 +824,24 @@ impl Mixer {
 
 }
 
+
+#[inline(always)]
+unsafe fn store_u16_block8(ptr: *mut u16, v: u16) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        vst1q_u16(ptr, vdupq_n_u16(v));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut i = 0usize;
+        while i < 8 {
+            *ptr.add(i) = v;
+            i += 1;
+        }
+    }
+}
+
 impl Mixer {
     pub fn new(n: usize, n_sets: usize) -> Self {
         Self::with_lr(n, n_sets, 14)
@@ -979,6 +997,64 @@ impl Mixer {
         } else {
             fine
         }
+    }
+
+    /// Eight-row block version of `backoff_sel_small`: rows in a block share
+    /// identical counters because every fused byte touches all eight lanes.
+    #[inline(always)]
+    pub fn backoff_sel_small_block(&mut self, fine: usize, coarse: usize) -> usize {
+        if fine == coarse {
+            return fine;
+        }
+        debug_assert!(fine + 8 <= self.use_count.len());
+        let c = unsafe { *self.use_count.get_unchecked(fine) };
+        if c < 1024 {
+            let nc = c + 1;
+            unsafe {
+                store_u16_block8(self.use_count.as_mut_ptr().add(fine), nc);
+                if nc == 1024 {
+                    let p = self.w.as_mut_ptr();
+                    let mut b = 0usize;
+                    while b < 8 {
+                        let fb = (fine + b) * 5;
+                        let cb = (coarse + b) * 5;
+                        std::ptr::copy_nonoverlapping(p.add(cb), p.add(fb), 5);
+                        b += 1;
+                    }
+                }
+            }
+            coarse
+        } else {
+            fine
+        }
+    }
+
+    /// Eight-row block version of `bump_use_count_lr_exp_small_at`.
+    #[inline(always)]
+    pub fn bump_use_count_lr_exp_small_block(&mut self, base: usize) -> u32 {
+        debug_assert!(base + 8 <= self.uses.len());
+        let c = unsafe { *self.uses.get_unchecked(base) };
+        let nc = if c < 8193 { c + 1 } else { c };
+        let e = if nc <= 2048 {
+            3
+        } else if nc <= 8192 {
+            2
+        } else {
+            1
+        };
+        unsafe { store_u16_block8(self.uses.as_mut_ptr().add(base), nc) };
+        e
+    }
+
+    /// Eight-row block version of `bump_use_count_lr_out_small_at`.
+    #[inline(always)]
+    pub fn bump_use_count_lr_out_small_block(&mut self, base: usize) -> u32 {
+        debug_assert!(base + 8 <= self.uses.len());
+        let c = unsafe { *self.uses.get_unchecked(base) };
+        let nc = if c < 8193 { c + 1 } else { c };
+        let s = if nc <= 2048 { 12 } else { 13 };
+        unsafe { store_u16_block8(self.uses.as_mut_ptr().add(base), nc) };
+        s
     }
 
     /// Set one input lane's initial weights across every gate row.
