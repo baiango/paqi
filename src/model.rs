@@ -7648,7 +7648,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
@@ -7696,6 +7696,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.store_flat_mixer_cache(&mix_cache);
         }
         byte
+    }
+
+    #[inline(always)]
+    pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        dec: &mut crate::arith::Decoder<'_>,
+    ) -> u8 {
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA>(dec)
+    }
+
+    #[inline(never)]
+    pub fn decode_flat_full_byte_outlined<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        dec: &mut crate::arith::Decoder<'_>,
+    ) -> u8 {
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA>(dec)
     }
 
     #[inline]

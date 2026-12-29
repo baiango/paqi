@@ -746,34 +746,21 @@ impl Mixer {
             let va = vdupq_n_s32(ea);
             let vb = vdupq_n_s32(eb);
             let vc = vdupq_n_s32(ec);
-            macro_rules! store_upd {
-                ($sb:literal) => {{
-                    macro_rules! upd_step {
-                        ($i:expr, $j:expr, $x:expr, $wa:expr, $wb:expr, $wc:expr) => {{
-                            let x = $x;
-                            pa_cache[$j] = vsraq_n_s32::<11>($wa, vmulq_s32(va, x));
-                            vst1q_s32(pb.add($i), vrsraq_n_s32::<$sb>($wb, vmulq_s32(vb, x)));
-                            vst1q_s32(pc.add($i), vrsraq_n_s32::<12>($wc, vmulq_s32(vc, x)));
-                        }};
-                    }
-                    upd_step!(0, 0, x0, wa0, wb0, wc0);
-                    upd_step!(4, 1, x1, wa1, wb1, wc1);
-                    upd_step!(8, 2, x2, wa2, wb2, wc2);
-                    upd_step!(12, 3, x3, wa3, wb3, wc3);
-                    upd_step!(16, 4, x4, wa4, wb4, wc4);
+            let vsh_b = vdupq_n_s32(-(s2 as i32));
+            macro_rules! upd_step {
+                ($i:expr, $j:expr, $x:expr, $wa:expr, $wb:expr, $wc:expr) => {{
+                    let x = $x;
+                    pa_cache[$j] = vsraq_n_s32::<11>($wa, vmulq_s32(va, x));
+                    let db = vrshlq_s32(vmulq_s32(vb, x), vsh_b);
+                    vst1q_s32(pb.add($i), vaddq_s32($wb, db));
+                    vst1q_s32(pc.add($i), vrsraq_n_s32::<12>($wc, vmulq_s32(vc, x)));
                 }};
             }
-            match s2 {
-                10 => store_upd!(10),
-                11 => store_upd!(11),
-                12 => store_upd!(12),
-                13 => store_upd!(13),
-                _ => {
-                    Self::update_three_n24_large_shift_cached_a(
-                        pa_cache, pb, pc, pra, prb, prc, bit, inputs, s2,
-                    );
-                }
-            }
+            upd_step!(0, 0, x0, wa0, wb0, wc0);
+            upd_step!(4, 1, x1, wa1, wb1, wc1);
+            upd_step!(8, 2, x2, wa2, wb2, wc2);
+            upd_step!(12, 3, x3, wa3, wb3, wc3);
+            upd_step!(16, 4, x4, wa4, wb4, wc4);
             bit
         }
         #[cfg(not(target_arch = "aarch64"))]

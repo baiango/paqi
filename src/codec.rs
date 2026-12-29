@@ -1541,22 +1541,57 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_ptr();
-    if SMALL {
+    macro_rules! encode_px {
+        ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr) => {{
+            let x = $x;
+            let y = $y;
+            let px = $px;
+            let byte = unsafe { *samples.add(px) as u8 };
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            model.encode_flat_full_byte_fast::<SMALL, EXT, false>(enc, byte);
+            model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
+            let byte = unsafe { *samples.add(px + 1) as u8 };
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
+            model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
+            let byte = unsafe { *samples.add(px + 2) as u8 };
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
+            model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
+        }};
+    }
+    if img.bits <= 8 && w >= 15 && h >= 5 {
         for y in 0..h {
             let row_off = y * w * 3;
-            for x in 0..w {
-                let px = row_off + x * 3;
-                macro_rules! encode_channel {
-                    ($c:expr, $extra:expr) => {{
-                        let byte = unsafe { *samples.add(px + $c) as u8 };
-                        model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y);
-                        model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
-                        model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
-                    }};
+            if y < 4 {
+                for x in 0..w {
+                    encode_px!(y, x, row_off + x * 3, false, false);
                 }
-                encode_channel!(0, false);
-                encode_channel!(1, true);
-                encode_channel!(2, true);
+            } else {
+                for x in 0..5 {
+                    encode_px!(y, x, row_off + x * 3, false, false);
+                }
+                if SMALL {
+                    for x in 5..w - 2 {
+                        encode_px!(y, x, row_off + x * 3, true, true);
+                    }
+                } else {
+                    for x in 5..w - 9 {
+                        encode_px!(y, x, row_off + x * 3, true, true);
+                    }
+                    for x in w - 9..w - 2 {
+                        encode_px!(y, x, row_off + x * 3, true, false);
+                    }
+                }
+                for x in w - 2..w {
+                    encode_px!(y, x, row_off + x * 3, false, false);
+                }
             }
         }
     } else {
@@ -1564,22 +1599,10 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             let row_off = y * w * 3;
             let row_interior = img.bits <= 8 && y >= 4;
             for x in 0..w {
-                let px = row_off + x * 3;
                 let interior = row_interior && x >= 5 && x + 2 < w;
-                let feat = x + 9 < w;
-                macro_rules! encode_channel {
-                    ($c:expr, $extra:expr) => {{
-                        let byte = unsafe { *samples.add(px + $c) as u8 };
-                        model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
-                            img, x, y, interior, feat,
-                        );
-                        model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
-                        model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
-                    }};
-                }
-                encode_channel!(0, false);
-                encode_channel!(1, true);
-                encode_channel!(2, true);
+                let feat = SMALL || (interior && x + 9 < w);
+                let feat = feat && interior;
+                encode_px!(y, x, row_off + x * 3, interior, feat);
             }
         }
     }
@@ -1763,28 +1786,86 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_mut_ptr();
-    for y in 0..h {
-        let row_off = y * w * 3;
-        let row_interior = img.bits <= 8 && y >= 4;
-        for x in 0..w {
-            let px = row_off + x * 3;
-            let interior = row_interior && x >= 5 && x + 2 < w;
-            let feat = SMALL || x + 9 < w;
-            macro_rules! decode_channel {
-                ($c:expr, $extra:expr) => {{
-                    model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
-                        img, x, y, interior, feat,
-                    );
-                    let byte = model.decode_flat_full_byte::<SMALL, EXT, $extra>(dec);
-                    model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
-                    unsafe {
-                        *samples.add(px + $c) = byte as u16;
-                    }
-                }};
+    macro_rules! decode_px {
+        ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr) => {{
+            let x = $x;
+            let y = $y;
+            let px = $px;
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            let byte = if SMALL {
+                model.decode_flat_full_byte::<SMALL, EXT, false>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<SMALL, EXT, false>(dec)
+            };
+            model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
+            unsafe {
+                *samples.add(px) = byte as u16;
             }
-            decode_channel!(0, false);
-            decode_channel!(1, true);
-            decode_channel!(2, true);
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            let byte = if SMALL {
+                model.decode_flat_full_byte::<SMALL, EXT, true>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec)
+            };
+            model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
+            unsafe {
+                *samples.add(px + 1) = byte as u16;
+            }
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            let byte = if SMALL {
+                model.decode_flat_full_byte::<SMALL, EXT, true>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec)
+            };
+            model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
+            unsafe {
+                *samples.add(px + 2) = byte as u16;
+            }
+        }};
+    }
+    if img.bits <= 8 && w >= 15 && h >= 5 {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            if y < 4 {
+                for x in 0..w {
+                    decode_px!(y, x, row_off + x * 3, false, false);
+                }
+            } else {
+                for x in 0..5 {
+                    decode_px!(y, x, row_off + x * 3, false, false);
+                }
+                if SMALL {
+                    for x in 5..w - 2 {
+                        decode_px!(y, x, row_off + x * 3, true, true);
+                    }
+                } else {
+                    for x in 5..w - 9 {
+                        decode_px!(y, x, row_off + x * 3, true, true);
+                    }
+                    for x in w - 9..w - 2 {
+                        decode_px!(y, x, row_off + x * 3, true, false);
+                    }
+                }
+                for x in w - 2..w {
+                    decode_px!(y, x, row_off + x * 3, false, false);
+                }
+            }
+        }
+    } else {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            let row_interior = img.bits <= 8 && y >= 4;
+            for x in 0..w {
+                let interior = row_interior && x >= 5 && x + 2 < w;
+                let feat = (SMALL || x + 9 < w) && interior;
+                decode_px!(y, x, row_off + x * 3, interior, feat);
+            }
         }
     }
     Ok(())
