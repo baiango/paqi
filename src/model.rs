@@ -6579,6 +6579,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     unsafe { dec.unwrap_unchecked() },
                 );
                 #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    unsafe {
+                        flat_rm_small_advance(
+                            rm_cache,
+                            self.flat_rm_base.as_ptr(),
+                            bit,
+                            64u16 >> BP,
+                        );
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
                 update_cached_rm_mass!(bit);
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
@@ -6745,6 +6756,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     &mut mix_cache.pa,
                     unsafe { dec.unwrap_unchecked() },
                 );
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let u0 = vmovl_u16(vget_low_u16(rm_cache.upper_lo));
+                        let u1 = vmovl_u16(vget_high_u16(rm_cache.upper_lo));
+                        let m0 = rm_cache.mass[0];
+                        let m1 = rm_cache.mass[1];
+                        let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
+                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                        if EXT {
+                            let u2 = vmovl_u16(vget_low_u16(rm_cache.upper_hi));
+                            let m2 = rm_cache.mass[2];
+                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                        }
+                        flat_rm_large_advance(
+                            rm_cache,
+                            self.flat_rm_base.as_ptr(),
+                            bit,
+                            64u16 >> BP,
+                        );
+                    }
+                }
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
                     bit,
@@ -7080,42 +7115,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if !FUSED {
+        if !FUSED && !CACHED {
             unsafe {
                 use std::arch::aarch64::*;
-                if CACHED {
-                    if !SMALL && BP < 7 {
-                        let u0 = vmovl_u16(vget_low_u16(rm_cache.upper_lo));
-                        let u1 = vmovl_u16(vget_high_u16(rm_cache.upper_lo));
-                        let m0 = rm_cache.mass[0];
-                        let m1 = rm_cache.mass[1];
-                        let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
-                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
-                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
-                        if ext {
-                            let u2 = vmovl_u16(vget_low_u16(rm_cache.upper_hi));
-                            let m2 = rm_cache.mass[2];
-                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
-                        }
-                    }
-                    if BP < 7 {
-                        if SMALL {
-                            flat_rm_small_advance(
-                                rm_cache,
-                                self.flat_rm_base.as_ptr(),
-                                bit,
-                                64u16 >> BP,
-                            );
-                        } else if ext {
-                            flat_rm_large_advance(
-                                rm_cache,
-                                self.flat_rm_base.as_ptr(),
-                                bit,
-                                64u16 >> BP,
-                            );
-                        }
-                    }
-                } else {
+                {
                     let up = self.flat_rm_upper.as_ptr();
                     let ulo = vld1q_u16(up);
                     let u0 = vmovl_u16(vget_low_u16(ulo));
