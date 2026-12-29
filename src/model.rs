@@ -2044,7 +2044,7 @@ fn tile14_chol_solve<const NF: usize>(
         }
     }
 }
-const FLAT_RM_ROW: usize = 264;
+const FLAT_RM_ROW: usize = 288;
 const FLAT_RM_TAIL_MASK: [u16; 72] = [
     0, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0,
@@ -2164,15 +2164,44 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
             }
         }
         // Maintain the wrapped prefix extension row[256 + j] = row[j] - row[0]
-        // for j < 8 (used by the small-size queries on bits 4..7).
+        // for j < 32 (used by the small-size queries on bits 2..7).
         // Adding symbol r increments row[0..=r] (len = r + 1), so extension
         // entries j >= len decrement by one and j < len stay unchanged.
-        if len < 8 {
-            let count = 8 - len;
+        if len < 32 {
             let q = ptr.add(256);
-            let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
-            let v = vld1q_u16(q);
-            vst1q_u16(q, vsubq_u16(v, mask));
+            if len < 8 {
+                let count = 8 - len;
+                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                let v0 = vld1q_u16(q);
+                let v1 = vld1q_u16(q.add(8));
+                let v2 = vld1q_u16(q.add(16));
+                let v3 = vld1q_u16(q.add(24));
+                vst1q_u16(q, vsubq_u16(v0, mask));
+                vst1q_u16(q.add(8), vsubq_u16(v1, one));
+                vst1q_u16(q.add(16), vsubq_u16(v2, one));
+                vst1q_u16(q.add(24), vsubq_u16(v3, one));
+            } else if len < 16 {
+                let count = 16 - len;
+                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                let v1 = vld1q_u16(q.add(8));
+                let v2 = vld1q_u16(q.add(16));
+                let v3 = vld1q_u16(q.add(24));
+                vst1q_u16(q.add(8), vsubq_u16(v1, mask));
+                vst1q_u16(q.add(16), vsubq_u16(v2, one));
+                vst1q_u16(q.add(24), vsubq_u16(v3, one));
+            } else if len < 24 {
+                let count = 24 - len;
+                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                let v2 = vld1q_u16(q.add(16));
+                let v3 = vld1q_u16(q.add(24));
+                vst1q_u16(q.add(16), vsubq_u16(v2, mask));
+                vst1q_u16(q.add(24), vsubq_u16(v3, one));
+            } else {
+                let count = 32 - len;
+                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                let v3 = vld1q_u16(q.add(24));
+                vst1q_u16(q.add(24), vsubq_u16(v3, mask));
+            }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2180,8 +2209,8 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         for v in row[..len].iter_mut() {
             *v = v.wrapping_add(1);
         }
-        if len < 8 {
-            for j in len..8 {
+        if len < 32 {
+            for j in len..32 {
                 let v = row[256 + j].wrapping_sub(1);
                 row[256 + j] = v;
             }
@@ -5388,7 +5417,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
                         let s = *row.add(start) as u32;
-                        let upper = if BP < 4 || (BP >= 8 && bitpos < 4) {
+                        let upper = if BP < 2 || (BP >= 8 && bitpos < 2) {
                             let end = start + half;
                             if end <= 256 {
                                 s - *row.add(end) as u32
@@ -5408,7 +5437,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
                         let s = *row.add(start) as u32;
-                        let upper = if BP < 4 || (BP >= 8 && bitpos < 4) {
+                        let upper = if BP < 2 || (BP >= 8 && bitpos < 2) {
                             let end = start + half;
                             if end <= 256 {
                                 s - *row.add(end) as u32
@@ -6728,8 +6757,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             p = p.add(1);
                         }
                         let r0 = vdupq_n_u16(*row);
-                        let v = vld1q_u16(row);
-                        vst1q_u16(row.add(256), vsubq_u16(v, r0));
+                        let v0 = vld1q_u16(row);
+                        let v1 = vld1q_u16(row.add(8));
+                        let v2 = vld1q_u16(row.add(16));
+                        let v3 = vld1q_u16(row.add(24));
+                        vst1q_u16(row.add(256), vsubq_u16(v0, r0));
+                        vst1q_u16(row.add(264), vsubq_u16(v1, r0));
+                        vst1q_u16(row.add(272), vsubq_u16(v2, r0));
+                        vst1q_u16(row.add(280), vsubq_u16(v3, r0));
                         row = row.add(FLAT_RM_ROW);
                     }
                 }
@@ -6739,7 +6774,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *v >>= 1;
                     }
                     let r0 = row[0];
-                    for j in 0..8 {
+                    for j in 0..32 {
                         row[256 + j] = row[j].wrapping_sub(r0);
                     }
                 }
