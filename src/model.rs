@@ -5877,7 +5877,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let idx0 = ((raw as u32) & mask0) as usize;
                     *self.idx.get_unchecked_mut(0) = idx0 as u32;
-                    pf_ptr!(*self.ct_ptrs.get_unchecked(0), idx0);
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
@@ -5983,7 +5982,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let m1 = vld1q_u32(self.flat_masks.as_ptr().add(4));
                         let i1 = vandq_u32(veorq_u32(h1, vps), m1);
                         vst1q_u32(self.idx.as_mut_ptr().add(4), i1);
-                        pf_slot!(*self.ct_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(i0) as usize);
                         pf_slot!(*self.ct_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
                         pf_slot!(*self.ct_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
                         pf_slot!(*self.ct_ptrs.get_unchecked(3), vgetq_lane_u32::<3>(i0) as usize);
@@ -6056,9 +6054,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                     }
-                    let next_row = self.m2_row.add(24);
-                    crate::tables::prefetch_l1_ptr(next_row as *const u32);
-                    crate::tables::prefetch_l1_ptr(next_row.add(23) as *const u32);
                 }
             }
         }
