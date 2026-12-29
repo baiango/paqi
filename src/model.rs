@@ -4172,15 +4172,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.extra_hashes = [0; 4];
         }
-        {
-            let bm = self.big_mask as u32;
-            self.flat_ext_hashes[0] &= bm;
-            self.flat_ext_hashes[1] &= bm;
-            self.flat_ext_hashes[2] &= bm;
-            self.extra_hashes[0] &= bm;
-            self.extra_hashes[1] &= bm;
-            self.extra_hashes[2] &= bm;
-        }
+        let bm = self.big_mask as u32;
+        self.flat_ext_hashes[0] &= bm;
+        self.flat_ext_hashes[1] &= bm;
+        self.flat_ext_hashes[2] &= bm;
+        self.extra_hashes[0] &= bm;
+        self.extra_hashes[1] &= bm;
+        self.extra_hashes[2] &= bm;
+        h4 &= bm;
+        h5 &= bm;
+        h7 &= bm;
+        h8 &= bm;
+        h13 &= bm;
         let pb = 1u32;
         let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
         let raw = self.direct_base | (pb << 8);
@@ -4192,7 +4195,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ct[0].prefetch_premasked(idx0);
             macro_rules! pf_ctx_dense {
                 ($a:expr, $slot:expr) => {{
-                    let idx = (($slot ^ ps) & *masks.add($a)) as usize;
+                    let idx = ($slot ^ ps) as usize;
                     *self.idx.get_unchecked_mut($a) = idx as u32;
                     ct.get_unchecked($a).prefetch_premasked(idx);
                 }};
@@ -4211,20 +4214,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if !SMALL {
                 let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
-                let idx5 = (self.flat_ctx5_hash ^ ps) as usize & c5.mask();
+                let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
                 self.flat_ctx5_idx = idx5;
                 c5.prefetch_premasked(idx5);
             }
             if c == 1 || c == 2 {
                 if SMALL {
-                    let idx = ((self.extra_hashes[1] ^ ps) & self.extra_masks[0]) as usize;
+                    let idx = (self.extra_hashes[1] ^ ps) as usize;
                     self.extra_idx[0] = idx as u32;
                     self.extra_ct[0].prefetch_premasked(idx);
                 } else {
                     macro_rules! pf_extra {
                         ($e:expr) => {{
-                            let idx = ((*self.extra_hashes.get_unchecked($e) ^ ps)
-                                & *self.extra_masks.get_unchecked($e)) as usize;
+                            let idx = (*self.extra_hashes.get_unchecked($e) ^ ps) as usize;
                             *self.extra_idx.get_unchecked_mut($e) = idx as u32;
                             self.extra_ct.get_unchecked($e).prefetch_premasked(idx);
                         }};
@@ -5103,20 +5105,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.out_coarse_base += oc;
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
-        let bm = self.big_mask as u32;
         if SMALL {
             self.dense_hashes[0] = 0;
-            self.dense_hashes[1] = h4 & bm;
-            self.dense_hashes[2] = h7 & bm;
-            self.dense_hashes[3] = h8 & bm;
-            self.dense_hashes[4] = h13 & bm;
+            self.dense_hashes[1] = h4;
+            self.dense_hashes[2] = h7;
+            self.dense_hashes[3] = h8;
+            self.dense_hashes[4] = h13;
         } else {
             self.dense_hashes[0] = 0;
-            self.dense_hashes[1] = h4 & bm;
-            self.dense_hashes[2] = h5 & bm;
-            self.dense_hashes[3] = h7 & bm;
-            self.dense_hashes[4] = h8 & bm;
-            self.dense_hashes[5] = h13 & bm;
+            self.dense_hashes[1] = h4;
+            self.dense_hashes[2] = h5;
+            self.dense_hashes[3] = h7;
+            self.dense_hashes[4] = h8;
+            self.dense_hashes[5] = h13;
         }
         self.flat_res_pbyte = if EXT {
             self.flat_right_pred as u8
