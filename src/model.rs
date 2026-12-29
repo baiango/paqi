@@ -5840,6 +5840,117 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
 
 
     #[inline(always)]
+    fn prefetch_encode_prefix<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const EXT: bool,
+    >(
+        &self,
+        prefix: u32,
+        target_bit: u32,
+        pd_base: usize,
+        ptrs: &FlatTablePtrs,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let pb = (prefix & 255) as usize;
+            let ps = *self.salts.get_unchecked(pb);
+            let vps = vdupq_n_u32(ps);
+            let raw = ptrs.direct_base | ((pb as u32) << 8);
+            let idx0 = (raw & ptrs.mask0) as usize;
+            if SMALL {
+                crate::tables::prefetch_l1_ptr(
+                    (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
+                );
+                let ix = veorq_u32(ptrs.dense_small, vps);
+                crate::tables::prefetch_l1_ptr(
+                    (*ptrs.ct.get_unchecked(1))
+                        .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr(
+                    (*ptrs.ct.get_unchecked(2))
+                        .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr(
+                    (*ptrs.ct.get_unchecked(3))
+                        .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr(
+                    (*ptrs.ct.get_unchecked(4))
+                        .add(vgetq_lane_u32::<3>(ix) as usize) as *const u32,
+                );
+                if target_bit >= 4 {
+                    let ix = veorq_u32(ptrs.flat_ext_hashes_v, vps);
+                    crate::tables::prefetch_l1_ptr(
+                        (*ptrs.ext.get_unchecked(0))
+                            .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
+                    );
+                    crate::tables::prefetch_l1_ptr(
+                        (*ptrs.ext.get_unchecked(1))
+                            .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
+                    );
+                    crate::tables::prefetch_l1_ptr(
+                        (*ptrs.ext.get_unchecked(2))
+                            .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                    );
+                }
+                if EXTRA {
+                    let idx = (ptrs.extra_hash1 ^ ps) as usize;
+                    crate::tables::prefetch_l1_ptr(
+                        (*ptrs.extra.get_unchecked(0)).add(idx) as *const u32,
+                    );
+                }
+            } else {
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
+                );
+                let ix = veorq_u32(ptrs.dense_large_v, vps);
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(1))
+                        .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(2))
+                        .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(3))
+                        .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                );
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(4))
+                        .add(vgetq_lane_u32::<3>(ix) as usize) as *const u32,
+                );
+                let i5 = ptrs.dense_h13 ^ ps;
+                crate::tables::prefetch_l1_ptr_nomem(
+                    (*ptrs.ct.get_unchecked(5)).add(i5 as usize) as *const u32,
+                );
+                let idx5 = ptrs.ctx5_hash ^ ps;
+                crate::tables::prefetch_l1_ptr_nomem(
+                    ptrs.c5.add(idx5 as usize) as *const u32,
+                );
+                if EXTRA {
+                    let h = vld1q_u32(self.extra_hashes.as_ptr());
+                    let ix = veorq_u32(h, vps);
+                    crate::tables::prefetch_l1_ptr_nomem(
+                        (*ptrs.extra.get_unchecked(0))
+                            .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
+                    );
+                    crate::tables::prefetch_l1_ptr_nomem(
+                        (*ptrs.extra.get_unchecked(1))
+                            .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
+                    );
+                    crate::tables::prefetch_l1_ptr_nomem(
+                        (*ptrs.extra.get_unchecked(2))
+                            .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn predict_flat_top5<'a,
         const SMALL: bool,
         const EXTRA: bool,
@@ -6965,7 +7076,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 unsafe {
                     macro_rules! pf_ptr {
                         ($p:expr, $idx:expr) => {{
-                            if !CACHED {
+                            if !CACHED && !FUSED {
                                 let ptr = ($p as *const u16).add($idx) as *const u32;
                                 crate::tables::prefetch_l1_ptr(ptr);
                             }
@@ -7051,7 +7162,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 unsafe {
                     macro_rules! pf_slot {
                         ($p:expr, $idx:expr) => {{
-                            if !CACHED {
+                            if !CACHED && !FUSED {
                                 let ptr = ($p as *const u16).add($idx) as *const u32;
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }
@@ -7093,7 +7204,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     }
                     let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
                     state.ctx5_idx = idx5;
-                    if !CACHED {
+                    if !CACHED && !FUSED {
                         crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
                     }
                     if EXTRA {
@@ -7592,10 +7703,21 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
+        let pf_p1 = 2u32 | (((byte >> 7) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
+            pf_p1, 1, pd_base, &ptrs,
+        );
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
+                if $k <= 5 {
+                    let np2 = (next_prefix << 1)
+                        | (((byte >> (6 - $k)) & 1) as u32);
+                    self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
+                        np2, ($k as u32) + 2, pd_base, &ptrs,
+                    );
+                }
                 probs[$k] = self
                     .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
@@ -7660,10 +7782,21 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         } else {
             unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
+        let pf_p1 = 2u32 | (((byte >> 7) & 1) as u32);
+        self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
+            pf_p1, 1, pd_base, &ptrs,
+        );
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
+                if $k <= 5 {
+                    let np2 = (next_prefix << 1)
+                        | (((byte >> (6 - $k)) & 1) as u32);
+                    self.prefetch_encode_prefix::<SMALL, EXTRA, EXT>(
+                        np2, ($k as u32) + 2, pd_base, &ptrs,
+                    );
+                }
                 let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
