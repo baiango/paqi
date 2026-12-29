@@ -28,8 +28,9 @@ result with a binary arithmetic coder.
   size matters more than encoder throughput, while decode remains practical.
 * Self-describing pixel/JPEG containers: decompression needs no options.
 * Probabilities, counters and arithmetic coding use integer arithmetic; the
-  per-tile Cholesky solve uses f64 before rounding to integer weights, and
-  probability tables are generated with pure-Rust `libm`.
+  per-tile Cholesky solve uses deterministic integer fixed-point arithmetic
+  before rounding to integer weights, and probability tables are generated
+  with pure-Rust `libm`.
 
 ## Build and use
 
@@ -203,8 +204,9 @@ images (constant, row-run, ramp or integer-plane payloads) use compact kinds
   schedules and NEON-vectorized updates/gathers, branchless mixer and
   arithmetic-coder paths, deferred byte-probability encoding, fused per-byte
   encode/decode paths, cached per-byte table/mixer/RM state, and low-clobber
-  prefetch hints. Coding arithmetic is integer; the tile solve uses f64 before
-  rounding to integer weights.
+  prefetch hints. Coding arithmetic is integer; the tile solve uses
+  deterministic integer fixed-point Cholesky before rounding to integer
+  weights.
 
 ### JPEG coefficient transcoder
 
