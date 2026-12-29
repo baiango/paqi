@@ -4086,7 +4086,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (0, 0, 0)
         };
-        self.flat_ext_hashes[0] = if has_prev {
+        let bm = self.big_mask as u32;
+        self.flat_ext_hashes[0] = (if has_prev {
             mix2(
                 mix2(salt ^ 0x1111_0001, l),
                 mix2(
@@ -4100,8 +4101,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             )
         } else {
             mix2(salt ^ 0x2222_0001, (cur_dh << 8) | l)
-        };
-        self.flat_ext_hashes[1] = if has_prev {
+        }) & bm;
+        self.flat_ext_hashes[1] = (if has_prev {
             mix2(
                 mix2(salt ^ 0x1111_0002, u),
                 mix2(
@@ -4115,8 +4116,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             )
         } else {
             mix2(salt ^ 0x2222_0002, (cur_dv << 8) | u)
-        };
-        self.flat_ext_hashes[2] = if SMALL {
+        }) & bm;
+        self.flat_ext_hashes[2] = (if SMALL {
             if has_prev {
                 mix2(mix2(salt ^ 0x1111_0005, ul), mix2(pdul, 0x3456 | 0x10000))
             } else {
@@ -4135,7 +4136,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ((bgl as u32) << 8) | bgu as u32
             };
             mix2(salt ^ 0x1000_0067, key)
-        };
+        }) & bm;
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
         if c == 0 {
@@ -4208,17 +4209,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             ((pc_u >> 3) << 8) | (pc_l >> 3),
                             (l & 255) >> 3,
                         ),
-                    );
+                    ) & bm;
                 }
                 self.extra_hashes[1] = mix2(
                     salt ^ 0x8888_0002,
                     ((pc_u >> 2) << 16) | ((pc_ur >> 2) << 8) | ((ur & 255) >> 2),
-                );
+                ) & bm;
                 if !SMALL {
                     self.extra_hashes[2] = mix2(
                         salt ^ 0x5555_000A,
                         ((pc_u >> 2) << 16) | ((pc_up >> 2) << 8) | ((u & 255) >> 2),
-                    );
+                    ) & bm;
                 }
             } else {
                 let pc2_u = pc2_cur & 255;
@@ -4227,29 +4228,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_hashes[0] = mix2(
                         salt ^ 0x3333_000B,
                         (pc_u << 16) | (pc_l << 8) | (l & 255),
-                    );
+                    ) & bm;
                 }
                 self.extra_hashes[1] = mix2(
                     salt ^ 0x3333_000C,
                     (pc2_u << 16) | (pc2_l << 8) | (l & 255),
-                );
+                ) & bm;
                 if !SMALL {
                     self.extra_hashes[2] = mix2(
                         salt ^ 0x3333_001E,
                         (pc_u << 16) | (pc_up << 8) | (u & 255),
-                    );
+                    ) & bm;
                 }
             }
-        } else {
-            self.extra_hashes = [0; 4];
         }
-        let bm = self.big_mask as u32;
-        self.flat_ext_hashes[0] &= bm;
-        self.flat_ext_hashes[1] &= bm;
-        self.flat_ext_hashes[2] &= bm;
-        self.extra_hashes[0] &= bm;
-        self.extra_hashes[1] &= bm;
-        self.extra_hashes[2] &= bm;
         h4 &= bm;
         h5 &= bm;
         h7 &= bm;
@@ -5851,14 +5843,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if BP == 0 || BP >= 8 {
                 self.m1_row = p1;
             }
-            self.m2_row = p2;
+            if !FUSED || BP < 7 {
+                self.m2_row = p2;
+            }
             if !FUSED {
                 self.m3_row = p3;
             }
             let mout_row = unsafe {
                 self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
             };
-            self.mout_row = mout_row;
+            if !FUSED {
+                self.mout_row = mout_row;
+            }
             if FUSED {
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED>(
                     enc_bit,
