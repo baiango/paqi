@@ -1505,45 +1505,59 @@ fn encode_stream(
             encode_rgb_flat_stream::<false, true>(img, &mut model, &mut enc, w, h)?;
         }
     } else {
-        let mut idx = 0usize;
-        for y in 0..h {
-            for x in 0..w {
-                for c in 0..ch {
-                    let byte = img.samples[idx] as u8;
-                    idx += 1;
-                    model.start_byte(img, x, y, c, 0);
-                    if c == 0 {
-                        model.set_flat_route(0, 0);
-                    }
-                    let handled = if c == 3 {
-                        if let Some(st) = alpha.as_mut() {
-                            let mut io = EncIo { enc: &mut enc };
-                            code_alpha_byte(&mut io, img, x, y, c, Some(byte), st)?
-                        } else {
-                            None
-                        }
+        encode_non_rgb_stream(img, &mut model, &mut enc, alpha)?;
+    }
+    Ok(enc.finish())
+}
+
+#[inline(never)]
+fn encode_non_rgb_stream(
+    img: &ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    enc: &mut Encoder,
+    mut alpha: Option<AlphaRouteState>,
+) -> Result<(), String> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let mut idx = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                let byte = img.samples[idx] as u8;
+                idx += 1;
+                model.start_byte(img, x, y, c, 0);
+                if c == 0 {
+                    model.set_flat_route(0, 0);
+                }
+                let handled = if c == 3 {
+                    if let Some(st) = alpha.as_mut() {
+                        let mut io = EncIo { enc };
+                        code_alpha_byte(&mut io, img, x, y, c, Some(byte), st)?
                     } else {
                         None
-                    };
-                    if let Some(rec) = handled {
-                        if rec != byte {
-                            return Err("internal error: shortcut mismatch".into());
-                        }
-                        model.bypass_byte(rec);
-                    } else {
-                        for k in 0..8 {
-                            let bit = ((byte >> (7 - k)) & 1) as u32;
-                            let p = model.predict() as u32;
-                            enc.encode(bit, p);
-                            model.update(bit);
-                        }
                     }
-                    model.end_byte(byte);
+                } else {
+                    None
+                };
+                if let Some(rec) = handled {
+                    if rec != byte {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    for k in 0..8 {
+                        let bit = ((byte >> (7 - k)) & 1) as u32;
+                        let p = model.predict() as u32;
+                        enc.encode(bit, p);
+                        model.update(bit);
+                    }
                 }
+                model.end_byte(byte);
             }
         }
     }
-    Ok(enc.finish())
+    Ok(())
 }
 
 /// Decode a `.paq` container back to raw pixels. The model configuration is
@@ -1666,6 +1680,15 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
     Ok(())
 }
 
+#[inline(never)]
+fn decode_rgb_flat_small_stream(
+    img: &mut ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    dec: &mut Decoder,
+) -> Result<(), String> {
+    decode_rgb_flat_stream::<true, false>(img, model, dec)
+}
+
 fn decode_stream(
     img: &mut ImageData,
     payload: &[u8],
@@ -1687,46 +1710,60 @@ fn decode_stream(
     };
     if ch == 3 {
         if model.is_small28() {
-            decode_rgb_flat_stream::<true, false>(img, &mut model, &mut dec)?;
+            decode_rgb_flat_small_stream(img, &mut model, &mut dec)?;
         } else {
             decode_rgb_flat_stream::<false, true>(img, &mut model, &mut dec)?;
         }
     } else {
-        let mut idx = 0usize;
-        for y in 0..h {
-            for x in 0..w {
-                for c in 0..ch {
-                    model.start_byte(img, x, y, c, 0);
-                    if c == 0 {
-                        model.set_flat_route(0, 0);
-                    }
-                    let handled = if c == 3 {
-                        if let Some(st) = alpha.as_mut() {
-                            let mut io = DecIo { dec: &mut dec };
-                            code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
-                        } else {
-                            None
-                        }
+        decode_non_rgb_stream(img, &mut model, &mut dec, alpha)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_non_rgb_stream(
+    img: &mut ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    dec: &mut Decoder,
+    mut alpha: Option<AlphaRouteState>,
+) -> Result<(), String> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let mut idx = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                model.start_byte(img, x, y, c, 0);
+                if c == 0 {
+                    model.set_flat_route(0, 0);
+                }
+                let handled = if c == 3 {
+                    if let Some(st) = alpha.as_mut() {
+                        let mut io = DecIo { dec };
+                        code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
                     } else {
                         None
-                    };
-                    let byte = if let Some(rec) = handled {
-                        model.bypass_byte(rec);
-                        rec
-                    } else {
-                        let mut byte = 0u8;
-                        for _ in 0..8 {
-                            let p = model.predict() as u32;
-                            let bit = dec.decode(p);
-                            model.update(bit);
-                            byte = (byte << 1) | bit as u8;
-                        }
-                        byte
-                    };
-                    model.end_byte(byte);
-                    img.samples[idx] = byte as u16;
-                    idx += 1;
-                }
+                    }
+                } else {
+                    None
+                };
+                let byte = if let Some(rec) = handled {
+                    model.bypass_byte(rec);
+                    rec
+                } else {
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        let p = model.predict() as u32;
+                        let bit = dec.decode(p);
+                        model.update(bit);
+                        byte = (byte << 1) | bit as u8;
+                    }
+                    byte
+                };
+                model.end_byte(byte);
+                img.samples[idx] = byte as u16;
+                idx += 1;
             }
         }
     }
