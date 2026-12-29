@@ -6024,7 +6024,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }};
                 }
-                if SMALL && BP < 8 && FUSED {
+                if SMALL && BP < 8 && (FUSED || CACHED) {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
@@ -6117,7 +6117,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
-                } else if ext && BP < 8 && FUSED {
+                } else if ext && BP < 8 && (FUSED || CACHED) {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
@@ -6180,7 +6180,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
                             upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
                         }
-                        if BP < 7 {
+                        if FUSED && BP < 7 {
                             flat_rm_large_advance(
                                 rm_cache,
                                 rm_base_l,
@@ -7127,18 +7127,34 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 use std::arch::aarch64::*;
                 if CACHED {
                     if !SMALL && BP < 7 {
-                        let cache = rm_cache;
-                        let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
-                        let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
-                        let m0 = cache.mass[0];
-                        let m1 = cache.mass[1];
+                        let u0 = vmovl_u16(vget_low_u16(rm_cache.upper_lo));
+                        let u1 = vmovl_u16(vget_high_u16(rm_cache.upper_lo));
+                        let m0 = rm_cache.mass[0];
+                        let m1 = rm_cache.mass[1];
                         let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
-                        cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
-                        cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
                         if ext {
-                            let u2 = vmovl_u16(vget_low_u16(cache.upper_hi));
-                            let m2 = cache.mass[2];
-                            cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                            let u2 = vmovl_u16(vget_low_u16(rm_cache.upper_hi));
+                            let m2 = rm_cache.mass[2];
+                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                        }
+                    }
+                    if BP < 7 {
+                        if SMALL {
+                            flat_rm_small_advance(
+                                rm_cache,
+                                self.flat_rm_base.as_ptr(),
+                                bit,
+                                64u16 >> BP,
+                            );
+                        } else if ext {
+                            flat_rm_large_advance(
+                                rm_cache,
+                                self.flat_rm_base.as_ptr(),
+                                bit,
+                                64u16 >> BP,
+                            );
                         }
                     }
                 } else {
