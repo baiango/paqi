@@ -2890,18 +2890,28 @@ impl Mixer {
     #[inline(always)]
     pub fn predict_update_n8_raw(
         wp: *mut i32,
-        logits: &[i32],
+        l0: i32,
+        l1: i32,
+        l2: i32,
+        e0: i32,
+        e1: i32,
+        e2: i32,
         bit: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let xp = logits.as_ptr();
             let w0 = vld1q_s32(wp);
-            let x0 = vld1q_s32(xp);
             let w1 = vld1q_s32(wp.add(4));
-            let x1 = vld1q_s32(xp.add(4));
+            let mut x0 = vdupq_n_s32(0);
+            x0 = vsetq_lane_s32::<0>(l0, x0);
+            x0 = vsetq_lane_s32::<1>(l1, x0);
+            x0 = vsetq_lane_s32::<2>(l2, x0);
+            let mut x1 = vdupq_n_s32(0);
+            x1 = vsetq_lane_s32::<0>(e0, x1);
+            x1 = vsetq_lane_s32::<1>(e1, x1);
+            x1 = vsetq_lane_s32::<2>(e2, x1);
             let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
             a = vmlal_high_s32(a, w0, x0);
             a = vmlal_s32(a, vget_low_s32(w1), vget_low_s32(x1));
@@ -2915,6 +2925,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let logits = [l0, l1, l2, 0, e0, e1, e2, 0];
             let mut dot = 0i64;
             for i in 0..8usize {
                 dot += (*wp.add(i) as i64) * (logits[i] as i64);
@@ -2932,16 +2943,20 @@ impl Mixer {
     #[inline(always)]
     pub fn predict_update_n8_lo4_raw(
         wp: *mut i32,
-        logits: &[i32],
+        l0: i32,
+        l1: i32,
+        l2: i32,
         bit: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let xp = logits.as_ptr();
             let w0 = vld1q_s32(wp);
-            let x0 = vld1q_s32(xp);
+            let mut x0 = vdupq_n_s32(0);
+            x0 = vsetq_lane_s32::<0>(l0, x0);
+            x0 = vsetq_lane_s32::<1>(l1, x0);
+            x0 = vsetq_lane_s32::<2>(l2, x0);
             let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
             a = vmlal_high_s32(a, w0, x0);
             let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
@@ -2952,6 +2967,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let logits = [l0, l1, l2, 0];
             let mut dot = 0i64;
             for i in 0..4usize {
                 dot += (*wp.add(i) as i64) * (logits[i] as i64);
@@ -2969,7 +2985,11 @@ impl Mixer {
     #[inline(always)]
     pub fn predict_update_n5_raw(
         wp: *mut i32,
-        logits: &[i32],
+        l0: i32,
+        l1: i32,
+        e0: i32,
+        e1: i32,
+        e2: i32,
         bit: u32,
         lr_shift: u32,
         squash: &'static [i16; 4096],
@@ -2977,23 +2997,27 @@ impl Mixer {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let xp = logits.as_ptr();
-            let x = vld1q_s32(xp);
             let w = vld1q_s32(wp);
+            let mut x = vdupq_n_s32(0);
+            x = vsetq_lane_s32::<0>(l0, x);
+            x = vsetq_lane_s32::<1>(l1, x);
+            x = vsetq_lane_s32::<2>(e0, x);
+            x = vsetq_lane_s32::<3>(e1, x);
             let mut acc = vmull_s32(vget_low_s32(w), vget_low_s32(x));
             acc = vmlal_high_s32(acc, w, x);
-            let dot = vaddvq_s64(acc) + (*wp.add(4) as i64) * (logits[4] as i64);
+            let dot = vaddvq_s64(acc) + (*wp.add(4) as i64) * (e2 as i64);
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
             let vsh = vdupq_n_s32(-(lr_shift as i32));
             let d = vshlq_s32(vmulq_s32(verr, x), vsh);
             vst1q_s32(wp, vaddq_s32(w, d));
-            *wp.add(4) += (err * logits[4]) >> lr_shift;
+            *wp.add(4) += (err * e2) >> lr_shift;
             pr
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let logits = [l0, l1, e0, e1, e2];
             let mut dot = 0i64;
             for i in 0..5usize {
                 dot += (*wp.add(i) as i64) * (logits[i] as i64);
@@ -3011,18 +3035,18 @@ impl Mixer {
     #[inline(always)]
     pub fn predict_update_n5_lo2_raw(
         wp: *mut i32,
-        logits: &[i32; 2],
+        l0: i32,
+        l1: i32,
         bit: u32,
         lr_shift: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
         unsafe {
-            let dot = (*wp as i64) * (logits[0] as i64)
-                + (*wp.add(1) as i64) * (logits[1] as i64);
+            let dot = (*wp as i64) * (l0 as i64) + (*wp.add(1) as i64) * (l1 as i64);
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
-            *wp += (err * logits[0]) >> lr_shift;
-            *wp.add(1) += (err * logits[1]) >> lr_shift;
+            *wp += (err * l0) >> lr_shift;
+            *wp.add(1) += (err * l1) >> lr_shift;
             pr
         }
     }

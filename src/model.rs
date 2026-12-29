@@ -6150,23 +6150,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             .unwrap_unchecked()
                             .bump_use_count_lr_out_small_at(out_sel)
                     };
+                    let l0 = st!(pr_a);
+                    let l1 = st!(pr_b);
                     if bitpos >= 4 {
-                        unsafe {
-                            let lp = self.flat_logits.as_mut_ptr();
-                            *lp = st!(pr_a);
-                            *lp.add(1) = st!(pr_b);
-                            *lp.add(2) = ext_logits[0];
-                            *lp.add(3) = ext_logits[1];
-                            *lp.add(4) = ext_logits[2];
-                            let logits = std::slice::from_raw_parts(lp, 5);
-                            Mixer::predict_update_n5_raw(
-                                mout_row, logits, enc_bit, sh, squash,
-                            )
-                        }
+                        Mixer::predict_update_n5_raw(
+                            mout_row, l0, l1, ext_logits[0], ext_logits[1],
+                            ext_logits[2], enc_bit, sh, squash,
+                        )
                     } else {
-                        let logits = [st!(pr_a), st!(pr_b)];
                         Mixer::predict_update_n5_lo2_raw(
-                            mout_row, &logits, enc_bit, sh, squash,
+                            mout_row, l0, l1, enc_bit, sh, squash,
                         )
                     }
                 } else if bitpos >= 4 {
@@ -6362,22 +6355,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let l0 = st!(pr_a);
                 let l1 = st!(pr_b);
                 if bitpos >= 4 {
-                    unsafe {
-                        let lp = self.flat_logits.as_mut_ptr();
-                        *lp = l0;
-                        *lp.add(1) = l1;
-                        *lp.add(2) = l3;
-                        *lp.add(4) = ext_logits[0];
-                        *lp.add(5) = ext_logits[1];
-                        *lp.add(6) = ext_logits[2];
-                        let logits = std::slice::from_raw_parts(lp, 8);
-                        if FUSED {
-                            Mixer::predict_update_n8_raw(mout_row, logits, enc_bit, squash)
-                        } else {
+                    if FUSED {
+                        Mixer::predict_update_n8_raw(
+                            mout_row, l0, l1, l3, ext_logits[0], ext_logits[1],
+                            ext_logits[2], enc_bit, squash,
+                        )
+                    } else {
+                        unsafe {
+                            let lp = self.flat_logits.as_mut_ptr();
+                            *lp = l0;
+                            *lp.add(1) = l1;
+                            *lp.add(2) = l3;
+                            *lp.add(4) = ext_logits[0];
+                            *lp.add(5) = ext_logits[1];
+                            *lp.add(6) = ext_logits[2];
+                            let logits = std::slice::from_raw_parts(lp, 8);
                             self.mixer_out.as_mut().unwrap_unchecked()
                                 .predict_n8_squash_at(mout_row, logits, squash)
                         }
                     }
+                } else if FUSED {
+                    Mixer::predict_update_n8_lo4_raw(
+                        mout_row, l0, l1, l3, enc_bit, squash,
+                    )
                 } else {
                     unsafe {
                         let lp = self.flat_logits.as_mut_ptr();
@@ -6385,12 +6385,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
                         let logits = std::slice::from_raw_parts(lp, 4);
-                        if FUSED {
-                            Mixer::predict_update_n8_lo4_raw(mout_row, logits, enc_bit, squash)
-                        } else {
-                            self.mixer_out.as_mut().unwrap_unchecked()
-                                .predict_n8_lo4_squash_at(mout_row, logits, squash)
-                        }
+                        self.mixer_out.as_mut().unwrap_unchecked()
+                            .predict_n8_lo4_squash_at(mout_row, logits, squash)
                     }
                 }
             }
