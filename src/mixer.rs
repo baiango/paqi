@@ -440,6 +440,383 @@ unsafe fn update_three_n24_large_const<const SB: i32>(
     upd_step!(20);
 }
 
+#[cfg(target_arch = "aarch64")]
+type Row24Cache = [std::arch::aarch64::int32x4_t; 6];
+#[cfg(not(target_arch = "aarch64"))]
+type Row24Cache = [i32; 1];
+
+impl Mixer {
+    /// Decode-fused small mixer chain: two width-16 gates and the width-5
+    /// output gate. The bit is decoded after the output probability and all
+    /// weight rows are updated in place without reloading them.
+    #[inline(always)]
+    pub fn decode_update_two_n16_n5<const BP: usize>(
+        pa: *mut i32,
+        pb: *mut i32,
+        pout: *mut i32,
+        inputs: &[i32],
+        ext_logits: &[i32; 3],
+        stretch: &'static [i16; 4096],
+        squash: &'static [i16; 4096],
+        sa_exp: u32,
+        sb_exp: u32,
+        out_shift: u32,
+        dec: &mut crate::arith::Decoder<'_>,
+    ) -> u32 {
+        debug_assert!(inputs.len() >= 16);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let x0 = vld1q_s32(xp);
+            let x1 = vld1q_s32(xp.add(4));
+            let x2 = vld1q_s32(xp.add(8));
+            let x3 = vld1q_s32(xp.add(12));
+            let wa0 = vld1q_s32(pa);
+            let wb0 = vld1q_s32(pb);
+            let wa1 = vld1q_s32(pa.add(4));
+            let wb1 = vld1q_s32(pb.add(4));
+            let wa2 = vld1q_s32(pa.add(8));
+            let wb2 = vld1q_s32(pb.add(8));
+            let wa3 = vld1q_s32(pa.add(12));
+            let wb3 = vld1q_s32(pb.add(12));
+            let x0lo = vget_low_s32(x0);
+            let x1lo = vget_low_s32(x1);
+            let x2lo = vget_low_s32(x2);
+            let x3lo = vget_low_s32(x3);
+            let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
+            let mut va1 = vmull_high_s32(wa0, x0);
+            let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
+            let mut vb1 = vmull_high_s32(wb0, x0);
+            va0 = vmlal_s32(va0, vget_low_s32(wa1), x1lo);
+            va1 = vmlal_high_s32(va1, wa1, x1);
+            vb0 = vmlal_s32(vb0, vget_low_s32(wb1), x1lo);
+            vb1 = vmlal_high_s32(vb1, wb1, x1);
+            va0 = vmlal_s32(va0, vget_low_s32(wa2), x2lo);
+            va1 = vmlal_high_s32(va1, wa2, x2);
+            vb0 = vmlal_s32(vb0, vget_low_s32(wb2), x2lo);
+            vb1 = vmlal_high_s32(vb1, wb2, x2);
+            va0 = vmlal_s32(va0, vget_low_s32(wa3), x3lo);
+            va1 = vmlal_high_s32(va1, wa3, x3);
+            vb0 = vmlal_s32(vb0, vget_low_s32(wb3), x3lo);
+            vb1 = vmlal_high_s32(vb1, wb3, x3);
+            let dota = vaddvq_s64(vaddq_s64(va0, va1));
+            let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let l0 = *stretch.get_unchecked(pra as usize) as i32;
+            let l1 = *stretch.get_unchecked(prb as usize) as i32;
+            let (p, bit, err) = if BP >= 4 {
+                let logits = [l0, l1, ext_logits[0], ext_logits[1], ext_logits[2]];
+                let wout = vld1q_s32(pout);
+                let xout = vld1q_s32(logits.as_ptr());
+                let mut acc = vmull_s32(vget_low_s32(wout), vget_low_s32(xout));
+                acc = vmlal_high_s32(acc, wout, xout);
+                let dot = vaddvq_s64(acc)
+                    + (*pout.add(4) as i64) * (logits[4] as i64);
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                let verr = vdupq_n_s32(err);
+                let n = match out_shift {
+                    12 => vaddq_s32(wout, vshrq_n_s32::<12>(vmulq_s32(verr, xout))),
+                    13 => vaddq_s32(wout, vshrq_n_s32::<13>(vmulq_s32(verr, xout))),
+                    sh => vaddq_s32(
+                        wout,
+                        vshlq_s32(vmulq_s32(verr, xout), vdupq_n_s32(-(sh as i32))),
+                    ),
+                };
+                vst1q_s32(pout, n);
+                *pout.add(4) += (err * logits[4]) >> out_shift;
+                (p, bit, err)
+            } else {
+                let dot = (*pout as i64) * (l0 as i64)
+                    + (*pout.add(1) as i64) * (l1 as i64);
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                *pout += (err * l0) >> out_shift;
+                *pout.add(1) += (err * l1) >> out_shift;
+                (p, bit, err)
+            };
+            let _ = (p, err);
+            let target = bit as i32 * 4096;
+            let ea = target - pra;
+            let eb = target - prb;
+            let va = vdupq_n_s32(ea << sa_exp);
+            let vb = vdupq_n_s32(eb << sb_exp);
+            vst1q_s32(pa, vsraq_n_s32::<13>(wa0, vmulq_s32(va, x0)));
+            vst1q_s32(pb, vsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0)));
+            vst1q_s32(pa.add(4), vsraq_n_s32::<13>(wa1, vmulq_s32(va, x1)));
+            vst1q_s32(pb.add(4), vsraq_n_s32::<13>(wb1, vmulq_s32(vb, x1)));
+            vst1q_s32(pa.add(8), vsraq_n_s32::<13>(wa2, vmulq_s32(va, x2)));
+            vst1q_s32(pb.add(8), vsraq_n_s32::<13>(wb2, vmulq_s32(vb, x2)));
+            vst1q_s32(pa.add(12), vsraq_n_s32::<13>(wa3, vmulq_s32(va, x3)));
+            vst1q_s32(pb.add(12), vsraq_n_s32::<13>(wb3, vmulq_s32(vb, x3)));
+            bit
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut dota = 0i64;
+            let mut dotb = 0i64;
+            for i in 0..16usize {
+                let x = inputs[i] as i64;
+                dota += (*pa.add(i) as i64) * x;
+                dotb += (*pb.add(i) as i64) * x;
+            }
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let l0 = *stretch.get_unchecked(pra as usize) as i32;
+            let l1 = *stretch.get_unchecked(prb as usize) as i32;
+            let (p, bit) = if BP >= 4 {
+                let logits = [l0, l1, ext_logits[0], ext_logits[1], ext_logits[2]];
+                let mut dot = 0i64;
+                for i in 0..5usize {
+                    dot += (*pout.add(i) as i64) * (logits[i] as i64);
+                }
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                for i in 0..5usize {
+                    *pout.add(i) += (err * logits[i]) >> out_shift;
+                }
+                (p, bit)
+            } else {
+                let dot = (*pout as i64) * (l0 as i64)
+                    + (*pout.add(1) as i64) * (l1 as i64);
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                *pout += (err * l0) >> out_shift;
+                *pout.add(1) += (err * l1) >> out_shift;
+                (p, bit)
+            };
+            let _ = p;
+            let target = bit as i32 * 4096;
+            let ea = target - pra;
+            let eb = target - prb;
+            for i in 0..16usize {
+                let x = inputs[i];
+                *pa.add(i) += (ea * x) >> (13 - sa_exp);
+                *pb.add(i) += (eb * x) >> (13 - sb_exp);
+            }
+            bit
+        }
+    }
+
+    /// Decode-fused large mixer chain: three width-24 gates and the width-8
+    /// output gate.
+    #[inline(always)]
+    pub fn decode_update_three_n24_n8<const BP: usize>(
+        pa: *mut i32,
+        pb: *mut i32,
+        pc: *mut i32,
+        pout: *mut i32,
+        inputs: &[i32],
+        ext_logits: &[i32; 3],
+        stretch: &'static [i16; 4096],
+        squash: &'static [i16; 4096],
+        s2: u32,
+        pa_cache: &mut Row24Cache,
+        dec: &mut crate::arith::Decoder<'_>,
+    ) -> u32 {
+        debug_assert!(inputs.len() >= 24);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let _ = pa;
+            let xp = inputs.as_ptr();
+            let wa0 = pa_cache[0];
+            let wb0 = vld1q_s32(pb);
+            let wc0 = vld1q_s32(pc);
+            let wa1 = pa_cache[1];
+            let wb1 = vld1q_s32(pb.add(4));
+            let wc1 = vld1q_s32(pc.add(4));
+            let wa2 = pa_cache[2];
+            let wb2 = vld1q_s32(pb.add(8));
+            let wc2 = vld1q_s32(pc.add(8));
+            let wa3 = pa_cache[3];
+            let wb3 = vld1q_s32(pb.add(12));
+            let wc3 = vld1q_s32(pc.add(12));
+            let wa4 = pa_cache[4];
+            let wb4 = vld1q_s32(pb.add(16));
+            let wc4 = vld1q_s32(pc.add(16));
+            let wa5 = pa_cache[5];
+            let wb5 = vld1q_s32(pb.add(20));
+            let wc5 = vld1q_s32(pc.add(20));
+            let mut alo = vdupq_n_s64(0);
+            let mut ahi = vdupq_n_s64(0);
+            let mut blo = vdupq_n_s64(0);
+            let mut bhi = vdupq_n_s64(0);
+            let mut clo = vdupq_n_s64(0);
+            let mut chi = vdupq_n_s64(0);
+            macro_rules! dot_step {
+                ($i:expr, $wa:expr, $wb:expr, $wc:expr) => {{
+                    let x = vld1q_s32(xp.add($i));
+                    let xlo = vget_low_s32(x);
+                    alo = vaddq_s64(alo, vmull_s32(vget_low_s32($wa), xlo));
+                    ahi = vaddq_s64(ahi, vmull_high_s32($wa, x));
+                    blo = vaddq_s64(blo, vmull_s32(vget_low_s32($wb), xlo));
+                    bhi = vaddq_s64(bhi, vmull_high_s32($wb, x));
+                    clo = vaddq_s64(clo, vmull_s32(vget_low_s32($wc), xlo));
+                    chi = vaddq_s64(chi, vmull_high_s32($wc, x));
+                }};
+            }
+            dot_step!(0, wa0, wb0, wc0);
+            dot_step!(4, wa1, wb1, wc1);
+            dot_step!(8, wa2, wb2, wc2);
+            dot_step!(12, wa3, wb3, wc3);
+            dot_step!(16, wa4, wb4, wc4);
+            dot_step!(20, wa5, wb5, wc5);
+            let da = vaddq_s64(alo, ahi);
+            let db = vaddq_s64(blo, bhi);
+            let dc = vaddq_s64(clo, chi);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
+            let l0 = *stretch.get_unchecked(pra as usize) as i32;
+            let l1 = *stretch.get_unchecked(prb as usize) as i32;
+            let l2 = *stretch.get_unchecked(prc as usize) as i32;
+            let bit = if BP >= 4 {
+                let logits = [l0, l1, l2, 0, ext_logits[0], ext_logits[1], ext_logits[2], 0];
+                let wout0 = vld1q_s32(pout);
+                let wout1 = vld1q_s32(pout.add(4));
+                let xout0 = vld1q_s32(logits.as_ptr());
+                let xout1 = vld1q_s32(logits.as_ptr().add(4));
+                let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
+                acc = vmlal_high_s32(acc, wout0, xout0);
+                acc = vmlal_s32(acc, vget_low_s32(wout1), vget_low_s32(xout1));
+                acc = vmlal_high_s32(acc, wout1, xout1);
+                let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                let verr = vdupq_n_s32(err);
+                vst1q_s32(
+                    pout,
+                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
+                );
+                vst1q_s32(
+                    pout.add(4),
+                    vaddq_s32(wout1, vshrq_n_s32::<13>(vmulq_s32(verr, xout1))),
+                );
+                bit
+            } else {
+                let logits = [l0, l1, l2, 0];
+                let wout0 = vld1q_s32(pout);
+                let xout0 = vld1q_s32(logits.as_ptr());
+                let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
+                acc = vmlal_high_s32(acc, wout0, xout0);
+                let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                let verr = vdupq_n_s32(err);
+                vst1q_s32(
+                    pout,
+                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
+                );
+                bit
+            };
+            let target = bit as i32 * 4096;
+            let ea = target - pra;
+            let eb = target - prb;
+            let ec = target - prc;
+            let va = vdupq_n_s32(ea);
+            let vb = vdupq_n_s32(eb);
+            let vc = vdupq_n_s32(ec);
+            macro_rules! store_upd {
+                ($sb:literal) => {{
+                    macro_rules! upd_step {
+                        ($i:expr, $j:expr, $wa:expr, $wb:expr, $wc:expr) => {{
+                            let x = vld1q_s32(xp.add($i));
+                            pa_cache[$j] = vsraq_n_s32::<11>($wa, vmulq_s32(va, x));
+                            vst1q_s32(pb.add($i), vsraq_n_s32::<$sb>($wb, vmulq_s32(vb, x)));
+                            vst1q_s32(pc.add($i), vsraq_n_s32::<12>($wc, vmulq_s32(vc, x)));
+                        }};
+                    }
+                    upd_step!(0, 0, wa0, wb0, wc0);
+                    upd_step!(4, 1, wa1, wb1, wc1);
+                    upd_step!(8, 2, wa2, wb2, wc2);
+                    upd_step!(12, 3, wa3, wb3, wc3);
+                    upd_step!(16, 4, wa4, wb4, wc4);
+                    upd_step!(20, 5, wa5, wb5, wc5);
+                }};
+            }
+            match s2 {
+                11 => store_upd!(11),
+                12 => store_upd!(12),
+                13 => store_upd!(13),
+                _ => {
+                    Self::update_three_n24_large_shift_cached_a(
+                        pa_cache, pb, pc, pra, prb, prc, bit, inputs, s2,
+                    );
+                }
+            }
+            bit
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = pa_cache;
+            let mut dota = 0i64;
+            let mut dotb = 0i64;
+            let mut dotc = 0i64;
+            for i in 0..24usize {
+                let x = inputs[i] as i64;
+                dota += (*pa.add(i) as i64) * x;
+                dotb += (*pb.add(i) as i64) * x;
+                dotc += (*pc.add(i) as i64) * x;
+            }
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
+            let l0 = *stretch.get_unchecked(pra as usize) as i32;
+            let l1 = *stretch.get_unchecked(prb as usize) as i32;
+            let l2 = *stretch.get_unchecked(prc as usize) as i32;
+            let bit = if BP >= 4 {
+                let logits = [l0, l1, l2, 0, ext_logits[0], ext_logits[1], ext_logits[2], 0];
+                let mut dot = 0i64;
+                for i in 0..8usize {
+                    dot += (*pout.add(i) as i64) * (logits[i] as i64);
+                }
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                for i in 0..8usize {
+                    *pout.add(i) += (err * logits[i]) >> 13;
+                }
+                bit
+            } else {
+                let logits = [l0, l1, l2, 0];
+                let mut dot = 0i64;
+                for i in 0..4usize {
+                    dot += (*pout.add(i) as i64) * (logits[i] as i64);
+                }
+                let p = squash_at(squash, (dot >> 16) as i32);
+                let bit = dec.decode(p as u32);
+                let err = bit as i32 * 4096 - p;
+                for i in 0..4usize {
+                    *pout.add(i) += (err * logits[i]) >> 13;
+                }
+                bit
+            };
+            let target = bit as i32 * 4096;
+            let ea = target - pra;
+            let eb = target - prb;
+            let ec = target - prc;
+            for i in 0..24usize {
+                let x = inputs[i];
+                *pa.add(i) += (ea * x) >> 11;
+                *pb.add(i) += (eb * x) >> s2;
+                *pc.add(i) += (ec * x) >> 12;
+            }
+            bit
+        }
+    }
+
+}
+
 impl Mixer {
     pub fn new(n: usize, n_sets: usize) -> Self {
         Self::with_lr(n, n_sets, 14)
