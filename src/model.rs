@@ -5606,7 +5606,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
                     *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
                     *inp.add(rm_base + 5) = st!(vgetq_lane_s32::<1>(p1i));
-                    *inp.add(rm_base + 6) = 0;
                     *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
@@ -5935,11 +5934,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp = l0;
                     *lp.add(1) = l1;
                     *lp.add(2) = l3;
-                    *lp.add(3) = 0;
                     *lp.add(4) = ext_logits[0];
                     *lp.add(5) = ext_logits[1];
                     *lp.add(6) = ext_logits[2];
-                    *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
                     if FUSED {
                         Mixer::predict_update_n8_raw(mout_row, logits, enc_bit, squash)
@@ -5954,7 +5951,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp = l0;
                     *lp.add(1) = l1;
                     *lp.add(2) = l3;
-                    *lp.add(3) = 0;
                     let logits = std::slice::from_raw_parts(lp, 4);
                     if FUSED {
                         Mixer::predict_update_n8_lo4_raw(mout_row, logits, enc_bit, squash)
