@@ -1740,24 +1740,16 @@ fn tile14_div_shift64(abs_sum: u64, rec: (u64, u32)) -> u64 {
 /// Divide an arbitrary signed i128 by a positive denominator and round to
 /// nearest (ties away from zero), using the same reciprocal representation.
 #[inline(always)]
-fn tile14_div_round(num: i128, rec: (u64, u32)) -> i128 {
+fn tile14_div_round(num: i128, rec: (u64, u32)) -> i64 {
     debug_assert!(rec.1 >= 1 && rec.1 < 64);
     let neg = num < 0;
     let n = num.unsigned_abs();
     let r = rec.0 as u128;
     let lowp = (n as u64 as u128) * r;
     let p = ((n >> 64) as u64 as u128) * r + (lowp >> 64);
-    let mut lo = p as u64;
-    let mut hi = (p >> 64) as u64;
     let s = rec.1;
-    let half = 1u64 << (s - 1);
-    let (l2, carry) = lo.overflowing_add(half);
-    lo = l2;
-    hi = hi.wrapping_add(carry as u64);
-    let q_lo = (hi << (64 - s)) | (lo >> s);
-    let q_hi = hi >> s;
-    let q = ((q_hi as u128) << 64) | (q_lo as u128);
-    if neg { -(q as i128) } else { q as i128 }
+    let q = ((p + ((1u128) << (s - 1))) >> s) as u64 as i64;
+    if neg { -q } else { q }
 }
 
 #[inline(always)]
@@ -1795,69 +1787,6 @@ fn tile14_isqrt_round_shift64(s: u64) -> u64 {
     if up < lo { r + 1 } else { r }
 }
 
-#[cold]
-#[inline(never)]
-unsafe fn tile14_solve_yw_wide<const NF: usize>(
-    cp: *const i64,
-    invp: *const (u64, u32),
-    rhsp: *const i32,
-    w_out: &mut [i32],
-    shift: i32,
-) {
-    let mut y = std::mem::MaybeUninit::<[i128; TILE14_MAXF]>::uninit();
-    let mut wv = std::mem::MaybeUninit::<[i128; TILE14_MAXF]>::uninit();
-    let yp = y.as_mut_ptr() as *mut i128;
-    for i in 0..NF {
-        let mut sum = (*rhsp.add(i) as i128) << TILE14_RHS_SHIFT;
-        let lioff = i * NF;
-        let mut k = 0;
-        while k + 4 <= i {
-            sum -= (*cp.add(lioff + k) as i128) * *yp.add(k);
-            sum -= (*cp.add(lioff + k + 1) as i128) * *yp.add(k + 1);
-            sum -= (*cp.add(lioff + k + 2) as i128) * *yp.add(k + 2);
-            sum -= (*cp.add(lioff + k + 3) as i128) * *yp.add(k + 3);
-            k += 4;
-        }
-        while k < i {
-            sum -= (*cp.add(lioff + k) as i128) * *yp.add(k);
-            k += 1;
-        }
-        *yp.add(i) = tile14_div_round(sum, *invp.add(i));
-    }
-    let wvp = wv.as_mut_ptr() as *mut i128;
-    let mut i = NF;
-    while i > 0 {
-        i -= 1;
-        let mut sum = *yp.add(i) << TILE14_CHOL_SHIFT;
-        let mut k = i + 1;
-        while k + 4 <= NF {
-            sum -= (*cp.add(k * NF + i) as i128) * *wvp.add(k);
-            sum -= (*cp.add((k + 1) * NF + i) as i128) * *wvp.add(k + 1);
-            sum -= (*cp.add((k + 2) * NF + i) as i128) * *wvp.add(k + 2);
-            sum -= (*cp.add((k + 3) * NF + i) as i128) * *wvp.add(k + 3);
-            k += 4;
-        }
-        while k < NF {
-            sum -= (*cp.add(k * NF + i) as i128) * *wvp.add(k);
-            k += 1;
-        }
-        *wvp.add(i) = tile14_div_round(sum, *invp.add(i));
-    }
-    let limit = (TILE14_CLAMP as i128) << (TILE14_VEC_SHIFT + 1);
-    let half = 1i128 << (TILE14_VEC_SHIFT - 1);
-    let wp = w_out.as_mut_ptr();
-    for k in 0..NF {
-        let clamped = (*wvp.add(k)).clamp(-limit, limit);
-        let scaled = clamped << shift;
-        let rounded = if scaled >= 0 {
-            (scaled + half) >> TILE14_VEC_SHIFT
-        } else {
-            -(((-scaled) + half) >> TILE14_VEC_SHIFT)
-        };
-        *wp.add(k) =
-            rounded.clamp(-(TILE14_CLAMP as i128), TILE14_CLAMP as i128) as i32;
-    }
-}
 
 #[inline(always)]
 fn tile14_chol_solve<const NF: usize>(
@@ -1866,7 +1795,7 @@ fn tile14_chol_solve<const NF: usize>(
     w_out: &mut [i32],
     shift: i32,
 ) {
-    let mut chol = std::mem::MaybeUninit::<[i64; TILE14_MAXF * TILE14_MAXF]>::uninit();
+    let mut chol = std::mem::MaybeUninit::<[i64; TILE14_CHOL_LEN]>::uninit();
     let mut inv = std::mem::MaybeUninit::<[(u64, u32); TILE14_MAXF]>::uninit();
     let mut y = std::mem::MaybeUninit::<[i64; TILE14_MAXF]>::uninit();
     let mut wv = std::mem::MaybeUninit::<[i64; TILE14_MAXF]>::uninit();
@@ -1875,46 +1804,25 @@ fn tile14_chol_solve<const NF: usize>(
         let rhsp = rhs;
         let cp = chol.as_mut_ptr() as *mut i64;
         let invp = inv.as_mut_ptr() as *mut (u64, u32);
-        for i in 0..NF {
-            let lioff = i * NF;
-            let mut j = 0;
-            while j < i {
-                let ljoff = j * NF;
-                let mut sum =
-                    (*augp.add(*TILE14_GA_OFF.get_unchecked(j) + (i - j)) as i64)
-                        << TILE14_GRAM_SHIFT;
-                let mut k = 0;
-                while k + 4 <= j {
-                    sum -= tile14_mulhi(*cp.add(lioff + k), *cp.add(ljoff + k));
-                    sum -= tile14_mulhi(*cp.add(lioff + k + 1), *cp.add(ljoff + k + 1));
-                    sum -= tile14_mulhi(*cp.add(lioff + k + 2), *cp.add(ljoff + k + 2));
-                    sum -= tile14_mulhi(*cp.add(lioff + k + 3), *cp.add(ljoff + k + 3));
-                    k += 4;
-                }
-                while k < j {
-                    sum -= tile14_mulhi(*cp.add(lioff + k), *cp.add(ljoff + k));
-                    k += 1;
-                }
-                let q = tile14_div_shift64(sum.unsigned_abs(), *invp.add(j));
-                *cp.add(lioff + j) = if sum < 0 { -(q as i64) } else { q as i64 };
-                j += 1;
-            }
+        for j in 0..NF {
+            let ljoff = *TILE14_CHOL_OFF.get_unchecked(j);
+            let lj = cp.add(ljoff);
             let mut sum =
-                (*augp.add(*TILE14_GA_OFF.get_unchecked(i)) as i64) << TILE14_GRAM_SHIFT;
-            let mut k = 0;
-            while k + 4 <= i {
-                let l0 = *cp.add(lioff + k);
-                let l1 = *cp.add(lioff + k + 1);
-                let l2 = *cp.add(lioff + k + 2);
-                let l3 = *cp.add(lioff + k + 3);
+                (*augp.add(*TILE14_GA_OFF.get_unchecked(j)) as i64) << TILE14_GRAM_SHIFT;
+            let mut k = 0usize;
+            while k + 4 <= j {
+                let l0 = *lj.add(k);
+                let l1 = *lj.add(k + 1);
+                let l2 = *lj.add(k + 2);
+                let l3 = *lj.add(k + 3);
                 sum -= tile14_mulhi(l0, l0);
                 sum -= tile14_mulhi(l1, l1);
                 sum -= tile14_mulhi(l2, l2);
                 sum -= tile14_mulhi(l3, l3);
                 k += 4;
             }
-            while k < i {
-                let l = *cp.add(lioff + k);
+            while k < j {
+                let l = *lj.add(k);
                 sum -= tile14_mulhi(l, l);
                 k += 1;
             }
@@ -1923,14 +1831,67 @@ fn tile14_chol_solve<const NF: usize>(
             } else {
                 TILE14_FP_PIVOT_MIN
             };
-            *cp.add(lioff + i) = diag;
-            *invp.add(i) = tile14_make_recip(diag);
+            *lj.add(j) = diag;
+            let invj = tile14_make_recip(diag);
+            *invp.add(j) = invj;
+            let gaj = *TILE14_GA_OFF.get_unchecked(j);
+            let mut i = j + 1;
+            while i + 1 < NF {
+                let li = cp.add(*TILE14_CHOL_OFF.get_unchecked(i));
+                let li2 = cp.add(*TILE14_CHOL_OFF.get_unchecked(i + 1));
+                let mut s0 =
+                    (*augp.add(gaj + (i - j)) as i64) << TILE14_GRAM_SHIFT;
+                let mut s1 =
+                    (*augp.add(gaj + (i + 1 - j)) as i64) << TILE14_GRAM_SHIFT;
+                let mut k = 0usize;
+                while k + 4 <= j {
+                    let b0 = *lj.add(k);
+                    let b1 = *lj.add(k + 1);
+                    let b2 = *lj.add(k + 2);
+                    let b3 = *lj.add(k + 3);
+                    s0 -= tile14_mulhi(*li.add(k), b0);
+                    s1 -= tile14_mulhi(*li2.add(k), b0);
+                    s0 -= tile14_mulhi(*li.add(k + 1), b1);
+                    s1 -= tile14_mulhi(*li2.add(k + 1), b1);
+                    s0 -= tile14_mulhi(*li.add(k + 2), b2);
+                    s1 -= tile14_mulhi(*li2.add(k + 2), b2);
+                    s0 -= tile14_mulhi(*li.add(k + 3), b3);
+                    s1 -= tile14_mulhi(*li2.add(k + 3), b3);
+                    k += 4;
+                }
+                while k < j {
+                    let b = *lj.add(k);
+                    s0 -= tile14_mulhi(*li.add(k), b);
+                    s1 -= tile14_mulhi(*li2.add(k), b);
+                    k += 1;
+                }
+                let q0 = tile14_div_shift64(s0.unsigned_abs(), invj) as i64;
+                let n0 = s0 >> 63;
+                *li.add(j) = (q0 ^ n0).wrapping_sub(n0);
+                let q1 = tile14_div_shift64(s1.unsigned_abs(), invj) as i64;
+                let n1 = s1 >> 63;
+                *li2.add(j) = (q1 ^ n1).wrapping_sub(n1);
+                i += 2;
+            }
+            while i < NF {
+                let li = cp.add(*TILE14_CHOL_OFF.get_unchecked(i));
+                let mut sum =
+                    (*augp.add(gaj + (i - j)) as i64) << TILE14_GRAM_SHIFT;
+                let mut k = 0usize;
+                while k < j {
+                    sum -= tile14_mulhi(*li.add(k), *lj.add(k));
+                    k += 1;
+                }
+                let q = tile14_div_shift64(sum.unsigned_abs(), invj) as i64;
+                let neg = sum >> 63;
+                *li.add(j) = (q ^ neg).wrapping_sub(neg);
+                i += 1;
+            }
         }
         let yp = y.as_mut_ptr() as *mut i64;
-        let mut overflow = false;
         for i in 0..NF {
             let mut sum = (*rhsp.add(i) as i128) << TILE14_RHS_SHIFT;
-            let lioff = i * NF;
+            let lioff = *TILE14_CHOL_OFF.get_unchecked(i);
             let mut k = 0;
             while k + 4 <= i {
                 sum -= (*cp.add(lioff + k) as i128) * (*yp.add(k) as i128);
@@ -1943,56 +1904,45 @@ fn tile14_chol_solve<const NF: usize>(
                 sum -= (*cp.add(lioff + k) as i128) * (*yp.add(k) as i128);
                 k += 1;
             }
-            let v = tile14_div_round(sum, *invp.add(i));
-            if v < i64::MIN as i128 || v > i64::MAX as i128 {
-                overflow = true;
-                break;
-            }
-            *yp.add(i) = v as i64;
+            *yp.add(i) = tile14_div_round(sum, *invp.add(i));
         }
         let wvp = wv.as_mut_ptr() as *mut i64;
-        if !overflow {
-            let mut i = NF;
-            while i > 0 {
-                i -= 1;
-                let mut sum = (*yp.add(i) as i128) << TILE14_CHOL_SHIFT;
-                let mut k = i + 1;
-                while k + 4 <= NF {
-                    sum -= (*cp.add(k * NF + i) as i128) * (*wvp.add(k) as i128);
-                    sum -= (*cp.add((k + 1) * NF + i) as i128) * (*wvp.add(k + 1) as i128);
-                    sum -= (*cp.add((k + 2) * NF + i) as i128) * (*wvp.add(k + 2) as i128);
-                    sum -= (*cp.add((k + 3) * NF + i) as i128) * (*wvp.add(k + 3) as i128);
-                    k += 4;
-                }
-                while k < NF {
-                    sum -= (*cp.add(k * NF + i) as i128) * (*wvp.add(k) as i128);
-                    k += 1;
-                }
-                let v = tile14_div_round(sum, *invp.add(i));
-                if v < i64::MIN as i128 || v > i64::MAX as i128 {
-                    overflow = true;
-                    break;
-                }
-                *wvp.add(i) = v as i64;
+        let mut i = NF;
+        while i > 0 {
+            i -= 1;
+            let mut sum = (*yp.add(i) as i128) << TILE14_CHOL_SHIFT;
+            let mut k = i + 1;
+            while k + 4 <= NF {
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
+                    * (*wvp.add(k) as i128);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) as i128)
+                    * (*wvp.add(k + 1) as i128);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) as i128)
+                    * (*wvp.add(k + 2) as i128);
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) as i128)
+                    * (*wvp.add(k + 3) as i128);
+                k += 4;
             }
+            while k < NF {
+                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
+                    * (*wvp.add(k) as i128);
+                k += 1;
+            }
+            *wvp.add(i) = tile14_div_round(sum, *invp.add(i));
         }
-        if overflow {
-            tile14_solve_yw_wide::<NF>(cp, invp as *const (u64, u32), rhsp, w_out, shift);
-            return;
-        }
-        let limit = (TILE14_CLAMP as i128) << (TILE14_VEC_SHIFT + 1);
-        let half = 1i128 << (TILE14_VEC_SHIFT - 1);
+        let rshift = (TILE14_VEC_SHIFT as i32 - shift) as u32;
+        let lim = (TILE14_CLAMP as i64) << rshift;
+        let half = 1i64 << (rshift - 1);
         let wp = w_out.as_mut_ptr();
         for k in 0..NF {
-            let clamped = (*wvp.add(k) as i128).clamp(-limit, limit);
-            let scaled = clamped << shift;
-            let rounded = if scaled >= 0 {
-                (scaled + half) >> TILE14_VEC_SHIFT
+            let w = (*wvp.add(k)).clamp(-lim, lim);
+            let rounded = if w >= 0 {
+                (w + half) >> rshift
             } else {
-                -(((-scaled) + half) >> TILE14_VEC_SHIFT)
+                -(((-w) + half) >> rshift)
             };
             *wp.add(k) = rounded
-                .clamp(-(TILE14_CLAMP as i128), TILE14_CLAMP as i128)
+                .clamp(-(TILE14_CLAMP as i64), TILE14_CLAMP as i64)
                 as i32;
         }
     }
