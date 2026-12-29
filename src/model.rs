@@ -5512,9 +5512,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         );
                     }};
                 }
-                pf_c!(1);
-                pf_c!(2);
-                pf_c!(3);
                 pf_c!(4);
             } else {
                 macro_rules! pf_c {
@@ -5555,18 +5552,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             as *const u32,
                     );
                 } else {
-                    macro_rules! pf_x {
-                        ($e:expr) => {{
-                            let idx = (*self.extra_hashes.get_unchecked($e) ^ ps) as usize;
-                            crate::tables::prefetch_l1_ptr_nomem(
-                                (*ptrs.extra.get_unchecked($e) as *const u16).add(idx)
-                                    as *const u32,
-                            );
-                        }};
-                    }
-                    pf_x!(0);
-                    pf_x!(1);
-                    pf_x!(2);
+                    let idx = (self.extra_hashes[2] ^ ps) as usize;
+                    crate::tables::prefetch_l1_ptr_nomem(
+                        (*ptrs.extra.get_unchecked(2) as *const u16).add(idx)
+                            as *const u32,
+                    );
                 }
             }
         }
@@ -5656,19 +5646,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let slot0 = (*p0.add(idx0) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(0) = *tblp.get_unchecked(slot0) as i32;
-                macro_rules! ct_lane_get {
-                    ($a:expr) => {{
-                        let idx = *state.idx.get_unchecked($a) as usize;
-                        let p = *ptrs.ct.get_unchecked($a);
-                        let slot = (*p.add(idx) & 0x0fff) as usize;
-                        *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
-                    }};
-                }
-                ct_lane_get!(1);
-                ct_lane_get!(2);
-                ct_lane_get!(3);
-                ct_lane_get!(4);
-                if !SMALL {
+                if SMALL {
+                    let idx = *state.idx.get_unchecked(4) as usize;
+                    let p = *ptrs.ct.get_unchecked(4);
+                    let slot = (*p.add(idx) & 0x0fff) as usize;
+                    *self.inputs.get_unchecked_mut(1) = *tblp.get_unchecked(slot) as i32;
+                } else {
+                    macro_rules! ct_lane_get {
+                        ($a:expr) => {{
+                            let idx = *state.idx.get_unchecked($a) as usize;
+                            let p = *ptrs.ct.get_unchecked($a);
+                            let slot = (*p.add(idx) & 0x0fff) as usize;
+                            *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
+                        }};
+                    }
+                    ct_lane_get!(1);
+                    ct_lane_get!(2);
+                    ct_lane_get!(3);
+                    ct_lane_get!(4);
                     ct_lane_get!(5);
                 }
             }
@@ -5704,7 +5699,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_pos = bias_pos + 1;
         let rm_base = bias_pos + 2;
         let extra_base = if SMALL { 14usize } else { 17usize };
-        {
+        if !SMALL {
             let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
@@ -5841,7 +5836,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
-                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
                         rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
                         rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
                     }
@@ -5850,7 +5844,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(0);
                         rm_upper_lane!(1);
                         rm_upper_lane!(2);
-                        rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
@@ -5867,7 +5860,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
                         rm_upper_from_start!(3, vgetq_lane_u8::<3>(starts) as usize);
                         rm_upper_from_start!(4, vgetq_lane_u8::<4>(starts) as usize);
-                        rm_upper_from_start!(5, vgetq_lane_u8::<5>(starts) as usize);
                         rm_upper_from_start!(7, vgetq_lane_u8::<7>(starts) as usize);
                         rm_upper_from_start!(8, vgetq_lane_u8::<8>(starts) as usize);
                         rm_upper_from_start!(9, vgetq_lane_u8::<9>(starts) as usize);
@@ -5880,7 +5872,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(2);
                         rm_upper_lane!(3);
                         rm_upper_lane!(4);
-                        rm_upper_lane!(5);
                         rm_upper_lane!(7);
                         rm_upper_lane!(8);
                         rm_upper_lane!(9);
@@ -5968,20 +5959,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
-                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 6) = st!(vgetq_lane_s32::<1>(p1i));
+                    *inp.add(2) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(3) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(4) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(5) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(6) = st!(vgetq_lane_s32::<1>(p1i));
                 } else {
-                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 5) = st!(vgetq_lane_s32::<1>(p1i));
-                    *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
+                    *inp.add(9) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(10) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(11) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(12) = st!(vgetq_lane_s32::<3>(p0i));
+                    *inp.add(13) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(14) = st!(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
                         let u2 = vmovl_u16(vget_low_u16(upper_hi));
@@ -6003,9 +5992,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             ),
                             hi,
                         );
-                        *inp.add(21) = st!(vgetq_lane_s32::<0>(p2i));
-                        *inp.add(20) = st!(vgetq_lane_s32::<1>(p2i));
-                        *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
+                        *inp.add(17) = st!(vgetq_lane_s32::<0>(p2i));
+                        *inp.add(16) = st!(vgetq_lane_s32::<1>(p2i));
+                        *inp.add(18) = st!(vgetq_lane_s32::<2>(p2i));
                         if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
                             #[cfg(target_arch = "aarch64")]
@@ -6020,9 +6009,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                     } else {
-                        for i in 20..25usize {
-                            *inp.add(i) = 0;
-                        }
+                        *inp.add(16) = 0;
+                        *inp.add(17) = 0;
+                        *inp.add(18) = 0;
                     }
                 }
                 if FUSED && BP < 7 {
@@ -6069,23 +6058,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 unsafe {
                     if SMALL {
-                        for a in 0..5usize {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
-                        }
-                        *self.inputs.get_unchecked_mut(rm_base + 6) = st!(pvals[5]);
+                        *self.inputs.get_unchecked_mut(2) = st!(pvals[0]);
+                        *self.inputs.get_unchecked_mut(3) = st!(pvals[1]);
+                        *self.inputs.get_unchecked_mut(4) = st!(pvals[2]);
+                        *self.inputs.get_unchecked_mut(5) = st!(pvals[4]);
+                        *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
                     } else {
-                        for a in 0..8usize {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
+                        for a in 0..5usize {
+                            *self.inputs.get_unchecked_mut(9 + a) = st!(pvals[a]);
                         }
                         if ext {
-                            *self.inputs.get_unchecked_mut(rm_base + 6) = 0;
-                            *self.inputs.get_unchecked_mut(21) = st!(pvals[8]);
-                            *self.inputs.get_unchecked_mut(20) = st!(pvals[9]);
-                            *self.inputs.get_unchecked_mut(22) = st!(pvals[10]);
+                            *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
+                            *self.inputs.get_unchecked_mut(16) = st!(pvals[9]);
+                            *self.inputs.get_unchecked_mut(17) = st!(pvals[8]);
+                            *self.inputs.get_unchecked_mut(18) = st!(pvals[10]);
                         } else {
-                            for i in 20..24usize {
-                                self.inputs[i] = 0;
-                            }
+                            *self.inputs.get_unchecked_mut(14) = 0;
+                            *self.inputs.get_unchecked_mut(16) = 0;
+                            *self.inputs.get_unchecked_mut(17) = 0;
+                            *self.inputs.get_unchecked_mut(18) = 0;
                         }
                     }
                 }
@@ -6097,23 +6088,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
                     let slot = (*p.add(idx) & 0x0fff) as usize;
-                    *self.inputs.get_unchecked_mut(extra_base + 1) =
+                    *self.inputs.get_unchecked_mut(7) =
                         *tblp.get_unchecked(slot) as i32;
                 } else {
-                    for e in 0..3usize {
-                        let idx = *state.extra_idx.get_unchecked(e) as usize;
-                        let p = *ptrs.extra.get_unchecked(e);
-                        let slot = (*p.add(idx) & 0x0fff) as usize;
-                        *self.inputs.get_unchecked_mut(extra_base + e) =
-                            *tblp.get_unchecked(slot) as i32;
-                    }
+                    let idx = *state.extra_idx.get_unchecked(2) as usize;
+                    let p = *ptrs.extra.get_unchecked(2);
+                    let slot = (*p.add(idx) & 0x0fff) as usize;
+                    *self.inputs.get_unchecked_mut(15) =
+                        *tblp.get_unchecked(slot) as i32;
                 }
             }
         } else if bitpos == 0 {
-            self.inputs[extra_base] = 0;
-            self.inputs[extra_base + 1] = 0;
-            if !SMALL {
-                self.inputs[extra_base + 2] = 0;
+            if SMALL {
+                self.inputs[7] = 0;
+            } else {
+                self.inputs[15] = 0;
             }
         }
         if ext {
@@ -6124,10 +6113,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.pd_idx_a = idx_a;
                 }
                 let raw_a = (*ptrs.ctxa.add(idx_a) & 0x0fff) as usize;
-                *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
+                if SMALL {
+                    *self.inputs.get_unchecked_mut(7) = *tblp.get_unchecked(raw_a) as i32;
+                } else {
+                    *self.inputs.get_unchecked_mut(19) = *tblp.get_unchecked(raw_a) as i32;
+                }
             }
         } else if !SMALL {
-            self.inputs[23] = 0;
+            self.inputs[19] = 0;
         }
         let bit = bitpos as usize;
         let sel;
@@ -6232,7 +6225,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                 );
             }
-            let view = unsafe { self.inputs.get_unchecked(..16usize) };
+            let view = unsafe { self.inputs.get_unchecked(..8usize) };
             if CACHED {
                 let s1 = self.mixer.bump_use_count_lr_exp_small_at(sel);
                 let s3 = unsafe {
@@ -6428,7 +6421,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                 );
             }
-            let view = unsafe { self.inputs.get_unchecked(..24usize) };
+            let view = unsafe { self.inputs.get_unchecked(..20usize) };
             if CACHED {
                 let s2 = Mixer::bump_use_count_lr_large_ptr(mix_cache.uses2, sel2);
                 let bit = Mixer::decode_update_three_n24_n8::<BP>(
@@ -6577,34 +6570,48 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let target12 = (bit * 4095) as u16;
             if SMALL {
                 let sched = &crate::compact::SCHED_SMALL;
-                let ct = ptrs.ct.as_ptr();
+                let ct0 = ptrs.ct[0];
+                let ct4 = ptrs.ct[4];
+                let i0 = state.idx[0] as usize;
+                let i4 = state.idx[4] as usize;
                 let ext = ptrs.ext.as_ptr();
-                let extra = ptrs.extra.as_ptr();
-                let ext_idx = state.ext_idx.as_ptr();
-                let extra_idx = state.extra_idx.as_ptr();
+                let extra = ptrs.extra[0];
+                let ix = state.extra_idx[0] as usize;
                 unsafe {
                     if bitpos >= 4 {
                         if extra_on {
-                            Compact16::update_alt2_five_ptrs(ct, idx, target12, sched);
-                            Compact16::update_alt2_three_one_ptrs(
+                            Compact16::update_alt2_small_high6(
+                                ct0,
+                                i0,
+                                ct4,
+                                i4,
                                 ext,
-                                *extra,
-                                ext_idx,
-                                *extra_idx as usize,
+                                state.ext_idx.as_ptr(),
+                                extra,
+                                ix,
                                 target12,
                                 sched,
                             );
                         } else {
-                            Compact16::update_alt2_five_three_ptrs(
-                                ct, ext, idx, ext_idx, target12, sched,
+                            Compact16::update_alt2_small_high5(
+                                ct0,
+                                i0,
+                                ct4,
+                                i4,
+                                ext,
+                                state.ext_idx.as_ptr(),
+                                target12,
+                                sched,
                             );
                         }
                     } else if extra_on {
-                        Compact16::update_alt2_five_one_ptrs(
-                            ct, *extra, idx, *extra_idx as usize, target12, sched,
+                        Compact16::update_alt2_small_low3(
+                            ct0, i0, ct4, i4, extra, ix, target12, sched,
                         );
                     } else {
-                        Compact16::update_alt2_five_ptrs(ct, idx, target12, sched);
+                        Compact16::update_alt2_small_low2(
+                            ct0, i0, ct4, i4, target12, sched,
+                        );
                     }
                 }
             } else if ext {
@@ -6632,16 +6639,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let _ = target;
-        unsafe {
-            let idx = res_idx;
-            let s = if FUSED || CACHED { res_raw } else { *res_slots.add(idx) };
-            let p = (s & 0xffff) as i32;
-            let n = s >> 16;
-            let word = *res_upd.add(n as usize);
-            let shift = (word & 0xff) as i32;
-            let d = (target - p) >> shift;
-            let carry = word & 0x0001_0000;
-            *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
+        if !SMALL {
+            unsafe {
+                let idx = res_idx;
+                let s = if FUSED || CACHED { res_raw } else { *res_slots.add(idx) };
+                let p = (s & 0xffff) as i32;
+                let n = s >> 16;
+                let word = *res_upd.add(n as usize);
+                let shift = (word & 0xff) as i32;
+                let d = (target - p) >> shift;
+                let carry = word & 0x0001_0000;
+                *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
+            }
         }
         #[cfg(target_arch = "aarch64")]
         if !FUSED {
@@ -6726,11 +6735,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let extra = ptrs.extra.as_ptr();
                 if extra_on {
                     unsafe {
-                        Compact16::update_alt2_six_ptrs(
-                            extra,
+                        Compact16::update_alt2_three_one_ptrs(
                             ext,
-                            state.extra_idx.as_ptr(),
+                            *extra.add(2),
                             state.ext_idx.as_ptr(),
+                            *state.extra_idx.get_unchecked(2) as usize,
                             target12,
                             &crate::compact::SCHED_LARGE,
                         );
@@ -6747,9 +6756,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if extra_on {
                 unsafe {
-                    Compact16::update_alt2_three_ptrs(
-                        ptrs.extra.as_ptr(),
-                        state.extra_idx.as_ptr(),
+                    Compact16::update_alt2_one_ptr(
+                        *ptrs.extra.get_unchecked(2),
+                        *state.extra_idx.get_unchecked(2) as usize,
                         (bit * 4095) as u16,
                         &crate::compact::SCHED_LARGE,
                     );
@@ -6926,32 +6935,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                     if EXTRA {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            use std::arch::aarch64::*;
-                            macro_rules! pf_ptr {
-                                ($p:expr, $idx:expr) => {{
-                                    if !FUSED && !CACHED {
-                                        let ptr = ($p as *const u16).add($idx) as *const u32;
-                                        crate::tables::prefetch_l1_ptr_nomem(ptr);
-                                    }
-                                }};
-                            }
-                            let h = vld1q_u32(self.extra_hashes.as_ptr());
-                            let ix = veorq_u32(h, vps);
-                            vst1q_u32(state.extra_idx.as_mut_ptr(), ix);
-                            pf_slot!(*ptrs.extra.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
-                            pf_slot!(*ptrs.extra.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
-                            pf_slot!(*ptrs.extra.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            for e in 0..3usize {
-                                let idx = ((self.extra_hashes[e] ^ ps) & self.extra_masks[e]) as usize;
-                                state.extra_idx[e] = idx as u32;
-                                pf_slot!(*ptrs.extra.get_unchecked(e), idx);
-                            }
-                        }
+                        let idx = (self.extra_hashes[2] ^ ps) as usize;
+                        state.extra_idx[2] = idx as u32;
+                        pf_slot!(*ptrs.extra.get_unchecked(2), idx);
                     }
                 }
             }
@@ -7590,7 +7576,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upd_small!(0, vgetq_lane_u32::<0>(r0));
                         rm_upd_small!(1, vgetq_lane_u32::<1>(r0));
                         rm_upd_small!(2, vgetq_lane_u32::<2>(r0));
-                        rm_upd_small!(3, vgetq_lane_u32::<3>(r0));
                         rm_upd_small!(4, vgetq_lane_u32::<0>(r1));
                         rm_upd_small!(5, vgetq_lane_u32::<1>(r1));
                     }
@@ -7616,14 +7601,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_end_small!(0, 0, true);
                         rm_end_small!(1, 1, true);
                         rm_end_small!(2, 2, true);
-                        rm_end_small!(3, 3, true);
                         rm_end_small!(4, 4, true);
                         rm_end_small!(5, 6, true);
                     } else {
                         rm_end_small!(0, 0, false);
                         rm_end_small!(1, 1, false);
                         rm_end_small!(2, 2, false);
-                        rm_end_small!(3, 3, false);
                         rm_end_small!(4, 4, false);
                         rm_end_small!(5, 6, false);
                     }
@@ -7666,14 +7649,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if odd_byte {
                     rm_upd_ext!(0);
                     rm_upd_ext!(1);
+                    rm_upd_ext!(2);
                     rm_upd_ext!(3);
                     rm_upd_ext!(4);
-                    rm_upd_ext!(5);
                     rm_upd_ext!(7);
                     rm_upd_ext!(8);
+                    rm_upd_ext!(9);
                 } else {
+                    rm_upd_ext!(1);
                     rm_upd_ext!(2);
+                    rm_upd_ext!(3);
+                    rm_upd_ext!(4);
                     rm_upd_ext!(7);
+                    rm_upd_ext!(8);
                     rm_upd_ext!(9);
                     rm_upd_ext!(10);
                 }
