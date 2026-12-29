@@ -1626,6 +1626,52 @@ fn decode_payload(
     Ok(img.samples)
 }
 
+#[inline(always)]
+fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
+    img: &mut ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    dec: &mut Decoder,
+) -> Result<(), String> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if img.samples.len() < need {
+        return Err("image sample buffer is too short".into());
+    }
+    let samples = img.samples.as_mut_ptr();
+    for y in 0..h {
+        let row_off = y * w * 3;
+        let row_interior = img.bits <= 8 && y >= 4;
+        for x in 0..w {
+            let px = row_off + x * 3;
+            let interior = row_interior && x >= 5 && x + 2 < w;
+            let feat = SMALL || x + 9 < w;
+            macro_rules! decode_channel {
+                ($c:expr) => {{
+                    model.start_byte_flat_decode_c::<$c, SMALL, EXT>(
+                        img, x, y, interior, feat,
+                    );
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        let p = model.predict() as u32;
+                        let bit = dec.decode(p);
+                        model.update(bit);
+                        byte = (byte << 1) | bit as u8;
+                    }
+                    model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
+                    unsafe {
+                        *samples.add(px + $c) = byte as u16;
+                    }
+                }};
+            }
+            decode_channel!(0);
+            decode_channel!(1);
+            decode_channel!(2);
+        }
+    }
+    Ok(())
+}
+
 fn decode_stream(
     img: &mut ImageData,
     payload: &[u8],
@@ -1646,23 +1692,10 @@ fn decode_stream(
         None
     };
     if ch == 3 {
-        for y in 0..h {
-            let row_off = y * w * 3;
-            for x in 0..w {
-                let px = row_off + x * 3;
-                for c in 0..3usize {
-                    model.start_byte_flat_full_c_dispatch(img, x, y, c, 0);
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
-                    model.end_byte(byte);
-                    img.samples[px + c] = byte as u16;
-                }
-            }
+        if model.is_small28() {
+            decode_rgb_flat_stream::<true, false>(img, &mut model, &mut dec)?;
+        } else {
+            decode_rgb_flat_stream::<false, true>(img, &mut model, &mut dec)?;
         }
     } else {
         let mut idx = 0usize;

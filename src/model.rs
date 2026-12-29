@@ -3912,6 +3912,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
+    pub fn start_byte_flat_decode_c<const C: usize, const SMALL: bool, const EXT: bool>(
+        &mut self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        interior: bool,
+        feat: bool,
+    ) {
+        self.start_byte_flat_full_c_flags::<C, SMALL, EXT>(img, x, y, interior, feat);
+        self.extra_on = self.ch == 1 || self.ch == 2;
+        self.prefix = 1;
+        self.bitpos = 0;
+    }
+
+    #[inline(always)]
     pub fn start_byte_flat_full_c_flags<const C: usize, const SMALL: bool, const EXT: bool>(
         &mut self,
         img: &ImageData,
