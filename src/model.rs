@@ -2307,7 +2307,6 @@ pub struct Model<
     inputs: [i32; NI],
     hashes: [u32; NM],
     left_byte: u8,
-    direct_index: bool,
     prefix: u32,
     bitpos: u32,
     sel_base: usize,
@@ -2550,7 +2549,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             inputs,
             hashes: [0; NM],
             left_byte: 0,
-            direct_index: false,
             prefix: 1,
             bitpos: 0,
             sel_base: 0,
@@ -3169,18 +3167,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         c: usize,
     ) {
         let c = if C < 3 { C } else { c };
-        if self.flat_rm_err_cur.is_empty() {
+        if !RGB3 && self.flat_rm_err_cur.is_empty() {
             return;
         }
-        while self.flat_rm_err_y != y {
-            if self.flat_rm_err_y != usize::MAX {
-                std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
-                std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
-                self.flat_rm_err_y += 1;
-            } else {
-                self.flat_rm_err_y = y;
+        if !INT {
+            while self.flat_rm_err_y != y {
+                if self.flat_rm_err_y != usize::MAX {
+                    std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
+                    std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
+                    self.flat_rm_err_y += 1;
+                } else {
+                    self.flat_rm_err_y = y;
+                }
+                self.flat_rm_err_cur.fill(0);
             }
-            self.flat_rm_err_cur.fill(0);
         }
         let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
         let width = self.layout_width;
@@ -3339,18 +3339,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(x, y, c);
             return;
         }
-        if self.flat_rm_err_cur.is_empty() {
+        if !RGB3 && self.flat_rm_err_cur.is_empty() {
             return;
         }
-        while self.flat_rm_err_y != y {
-            if self.flat_rm_err_y != usize::MAX {
-                std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
-                std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
-                self.flat_rm_err_y += 1;
-            } else {
-                self.flat_rm_err_y = y;
+        if !INT {
+            while self.flat_rm_err_y != y {
+                if self.flat_rm_err_y != usize::MAX {
+                    std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
+                    std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
+                    self.flat_rm_err_y += 1;
+                } else {
+                    self.flat_rm_err_y = y;
+                }
+                self.flat_rm_err_cur.fill(0);
             }
-            self.flat_rm_err_cur.fill(0);
         }
         const MAPS: usize = 11;
         let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
@@ -3618,8 +3620,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !RGB3 {
             self.cur_x = x as u32;
             self.cur_c = c as u8;
+            self.flat_rm_bypass = false;
         }
-        self.flat_rm_bypass = false;
         if !INT && x == 0 && c == 0 {
             self.tile14_begin_row(y);
         }
@@ -4883,7 +4885,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pd_ctx_a = 0;
         }
         self.left_byte = l as u8;
-        self.direct_index = AUX0 || aux == 0;
         self.med_q = med >> 4;
         let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
         self.pred_state = gate_ps;
