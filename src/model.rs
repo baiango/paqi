@@ -6000,6 +6000,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else if !SMALL {
             self.inputs[23] = 0;
         }
+        if SMALL {
+            let a = unsafe { *self.inputs.get_unchecked(4) };
+            unsafe {
+                *self.inputs.get_unchecked_mut(12) = a.clamp(-320, 320);
+                *self.inputs.get_unchecked_mut(14) =
+                    (a.abs().wrapping_mul(a) >> 11).clamp(-512, 512);
+            }
+        } else {
+            let a = unsafe { *self.inputs.get_unchecked(16) };
+            unsafe {
+                *self.inputs.get_unchecked_mut(15) = a.clamp(-384, 384);
+            }
+        }
         let bit = bitpos as usize;
         let sel;
         let sel2;

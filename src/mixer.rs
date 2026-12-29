@@ -690,6 +690,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
+                xout0 = vsetq_lane_s32::<3>(l0.clamp(-256, 256), xout0);
                 let mut xout1 = vdupq_n_s32(0);
                 xout1 = vsetq_lane_s32::<0>(ext_logits[0], xout1);
                 xout1 = vsetq_lane_s32::<1>(ext_logits[1], xout1);
@@ -718,6 +719,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
+                xout0 = vsetq_lane_s32::<3>(l0.clamp(-512, 512), xout0);
                 let wout0 = vld1q_s32(pout);
                 let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
                 acc = vmlal_high_s32(acc, wout0, xout0);
@@ -787,7 +789,7 @@ impl Mixer {
             let l1 = *stretch.get_unchecked(prb as usize) as i32;
             let l2 = *stretch.get_unchecked(prc as usize) as i32;
             let bit = if BP >= 4 {
-                let logits = [l0, l1, l2, 0, ext_logits[0], ext_logits[1], ext_logits[2], 0];
+                let logits = [l0, l1, l2, l0.clamp(-256, 256), ext_logits[0], ext_logits[1], ext_logits[2], 0];
                 let mut dot = 0i64;
                 for i in 0..8usize {
                     dot += (*pout.add(i) as i64) * (logits[i] as i64);
@@ -800,7 +802,7 @@ impl Mixer {
                 }
                 bit
             } else {
-                let logits = [l0, l1, l2, 0];
+                let logits = [l0, l1, l2, l0.clamp(-512, 512)];
                 let mut dot = 0i64;
                 for i in 0..4usize {
                     dot += (*pout.add(i) as i64) * (logits[i] as i64);
@@ -2908,6 +2910,7 @@ impl Mixer {
             x0 = vsetq_lane_s32::<0>(l0, x0);
             x0 = vsetq_lane_s32::<1>(l1, x0);
             x0 = vsetq_lane_s32::<2>(l2, x0);
+            x0 = vsetq_lane_s32::<3>(l0.clamp(-256, 256), x0);
             let mut x1 = vdupq_n_s32(0);
             x1 = vsetq_lane_s32::<0>(e0, x1);
             x1 = vsetq_lane_s32::<1>(e1, x1);
@@ -2925,7 +2928,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let logits = [l0, l1, l2, 0, e0, e1, e2, 0];
+            let logits = [l0, l1, l2, l0.clamp(-256, 256), e0, e1, e2, 0];
             let mut dot = 0i64;
             for i in 0..8usize {
                 dot += (*wp.add(i) as i64) * (logits[i] as i64);
@@ -2957,6 +2960,7 @@ impl Mixer {
             x0 = vsetq_lane_s32::<0>(l0, x0);
             x0 = vsetq_lane_s32::<1>(l1, x0);
             x0 = vsetq_lane_s32::<2>(l2, x0);
+            x0 = vsetq_lane_s32::<3>(l0.clamp(-512, 512), x0);
             let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
             a = vmlal_high_s32(a, w0, x0);
             let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
@@ -2967,7 +2971,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let logits = [l0, l1, l2, 0];
+            let logits = [l0, l1, l2, l0.clamp(-512, 512)];
             let mut dot = 0i64;
             for i in 0..4usize {
                 dot += (*wp.add(i) as i64) * (logits[i] as i64);
