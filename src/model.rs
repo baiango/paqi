@@ -5376,12 +5376,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($a:expr, $start:expr) => {{
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
-                        let end = start + half;
-                        let s = *row.add(start) as u32;
-                        let upper = if end <= 256 {
-                            s - *row.add(end) as u32
+                        let upper = if BP == 7 {
+                            let w = (row.add(start) as *const u32).read_unaligned();
+                            (w & 0xffff).wrapping_sub(w >> 16)
                         } else {
-                            s + *row as u32 - *row.add(end - 256) as u32
+                            let end = start + half;
+                            let s = *row.add(start) as u32;
+                            if end <= 256 {
+                                s - *row.add(end) as u32
+                            } else {
+                                s + *row as u32 - *row.add(end - 256) as u32
+                            }
                         };
                         rm_upper_put!($a, upper);
                     }};
