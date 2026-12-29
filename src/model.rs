@@ -5101,6 +5101,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         tblp: &'static [i16; 4097],
         tbl: &'static [i16; 4096],
         squash_in: &'static [i16; 4096],
+        res_pbyte: u8,
+        res_bin: &'static [u8; 512],
+        res_base: usize,
+        res_slots: *mut u32,
+        res_upd: *const u32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
@@ -5170,12 +5175,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let rm_base = bias_pos + 2;
         let extra_base = if SMALL { 14usize } else { 17usize };
         {
-            let pbyte = self.flat_res_pbyte as i32;
+            let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
-            let bin = unsafe { *self.flat_bin_table.get_unchecked(delta_idx) as usize };
-            let idx = (self.flat_res_base | ((bitpos as usize) << 7) | bin) & 4095;
+            let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
+            let idx = (res_base | ((bitpos as usize) << 7) | bin) & 4095;
             let raw = unsafe {
-                let p16 = *self.res_slots_ptr.add(idx) & 0xffff;
+                let p16 = *res_slots.add(idx) & 0xffff;
                 ((p16 + 8) >> 4) as usize
             };
             res_idx_cur = idx;
@@ -5524,6 +5529,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     next_prefix,
                     res_idx_cur,
                     pd_idx_cur,
+                    res_slots,
+                    res_upd,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
@@ -5631,6 +5638,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     next_prefix,
                     res_idx_cur,
                     pd_idx_cur,
+                    res_slots,
+                    res_upd,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
@@ -5699,6 +5708,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         next_prefix: u32,
         res_idx: usize,
         pd_idx_a: usize,
+        res_slots: *mut u32,
+        res_upd: *const u32,
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
@@ -5766,14 +5777,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let _ = target;
         unsafe {
             let idx = res_idx;
-            let s = *self.res_slots_ptr.add(idx);
+            let s = *res_slots.add(idx);
             let p = (s & 0xffff) as i32;
             let n = s >> 16;
-            let word = *self.res_update_row.add(n as usize);
+            let word = *res_upd.add(n as usize);
             let shift = (word & 0xff) as i32;
             let d = (target - p) >> shift;
             let carry = word & 0x0001_0000;
-            *self.res_slots_ptr.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
+            *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -6066,6 +6077,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 next_prefix,
                 self.flat_res_idx,
                 self.pd_idx_a,
+                self.res_slots_ptr,
+                self.res_update_row,
             );
             self.prefix = next_prefix;
             self.bitpos = bitpos + 1;
@@ -6148,6 +6161,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
+        let res_pbyte = self.flat_res_pbyte;
+        let res_bin = self.flat_bin_table;
+        let res_base = self.flat_res_base;
+        let res_slots = self.res_slots_ptr;
+        let res_upd = self.res_update_row;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -6155,6 +6173,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 probs[$k] = self
                     .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
+                        res_pbyte, res_bin, res_base, res_slots, res_upd,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6183,12 +6202,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
+        let res_pbyte = self.flat_res_pbyte;
+        let res_bin = self.flat_bin_table;
+        let res_base = self.flat_res_base;
+        let res_slots = self.res_slots_ptr;
+        let res_upd = self.res_update_row;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6445,33 +6470,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
+        let res_pbyte = self.flat_res_pbyte;
+        let res_bin = self.flat_bin_table;
+        let res_base = self.flat_res_base;
+        let res_slots = self.res_slots_ptr;
+        let res_upd = self.res_update_row;
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
                 )
             }
         } else if self.use_ext {
             if self.extra_on {
                 self.predict_flat_top5::<false, true, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
                 )
             }
         } else if self.extra_on {
             self.predict_flat_top5::<false, true, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
+                res_pbyte, res_bin, res_base, res_slots, res_upd,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
+                res_pbyte, res_bin, res_base, res_slots, res_upd,
             )
         }
     }
