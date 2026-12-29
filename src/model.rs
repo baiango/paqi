@@ -3524,16 +3524,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ($k:expr, $cv:expr) => {{
                 if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
                     if SMALL || x + 9 < img.width as usize {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false>(
                             img, x, y, $cv, aux,
                         )
                     } else {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false, false>(
                             img, x, y, $cv, aux,
                         )
                     }
                 } else {
-                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false>(
+                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false, false>(
                         img, x, y, $cv, aux,
                     )
                 }
@@ -3554,21 +3554,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         img: &ImageData,
         x: usize,
         y: usize,
-        aux: u32,
     ) {
         if img.bits <= 8 && x >= 4 && y >= 4 && x + 2 < img.width as usize {
             if SMALL || x + 9 < img.width as usize {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true>(
-                    img, x, y, C, aux,
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true>(
+                    img, x, y, C, 0,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true>(
-                    img, x, y, C, aux,
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true>(
+                    img, x, y, C, 0,
                 )
             }
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true>(
-                img, x, y, C, aux,
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true>(
+                img, x, y, C, 0,
             )
         }
     }
@@ -3600,6 +3599,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const INT: bool,
         const FEAT: bool,
         const RGB3: bool,
+        const AUX0: bool,
     >(
         &mut self,
         img: &ImageData,
@@ -3815,7 +3815,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
         let ch = c as u32 + 1;
-        let salt = if aux == 0 && c < 3 {
+        let salt = if (AUX0 || aux == 0) && c < 3 {
             FLAT_BYTE_SALTS[c]
         } else {
             mix2(
@@ -4444,7 +4444,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_rescue_base = (self.ch * 32 + res_act) << 5;
         let res_act_transfer = self.flat_transfer_act as usize;
         self.flat_rescue_base_transfer = (self.ch * 32 + res_act_transfer) << 5;
-        let gate_state = if aux == 0 {
+        let gate_state = if AUX0 || aux == 0 {
             let raw_high = if RGB3 || channels >= 3 {
                 self.src_cache.raw_high
             } else {
@@ -4882,7 +4882,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pd_ctx_a = 0;
         }
         self.left_byte = l as u8;
-        self.direct_index = aux == 0;
+        self.direct_index = AUX0 || aux == 0;
         self.med_q = med >> 4;
         let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
         self.pred_state = gate_ps;
