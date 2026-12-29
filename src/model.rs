@@ -5499,13 +5499,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL {
-            unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }.sel = sel2;
+            if !FUSED {
+                unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }.sel = sel2;
+            }
         }
         if SMALL {
-            self.mixer.sel = sel;
+            if !FUSED {
+                self.mixer.sel = sel;
+                unsafe { self.mixer3.as_mut().unwrap_unchecked() }.sel = sel3;
+                unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
+            }
             let squash = self.mixer.squash_table();
-            unsafe { self.mixer3.as_mut().unwrap_unchecked() }.sel = sel3;
-            unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
             let p1 = self.mixer.row_ptr_mut(sel, 16);
             let p3 = unsafe {
                 self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
@@ -5538,8 +5542,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let (pr_a, pr_b) = if FUSED {
-                let s1 = self.mixer.bump_use_count_lr_exp_small();
-                let s3 = mixer3.bump_use_count_lr_exp_small();
+                let s1 = self.mixer.bump_use_count_lr_exp_small_at(sel);
+                let s3 = mixer3.bump_use_count_lr_exp_small_at(sel3);
                 Mixer::predict_update_two_n16_raw(
                     p1, p3, view, enc_bit, s1, s3, squash,
                 )
@@ -5558,7 +5562,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.mixer_out
                         .as_mut()
                         .unwrap_unchecked()
-                        .bump_use_count_lr_out_small()
+                        .bump_use_count_lr_out_small_at(out_sel)
                 };
                 let pr = if bitpos >= 4 {
                     let logits = [
@@ -5646,7 +5650,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
             let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
             let (pr_a, pr_b, pr_c) = if FUSED {
-                let s2 = mixer_pred.bump_use_count_lr_large();
+                let s2 = mixer_pred.bump_use_count_lr_large_at(sel2);
                 Mixer::predict_update_three_n24_raw(
                     p1, p2, p3, view, enc_bit, s2, squash,
                 )

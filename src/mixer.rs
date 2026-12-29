@@ -623,7 +623,13 @@ impl Mixer {
     /// Small-profile branchless gate count bump returning the direct update shift exponent.
     #[inline(always)]
     pub fn bump_use_count_lr_exp_small(&mut self) -> u32 {
-        debug_assert!(self.sel < self.uses.len());
+        self.bump_use_count_lr_exp_small_at(self.sel)
+    }
+
+    /// Small-profile gate count bump and LR exponent for an explicit gate.
+    #[inline(always)]
+    pub fn bump_use_count_lr_exp_small_at(&mut self, sel: usize) -> u32 {
+        debug_assert!(sel < self.uses.len());
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let c: u32;
@@ -640,14 +646,18 @@ impl Mixer {
                 c = out(reg) c,
                 e = out(reg) e,
                 p = in(reg) self.uses.as_mut_ptr(),
-                i = in(reg) self.sel,
+                i = in(reg) sel,
                 options(nostack)
             );
             e
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let u = self.bump_use_count_sel_small();
+            let c = unsafe { self.uses.get_unchecked_mut(sel) };
+            if *c < 8193 {
+                *c += 1;
+            }
+            let u = *c as u32;
             if u <= 2048 { 3 } else if u <= 8192 { 2 } else { 1 }
         }
     }
@@ -655,7 +665,13 @@ impl Mixer {
     /// Small-profile branchless output-gate bump returning its update shift (12/13).
     #[inline(always)]
     pub fn bump_use_count_lr_out_small(&mut self) -> u32 {
-        debug_assert!(self.sel < self.uses.len());
+        self.bump_use_count_lr_out_small_at(self.sel)
+    }
+
+    /// Small-profile output-gate bump and shift for an explicit gate.
+    #[inline(always)]
+    pub fn bump_use_count_lr_out_small_at(&mut self, sel: usize) -> u32 {
+        debug_assert!(sel < self.uses.len());
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let c: u32;
@@ -671,14 +687,18 @@ impl Mixer {
                 c = out(reg) c,
                 s = out(reg) s,
                 p = in(reg) self.uses.as_mut_ptr(),
-                i = in(reg) self.sel,
+                i = in(reg) sel,
                 options(nostack)
             );
             s
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let u = self.bump_use_count_sel_small();
+            let c = unsafe { self.uses.get_unchecked_mut(sel) };
+            if *c < 8193 {
+                *c += 1;
+            }
+            let u = *c as u32;
             if u <= 2048 { 12 } else { 13 }
         }
     }
@@ -686,7 +706,13 @@ impl Mixer {
     /// Large-profile branchless gate count bump returning the mixer LR shift.
     #[inline(always)]
     pub fn bump_use_count_lr_large(&mut self) -> u32 {
-        debug_assert!(self.sel < self.uses.len());
+        self.bump_use_count_lr_large_at(self.sel)
+    }
+
+    /// Large-profile gate count bump and LR shift for an explicit gate.
+    #[inline(always)]
+    pub fn bump_use_count_lr_large_at(&mut self, sel: usize) -> u32 {
+        debug_assert!(sel < self.uses.len());
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let c: u32;
@@ -703,14 +729,18 @@ impl Mixer {
                 c = out(reg) c,
                 s = out(reg) s,
                 p = in(reg) self.uses.as_mut_ptr(),
-                i = in(reg) self.sel,
+                i = in(reg) sel,
                 options(nostack)
             );
             s
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let u = self.bump_use_count_sel();
+            let c = unsafe { self.uses.get_unchecked_mut(sel) };
+            if *c < 8193 {
+                *c += 1;
+            }
+            let u = *c as u16;
             if u <= 1280 { 11 } else if u <= 8192 { 12 } else { 13 }
         }
     }
