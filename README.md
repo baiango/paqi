@@ -133,13 +133,33 @@ VN4 per-image sizes: BG1 1,532,239 B; BG10 1,401,244 B; BG265 1,187,513 B;
 BG88 918,971 B. The VN4 target budget is 5,040,492 B (525 B margin); Kodak24
 remains at its zero-regression budget of 7,476,998 B.
 
-Single-threaded local Apple M4 measurements at the same commit (timings vary
-with host load):
+PAQI, WebP and PNG timings below were measured on a quiet Apple M4 host,
+single-threaded, one core per image; JXL, EMMA and paq8px are recorded
+reference runs. PNG uses Pillow `compress_level=6`; WebP uses
+`cwebp -lossless -z 9` and `dwebp`; timings vary with host load.
 
-| benchmark | encode total | encode / image | decode total | decode / image |
-| --- | ---: | ---: | ---: | ---: |
-| VN4 (4 images) | 12.18 s | 3.046 s | 17.52 s | 4.381 s |
-| Kodak24 (24 images) | 12.70 s | 0.529 s | 20.18 s | 0.841 s |
+### Kodak24 — 24 × 768×512
+
+| codec | total bytes | encode / image | decode / image |
+| --- | ---: | ---: | ---: |
+| paq8px v218 `-8L` | 6,593,713 | ~247.58 s | same |
+| paq8px v218 `-8` | 6,646,252 | ~84.47 s | same |
+| **PAQI** | **7,476,998** | **0.382 s** (9.18 s total) | **0.570 s** (13.68 s total) |
+| EMMA | 9,214,201 | ~6.85 s | ~7.2 s |
+| JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.689 s | 0.046 s |
+| WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
+| PNG | 15,876,041 | 0.0165 s (0.396 s total) | 0.0054 s (0.129 s total) |
+
+### VN4 — 4 × 1600×900
+
+| codec | total bytes | encode / image | decode / image |
+| --- | ---: | ---: | ---: |
+| paq8px v218 `-8S` | 4,911,075 | ~4.6–5.7 min | same |
+| **PAQI** | **5,039,967** | **2.057 s** (8.23 s total) | **3.059 s** (12.24 s total) |
+| EMMA | 5,143,359 | ~10–13 s (Wine) | ~10–13 s (Wine) |
+| JXL lossless `-e 9` (1 thread) | 5,852,343 | 17.81 s | 0.090 s |
+| WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
+| PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
 
 Encoding and decoding are single-threaded, one core per image. The image
 format is fixed to the flat-top5 profile: there is no level or profile switch.
