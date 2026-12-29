@@ -2344,97 +2344,57 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         let ptr = row.as_mut_ptr();
         let r0p = ptr.add(FLAT_RM_R0_OFF);
         *r0p = (*r0p).wrapping_add(1);
-        if len <= 128 {
-            if len <= 8 {
-                let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
-                let v = vld1q_u16(ptr);
-                vst1q_u16(ptr, vaddq_u16(v, mask));
-            } else {
-                let mut i = 0usize;
-                while i + 64 <= len {
-                    let p0 = ptr.add(i);
-                    let p1 = ptr.add(i + 8);
-                    let p2 = ptr.add(i + 16);
-                    let p3 = ptr.add(i + 24);
-                    let p4 = ptr.add(i + 32);
-                    let p5 = ptr.add(i + 40);
-                    let p6 = ptr.add(i + 48);
-                    let p7 = ptr.add(i + 56);
-                    let v0 = vld1q_u16(p0);
-                    let v1 = vld1q_u16(p1);
-                    let v2 = vld1q_u16(p2);
-                    let v3 = vld1q_u16(p3);
-                    let v4 = vld1q_u16(p4);
-                    let v5 = vld1q_u16(p5);
-                    let v6 = vld1q_u16(p6);
-                    let v7 = vld1q_u16(p7);
-                    vst1q_u16(p0, vaddq_u16(v0, one));
-                    vst1q_u16(p1, vaddq_u16(v1, one));
-                    vst1q_u16(p2, vaddq_u16(v2, one));
-                    vst1q_u16(p3, vaddq_u16(v3, one));
-                    vst1q_u16(p4, vaddq_u16(v4, one));
-                    vst1q_u16(p5, vaddq_u16(v5, one));
-                    vst1q_u16(p6, vaddq_u16(v6, one));
-                    vst1q_u16(p7, vaddq_u16(v7, one));
-                    i += 64;
-                }
-                while i + 32 <= len {
-                    let p0 = ptr.add(i);
-                    let p1 = ptr.add(i + 8);
-                    let p2 = ptr.add(i + 16);
-                    let p3 = ptr.add(i + 24);
-                    let v0 = vld1q_u16(p0);
-                    let v1 = vld1q_u16(p1);
-                    let v2 = vld1q_u16(p2);
-                    let v3 = vld1q_u16(p3);
-                    vst1q_u16(p0, vaddq_u16(v0, one));
-                    vst1q_u16(p1, vaddq_u16(v1, one));
-                    vst1q_u16(p2, vaddq_u16(v2, one));
-                    vst1q_u16(p3, vaddq_u16(v3, one));
-                    i += 32;
-                }
-                while i + 16 <= len {
-                    let p0 = ptr.add(i);
-                    let p1 = ptr.add(i + 8);
-                    let v0 = vld1q_u16(p0);
-                    let v1 = vld1q_u16(p1);
-                    vst1q_u16(p0, vaddq_u16(v0, one));
-                    vst1q_u16(p1, vaddq_u16(v1, one));
-                    i += 16;
-                }
-                while i + 8 <= len {
-                    let p = ptr.add(i);
-                    let v = vld1q_u16(p);
-                    vst1q_u16(p, vaddq_u16(v, one));
-                    i += 8;
-                }
-                let rem = len - i;
-                if rem > 0 {
-                    let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(rem * 8));
-                    let p = ptr.add(i);
-                    let v = vld1q_u16(p);
-                    vst1q_u16(p, vaddq_u16(v, mask));
-                }
-            }
-        } else {
-            // Update the long prefix through a per-row logical offset and
-            // decrement only the short suffix row[len..256).
-            let base = ptr.add(FLAT_RM_BASE_OFF);
-            *base = (*base).wrapping_add(1);
-            let mut p = ptr.add(256);
-            let mut left = 256 - len;
-            while left >= 8 {
-                p = p.sub(8);
-                let v = vld1q_u16(p);
-                vst1q_u16(p, vsubq_u16(v, one));
-                left -= 8;
-            }
-            if left > 0 {
-                p = p.sub(8);
-                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(left * 8));
-                let v = vld1q_u16(p);
-                vst1q_u16(p, vsubq_u16(v, mask));
-            }
+        if len <= 8 {
+            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
+            let v = vld1q_u16(ptr);
+            vst1q_u16(ptr, vaddq_u16(v, mask));
+            return;
+        }
+        let small = len <= 128;
+        let inc = (!small) as u16;
+        let base = ptr.add(FLAT_RM_BASE_OFF);
+        *base = (*base).wrapping_add(inc);
+        let start = if small { 0 } else { len };
+        let mut left = if small { len } else { 256 - len };
+        let sign = vdupq_n_u16(if small { 1 } else { u16::MAX });
+        let mut p = ptr.add(start);
+        while left >= 32 {
+            let p0 = p;
+            let p1 = p.add(8);
+            let p2 = p.add(16);
+            let p3 = p.add(24);
+            let v0 = vld1q_u16(p0);
+            let v1 = vld1q_u16(p1);
+            let v2 = vld1q_u16(p2);
+            let v3 = vld1q_u16(p3);
+            vst1q_u16(p0, vaddq_u16(v0, sign));
+            vst1q_u16(p1, vaddq_u16(v1, sign));
+            vst1q_u16(p2, vaddq_u16(v2, sign));
+            vst1q_u16(p3, vaddq_u16(v3, sign));
+            p = p.add(32);
+            left -= 32;
+        }
+        if left >= 16 {
+            let p0 = p;
+            let p1 = p.add(8);
+            let v0 = vld1q_u16(p0);
+            let v1 = vld1q_u16(p1);
+            vst1q_u16(p0, vaddq_u16(v0, sign));
+            vst1q_u16(p1, vaddq_u16(v1, sign));
+            p = p.add(16);
+            left -= 16;
+        }
+        if left >= 8 {
+            let v = vld1q_u16(p);
+            vst1q_u16(p, vaddq_u16(v, sign));
+            p = p.add(8);
+            left -= 8;
+        }
+        if left > 0 {
+            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(left * 8));
+            let delta = vmulq_u16(mask, sign);
+            let v = vld1q_u16(p);
+            vst1q_u16(p, vaddq_u16(v, delta));
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -2897,7 +2857,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let original_total = total_bytes;
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
-        let solve_mask = if small28 { [1u32; 3] } else { [1, 1, 3] };
+        let solve_mask = if small28 { [3u32, 3, 7] } else { [1, 1, 3] };
         let fit_rows = if small28 { 14 } else { 9 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
@@ -2974,7 +2934,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut flat_res = CounterTable::with_limit(12, 63);
         let res_slots_ptr = flat_res.slots_ptr_mut();
         let res_update_row = flat_res.update_row_ptr();
-        let mixer_n = if small28 { 16usize } else { 24usize };
+        let mixer_n = if small28 { 8usize } else { 24usize };
         let lr1 = 12u32;
         let mix1_sets = if small28 { 640 } else { 1 };
         let mixer = Mixer::with_lr_scaled(mixer_n, 10, mix1_sets, lr1);
@@ -6605,15 +6565,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let squash = squash_in;
             let p1 = if CACHED {
-                unsafe { mix_cache.m1_base.add(BP * 16) }
+                unsafe { mix_cache.m1_base.add(BP * 8) }
             } else {
-                self.mixer.row_ptr_mut(sel, 16)
+                self.mixer.row_ptr_mut(sel, 8)
             };
             let p3 = if CACHED {
-                unsafe { mix_cache.m3_base.add(BP * 16) }
+                unsafe { mix_cache.m3_base.add(BP * 8) }
             } else {
                 unsafe {
-                    self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
+                    self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 8)
                 }
             };
             if !FUSED && !CACHED {
@@ -6622,8 +6582,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             if bitpos < 7 {
                 unsafe {
-                    crate::tables::prefetch_l1_ptr(p3.add(16) as *const u32);
-                    crate::tables::prefetch_l1_ptr(p3.add(31) as *const u32);
+                    crate::tables::prefetch_l1_ptr(p3.add(8) as *const u32);
+                    crate::tables::prefetch_l1_ptr(p3.add(15) as *const u32);
                 }
             }
             let mout_row = if CACHED {
@@ -7569,13 +7529,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 cache.m1_base = self
                     .mixer
                     .row_base_ptr()
-                    .add(self.mix_gate * 16);
+                    .add(self.mix_gate * 8);
                 cache.m3_base = self
                     .mixer3
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add(self.sel3_base * 16);
+                    .add(self.sel3_base * 8);
                 cache.mout_base = self
                     .mixer_out
                     .as_ref()
