@@ -185,11 +185,16 @@ fn validate_current_header(
             }
         }
         KIND_FLAT_V2 => {
-            if (color != ColorMode::Diff
-                && color != ColorMode::DiffAlt
-                && color != ColorMode::RawBGR
-                && color != ColorMode::DiffRB)
-                || (channels != 3 && channels != 4)
+            if !matches!(
+                color,
+                ColorMode::Diff
+                    | ColorMode::DiffAlt
+                    | ColorMode::RawBGR
+                    | ColorMode::DiffRB
+                    | ColorMode::RawBRG
+                    | ColorMode::MixBGR
+                    | ColorMode::DiffBR
+            ) || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires RGB/RGBA Diff".into());
             }
@@ -1112,6 +1117,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     };
     let mut hist_cur = [[0u32; 256]; 3];
     let mut hist_alt = [[0u32; 256]; 3];
+    let mut hist_raw = [[0u32; 256]; 3];
     let step = 8usize;
     let mut n = 0u32;
     let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
@@ -1120,6 +1126,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let map_alt = |r: i32, g: i32, b: i32| -> [i32; 3] {
         [(b - r) & 255, (g - r) & 255, r]
     };
+    let map_raw = |r: i32, g: i32, b: i32| -> [i32; 3] { [b, g, r] };
     let mut y = 0usize;
     while y < h {
         let mut x = 0usize;
@@ -1127,23 +1134,24 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             let (r, g, b) = get(x, y);
             let cur = map_cur(r, g, b);
             let alt = map_alt(r, g, b);
-            let (l_cur, l_alt) = if x > 0 {
+            let raw = map_raw(r, g, b);
+            let (l_cur, l_alt, l_raw) = if x > 0 {
                 let (lr, lg, lb) = get(x - 1, y);
-                (map_cur(lr, lg, lb), map_alt(lr, lg, lb))
+                (map_cur(lr, lg, lb), map_alt(lr, lg, lb), map_raw(lr, lg, lb))
             } else {
-                ([0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3])
             };
-            let (u_cur, u_alt) = if y > 0 {
+            let (u_cur, u_alt, u_raw) = if y > 0 {
                 let (ur, ug, ub) = get(x, y - 1);
-                (map_cur(ur, ug, ub), map_alt(ur, ug, ub))
+                (map_cur(ur, ug, ub), map_alt(ur, ug, ub), map_raw(ur, ug, ub))
             } else {
-                ([0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3])
             };
-            let (ul_cur, ul_alt) = if x > 0 && y > 0 {
+            let (ul_cur, ul_alt, ul_raw) = if x > 0 && y > 0 {
                 let (dr, dg, db) = get(x - 1, y - 1);
-                (map_cur(dr, dg, db), map_alt(dr, dg, db))
+                (map_cur(dr, dg, db), map_alt(dr, dg, db), map_raw(dr, dg, db))
             } else {
-                ([0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3])
             };
             for c in 0..3 {
                 let med = |l: i32, u: i32, ul: i32| -> i32 {
@@ -1159,8 +1167,10 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 };
                 let pc = med(l_cur[c], u_cur[c], ul_cur[c]);
                 let pa = med(l_alt[c], u_alt[c], ul_alt[c]);
+                let pr = med(l_raw[c], u_raw[c], ul_raw[c]);
                 hist_cur[c][((cur[c] - pc) & 255) as usize] += 1;
                 hist_alt[c][((alt[c] - pa) & 255) as usize] += 1;
+                hist_raw[c][((raw[c] - pr) & 255) as usize] += 1;
             }
             n += 1;
             x += step;
@@ -1191,7 +1201,18 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         score_alt += ent(&hist_alt[c]) * scale;
     }
     if score_alt < score_cur - 0.8 {
-        ColorMode::DiffAlt
+        return ColorMode::DiffAlt;
+    }
+    let scale = 1.0 / n.max(1) as f64;
+    let hb = ent(&hist_raw[0]) * scale;
+    let hg = ent(&hist_raw[1]) * scale;
+    let hr = ent(&hist_raw[2]) * scale;
+    let sum = hb + hg + hr;
+    let range = (hb.max(hg).max(hr) - hb.min(hg).min(hr)).abs();
+    if sum > 12.8 && range < 0.7 {
+        ColorMode::MixBGR
+    } else if sum > 9.5 && sum < 10.5 && range < 0.3 {
+        ColorMode::DiffBR
     } else {
         ColorMode::RawBGR
     }

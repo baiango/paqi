@@ -37,6 +37,12 @@ pub enum ColorMode {
     RawBGR,
     /// Store R-B, G-B, B as wrapping differences around blue.
     DiffRB,
+    /// Store B, R, G without channel differencing.
+    RawBRG,
+    /// Store B-G, G, R.
+    MixBGR,
+    /// Store B-R, R, G-R.
+    DiffBR,
 }
 
 impl ColorMode {
@@ -48,6 +54,9 @@ impl ColorMode {
             ColorMode::DiffAlt => 3,
             ColorMode::RawBGR => 4,
             ColorMode::DiffRB => 5,
+            ColorMode::RawBRG => 6,
+            ColorMode::MixBGR => 7,
+            ColorMode::DiffBR => 8,
         }
     }
 
@@ -58,6 +67,9 @@ impl ColorMode {
             3 => ColorMode::DiffAlt,
             4 => ColorMode::RawBGR,
             5 => ColorMode::DiffRB,
+            6 => ColorMode::RawBRG,
+            7 => ColorMode::MixBGR,
+            8 => ColorMode::DiffBR,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -119,6 +131,35 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
                 px[2] = b as u16;
             }
         }
+        ColorMode::RawBRG => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let r = px[0];
+                let g = px[1];
+                let b = px[2];
+                px[0] = b;
+                px[1] = r;
+                px[2] = g;
+            }
+        }
+        ColorMode::MixBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let g = px[1] as i32;
+                let b = px[2] as i32;
+                let r = px[0];
+                px[0] = ((b - g) & mask) as u16;
+                px[2] = r;
+            }
+        }
+        ColorMode::DiffBR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let r = px[0] as i32;
+                let g = px[1] as i32;
+                let b = px[2] as i32;
+                px[0] = ((b - r) & mask) as u16;
+                px[1] = r as u16;
+                px[2] = ((g - r) & mask) as u16;
+            }
+        }
         _ => {}
     }
 }
@@ -162,6 +203,36 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
                 px[0] = ((rb + b) & mask) as u16;
                 px[1] = ((gb + b) & mask) as u16;
                 px[2] = b as u16;
+            }
+        }
+        ColorMode::RawBRG => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let b = px[0];
+                let r = px[1];
+                let g = px[2];
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            }
+        }
+        ColorMode::MixBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let bg = px[0] as i32;
+                let g = px[1] as i32;
+                let r = px[2];
+                px[0] = r;
+                px[1] = g as u16;
+                px[2] = ((bg + g) & mask) as u16;
+            }
+        }
+        ColorMode::DiffBR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let br = px[0] as i32;
+                let r = px[1] as i32;
+                let gr = px[2] as i32;
+                px[0] = r as u16;
+                px[1] = ((gr + r) & mask) as u16;
+                px[2] = ((br + r) & mask) as u16;
             }
         }
         _ => {}
