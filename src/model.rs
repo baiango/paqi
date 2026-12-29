@@ -3894,12 +3894,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             3
         };
-        self.flat_act = act as u8;
-        self.flat_transfer_act = transfer_act as u8;
-        self.flat_med_ref = med as u8;
-        self.flat_orient = orient;
-        self.flat_plateau = plateau;
-        self.flat_dep = (activity == 0) as u8;
+        if !SMALL {
+            self.flat_med_ref = med as u8;
+        }
         self.flat_res_base = (c * 32 + transfer_act as usize) << 5;
 
         let v7_blue_interior = c == 2 && (INT || x > 0) && (INT || y > 0);
@@ -4088,8 +4085,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             mix2(salt ^ 0x1000_0067, key)
         };
-        self.flat_ctx1_byte = if c > 0 { pc_cur as u8 } else { l as u8 };
-        self.direct_base = ((c.min(3) as u32) << 16) | self.flat_ctx1_byte as u32;
+        let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
+        self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
         if c == 0 {
             let key13 = ((l as u32) << 24)
                 | ((u as u32) << 16)
@@ -4920,10 +4917,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_right_pred = right as i32;
                     self.flat_right2_pred = right2 as i32;
                     self.flat_left2_pred = left2 as i32;
-                } else {
-                    self.flat_right_pred = self.flat_tile_pred;
-                    self.flat_right2_pred = self.flat_tile_pred;
-                    self.flat_left2_pred = self.flat_tile_pred;
                 }
                 }
                 self.tile14_cur_t = l32;
@@ -4994,14 +4987,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pd_ctx_a = 0;
         }
         self.left_byte = l as u8;
-        self.med_q = med >> 4;
         let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
-        self.pred_state = gate_ps;
-        self.sel_base = (self.ch * 4 + gate_state) * 4 + self.pred_state;
-        self.mix_gate = self.sel_base * 8;
+        let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
+        self.mix_gate = sel_base * 8;
         {
-            let act_u = self.flat_act as usize;
-            let dep0 = self.flat_dep as usize;
+            let act_u = act as usize;
+            let dep0 = (activity == 0) as usize;
             let mut code = act_u * 2 + dep0;
             if c == 2 && code == 0 && blue_red_only {
                 code = 3;
@@ -5019,9 +5010,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let act_sel = code >> 1;
             let dep_sel = code & 1;
-            let gs = (self.sel_base >> 2) & 3;
-            let pst = self.sel_base & 3;
-            let mut orient_sel = self.flat_orient as usize;
+            let gs = (sel_base >> 2) & 3;
+            let pst = sel_base & 3;
+            let mut orient_sel = orient as usize;
             if c == 1 && code == 0 && self.flat_blue_route != 0 {
                 orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
             }
@@ -5085,7 +5076,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
             }
             let tp = self.flat_tile_pred as usize;
-            let sel2_q = if SMALL { self.med_q as usize & 15 } else { (tp >> 5) & 15 };
+            let sel2_q = if SMALL { (med >> 4) as usize & 15 } else { (tp >> 5) & 15 };
             self.sel2_base =
                 ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
                     + orient_sel)
@@ -5093,7 +5084,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     + dep_sel)
                     * 8;
             self.sel3_base = (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
-            let plat_sel = if SMALL { self.flat_plateau as usize } else { (tp >> 2) & 3 };
+            let plat_sel = if SMALL { plateau as usize } else { (tp >> 2) & 3 };
             let out_act = if SMALL { act_u } else { (tp >> 4) & 3 };
             self.out_fine_base = ((((self.ch * 4 + gs) * 4 + out_act) * 4
                 + plat_sel)
