@@ -2470,6 +2470,9 @@ impl FlatMixerCache {
 struct FlatRmCache {
     mass: [std::arch::aarch64::uint32x4_t; 3],
     preds: [std::arch::aarch64::uint32x4_t; 3],
+    upper_lo: std::arch::aarch64::uint16x8_t,
+    upper_hi: std::arch::aarch64::uint16x8_t,
+    shared: bool,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -2484,6 +2487,9 @@ impl FlatRmCache {
             FlatRmCache {
                 mass: [vdupq_n_u32(0); 3],
                 preds: [vdupq_n_u32(0); 3],
+                upper_lo: vdupq_n_u16(0),
+                upper_hi: vdupq_n_u16(0),
+                shared: false,
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -5757,11 +5763,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             #[cfg(target_arch = "aarch64")]
             if !FUSED {
-                unsafe {
-                    use std::arch::aarch64::*;
-                    let up = self.flat_rm_upper.as_mut_ptr();
-                    vst1q_u16(up, upper_lo);
-                    vst1q_u16(up.add(8), upper_hi);
+                if rm_cache.shared {
+                    rm_cache.upper_lo = upper_lo;
+                    rm_cache.upper_hi = upper_hi;
+                } else {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let up = self.flat_rm_upper.as_mut_ptr();
+                        vst1q_u16(up, upper_lo);
+                        vst1q_u16(up.add(8), upper_hi);
+                    }
                 }
             }
             #[cfg(target_arch = "aarch64")]
@@ -5778,7 +5789,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vmovl_u16(vget_high_u16(upper_lo)),
                 );
                 #[cfg(target_arch = "aarch64")]
-                let (m0, m1) = if FUSED && SMALL {
+                let (m0, m1) = if FUSED && SMALL || rm_cache.shared {
                     (rm_cache.mass[0], rm_cache.mass[1])
                 } else {
                     (
@@ -5821,7 +5832,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let off = 8usize;
                         let u2 = vmovl_u16(vget_low_u16(upper_hi));
                         #[cfg(target_arch = "aarch64")]
-                        let m2 = if FUSED && SMALL {
+                        let m2 = if FUSED && SMALL || rm_cache.shared {
                             rm_cache.mass[2]
                         } else {
                             vld1q_u32(self.flat_rm_mass.as_ptr().add(off))
@@ -6022,6 +6033,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
+                    rm_cache,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
@@ -6163,6 +6175,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
+                    rm_cache,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
@@ -6282,6 +6295,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         state: &mut FlatBitState,
         ptrs: &FlatTablePtrs,
         c5_mask: usize,
+        rm_cache: &mut FlatRmCache,
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
@@ -6362,26 +6376,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !FUSED {
             unsafe {
                 use std::arch::aarch64::*;
-                let up = self.flat_rm_upper.as_ptr();
-                let ulo = vld1q_u16(up);
-                let u0 = vmovl_u16(vget_low_u16(ulo));
-                let u1 = vmovl_u16(vget_high_u16(ulo));
-                let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
-                let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
-                let d0 = vsubq_u32(m0, u0);
-                let d1 = vsubq_u32(m1, u1);
                 let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
-                let n0 = vbslq_u32(mask, u0, d0);
-                let n1 = vbslq_u32(mask, u1, d1);
-                vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0);
-                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1);
-                if ext {
-                    let off = 8usize;
-                    let u2 = vmovl_u16(vget_low_u16(vld1q_u16(up.add(off))));
-                    let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
-                    let d2 = vsubq_u32(m2, u2);
-                    let n2 = vbslq_u32(mask, u2, d2);
-                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2);
+                if rm_cache.shared {
+                    let u0 = vmovl_u16(vget_low_u16(rm_cache.upper_lo));
+                    let u1 = vmovl_u16(vget_high_u16(rm_cache.upper_lo));
+                    let m0 = rm_cache.mass[0];
+                    let m1 = rm_cache.mass[1];
+                    rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                    rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                    if ext {
+                        let u2 = vmovl_u16(vget_low_u16(rm_cache.upper_hi));
+                        let m2 = rm_cache.mass[2];
+                        rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                    }
+                } else {
+                    let up = self.flat_rm_upper.as_ptr();
+                    let ulo = vld1q_u16(up);
+                    let u0 = vmovl_u16(vget_low_u16(ulo));
+                    let u1 = vmovl_u16(vget_high_u16(ulo));
+                    let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
+                    let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
+                    let d0 = vsubq_u32(m0, u0);
+                    let d1 = vsubq_u32(m1, u1);
+                    let n0 = vbslq_u32(mask, u0, d0);
+                    let n1 = vbslq_u32(mask, u1, d1);
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0);
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1);
+                    if ext {
+                        let off = 8usize;
+                        let u2 = vmovl_u16(vget_low_u16(vld1q_u16(up.add(off))));
+                        let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
+                        let d2 = vsubq_u32(m2, u2);
+                        let n2 = vbslq_u32(mask, u2, d2);
+                        vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2);
+                    }
                 }
             }
         }
@@ -6643,6 +6671,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let next_prefix = (self.prefix << 1) | bit;
             let ptrs = self.flat_table_ptrs();
             let mut state = self.flat_bit_state();
+            let mut rm_cache = FlatRmCache::zero();
             let c5_mask = match self.flat_c5_16.as_ref() {
                 Some(c5) => c5.mask(),
                 None => 0,
@@ -6659,6 +6688,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 &mut state,
                 &ptrs,
                 c5_mask,
+                &mut rm_cache,
             );
             self.store_flat_bit_state(&state);
             self.prefix = next_prefix;
@@ -6836,6 +6866,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vld1q_u32(self.flat_rm_preds.as_ptr().add(4) as *const u32),
                     vld1q_u32(self.flat_rm_preds.as_ptr().add(8) as *const u32),
                 ],
+                upper_lo: vdupq_n_u16(0),
+                upper_hi: vdupq_n_u16(0),
+                shared: false,
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7359,6 +7392,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.load_flat_mixer_cache()
         };
         let mut rm_cache = FlatRmCache::zero();
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            rm_cache.mass[0] = vld1q_u32(self.flat_rm_mass.as_ptr());
+            rm_cache.mass[1] = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
+            if SMALL {
+                rm_cache.mass[2] = vdupq_n_u32(0);
+            } else {
+                rm_cache.mass[2] = vld1q_u32(self.flat_rm_mass.as_ptr().add(8));
+            }
+            rm_cache.shared = true;
+        }
         let c5_mask = if SMALL {
             0
         } else {
@@ -7389,6 +7434,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     &mut state,
                     &ptrs,
                     c5_mask,
+                    &mut rm_cache,
                 );
                 self.update_flat_mixers_nonfused::<SMALL, $k>(bit, &mut mix_cache);
                 prefix = next_prefix;
