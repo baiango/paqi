@@ -115,15 +115,9 @@ impl<'a> Decoder<'a> {
             self.pos += 1;
             b
         } else {
-            self.next_byte_tail()
+            self.pos += 1;
+            0
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn next_byte_tail(&mut self) -> u8 {
-        self.pos += 1;
-        0
     }
 
     #[inline(always)]

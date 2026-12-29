@@ -6084,7 +6084,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
-                    std::ptr::null_mut(),
+                    rm_cache,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
@@ -6128,7 +6128,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
-                    rm_cache as *mut FlatRmCache,
+                    rm_cache,
                 );
                 bit as i32
             } else {
@@ -6278,7 +6278,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
-                    std::ptr::null_mut(),
+                    rm_cache,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
@@ -6315,7 +6315,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     c5_mask,
-                    rm_cache as *mut FlatRmCache,
+                    rm_cache,
                 );
                 bit as i32
             } else {
@@ -6424,7 +6424,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         state: &mut FlatBitState,
         ptrs: &FlatTablePtrs,
         c5_mask: usize,
-        rm_cache: *mut FlatRmCache,
+        rm_cache: &mut FlatRmCache,
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
@@ -6507,7 +6507,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 use std::arch::aarch64::*;
                 if CACHED {
                     if BP < 7 {
-                        let cache = &mut *rm_cache;
+                        let cache = rm_cache;
                         let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
                         let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
                         let m0 = cache.mass[0];
@@ -6551,7 +6551,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if BP < 7 {
                 unsafe {
                     let rm_maps = if SMALL { 6usize } else if ext { 11usize } else { 8usize };
-                    let cache = &mut *rm_cache;
+                    let cache = rm_cache;
                     for a in 0..rm_maps {
                         let upper = *cache.upper.get_unchecked(a) as u32;
                         let old = *cache.mass.get_unchecked(a);
@@ -6822,6 +6822,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let next_prefix = (self.prefix << 1) | bit;
             let ptrs = self.flat_table_ptrs();
             let mut state = self.flat_bit_state();
+            let mut rm_cache = FlatRmCache::zero();
             let c5_mask = match self.flat_c5_16.as_ref() {
                 Some(c5) => c5.mask(),
                 None => 0,
@@ -6838,7 +6839,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 &mut state,
                 &ptrs,
                 c5_mask,
-                std::ptr::null_mut(),
+                &mut rm_cache,
             );
             self.store_flat_bit_state(&state);
             self.prefix = next_prefix;
@@ -7180,7 +7181,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_ctx5_idx = state.ctx5_idx;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
