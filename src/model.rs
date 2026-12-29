@@ -2574,6 +2574,7 @@ pub struct Model<
     flat_rm_mass: [u32; 16],
     flat_rm_upper: [u32; 16],
     flat_rm_preds: [i32; 16],
+    flat_rm_preds8: [u8; 16],
     flat_rm_err_cur: Vec<u8>,
     flat_rm_err_prev: Vec<u8>,
     flat_rm_err_prev2: Vec<u8>,
@@ -2808,6 +2809,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_mass: [0; 16],
             flat_rm_upper: [0; 16],
             flat_rm_preds: [0; 16],
+            flat_rm_preds8: [0; 16],
             flat_rm_err_cur: Vec::new(),
             flat_rm_err_prev: Vec::new(),
             flat_rm_err_prev2: Vec::new(),
@@ -3650,7 +3652,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let prev_ch = if c > 0 { cur.add(idx - MAPS) } else { zero };
             let bases_p = self.flat_rm_base.as_mut_ptr();
             let masses_p = self.flat_rm_mass.as_mut_ptr();
-            let preds_p = self.flat_rm_preds.as_mut_ptr();
+            let preds_p = self.flat_rm_preds8.as_mut_ptr();
             let mut eavgs = [0u8; 16];
             let mut sbs = [0u16; 16];
             #[cfg(target_arch = "aarch64")]
@@ -3770,7 +3772,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
-                    *preds_p.add($new) = pbyte;
+                    *preds_p.add($new) = pbyte as u8;
                 }};
             }
             rm_setup!(0, 0, 0);
@@ -5534,6 +5536,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 let rm_base_l = self.flat_rm_base.as_ptr();
                 let preds_p = self.flat_rm_preds.as_ptr();
+                let preds8_p = self.flat_rm_preds8.as_ptr();
                 let upper_p = self.flat_rm_upper.as_mut_ptr();
                 macro_rules! rm_upper_put_small {
                     ($a:expr, $v:expr) => {{
@@ -5581,7 +5584,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 macro_rules! rm_upper_lane {
                     ($a:expr) => {{
-                        let pbyte = *preds_p.add($a);
+                        let pbyte = if SMALL {
+                            *preds_p.add($a)
+                        } else {
+                            *preds8_p.add($a) as i32
+                        };
                         let start = ((mid - pbyte) as usize) & 255;
                         let row = *rm_base_l.add($a) as *const u16;
                         let end = start + half;
@@ -5689,22 +5696,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
-                        let midv = vdupq_n_u32(mid as u32);
-                        let maskv = vdupq_n_u32(255);
-                        let pp = preds_p as *const u32;
-                        let p0 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[0] } else { vld1q_u32(pp) })), maskv);
-                        let p1 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[1] } else { vld1q_u32(pp.add(4)) })), maskv);
-                        let p2 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[2] } else { vld1q_u32(pp.add(8)) })), maskv);
-                        rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
-                        rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
-                        rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
-                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
-                        rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
-                        rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
-                        rm_upper_from_start!(7, vgetq_lane_u32::<3>(p1) as usize);
-                        rm_upper_from_start!(8, vgetq_lane_u32::<0>(p2) as usize);
-                        rm_upper_from_start!(9, vgetq_lane_u32::<1>(p2) as usize);
-                        rm_upper_from_start!(10, vgetq_lane_u32::<2>(p2) as usize);
+                        let starts = vsubq_u8(
+                            vdupq_n_u8(mid as u8),
+                            vld1q_u8(preds8_p),
+                        );
+                        rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
+                        rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
+                        rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u8::<3>(starts) as usize);
+                        rm_upper_from_start!(4, vgetq_lane_u8::<4>(starts) as usize);
+                        rm_upper_from_start!(5, vgetq_lane_u8::<5>(starts) as usize);
+                        rm_upper_from_start!(7, vgetq_lane_u8::<7>(starts) as usize);
+                        rm_upper_from_start!(8, vgetq_lane_u8::<8>(starts) as usize);
+                        rm_upper_from_start!(9, vgetq_lane_u8::<9>(starts) as usize);
+                        rm_upper_from_start!(10, vgetq_lane_u8::<10>(starts) as usize);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
@@ -5723,19 +5728,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
-                        let midv = vdupq_n_u32(mid as u32);
-                        let maskv = vdupq_n_u32(255);
-                        let pp = preds_p as *const u32;
-                        let p0 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[0] } else { vld1q_u32(pp) })), maskv);
-                        let p1 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[1] } else { vld1q_u32(pp.add(4)) })), maskv);
-                        rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
-                        rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
-                        rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
-                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
-                        rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
-                        rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
-                        rm_upper_from_start!(6, vgetq_lane_u32::<2>(p1) as usize);
-                        rm_upper_from_start!(7, vgetq_lane_u32::<3>(p1) as usize);
+                        let starts = vsubq_u8(
+                            vdupq_n_u8(mid as u8),
+                            vld1q_u8(preds8_p),
+                        );
+                        rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
+                        rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
+                        rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u8::<3>(starts) as usize);
+                        rm_upper_from_start!(4, vgetq_lane_u8::<4>(starts) as usize);
+                        rm_upper_from_start!(5, vgetq_lane_u8::<5>(starts) as usize);
+                        rm_upper_from_start!(6, vgetq_lane_u8::<6>(starts) as usize);
+                        rm_upper_from_start!(7, vgetq_lane_u8::<7>(starts) as usize);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
@@ -7003,6 +7007,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let x = x_cur;
             let c = if C < 3 { C } else { self.cur_c as usize };
             let preds = self.flat_rm_preds.as_ptr();
+            let preds8 = self.flat_rm_preds8.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
             let do_update = if SMALL {
@@ -7092,22 +7097,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
                     use std::arch::aarch64::*;
-                    let bv = vdupq_n_u32(byte as u32);
-                    let mask = vdupq_n_u32(255);
-                    let pp = preds as *const u32;
-                    let p0 = vandq_u32(vld1q_u32(pp), mask);
-                    let p1 = vandq_u32(vld1q_u32(pp.add(4)), mask);
-                    let p2 = vandq_u32(vld1q_u32(pp.add(8)), mask);
-                    let r0 = vandq_u32(vsubq_u32(bv, p0), mask);
-                    let r1 = vandq_u32(vsubq_u32(bv, p1), mask);
-                    let r2 = vandq_u32(vsubq_u32(bv, p2), mask);
-                    let v0 = vmovn_u16(vcombine_u16(vmovn_u32(r0), vmovn_u32(r1)));
-                    let s0 = vextq_u32::<3>(r0, r1);
-                    let s1 = vextq_u32::<3>(r1, r2);
-                    let v1 = vmovn_u16(vcombine_u16(vmovn_u32(s0), vmovn_u32(s1)));
-                    vst1_u8(dst, v0);
-                    vst1_u8(dst.add(3), v1);
-                    *dst.add(6) = 0;
+                    let bv = vdupq_n_u8(byte);
+                    let err = vsubq_u8(bv, vld1q_u8(preds8));
+                    let err = vsetq_lane_u8::<6>(0, err);
+                    vst1q_u8(dst, err);
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 unsafe {
@@ -7115,7 +7108,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if a == 6 {
                             *dst.add(a) = 0;
                         } else {
-                            let pred = (*preds.add(a) & 255) as usize;
+                            let pred = *preds8.add(a) as usize;
                             *dst.add(a) =
                                 ((byte as usize + 256 - pred) & 255) as u8;
                         }
@@ -7148,7 +7141,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 for a in 0..upd_maps {
                     unsafe {
-                        let pred = (*preds.add(a) & 255) as usize;
+                        let pred = *preds8.add(a) as usize;
                         let r = (byte as usize + 256 - pred) & 255;
                         if do_update {
                             let row_ptr = *bases.add(a) as *mut u16;
