@@ -3156,7 +3156,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte_small<const C: usize, const SMALL: bool, const RGB3: bool>(
+    fn flat_rm_begin_byte_small<
+        const C: usize,
+        const SMALL: bool,
+        const RGB3: bool,
+        const INT: bool,
+    >(
         &mut self,
         x: usize,
         y: usize,
@@ -3187,17 +3192,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prev2 = self.flat_rm_err_prev2.as_ptr();
         let zero = ZERO.as_ptr();
         unsafe {
-            let left = if x > 0 { cur.add(idx - step) } else { zero };
-            let left2 = if x > 1 { cur.add(idx - 2 * step) } else { zero };
-            let up = if y > 0 { prev.add(idx) } else { zero };
-            let up_left = if y > 0 && x > 0 { prev.add(idx - step) } else { zero };
-            let up_right = if y > 0 && x + 1 < width {
+            let left = if INT || x > 0 { cur.add(idx - step) } else { zero };
+            let left2 = if INT || x > 1 { cur.add(idx - 2 * step) } else { zero };
+            let up = if INT || y > 0 { prev.add(idx) } else { zero };
+            let up_left = if INT || (y > 0 && x > 0) { prev.add(idx - step) } else { zero };
+            let up_right = if INT || (y > 0 && x + 1 < width) {
                 prev.add(idx + step)
             } else {
                 zero
             };
-            let up2 = if y > 1 { prev2.add(idx) } else { zero };
-            let prev_ch = if c > 0 && idx >= K { cur.add(idx - K) } else { zero };
+            let up2 = if INT || y > 1 { prev2.add(idx) } else { zero };
+            let prev_ch = if c > 0 { cur.add(idx - K) } else { zero };
             let bases_p = self.flat_rm_base.as_mut_ptr();
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
@@ -3316,7 +3321,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    fn flat_rm_begin_byte<const C: usize, const SMALL: bool, const EXT: bool, const RGB3: bool>(
+    fn flat_rm_begin_byte<
+        const C: usize,
+        const SMALL: bool,
+        const EXT: bool,
+        const RGB3: bool,
+        const INT: bool,
+    >(
         &mut self,
         x: usize,
         y: usize,
@@ -3324,7 +3335,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let c = if C < 3 { C } else { c };
         if SMALL || !EXT {
-            self.flat_rm_begin_byte_small::<C, SMALL, RGB3>(x, y, c);
+            self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(x, y, c);
             return;
         }
         if self.flat_rm_err_cur.is_empty() {
@@ -3351,21 +3362,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prev2 = self.flat_rm_err_prev2.as_ptr();
         let zero = ZERO.as_ptr();
         unsafe {
-            let left = if x > 0 { cur.add(idx - step) } else { zero };
-            let left2 = if x > 1 { cur.add(idx - 2 * step) } else { zero };
-            let up = if y > 0 { prev.add(idx) } else { zero };
-            let up_left = if y > 0 && x > 0 { prev.add(idx - step) } else { zero };
-            let up_right = if y > 0 && x + 1 < width {
+            let left = if INT || x > 0 { cur.add(idx - step) } else { zero };
+            let left2 = if INT || x > 1 { cur.add(idx - 2 * step) } else { zero };
+            let up = if INT || y > 0 { prev.add(idx) } else { zero };
+            let up_left = if INT || (y > 0 && x > 0) { prev.add(idx - step) } else { zero };
+            let up_right = if INT || (y > 0 && x + 1 < width) {
                 prev.add(idx + step)
             } else {
                 zero
             };
-            let up2 = if y > 1 { prev2.add(idx) } else { zero };
-            let prev_ch = if c > 0 && idx >= MAPS {
-                cur.add(idx - MAPS)
-            } else {
-                zero
-            };
+            let up2 = if INT || y > 1 { prev2.add(idx) } else { zero };
+            let prev_ch = if c > 0 { cur.add(idx - MAPS) } else { zero };
             let bases_p = self.flat_rm_base.as_mut_ptr();
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
@@ -5030,7 +5037,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 mout.prefetch_row_8(ro.min(mout.n_sets - 1));
             }
         }
-        self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3>(x, y, c);
+        self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         let bm = self.big_mask as u32;
         if SMALL {
             self.dense_hashes[0] = self.hashes[0] & bm;
