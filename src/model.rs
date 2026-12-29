@@ -2304,7 +2304,6 @@ pub struct Model<
     salts: [u32; 256],
     idx: [u32; 8],
     inputs: [i32; NI],
-    hashes: [u32; NM],
     left_byte: u8,
     prefix: u32,
     bitpos: u32,
@@ -2545,7 +2544,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             salts,
             idx: [0; 8],
             inputs,
-            hashes: [0; NM],
             left_byte: 0,
             prefix: 1,
             bitpos: 0,
@@ -3813,6 +3811,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             && (INT || x + 1 < img.width as usize)
             && (self.src_cache.l ^ self.src_cache.ur) & 0x00ff_0000 == 0;
 
+        let mut h4 = 0u32;
+        let mut h5 = 0u32;
+        let mut h7 = 0u32;
+        let mut h8 = 0u32;
+        let mut h13 = 0u32;
         // Four active context models: slot 12 (cross-channel), slot 1
         // (left), slot 8 (2x2 quantised), slot 13 (two previous channels).
         let ch = c as u32 + 1;
@@ -3832,7 +3835,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
             };
-            self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
+            h8 = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
         } else {
             let sh = c.min(3) as u32 * 8 + 4;
             let rl = (self.src_cache.l >> sh) & 15;
@@ -3842,7 +3845,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
             let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
             let base_spatial = mix2(mix2(pair_a, pair_b), salt);
-            self.hashes[8] = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
+            h8 = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
         }
         // V21 unified directional cross-channel delta contexts (slots 4/5/7).
         let raw_l = self.src_cache.l;
@@ -3869,26 +3872,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cur_dh = flat_s(l as i32 - ll as i32) as u32;
         let cur_dv = flat_s(u as i32 - uu as i32) as u32;
         if c >= 2 {
-            self.hashes[4] = mix2(
+            h4 = mix2(
                 mix2(salt ^ 0x1111_0003, l),
                 mix2(pdh, 0x1234 | 0x10000),
             );
         }
         if c > 0 {
-            self.hashes[7] = mix2(
+            h7 = mix2(
                 mix2(salt ^ 0x1111_0006, ur),
                 mix2(pdur, 0x4567 | 0x10000),
             );
         }
         if !SMALL {
-            self.hashes[5] = mix2(
+            h5 = mix2(
                 salt ^ 0x1000_005F,
                 ((gl as u32) << 8) | bgl as u32,
             );
         }
         if c == 0 {
             let raw_g_l = (self.src_cache.l >> 8) & 255;
-            self.hashes[4] = mix2(
+            h4 = mix2(
                 salt ^ 0x2222_0003,
                 ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
             );
@@ -3896,9 +3899,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 | (((u >> 4) as u32) << 8)
                 | (((ul >> 4) as u32) << 4)
                 | ((ur >> 4) as u32);
-            self.hashes[7] = mix2(salt ^ 0x2222_0006, key7);
+            h7 = mix2(salt ^ 0x2222_0006, key7);
         } else if c == 1 {
-            self.hashes[4] = mix2(salt, (pc_cur << 8) | l);
+            h4 = mix2(salt, (pc_cur << 8) | l);
         }
         let has_prev2 = c > 1;
         let (p2dh, p2dv, pdul) = if has_prev {
@@ -3981,9 +3984,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 | ((u as u32) << 16)
                 | ((ul as u32) << 8)
                 | ur as u32;
-            self.hashes[13] = mix2(salt, key13);
+            h13 = mix2(salt, key13);
         } else if c == 2 {
-            self.hashes[13] = mix2(salt, (pc2_cur << 8) | pc_cur);
+            h13 = mix2(salt, (pc2_cur << 8) | pc_cur);
         } else if c == 1 {
             if (INT || x > 0)
                 && (INT || y > 0)
@@ -4001,15 +4004,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     2
                 };
                 let key = (l << 5) | (q << 2) | rel;
-                self.hashes[13] = mix2(salt ^ 0x6D2B_79F5, key);
+                h13 = mix2(salt ^ 0x6D2B_79F5, key);
             } else {
                 let qd = grad8(green_dd);
-                self.hashes[13] = mix2(mix2(salt, l), mix2(u, qd));
+                h13 = mix2(mix2(salt, l), mix2(u, qd));
             }
         } else {
             let r0 = getw(0, 0, 0);
             let g = getw(0, 0, 1);
-            self.hashes[13] = mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e);
+            h13 = mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e);
         }
         // V21 fifth context in the match input lane: previous channel's
         // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
@@ -4101,23 +4104,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ct[0].prefetch_premasked(idx0);
             macro_rules! pf_ctx_dense {
                 ($a:expr, $slot:expr) => {{
-                    let idx = ((*self.hashes.get_unchecked($slot) ^ ps)
-                        & *masks.add($a)) as usize;
+                    let idx = (($slot ^ ps) & *masks.add($a)) as usize;
                     *self.idx.get_unchecked_mut($a) = idx as u32;
                     ct.get_unchecked($a).prefetch_premasked(idx);
                 }};
             }
             if SMALL {
-                pf_ctx_dense!(1, 4);
-                pf_ctx_dense!(2, 7);
-                pf_ctx_dense!(3, 8);
-                pf_ctx_dense!(4, 13);
+                pf_ctx_dense!(1, h4);
+                pf_ctx_dense!(2, h7);
+                pf_ctx_dense!(3, h8);
+                pf_ctx_dense!(4, h13);
             } else {
-                pf_ctx_dense!(1, 4);
-                pf_ctx_dense!(2, 5);
-                pf_ctx_dense!(3, 7);
-                pf_ctx_dense!(4, 8);
-                pf_ctx_dense!(5, 13);
+                pf_ctx_dense!(1, h4);
+                pf_ctx_dense!(2, h5);
+                pf_ctx_dense!(3, h7);
+                pf_ctx_dense!(4, h8);
+                pf_ctx_dense!(5, h13);
             }
             if !SMALL {
                 let c5 = self.flat_c5_16.as_ref().unwrap_unchecked();
@@ -5015,18 +5017,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         let bm = self.big_mask as u32;
         if SMALL {
-            self.dense_hashes[0] = self.hashes[0] & bm;
-            self.dense_hashes[1] = self.hashes[4] & bm;
-            self.dense_hashes[2] = self.hashes[7] & bm;
-            self.dense_hashes[3] = self.hashes[8] & bm;
-            self.dense_hashes[4] = self.hashes[13] & bm;
+            self.dense_hashes[0] = 0;
+            self.dense_hashes[1] = h4 & bm;
+            self.dense_hashes[2] = h7 & bm;
+            self.dense_hashes[3] = h8 & bm;
+            self.dense_hashes[4] = h13 & bm;
         } else {
-            self.dense_hashes[0] = self.hashes[1] & bm;
-            self.dense_hashes[1] = self.hashes[4] & bm;
-            self.dense_hashes[2] = self.hashes[5] & bm;
-            self.dense_hashes[3] = self.hashes[7] & bm;
-            self.dense_hashes[4] = self.hashes[8] & bm;
-            self.dense_hashes[5] = self.hashes[13] & bm;
+            self.dense_hashes[0] = 0;
+            self.dense_hashes[1] = h4 & bm;
+            self.dense_hashes[2] = h5 & bm;
+            self.dense_hashes[3] = h7 & bm;
+            self.dense_hashes[4] = h8 & bm;
+            self.dense_hashes[5] = h13 & bm;
         }
         self.flat_res_pbyte = if EXT {
             self.flat_right_pred as u8
