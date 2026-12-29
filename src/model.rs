@@ -2372,6 +2372,10 @@ struct FlatTablePtrs {
     dense_small: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     flat_ext_hashes_v: std::arch::aarch64::uint32x4_t,
+    #[cfg(target_arch = "aarch64")]
+    dense_large_v: std::arch::aarch64::uint32x4_t,
+    #[cfg(target_arch = "aarch64")]
+    dense_h13: u32,
 }
 
 /// Cached large-path first mixer weight row across the eight fused bits.
@@ -6419,7 +6423,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             crate::tables::prefetch_l1_ptr_nomem(ptr);
                         }};
                     }
-                    self.dense_hashes[0] = raw ^ ps;
                     #[cfg(target_arch = "aarch64")]
                     let vps = {
                         use std::arch::aarch64::*;
@@ -6434,21 +6437,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }};
                         }
-                        let h0 = vld1q_u32(self.dense_hashes.as_ptr());
-                        let m0 = vld1q_u32(self.flat_masks.as_ptr());
-                        let i0 = vandq_u32(veorq_u32(h0, vps), m0);
-                        vst1q_u32(state.idx.as_mut_ptr(), i0);
-                        let h1 = vld1q_u32(self.dense_hashes.as_ptr().add(4));
-                        let i1 = veorq_u32(h1, vps);
-                        vst1q_u32(state.idx.as_mut_ptr().add(4), i1);
-                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<3>(i0) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<0>(i1) as usize);
-                        pf_slot!(*ptrs.ct.get_unchecked(5), vgetq_lane_u32::<1>(i1) as usize);
+                        state.idx[0] = raw & ptrs.mask0;
+                        let i0 = veorq_u32(ptrs.dense_large_v, vps);
+                        vst1q_u32(state.idx.as_mut_ptr().add(1), i0);
+                        let i5 = ptrs.dense_h13 ^ ps;
+                        state.idx[5] = i5 as u32;
+                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<0>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<1>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<2>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<3>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(5), i5 as usize);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
+                        self.dense_hashes[0] = raw ^ ps;
                         for a in 0..6usize {
                             let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
                             state.idx[a] = idx as u32;
@@ -6468,7 +6470,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     crate::tables::prefetch_l1_ptr_nomem(ptr);
                                 }};
                             }
-                            let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
+                            let h = ptrs.flat_ext_hashes_v;
                             let ix = veorq_u32(h, vps);
                             vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
                             pf_slot!(*ptrs.ext.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
@@ -6639,6 +6641,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_ext_hashes_v: unsafe {
                 std::arch::aarch64::vld1q_u32(self.flat_ext_hashes.as_ptr())
             },
+            #[cfg(target_arch = "aarch64")]
+            dense_large_v: unsafe {
+                std::arch::aarch64::vld1q_u32(self.dense_hashes.as_ptr().add(1))
+            },
+            #[cfg(target_arch = "aarch64")]
+            dense_h13: self.dense_hashes[5],
         }
     }
 
