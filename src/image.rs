@@ -24,12 +24,17 @@ impl ImageData {
 /// Reversible colour transforms for multi-channel images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Pick Diff for colour images and None for one/two-channel images.
+    /// Pick a reversible difference transform for colour images and None for
+    /// one/two-channel images.
     Auto,
     /// No transform.
     None,
-    /// Store G, R-G, B-G as wrapping differences.
+    /// Store R-G, G, B-G as wrapping differences.
     Diff,
+    /// Store B-R, G-R, R as wrapping differences.
+    DiffAlt,
+    /// Store B, G, R without channel differencing.
+    RawBGR,
 }
 
 impl ColorMode {
@@ -38,6 +43,8 @@ impl ColorMode {
             ColorMode::Auto => 0,
             ColorMode::None => 1,
             ColorMode::Diff => 2,
+            ColorMode::DiffAlt => 3,
+            ColorMode::RawBGR => 4,
         }
     }
 
@@ -45,6 +52,8 @@ impl ColorMode {
         Ok(match v {
             1 => ColorMode::None,
             2 => ColorMode::Diff,
+            3 => ColorMode::DiffAlt,
+            4 => ColorMode::RawBGR,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -66,32 +75,72 @@ impl ColorMode {
 
 /// Apply the reversible G / R-G / B-G transform in place.
 pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
-    if img.channels < 3 || mode != ColorMode::Diff {
+    if img.channels < 3 {
         return;
     }
     let mask = if img.bits == 16 { 0xffffi32 } else { 0xffi32 };
     let ch = img.channels as usize;
-    for px in img.samples.chunks_exact_mut(ch) {
-        let g = px[1] as i32;
-        for i in [0usize, 2] {
-            let d = (px[i] as i32 - g) & mask;
-            px[i] = d as u16;
+    match mode {
+        ColorMode::Diff => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let g = px[1] as i32;
+                for i in [0usize, 2] {
+                    let d = (px[i] as i32 - g) & mask;
+                    px[i] = d as u16;
+                }
+            }
         }
+        ColorMode::DiffAlt => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let r = px[0] as i32;
+                let g = px[1] as i32;
+                let b = px[2] as i32;
+                px[0] = ((b - r) & mask) as u16;
+                px[1] = ((g - r) & mask) as u16;
+                px[2] = r as u16;
+            }
+        }
+        ColorMode::RawBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                px.swap(0, 2);
+            }
+        }
+        _ => {}
     }
 }
 
 /// Undo [`color_forward`].
 pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
-    if img.channels < 3 || mode != ColorMode::Diff {
+    if img.channels < 3 {
         return;
     }
     let mask = if img.bits == 16 { 0xffffi32 } else { 0xffi32 };
     let ch = img.channels as usize;
-    for px in img.samples.chunks_exact_mut(ch) {
-        let g = px[1] as i32;
-        for i in [0usize, 2] {
-            px[i] = ((g + px[i] as i32) & mask) as u16;
+    match mode {
+        ColorMode::Diff => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let g = px[1] as i32;
+                for i in [0usize, 2] {
+                    px[i] = ((g + px[i] as i32) & mask) as u16;
+                }
+            }
         }
+        ColorMode::DiffAlt => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let br = px[0] as i32;
+                let gr = px[1] as i32;
+                let r = px[2] as i32;
+                px[0] = r as u16;
+                px[1] = ((gr + r) & mask) as u16;
+                px[2] = ((br + r) & mask) as u16;
+            }
+        }
+        ColorMode::RawBGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                px.swap(0, 2);
+            }
+        }
+        _ => {}
     }
 }
 

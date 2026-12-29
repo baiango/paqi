@@ -63,7 +63,10 @@ fn current_header_is_readable_without_decode() {
     assert_eq!((h.channels, h.bits), (3, 8));
     assert_eq!(h.kind, 8);
     assert_eq!(h.flat_mode, codec::CURRENT_FLAT_MODE);
-    assert_eq!(h.color, ColorMode::Diff);
+    assert!(matches!(
+        h.color,
+        ColorMode::Diff | ColorMode::DiffAlt | ColorMode::RawBGR
+    ));
     assert_eq!(h.suggest_ext, "png");
 }
 
@@ -124,7 +127,12 @@ fn current_format_rejects_legacy_and_unsupported_inputs() {
 #[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
-    for mode in [ColorMode::None, ColorMode::Diff] {
+    for mode in [
+        ColorMode::None,
+        ColorMode::Diff,
+        ColorMode::DiffAlt,
+        ColorMode::RawBGR,
+    ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
         color_inverse(&mut t, mode);

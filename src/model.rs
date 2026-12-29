@@ -2628,7 +2628,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             [1, 4, 5, 7, 8, 13]
         };
         let n_active_ctx = if small28 { 5usize } else { 6usize };
-        let table_bits = [17u32, 23, 23, 23, 23, 23];
+        let table_bits = [17u32, 22, 22, 22, 22, 22];
         let compact_tables: Vec<Compact16> = table_bits
             .iter()
             .take(if small28 { 5 } else { 6 })
@@ -2700,7 +2700,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let lr1 = 12u32;
         let mix1_sets = if small28 { 640 } else { 1 };
         let mixer = Mixer::with_lr_scaled(mixer_n, 10, mix1_sets, lr1);
-        let mixer_pred = Some(Mixer::with_lr_scaled(mixer_n, 10, 20480, lr1));
+        let mixer_pred = Some(Mixer::with_lr_scaled(mixer_n, 14, 20480, lr1));
         let m3_sets = if small28 { 640 } else { 16384 };
         let mixer3 = Some(Mixer::with_lr_scaled(mixer_n, 10, m3_sets, lr1));
         let mut mixer_out = if small28 {
@@ -3011,7 +3011,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         let pool_nb = !SMALL || ci != 1;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
-        let ridge = if SMALL { 40.0 } else { 4.0 };
+        let ridge = if SMALL { 40.0 } else { 8.0 };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -5573,25 +5573,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         crate::tables::prefetch_l1_ptr(
                             (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
                         );
-                    } else {
-                        crate::tables::prefetch_l1_ptr_nomem(
-                            (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
-                        );
-                    }
-                    if SMALL {
                         let ix = veorq_u32(ptrs.dense_small, vps);
-                        crate::tables::prefetch_l1_ptr(
-                            (*ptrs.ct.get_unchecked(1))
-                                .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
-                        );
-                        crate::tables::prefetch_l1_ptr(
-                            (*ptrs.ct.get_unchecked(2))
-                                .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
-                        );
-                        crate::tables::prefetch_l1_ptr(
-                            (*ptrs.ct.get_unchecked(3))
-                                .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
-                        );
                         crate::tables::prefetch_l1_ptr(
                             (*ptrs.ct.get_unchecked(4))
                                 .add(vgetq_lane_u32::<3>(ix) as usize) as *const u32,
@@ -5618,6 +5600,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             );
                         }
                     } else {
+                        crate::tables::prefetch_l1_ptr_nomem(
+                            (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
+                        );
                         let ix = veorq_u32(ptrs.dense_large_v, vps);
                         crate::tables::prefetch_l1_ptr_nomem(
                             (*ptrs.ct.get_unchecked(1))
@@ -5644,19 +5629,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             ptrs.c5.add(idx5 as usize) as *const u32,
                         );
                         if EXTRA {
-                            let h = vld1q_u32(self.extra_hashes.as_ptr());
-                            let ix = veorq_u32(h, vps);
+                            let idx = (self.extra_hashes[2] ^ ps) as usize;
                             crate::tables::prefetch_l1_ptr_nomem(
-                                (*ptrs.extra.get_unchecked(0))
-                                    .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
-                            );
-                            crate::tables::prefetch_l1_ptr_nomem(
-                                (*ptrs.extra.get_unchecked(1))
-                                    .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
-                            );
-                            crate::tables::prefetch_l1_ptr_nomem(
-                                (*ptrs.extra.get_unchecked(2))
-                                    .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                                (*ptrs.extra.get_unchecked(2)).add(idx) as *const u32,
                             );
                         }
                     }
@@ -5666,7 +5641,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             pf_pb!((prefix << 1) | 1);
         }
     }
-
 
     #[inline(always)]
     fn prefetch_encode_prefix<
@@ -5680,6 +5654,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         pd_base: usize,
         ptrs: &FlatTablePtrs,
     ) {
+        let _ = pd_base;
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
@@ -5693,18 +5668,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     (*ptrs.ct.get_unchecked(0)).add(idx0) as *const u32,
                 );
                 let ix = veorq_u32(ptrs.dense_small, vps);
-                crate::tables::prefetch_l1_ptr(
-                    (*ptrs.ct.get_unchecked(1))
-                        .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
-                );
-                crate::tables::prefetch_l1_ptr(
-                    (*ptrs.ct.get_unchecked(2))
-                        .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
-                );
-                crate::tables::prefetch_l1_ptr(
-                    (*ptrs.ct.get_unchecked(3))
-                        .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
-                );
                 crate::tables::prefetch_l1_ptr(
                     (*ptrs.ct.get_unchecked(4))
                         .add(vgetq_lane_u32::<3>(ix) as usize) as *const u32,
@@ -5760,19 +5723,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     ptrs.c5.add(idx5 as usize) as *const u32,
                 );
                 if EXTRA {
-                    let h = vld1q_u32(self.extra_hashes.as_ptr());
-                    let ix = veorq_u32(h, vps);
+                    let idx = (self.extra_hashes[2] ^ ps) as usize;
                     crate::tables::prefetch_l1_ptr_nomem(
-                        (*ptrs.extra.get_unchecked(0))
-                            .add(vgetq_lane_u32::<0>(ix) as usize) as *const u32,
-                    );
-                    crate::tables::prefetch_l1_ptr_nomem(
-                        (*ptrs.extra.get_unchecked(1))
-                            .add(vgetq_lane_u32::<1>(ix) as usize) as *const u32,
-                    );
-                    crate::tables::prefetch_l1_ptr_nomem(
-                        (*ptrs.extra.get_unchecked(2))
-                            .add(vgetq_lane_u32::<2>(ix) as usize) as *const u32,
+                        (*ptrs.extra.get_unchecked(2)).add(idx) as *const u32,
                     );
                 }
             }
@@ -5835,19 +5788,24 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let slot0 = (*p0.add(idx0) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(0) = *tblp.get_unchecked(slot0) as i32;
-                macro_rules! ct_lane_get {
-                    ($a:expr) => {{
-                        let idx = *state.idx.get_unchecked($a) as usize;
-                        let p = *ptrs.ct.get_unchecked($a);
-                        let slot = (*p.add(idx) & 0x0fff) as usize;
-                        *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
-                    }};
-                }
-                ct_lane_get!(1);
-                ct_lane_get!(2);
-                ct_lane_get!(3);
-                ct_lane_get!(4);
-                if !SMALL {
+                if SMALL {
+                    let idx = *state.idx.get_unchecked(4) as usize;
+                    let p = *ptrs.ct.get_unchecked(4);
+                    let slot = (*p.add(idx) & 0x0fff) as usize;
+                    *self.inputs.get_unchecked_mut(1) = *tblp.get_unchecked(slot) as i32;
+                } else {
+                    macro_rules! ct_lane_get {
+                        ($a:expr) => {{
+                            let idx = *state.idx.get_unchecked($a) as usize;
+                            let p = *ptrs.ct.get_unchecked($a);
+                            let slot = (*p.add(idx) & 0x0fff) as usize;
+                            *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
+                        }};
+                    }
+                    ct_lane_get!(1);
+                    ct_lane_get!(2);
+                    ct_lane_get!(3);
+                    ct_lane_get!(4);
                     ct_lane_get!(5);
                 }
             }
@@ -5883,7 +5841,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         let res_pos = bias_pos + 1;
         let rm_base = bias_pos + 2;
         let extra_base = if SMALL { 14usize } else { 17usize };
-        {
+        if !SMALL {
             let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
@@ -6092,7 +6050,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_upper_lane!(0);
                         rm_upper_lane!(1);
                         rm_upper_lane!(2);
-                        rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
@@ -6291,19 +6248,19 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
-                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 6) = st!(vgetq_lane_s32::<1>(p1i));
+                    *inp.add(2) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(3) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(4) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(5) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(6) = st!(vgetq_lane_s32::<1>(p1i));
                 } else {
-                    *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(rm_base + 5) = st!(vgetq_lane_s32::<1>(p1i));
-                    *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
+                    *inp.add(9) = st!(vgetq_lane_s32::<0>(p0i));
+                    *inp.add(10) = st!(vgetq_lane_s32::<1>(p0i));
+                    *inp.add(11) = st!(vgetq_lane_s32::<2>(p0i));
+                    *inp.add(12) = st!(vgetq_lane_s32::<3>(p0i));
+                    *inp.add(13) = st!(vgetq_lane_s32::<0>(p1i));
+                    *inp.add(14) = st!(vgetq_lane_s32::<3>(p1i));
+                    *inp.add(20) = st!(vgetq_lane_s32::<1>(p1i));
                     if ext {
                         let off = 8usize;
                         let u2 = vmovl_u16(vget_low_u16(upper_hi));
@@ -6325,9 +6282,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             ),
                             hi,
                         );
-                        *inp.add(21) = st!(vgetq_lane_s32::<0>(p2i));
-                        *inp.add(20) = st!(vgetq_lane_s32::<1>(p2i));
-                        *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
+                        *inp.add(17) = st!(vgetq_lane_s32::<0>(p2i));
+                        *inp.add(16) = st!(vgetq_lane_s32::<1>(p2i));
+                        *inp.add(18) = st!(vgetq_lane_s32::<2>(p2i));
                         if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
                             #[cfg(target_arch = "aarch64")]
@@ -6342,9 +6299,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             }
                         }
                     } else {
-                        for i in 20..25usize {
-                            *inp.add(i) = 0;
-                        }
+                        *inp.add(16) = 0;
+                        *inp.add(17) = 0;
+                        *inp.add(18) = 0;
                     }
                 }
                 if FUSED && BP < 7 {
@@ -6391,23 +6348,26 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 }
                 unsafe {
                     if SMALL {
-                        for a in [0usize, 1, 2, 4] {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
-                        }
-                        *self.inputs.get_unchecked_mut(rm_base + 6) = st!(pvals[5]);
+                        *self.inputs.get_unchecked_mut(2) = st!(pvals[0]);
+                        *self.inputs.get_unchecked_mut(3) = st!(pvals[1]);
+                        *self.inputs.get_unchecked_mut(4) = st!(pvals[2]);
+                        *self.inputs.get_unchecked_mut(5) = st!(pvals[4]);
+                        *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
                     } else {
-                        for a in 0..8usize {
-                            *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
+                        for a in 0..5usize {
+                            *self.inputs.get_unchecked_mut(9 + a) = st!(pvals[a]);
                         }
                         if ext {
-                            *self.inputs.get_unchecked_mut(rm_base + 6) = 0;
-                            *self.inputs.get_unchecked_mut(21) = st!(pvals[8]);
-                            *self.inputs.get_unchecked_mut(20) = st!(pvals[9]);
-                            *self.inputs.get_unchecked_mut(22) = st!(pvals[10]);
+                            *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
+                            *self.inputs.get_unchecked_mut(16) = st!(pvals[9]);
+                            *self.inputs.get_unchecked_mut(17) = st!(pvals[8]);
+                            *self.inputs.get_unchecked_mut(18) = st!(pvals[10]);
+                            *self.inputs.get_unchecked_mut(20) = st!(pvals[5]);
                         } else {
-                            for i in 20..24usize {
-                                self.inputs[i] = 0;
-                            }
+                            *self.inputs.get_unchecked_mut(14) = 0;
+                            *self.inputs.get_unchecked_mut(16) = 0;
+                            *self.inputs.get_unchecked_mut(17) = 0;
+                            *self.inputs.get_unchecked_mut(18) = 0;
                         }
                     }
                 }
@@ -6419,23 +6379,21 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
                     let slot = (*p.add(idx) & 0x0fff) as usize;
-                    *self.inputs.get_unchecked_mut(extra_base + 1) =
+                    *self.inputs.get_unchecked_mut(7) =
                         *tblp.get_unchecked(slot) as i32;
                 } else {
-                    for e in 0..3usize {
-                        let idx = *state.extra_idx.get_unchecked(e) as usize;
-                        let p = *ptrs.extra.get_unchecked(e);
-                        let slot = (*p.add(idx) & 0x0fff) as usize;
-                        *self.inputs.get_unchecked_mut(extra_base + e) =
-                            *tblp.get_unchecked(slot) as i32;
-                    }
+                    let idx = *state.extra_idx.get_unchecked(2) as usize;
+                    let p = *ptrs.extra.get_unchecked(2);
+                    let slot = (*p.add(idx) & 0x0fff) as usize;
+                    *self.inputs.get_unchecked_mut(15) =
+                        *tblp.get_unchecked(slot) as i32;
                 }
             }
         } else if bitpos == 0 {
-            self.inputs[extra_base] = 0;
-            self.inputs[extra_base + 1] = 0;
-            if !SMALL {
-                self.inputs[extra_base + 2] = 0;
+            if SMALL {
+                self.inputs[7] = 0;
+            } else {
+                self.inputs[15] = 0;
             }
         }
         if ext {
@@ -6446,23 +6404,14 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     self.pd_idx_a = idx_a;
                 }
                 let raw_a = (*ptrs.ctxa.add(idx_a) & 0x0fff) as usize;
-                *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
+                if SMALL {
+                    *self.inputs.get_unchecked_mut(7) = *tblp.get_unchecked(raw_a) as i32;
+                } else {
+                    *self.inputs.get_unchecked_mut(19) = *tblp.get_unchecked(raw_a) as i32;
+                }
             }
         } else if !SMALL {
-            self.inputs[23] = 0;
-        }
-        if SMALL {
-            let a = unsafe { *self.inputs.get_unchecked(4) };
-            unsafe {
-                *self.inputs.get_unchecked_mut(12) = a.clamp(-320, 320);
-                *self.inputs.get_unchecked_mut(14) =
-                    (a.abs().wrapping_mul(a) >> 11).clamp(-512, 512);
-            }
-        } else {
-            let a = unsafe { *self.inputs.get_unchecked(0) };
-            unsafe {
-                *self.inputs.get_unchecked_mut(15) = a.clamp(-512, 512);
-            }
+            self.inputs[19] = 0;
         }
         let bit = bitpos as usize;
         let sel;
@@ -6567,7 +6516,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     rm_cache,
                 );
             }
-            let view = unsafe { self.inputs.get_unchecked(..16usize) };
+            let view = unsafe { self.inputs.get_unchecked(..8usize) };
             if CACHED {
                 let s1 = self.mixer.bump_use_count_lr_exp_small_at(sel);
                 let s3 = unsafe {
@@ -6847,7 +6796,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             *lp = l0;
                             *lp.add(1) = l1;
                             *lp.add(2) = l3;
-                            *lp.add(3) = l1.clamp(-256, 256);
+                            *lp.add(3) = (l0 + l1 - l3).clamp(-256, 256);
                             let logits = std::slice::from_raw_parts(lp, 4);
                             self.mixer_out.as_mut().unwrap_unchecked()
                                 .predict_n4_squash_at(mout_row, logits, squash)
@@ -6863,7 +6812,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         *lp = l0;
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
-                        *lp.add(3) = l1.clamp(-448, 448);
+                        *lp.add(3) = (l0 + l1 - l3).clamp(-448, 448);
                         let logits = std::slice::from_raw_parts(lp, 4);
                         self.mixer_out.as_mut().unwrap_unchecked()
                             .predict_n4_squash_at(mout_row, logits, squash)
@@ -6910,34 +6859,48 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             let target12 = (bit * 4095) as u16;
             if SMALL {
                 let sched = &crate::compact::SCHED_SMALL;
-                let ct = ptrs.ct.as_ptr();
+                let ct0 = ptrs.ct[0];
+                let ct4 = ptrs.ct[4];
+                let i0 = state.idx[0] as usize;
+                let i4 = state.idx[4] as usize;
                 let ext = ptrs.ext.as_ptr();
-                let extra = ptrs.extra.as_ptr();
-                let ext_idx = state.ext_idx.as_ptr();
-                let extra_idx = state.extra_idx.as_ptr();
+                let extra = ptrs.extra[0];
+                let ix = state.extra_idx[0] as usize;
                 unsafe {
                     if bitpos >= 4 {
                         if extra_on {
-                            Compact16::update_alt2_five_ptrs(ct, idx, target12, sched);
-                            Compact16::update_alt2_three_one_ptrs(
+                            Compact16::update_alt2_small_high6(
+                                ct0,
+                                i0,
+                                ct4,
+                                i4,
                                 ext,
-                                *extra,
-                                ext_idx,
-                                *extra_idx as usize,
+                                state.ext_idx.as_ptr(),
+                                extra,
+                                ix,
                                 target12,
                                 sched,
                             );
                         } else {
-                            Compact16::update_alt2_five_three_ptrs(
-                                ct, ext, idx, ext_idx, target12, sched,
+                            Compact16::update_alt2_small_high5(
+                                ct0,
+                                i0,
+                                ct4,
+                                i4,
+                                ext,
+                                state.ext_idx.as_ptr(),
+                                target12,
+                                sched,
                             );
                         }
                     } else if extra_on {
-                        Compact16::update_alt2_five_one_ptrs(
-                            ct, *extra, idx, *extra_idx as usize, target12, sched,
+                        Compact16::update_alt2_small_low3(
+                            ct0, i0, ct4, i4, extra, ix, target12, sched,
                         );
                     } else {
-                        Compact16::update_alt2_five_ptrs(ct, idx, target12, sched);
+                        Compact16::update_alt2_small_low2(
+                            ct0, i0, ct4, i4, target12, sched,
+                        );
                     }
                 }
             } else if ext {
@@ -6965,16 +6928,18 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             }
         }
         let _ = target;
-        unsafe {
-            let idx = res_idx;
-            let s = if FUSED || CACHED { res_raw } else { *res_slots.add(idx) };
-            let p = (s & 0xffff) as i32;
-            let n = s >> 16;
-            let word = *res_upd.add(n as usize);
-            let shift = (word & 0xff) as i32;
-            let d = (target - p) >> shift;
-            let carry = word & 0x0001_0000;
-            *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
+        if !SMALL {
+            unsafe {
+                let idx = res_idx;
+                let s = if FUSED || CACHED { res_raw } else { *res_slots.add(idx) };
+                let p = (s & 0xffff) as i32;
+                let n = s >> 16;
+                let word = *res_upd.add(n as usize);
+                let shift = (word & 0xff) as i32;
+                let d = (target - p) >> shift;
+                let carry = word & 0x0001_0000;
+                *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
+            }
         }
         #[cfg(target_arch = "aarch64")]
         if !FUSED {
@@ -7054,9 +7019,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         }
         if !SMALL && extra_on {
             unsafe {
-                Compact16::update_alt2_three_ptrs(
-                    ptrs.extra.as_ptr(),
-                    state.extra_idx.as_ptr(),
+                Compact16::update_alt2_one_ptr(
+                    *ptrs.extra.get_unchecked(2),
+                    *state.extra_idx.get_unchecked(2) as usize,
                     (bit * 4095) as u16,
                     &crate::compact::SCHED_LARGE,
                 );
@@ -7204,32 +7169,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
                     }
                     if EXTRA {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            use std::arch::aarch64::*;
-                            macro_rules! pf_ptr {
-                                ($p:expr, $idx:expr) => {{
-                                    if !FUSED && !CACHED {
-                                        let ptr = ($p as *const u16).add($idx) as *const u32;
-                                        crate::tables::prefetch_l1_ptr_nomem(ptr);
-                                    }
-                                }};
-                            }
-                            let h = vld1q_u32(self.extra_hashes.as_ptr());
-                            let ix = veorq_u32(h, vps);
-                            vst1q_u32(state.extra_idx.as_mut_ptr(), ix);
-                            pf_slot!(*ptrs.extra.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
-                            pf_slot!(*ptrs.extra.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
-                            pf_slot!(*ptrs.extra.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            for e in 0..3usize {
-                                let idx = ((self.extra_hashes[e] ^ ps) & self.extra_masks[e]) as usize;
-                                state.extra_idx[e] = idx as u32;
-                                pf_slot!(*ptrs.extra.get_unchecked(e), idx);
-                            }
-                        }
+                        let idx = (self.extra_hashes[2] ^ ps) as usize;
+                        state.extra_idx[2] = idx as u32;
+                        pf_slot!(*ptrs.extra.get_unchecked(2), idx);
                     }
                 }
             }
@@ -7931,14 +7873,12 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_end_small!(0, 0, true);
                         rm_end_small!(1, 1, true);
                         rm_end_small!(2, 2, true);
-                        rm_end_small!(3, 3, false);
                         rm_end_small!(4, 4, true);
                         rm_end_small!(5, 6, true);
                     } else {
                         rm_end_small!(0, 0, false);
                         rm_end_small!(1, 1, false);
                         rm_end_small!(2, 2, false);
-                        rm_end_small!(3, 3, false);
                         rm_end_small!(4, 4, false);
                         rm_end_small!(5, 6, false);
                     }
@@ -7978,20 +7918,16 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         }
                     }};
                 }
-                if odd_byte {
-                    rm_upd_ext!(0);
-                    rm_upd_ext!(1);
-                    rm_upd_ext!(3);
-                    rm_upd_ext!(4);
-                    rm_upd_ext!(5);
-                    rm_upd_ext!(7);
-                    rm_upd_ext!(8);
-                } else {
-                    rm_upd_ext!(2);
-                    rm_upd_ext!(7);
-                    rm_upd_ext!(9);
-                    rm_upd_ext!(10);
-                }
+                rm_upd_ext!(0);
+                rm_upd_ext!(1);
+                rm_upd_ext!(2);
+                rm_upd_ext!(3);
+                rm_upd_ext!(4);
+                rm_upd_ext!(5);
+                rm_upd_ext!(7);
+                rm_upd_ext!(8);
+                rm_upd_ext!(9);
+                rm_upd_ext!(10);
             } else {
                 for a in 0..upd_maps {
                     unsafe {

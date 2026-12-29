@@ -185,7 +185,11 @@ fn validate_current_header(
             }
         }
         KIND_FLAT_V2 => {
-            if color != ColorMode::Diff || (channels != 3 && channels != 4) {
+            if (color != ColorMode::Diff
+                && color != ColorMode::DiffAlt
+                && color != ColorMode::RawBGR)
+                || (channels != 3 && channels != 4)
+            {
                 return Err("flat-top5 stream requires RGB/RGBA Diff".into());
             }
             if width < 2 || height < 2 {
@@ -1021,8 +1025,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EncodeOptions {
-    /// Reversible colour transform. Current flat-top5 streams always use the
-    /// fixed G / R-G / B-G transform on 8-bit RGB/RGBA images.
+    /// Reversible colour transform. Current flat-top5 streams choose between
+    /// the G / R-G / B-G and R / B-R / G-R transforms on 8-bit RGB images.
     pub color: ColorMode,
 }
 
@@ -1079,9 +1083,114 @@ fn encode_flat_top5_profile(
     if img.channels == 4 && alpha == 1 && img.samples.chunks_exact(4).any(|px| px[3] != 255) {
         return Err("implicit opaque alpha requires all-255 alpha".into());
     }
+    let color = choose_color_mode(img);
     let mut work = img.clone();
-    color_forward(&mut work, ColorMode::Diff);
-    encode_current_stream(img, &work, suggest_ext, feature_mask, CURRENT_FLAT_MODE)
+    color_forward(&mut work, color);
+    encode_current_stream(img, &work, suggest_ext, feature_mask, CURRENT_FLAT_MODE, color)
+}
+
+/// Pick the reversible colour transform whose sampled spatial residual
+/// entropy is lower. The alternative transform puts the green difference in
+/// the middle lane; a margin avoids switching on marginal estimates.
+fn choose_color_mode(img: &ImageData) -> ColorMode {
+    if img.channels != 3 || img.bits != 8 {
+        return ColorMode::Diff;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w < 2 || h < 2 {
+        return ColorMode::Diff;
+    }
+    let get = |x: usize, y: usize| -> (i32, i32, i32) {
+        let i = (y * w + x) * 3;
+        let s = &img.samples[i..i + 3];
+        (s[0] as i32, s[1] as i32, s[2] as i32)
+    };
+    let mut hist_cur = [[0u32; 256]; 3];
+    let mut hist_alt = [[0u32; 256]; 3];
+    let step = 8usize;
+    let mut n = 0u32;
+    let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
+        [(r - g) & 255, g, (b - g) & 255]
+    };
+    let map_alt = |r: i32, g: i32, b: i32| -> [i32; 3] {
+        [(b - r) & 255, (g - r) & 255, r]
+    };
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let (r, g, b) = get(x, y);
+            let cur = map_cur(r, g, b);
+            let alt = map_alt(r, g, b);
+            let (l_cur, l_alt) = if x > 0 {
+                let (lr, lg, lb) = get(x - 1, y);
+                (map_cur(lr, lg, lb), map_alt(lr, lg, lb))
+            } else {
+                ([0; 3], [0; 3])
+            };
+            let (u_cur, u_alt) = if y > 0 {
+                let (ur, ug, ub) = get(x, y - 1);
+                (map_cur(ur, ug, ub), map_alt(ur, ug, ub))
+            } else {
+                ([0; 3], [0; 3])
+            };
+            let (ul_cur, ul_alt) = if x > 0 && y > 0 {
+                let (dr, dg, db) = get(x - 1, y - 1);
+                (map_cur(dr, dg, db), map_alt(dr, dg, db))
+            } else {
+                ([0; 3], [0; 3])
+            };
+            for c in 0..3 {
+                let med = |l: i32, u: i32, ul: i32| -> i32 {
+                    let mx = l.max(u);
+                    let mn = l.min(u);
+                    if ul >= mx {
+                        mn
+                    } else if ul <= mn {
+                        mx
+                    } else {
+                        l + u - ul
+                    }
+                };
+                let pc = med(l_cur[c], u_cur[c], ul_cur[c]);
+                let pa = med(l_alt[c], u_alt[c], ul_alt[c]);
+                hist_cur[c][((cur[c] - pc) & 255) as usize] += 1;
+                hist_alt[c][((alt[c] - pa) & 255) as usize] += 1;
+            }
+            n += 1;
+            x += step;
+        }
+        y += step;
+    }
+    let ent = |hist: &[u32; 256]| -> f64 {
+        let total = n as f64;
+        let mut sum = 0.0f64;
+        for &count in hist.iter() {
+            if count != 0 {
+                let c = count as f64;
+                sum += c * libm::log2(c);
+            }
+        }
+        if total > 0.0 {
+            total * libm::log2(total) - sum
+        } else {
+            0.0
+        }
+    };
+    let weights = [1.0f64, 1.8, 0.3];
+    let mut score_cur = 0.0;
+    let mut score_alt = 0.0;
+    for c in 0..3 {
+        let scale = weights[c] / n.max(1) as f64;
+        score_cur += ent(&hist_cur[c]) * scale;
+        score_alt += ent(&hist_alt[c]) * scale;
+    }
+    if score_alt < score_cur - 0.8 {
+        ColorMode::DiffAlt
+    } else {
+        ColorMode::RawBGR
+    }
 }
 
 fn encode_current_stream(
@@ -1090,6 +1199,7 @@ fn encode_current_stream(
     suggest_ext: &str,
     feature_mask: u32,
     flat_mode: u8,
+    color: ColorMode,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
     let payload = encode_payload(work, feature_mask, flat_mode)?;
@@ -1098,7 +1208,7 @@ fn encode_current_stream(
         height: img.height,
         channels: img.channels,
         bits: img.bits,
-        color: ColorMode::Diff,
+        color,
         crc,
         suggest_ext: suggest_ext.to_string(),
         kind: KIND_FLAT_V2,
