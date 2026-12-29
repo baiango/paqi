@@ -2414,6 +2414,34 @@ impl FlatMixerCache {
     }
 }
 
+/// Cached small-path RM quantizer vectors across the fused bits.
+#[cfg(target_arch = "aarch64")]
+struct FlatRmCache {
+    mass: [std::arch::aarch64::uint32x4_t; 3],
+    preds: [std::arch::aarch64::uint32x4_t; 3],
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+struct FlatRmCache;
+
+impl FlatRmCache {
+    #[inline(always)]
+    fn zero() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            FlatRmCache {
+                mass: [vdupq_n_u32(0); 3],
+                preds: [vdupq_n_u32(0); 3],
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            FlatRmCache
+        }
+    }
+}
+
 /// Per-byte context indices carried in locals across the fused bit steps.
 struct FlatBitState {
     idx: [u32; 8],
@@ -5319,6 +5347,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         ptrs: &FlatTablePtrs,
         c5_mask: usize,
         mix_cache: &mut FlatMixerCache,
+        rm_cache: &mut FlatRmCache,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
@@ -5552,8 +5581,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let midv = vdupq_n_u32(mid as u32);
                         let maskv = vdupq_n_u32(255);
                         let pp = preds_p as *const u32;
-                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
-                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
+                        let p0 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[0] } else { vld1q_u32(pp) })), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[1] } else { vld1q_u32(pp.add(4)) })), maskv);
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
@@ -5577,9 +5606,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let midv = vdupq_n_u32(mid as u32);
                         let maskv = vdupq_n_u32(255);
                         let pp = preds_p as *const u32;
-                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
-                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
-                        let p2 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(8))), maskv);
+                        let p0 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[0] } else { vld1q_u32(pp) })), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[1] } else { vld1q_u32(pp.add(4)) })), maskv);
+                        let p2 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[2] } else { vld1q_u32(pp.add(8)) })), maskv);
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
@@ -5611,8 +5640,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let midv = vdupq_n_u32(mid as u32);
                         let maskv = vdupq_n_u32(255);
                         let pp = preds_p as *const u32;
-                        let p0 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp)), maskv);
-                        let p1 = vandq_u32(vsubq_u32(midv, vld1q_u32(pp.add(4))), maskv);
+                        let p0 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[0] } else { vld1q_u32(pp) })), maskv);
+                        let p1 = vandq_u32(vsubq_u32(midv, (if FUSED && SMALL { rm_cache.preds[1] } else { vld1q_u32(pp.add(4)) })), maskv);
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
@@ -5659,8 +5688,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vld1q_u32(self.flat_rm_upper.as_ptr().add(4)),
                     )
                 };
-                let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
-                let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
+                #[cfg(target_arch = "aarch64")]
+                let (m0, m1) = if FUSED && SMALL {
+                    (rm_cache.mass[0], rm_cache.mass[1])
+                } else {
+                    (
+                        vld1q_u32(self.flat_rm_mass.as_ptr()),
+                        vld1q_u32(self.flat_rm_mass.as_ptr().add(4)),
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let (m0, m1) = (
+                    vld1q_u32(self.flat_rm_mass.as_ptr()),
+                    vld1q_u32(self.flat_rm_mass.as_ptr().add(4)),
+                );
                 let n0 = vcvtq_f32_u32(vaddq_u32(u0, one_u));
                 let n1 = vcvtq_f32_u32(vaddq_u32(u1, one_u));
                 let d0 = vcvtq_f32_u32(vaddq_u32(m0, two_u));
@@ -5698,6 +5739,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             vld1q_u32(self.flat_rm_upper.as_ptr().add(off))
                         };
+                        #[cfg(target_arch = "aarch64")]
+                        let m2 = if FUSED && SMALL {
+                            rm_cache.mass[2]
+                        } else {
+                            vld1q_u32(self.flat_rm_mass.as_ptr().add(off))
+                        };
+                        #[cfg(not(target_arch = "aarch64"))]
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
                         let n2 = vcvtq_f32_u32(vaddq_u32(u2, one_u));
                         let d2 = vcvtq_f32_u32(vaddq_u32(m2, two_u));
@@ -5713,7 +5761,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
                         if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
-                            vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
+                            #[cfg(target_arch = "aarch64")]
+                            if SMALL {
+                                rm_cache.mass[2] = n2b;
+                            } else {
+                                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
+                            }
                         }
                     } else {
                         for i in 20..25usize {
@@ -5724,8 +5781,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if FUSED && BP < 7 {
                     let n0b = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
                     let n1b = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
-                    vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
-                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1b);
+                    #[cfg(target_arch = "aarch64")]
+                    if SMALL {
+                        rm_cache.mass[0] = n0b;
+                        rm_cache.mass[1] = n1b;
+                    } else {
+                        vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
+                        vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1b);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
+                        vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1b);
+                    }
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -6631,6 +6699,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
+    fn load_flat_rm_cache_small(&self) -> FlatRmCache {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            FlatRmCache {
+                mass: [
+                    vld1q_u32(self.flat_rm_mass.as_ptr()),
+                    vld1q_u32(self.flat_rm_mass.as_ptr().add(4)),
+                    vld1q_u32(self.flat_rm_mass.as_ptr().add(8)),
+                ],
+                preds: [
+                    vld1q_u32(self.flat_rm_preds.as_ptr() as *const u32),
+                    vld1q_u32(self.flat_rm_preds.as_ptr().add(4) as *const u32),
+                    vld1q_u32(self.flat_rm_preds.as_ptr().add(8) as *const u32),
+                ],
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            FlatRmCache
+        }
+    }
+
+    #[inline(always)]
     fn store_flat_mixer_cache(&mut self, cache: &FlatMixerCache) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -6695,6 +6787,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.load_flat_mixer_cache()
         };
+        let mut rm_cache = if SMALL {
+            self.load_flat_rm_cache_small()
+        } else {
+            FlatRmCache::zero()
+        };
         let c5_mask = if SMALL {
             0
         } else {
@@ -6709,7 +6806,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                        &mut state, &ptrs, c5_mask, &mut mix_cache,
+                        &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6758,6 +6855,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.load_flat_mixer_cache()
         };
+        let mut rm_cache = if SMALL {
+            self.load_flat_rm_cache_small()
+        } else {
+            FlatRmCache::zero()
+        };
         let c5_mask = if SMALL {
             0
         } else {
@@ -6771,7 +6873,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache,
+                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -7061,6 +7163,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ptrs = self.flat_table_ptrs();
         let mut state = self.flat_bit_state();
         let mut mix_cache = FlatMixerCache::zero();
+        let mut rm_cache = FlatRmCache::zero();
         let c5_mask = match self.flat_c5_16.as_ref() {
             Some(c5) => c5.mask(),
             None => 0,
@@ -7071,14 +7174,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache,
+                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache,
+                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                 )
             }
         } else if self.use_ext {
@@ -7087,14 +7190,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache,
+                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, c5_mask, &mut mix_cache,
+                    &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
                 )
             }
         } else if self.extra_on {
@@ -7102,14 +7205,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, c5_mask, &mut mix_cache,
+                &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, c5_mask, &mut mix_cache,
+                &mut state, &ptrs, c5_mask, &mut mix_cache, &mut rm_cache,
             )
         }
     }
