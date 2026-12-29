@@ -2325,7 +2325,6 @@ pub struct Model<
     layout_channels: u8,
     layout_width: usize,
     cur_x: u32,
-    cur_y: u32,
     cur_c: u8,
     match_pos: usize,
     pred_base: usize,
@@ -2569,7 +2568,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             layout_channels: 0,
             layout_width: 0,
             cur_x: 0,
-            cur_y: 0,
             cur_c: 0,
             match_pos,
             pred_base,
@@ -3609,9 +3607,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             &FLAT_RES_BIN_GREEN
         };
-        self.cur_x = x as u32;
-        self.cur_y = y as u32;
-        self.cur_c = c as u8;
+        if !RGB3 {
+            self.cur_x = x as u32;
+            self.cur_c = c as u8;
+        }
         self.flat_rm_bypass = false;
         if !INT && x == 0 && c == 0 {
             self.tile14_begin_row(y);
@@ -5062,7 +5061,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn start_bypass_byte(&mut self, x: usize, y: usize, c: usize) {
         self.cur_x = x as u32;
-        self.cur_y = y as u32;
         self.cur_c = c as u8;
     }
 
@@ -5072,7 +5070,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn start_bypass_red_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize) {
         self.cur_x = x as u32;
-        self.cur_y = y as u32;
         self.cur_c = c as u8;
         let f = Frame::new(img);
         let xi = x as isize;
@@ -6217,17 +6214,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn end_byte_flat_top5<const SMALL: bool, const EXT: bool, const FULL: bool>(
+    fn end_byte_flat_top5<
+        const SMALL: bool,
+        const EXT: bool,
+        const FULL: bool,
+        const C: usize,
+    >(
         &mut self,
         byte: u8,
+        x_cur: usize,
     ) {
         if FULL || (!self.flat_rm_bypass && !self.flat_rm_cdf.is_empty()) {
             let ext = EXT;
             let maps = if ext { 11usize } else { 8usize };
             let upd_maps = if SMALL { 6usize } else { maps };
             let lanes = self.layout_channels.max(1) as usize;
-            let x = self.cur_x as usize;
-            let c = self.cur_c as usize;
+            let x = x_cur;
+            let c = if C < 3 { C } else { self.cur_c as usize };
             let preds = self.flat_rm_preds.as_ptr();
             let bases = self.flat_rm_base.as_ptr();
             let byte_i = byte as i32;
@@ -6530,19 +6533,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     #[inline(always)]
     pub fn end_byte(&mut self, byte: u8) {
+        let x = self.cur_x as usize;
         if self.small28 {
-            self.end_byte_flat_top5::<true, false, false>(byte);
+            self.end_byte_flat_top5::<true, false, false, 3>(byte, x);
         } else if self.use_ext {
-            self.end_byte_flat_top5::<false, true, false>(byte);
+            self.end_byte_flat_top5::<false, true, false, 3>(byte, x);
         } else {
-            self.end_byte_flat_top5::<false, false, false>(byte);
+            self.end_byte_flat_top5::<false, false, false, 3>(byte, x);
         }
     }
 
     /// Fast end-of-byte path for the fused flat-top5 encode loop.
     #[inline(always)]
-    pub fn end_byte_fast<const SMALL: bool, const EXT: bool>(&mut self, byte: u8) {
-        self.end_byte_flat_top5::<SMALL, EXT, true>(byte);
+    pub fn end_byte_fast<const SMALL: bool, const EXT: bool, const C: usize>(
+        &mut self,
+        byte: u8,
+        x: usize,
+    ) {
+        self.end_byte_flat_top5::<SMALL, EXT, true, C>(byte, x);
     }
 }
 

@@ -1435,7 +1435,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
                     let byte = img.samples[px + $c] as u8;
                     model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y, 0);
                     model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
-                    model.end_byte_fast::<SMALL, EXT>(byte);
+                    model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
                 }};
             }
             encode_channel!(0, false);
