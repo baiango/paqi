@@ -1057,6 +1057,23 @@ impl Mixer {
         s
     }
 
+    /// Eight-row block version of `bump_use_count_lr_large_at`.
+    #[inline(always)]
+    pub fn bump_use_count_lr_large_block(&mut self, base: usize) -> u32 {
+        debug_assert!(base + 8 <= self.uses.len());
+        let c = unsafe { *self.uses.get_unchecked(base) };
+        let nc = if c < 8193 { c + 1 } else { c };
+        let sh = if nc <= 1280 {
+            10
+        } else if nc <= 8192 {
+            12
+        } else {
+            13
+        };
+        unsafe { store_u16_block8(self.uses.as_mut_ptr().add(base), nc) };
+        sh
+    }
+
     /// Set one input lane's initial weights across every gate row.
     pub fn set_lane_val(&mut self, lane: usize, val: i32) {
         let n = self.n;
