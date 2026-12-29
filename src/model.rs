@@ -5573,15 +5573,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        let (mut upper_lo, mut upper_hi, mut upper0, mut upper1, mut upper2) = unsafe {
+        let (mut upper_lo, mut upper_hi) = unsafe {
             use std::arch::aarch64::*;
-            (
-                vdupq_n_u16(0),
-                vdupq_n_u16(0),
-                vdupq_n_u32(0),
-                vdupq_n_u32(0),
-                vdupq_n_u32(0),
-            )
+            (vdupq_n_u16(0), vdupq_n_u16(0))
         };
         {
             let half = res_half as usize;
@@ -5618,30 +5612,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }};
                 }
-                macro_rules! rm_upper_put_large {
-                    ($a:expr, $v:expr) => {{
-                        let v = $v;
-                        if FUSED {
-                            use std::arch::aarch64::*;
-                            match $a {
-                                0 => upper0 = vsetq_lane_u32::<0>(v, upper0),
-                                1 => upper0 = vsetq_lane_u32::<1>(v, upper0),
-                                2 => upper0 = vsetq_lane_u32::<2>(v, upper0),
-                                3 => upper0 = vsetq_lane_u32::<3>(v, upper0),
-                                4 => upper1 = vsetq_lane_u32::<0>(v, upper1),
-                                5 => upper1 = vsetq_lane_u32::<1>(v, upper1),
-                                6 => upper1 = vsetq_lane_u32::<2>(v, upper1),
-                                7 => upper1 = vsetq_lane_u32::<3>(v, upper1),
-                                8 => upper2 = vsetq_lane_u32::<0>(v, upper2),
-                                9 => upper2 = vsetq_lane_u32::<1>(v, upper2),
-                                10 => upper2 = vsetq_lane_u32::<2>(v, upper2),
-                                _ => upper2 = vsetq_lane_u32::<3>(v, upper2),
-                            }
-                        } else {
-                            *upper_p.add($a) = v;
-                        }
-                    }};
-                }
                 macro_rules! rm_upper_lane {
                     ($a:expr) => {{
                         let pbyte = if SMALL {
@@ -5670,7 +5640,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($a:expr, $start:expr) => {{
                         let start = $start;
                         let row = *rm_base_l.add($a) as *const u16;
-                        if SMALL && FUSED {
+                        if FUSED {
                             let s = *row.add(start);
                             let upper = if BP < 2 {
                                 let h = 128usize >> BP;
@@ -5723,7 +5693,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else {
                                 s.wrapping_sub(*row.add(start + half) as u32) & 0xffff
                             };
-                            rm_upper_put_large!($a, upper);
+                            *upper_p.add($a) = upper;
                         }
                     }};
                 }
@@ -5824,14 +5794,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let hi = vdupq_n_s32(4095);
                 let mask = vdupq_n_u32(0u32.wrapping_sub(enc_bit));
                 let (u0, u1) = if FUSED {
-                    if SMALL {
-                        (
-                            vmovl_u16(vget_low_u16(upper_lo)),
-                            vmovl_u16(vget_high_u16(upper_lo)),
-                        )
-                    } else {
-                        (upper0, upper1)
-                    }
+                    (
+                        vmovl_u16(vget_low_u16(upper_lo)),
+                        vmovl_u16(vget_high_u16(upper_lo)),
+                    )
                 } else {
                     (
                         vld1q_u32(self.flat_rm_upper.as_ptr()),
@@ -5881,11 +5847,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if ext {
                         let off = 8usize;
                         let u2 = if FUSED {
-                            if SMALL {
-                                vmovl_u16(vget_low_u16(upper_hi))
-                            } else {
-                                upper2
-                            }
+                            vmovl_u16(vget_low_u16(upper_hi))
                         } else {
                             vld1q_u32(self.flat_rm_upper.as_ptr().add(off))
                         };
