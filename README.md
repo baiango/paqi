@@ -5,11 +5,14 @@ from scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
 neighbourhood, mixes the predictions with a logistic network, and codes the
 result with a binary arithmetic coder.
 
-* Strong ratios: typically **35–42 % smaller than PNG** on photographs, and
+* Strong ratios: typically **35–50 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
-* **Flat-top5 default profile:** five predictor experts and a causal per-tile
-  linear predictor feed a logistic mixer, with compact residual/context maps.
-  Pixels stay raw (no residual coding) and no side map is stored.
+* **Flat-top5 default profile:** 21 context models and five byte predictors
+  feed width-specialized logistic mixers, with compact 16-bit counters,
+  adaptive residual/CDF banks, and a causal per-tile linear predictor. Two
+  automatic size profiles are supported: small (<2 MB raw, width-16 mixers)
+  and large (width-24 mixers). Pixels stay raw (no residual coding) and no
+  side map is stored.
 * Lossless and verifiable: pixel containers carry a CRC32 of the image data;
   JPEG transcodes reconstruct the original file byte-for-byte.
 * Encodes 8-bit RGB/RGBA images through the current flat-top5 format;
@@ -24,8 +27,9 @@ result with a binary arithmetic coder.
   It is aimed at high-ratio, encode-time-insensitive use cases where compact
   size matters more than encoder throughput, while decode remains practical.
 * Self-describing pixel/JPEG containers: decompression needs no options.
-* Integer-only model arithmetic, so pixel/JPEG encoding and decoding are
-  deterministic on every platform.
+* Probabilities, counters and arithmetic coding use integer arithmetic; the
+  per-tile Cholesky solve uses f64 before rounding to integer weights, and
+  probability tables are generated with pure-Rust `libm`.
 
 ## Build and use
 
@@ -73,12 +77,12 @@ single-trailing-tile OBUs.
 Example output:
 
 ```
-input   photo.png  (1024x576, 3 channels, 8 bit, 1.69 MiB)
+input   bench/kodak/kodim05.png  (768x512, 3 channels, 8 bit, 1.12 MiB)
 model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour G / R-G / B-G
-output  photo.paq  553415 bytes  (7.51 bpp, 31.3% of raw)
-png     855236 bytes  (11.60 bpp, 64.7% of PNG, input file)
-time    load 0.01s, encode 3.9s (0.15 Mpx/s)
-verify  ok, bit exact (3.9s)
+output  kodim05.paq  388177 bytes  (7.90 bpp, 32.9% of raw)
+png     785610 bytes  (15.98 bpp, 49.4% of PNG, input file)
+time    load 0.00s, encode 0.50s (0.79 Mpx/s)
+verify  ok, bit exact (0.80s)
 ```
 
 Options:
@@ -95,12 +99,16 @@ Options:
 | `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
 The image path uses 8-bit `G / R-G / B-G` and the **flat-top5** profile by
-default: five predictor experts, compact residual/context models, and a causal
-per-tile linear predictor, with exact verified structural shortcuts and
-layout-gated RGBA alpha shortcuts. `.paq` headers are self-describing, so
-decompression needs no profile option. The `default` and `flat` image profiles
-and all legacy container/version compatibility have been removed; old `.paq`
-files are rejected.
+default: 21 context models, five byte predictors, width-specialized logistic
+mixers, adaptive residual/CDF banks, and a causal per-tile linear predictor,
+with exact verified structural shortcuts and layout-gated RGBA alpha routes.
+Small and large images are dispatched automatically to separate mixer/counter
+profiles. The codec uses fused per-byte encode/decode paths, cached
+pointer/state/mixer/RM state, vectorized counter updates/gathers, and deferred
+byte-probability arithmetic coding on encode. `.paq` headers are
+self-describing, so decompression needs no profile option. The `default` and
+`flat` image profiles and all legacy container/version compatibility have
+been removed; old `.paq` files are rejected.
 
 The compressor is also a library:
 
@@ -113,17 +121,49 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
-Measured at commit `7d2ac7aff782bf28b3d3beea736273b657388174` (`7d2ac7a`).
+Measured at commit `539065777cff8684f6aae47eff2d8cd9d3340988` (`5390657`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |
 | --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,078,339 B** | EMMA 5,143,359 B |
-| Kodak (24 × 768×512) | **7,515,246 B** | EMMA 9,214,201 B |
+| VN low-contrast (4 × 1600×900) | **5,039,967 B** | EMMA 5,143,359 B |
+| Kodak (24 × 768×512) | **7,476,998 B** | EMMA 9,214,201 B |
 
-Encoding and decoding are single-threaded, one core per image, with integer
-arithmetic. The image format is fixed to the flat-top5 profile: there is no
-level or profile switch.
+VN4 per-image sizes: BG1 1,532,239 B; BG10 1,401,244 B; BG265 1,187,513 B;
+BG88 918,971 B. The VN4 target budget is 5,040,492 B (525 B margin); Kodak24
+remains at its zero-regression budget of 7,476,998 B.
+
+PAQI, JXL, EMMA, WebP and PNG timings below were measured on a quiet Apple M4
+host, single-threaded, one core per image (EMMA via Wine); paq8px is a recorded
+reference run. PNG uses Pillow `compress_level=6`; WebP uses
+`cwebp -lossless -z 9` and `dwebp`; JXL uses `cjxl -d 0 -e 9 --num_threads=0`
+and `djxl --num_threads=0`; timings vary with host load.
+
+### Kodak24 — 24 × 768×512
+
+| codec | total bytes | encode / image | decode / image |
+| --- | ---: | ---: | ---: |
+| paq8px v218 `-8L` | 6,593,713 | ~247.58 s | same |
+| paq8px v218 `-8` | 6,646,252 | ~84.47 s | same |
+| **PAQI** | **7,476,998** | **0.382 s** (9.18 s total) | **0.570 s** (13.68 s total) |
+| EMMA | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
+| JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
+| WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
+| PNG | 15,876,041 | 0.0165 s (0.396 s total) | 0.0054 s (0.129 s total) |
+
+### VN4 — 4 × 1600×900
+
+| codec | total bytes | encode / image | decode / image |
+| --- | ---: | ---: | ---: |
+| paq8px v218 `-8S` | 4,911,075 | ~4.6–5.7 min | same |
+| **PAQI** | **5,039,967** | **2.057 s** (8.23 s total) | **3.059 s** (12.24 s total) |
+| EMMA | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
+| JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
+| WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
+| PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
+
+Encoding and decoding are single-threaded, one core per image. The image
+format is fixed to the flat-top5 profile: there is no level or profile switch.
 
 ## How it works
 
@@ -137,18 +177,34 @@ images (constant, row-run, ramp or integer-plane payloads) use compact kinds
 
 ### Flat-top5 model
 
-* Six compact first-level contexts: left, directional cross-channel delta
-  contexts, a quantised 2×2 context, and the two-channel pair context, plus
-  extended and fifth-context tables.
-* Five predictor experts, together with a causal per-tile linear predictor
-  fitted from already-decoded rows (32-column tiles, a sliding weighted Gram
-  window, Cholesky solve, per-channel feature widths and chroma neighbour-tile
-  pooling).
-* Eight residual/RM CDF maps centred on the predictors and tile prediction.
-* Three logistic mixers plus an output mixer, gated by channel, bit position,
-  activity, tile-prediction and residual state.
-* Compact 16-bit counters with vectorized updates; all arithmetic is integer
-  and deterministic.
+* **Contexts and predictors:** 21 context models plus five byte predictors.
+  Context families include 2D neighbour/gradient states, directional
+  cross-channel deltas, quantized 2×2 raw/previous-channel contexts, and
+  saturation/departure/plateau/route states. Compact counter banks are
+  size-specialized: five active dense slots plus extra/fifth-context tables
+  for small images, six dense slots plus extended and extra tables for large
+  images.
+* **Per-tile linear predictor:** causal 32-column tiles fitted from
+  already-decoded rows with a sliding weighted Gram window and Cholesky solve
+  (14 rows for the small profile, 9 for large). Feature widths are 18/21/26
+  for red/green/blue, with chroma neighbour-tile pooling and wrapping integer
+  feature arithmetic.
+* **Residual/CDF banks:** 8 residual maps in the small profile and 11 on large
+  RGB streams, grouped around the predictors and tile/nearest references.
+  Each map uses adaptive CDF rows with mass/upper summaries, wrapped-prefix
+  tail rows, logical row-zero/row-base state, and routed update schedules
+  (half-rate and phase-shifted 3/8-rate subsets).
+* **Mixers:** three logistic mixers plus an output mixer. The small profile
+  uses width-16 mixers and a width-5 output mixer; the large profile uses
+  width-24 mixers and a width-8 output mixer. Gates depend on channel, bit
+  position, local activity, tile prediction, residual state and route state,
+  with per-gate adaptive learning-rate schedules.
+* **Counters and implementation:** compact 16-bit counters with adaptive
+  schedules and NEON-vectorized updates/gathers, branchless mixer and
+  arithmetic-coder paths, deferred byte-probability encoding, fused per-byte
+  encode/decode paths, cached per-byte table/mixer/RM state, and low-clobber
+  prefetch hints. Coding arithmetic is integer; the tile solve uses f64 before
+  rounding to integer weights.
 
 ### JPEG coefficient transcoder
 

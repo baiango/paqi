@@ -1439,442 +1439,147 @@ fn flat_tile14_add_35(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
     }
 }
-macro_rules! tile_flush_row {
-    ($gp:ident, $feats:ident, $ts:ident, $n:ident, $i:expr, $off:expr, $vecs:expr) => {{
-        use std::arch::aarch64::*;
-   let mut a0 = vld1q_s32($gp.add($off));
-   let mut a1 = if $vecs > 1 { vld1q_s32($gp.add($off + 4)) } else { vdupq_n_s32(0) };
-   let mut a2 = if $vecs > 2 { vld1q_s32($gp.add($off + 8)) } else { vdupq_n_s32(0) };
-   let mut a3 = if $vecs > 3 { vld1q_s32($gp.add($off + 12)) } else { vdupq_n_s32(0) };
-   let mut a4 = if $vecs > 4 { vld1q_s32($gp.add($off + 16)) } else { vdupq_n_s32(0) };
-   let mut a5 = if $vecs > 5 { vld1q_s32($gp.add($off + 20)) } else { vdupq_n_s32(0) };
-   let mut a6 = if $vecs > 6 { vld1q_s32($gp.add($off + 24)) } else { vdupq_n_s32(0) };
-   let mut a7 = if $vecs > 7 { vld1q_s32($gp.add($off + 28)) } else { vdupq_n_s32(0) };
-   let mut a8 = if $vecs > 8 { vld1q_s32($gp.add($off + 32)) } else { vdupq_n_s32(0) };
-        let mut sm = 0usize;
-        while sm + 8 <= $n {
-        let fp = (*$feats.add(sm + 0)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 1)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 2)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 3)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 4)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 5)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 6)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-        let fp = (*$feats.add(sm + 7)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-            sm += 8;
-        }
-        while sm < $n {
-        let fp = (*$feats.add(sm)).as_ptr();
-        let f0 = vld1q_s32(fp.add($i));
-        a0 = vmlaq_laneq_s32(a0, f0, f0, 0);
-        if $vecs > 1 { a1 = vmlaq_laneq_s32(a1, vld1q_s32(fp.add($i + 4)), f0, 0); }
-        if $vecs > 2 { a2 = vmlaq_laneq_s32(a2, vld1q_s32(fp.add($i + 8)), f0, 0); }
-        if $vecs > 3 { a3 = vmlaq_laneq_s32(a3, vld1q_s32(fp.add($i + 12)), f0, 0); }
-        if $vecs > 4 { a4 = vmlaq_laneq_s32(a4, vld1q_s32(fp.add($i + 16)), f0, 0); }
-        if $vecs > 5 { a5 = vmlaq_laneq_s32(a5, vld1q_s32(fp.add($i + 20)), f0, 0); }
-        if $vecs > 6 { a6 = vmlaq_laneq_s32(a6, vld1q_s32(fp.add($i + 24)), f0, 0); }
-        if $vecs > 7 { a7 = vmlaq_laneq_s32(a7, vld1q_s32(fp.add($i + 28)), f0, 0); }
-        if $vecs > 8 { a8 = vmlaq_laneq_s32(a8, vld1q_s32(fp.add($i + 32)), f0, 0); }
-            sm += 1;
-        }
-        vst1q_s32($gp.add($off), a0);
-        if $vecs > 1 { vst1q_s32($gp.add($off + 4), a1); }
-        if $vecs > 2 { vst1q_s32($gp.add($off + 8), a2); }
-        if $vecs > 3 { vst1q_s32($gp.add($off + 12), a3); }
-        if $vecs > 4 { vst1q_s32($gp.add($off + 16), a4); }
-        if $vecs > 5 { vst1q_s32($gp.add($off + 20), a5); }
-        if $vecs > 6 { vst1q_s32($gp.add($off + 24), a6); }
-        if $vecs > 7 { vst1q_s32($gp.add($off + 28), a7); }
-        if $vecs > 8 { vst1q_s32($gp.add($off + 32), a8); }
-    }};
-}
-macro_rules! tile_flush_b {
-    ($bp:ident, $feats:ident, $ts:ident, $n:ident, $vecs:expr) => {{
-        use std::arch::aarch64::*;
-   let mut a0 = vld1q_s32($bp.add(0));
-   let mut a1 = if $vecs > 1 { vld1q_s32($bp.add(4)) } else { vdupq_n_s32(0) };
-   let mut a2 = if $vecs > 2 { vld1q_s32($bp.add(8)) } else { vdupq_n_s32(0) };
-   let mut a3 = if $vecs > 3 { vld1q_s32($bp.add(12)) } else { vdupq_n_s32(0) };
-   let mut a4 = if $vecs > 4 { vld1q_s32($bp.add(16)) } else { vdupq_n_s32(0) };
-   let mut a5 = if $vecs > 5 { vld1q_s32($bp.add(20)) } else { vdupq_n_s32(0) };
-   let mut a6 = if $vecs > 6 { vld1q_s32($bp.add(24)) } else { vdupq_n_s32(0) };
-   let mut a7 = if $vecs > 7 { vld1q_s32($bp.add(28)) } else { vdupq_n_s32(0) };
-   let mut a8 = if $vecs > 8 { vld1q_s32($bp.add(32)) } else { vdupq_n_s32(0) };
-        let mut sm = 0usize;
-        while sm + 8 <= $n {
-        let fp = (*$feats.add(sm + 0)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 0));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 1)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 1));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 2)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 2));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 3)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 3));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 4)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 4));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 5)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 5));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 6)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 6));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-        let fp = (*$feats.add(sm + 7)).as_ptr();
-        let tv = vld1q_dup_s32($ts.add(sm + 7));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-            sm += 8;
-        }
-        while sm < $n {
-        let fp = (*$feats.add(sm)).as_ptr();
-        let tv = vdupq_n_s32(*$ts.add(sm));
-        a0 = vmlaq_s32(a0, vld1q_s32(fp.add(0)), tv);
-        if $vecs > 1 { a1 = vmlaq_s32(a1, vld1q_s32(fp.add(4)), tv); }
-        if $vecs > 2 { a2 = vmlaq_s32(a2, vld1q_s32(fp.add(8)), tv); }
-        if $vecs > 3 { a3 = vmlaq_s32(a3, vld1q_s32(fp.add(12)), tv); }
-        if $vecs > 4 { a4 = vmlaq_s32(a4, vld1q_s32(fp.add(16)), tv); }
-        if $vecs > 5 { a5 = vmlaq_s32(a5, vld1q_s32(fp.add(20)), tv); }
-        if $vecs > 6 { a6 = vmlaq_s32(a6, vld1q_s32(fp.add(24)), tv); }
-        if $vecs > 7 { a7 = vmlaq_s32(a7, vld1q_s32(fp.add(28)), tv); }
-        if $vecs > 8 { a8 = vmlaq_s32(a8, vld1q_s32(fp.add(32)), tv); }
-            sm += 1;
-        }
-        vst1q_s32($bp.add(0), a0);
-        if $vecs > 1 { vst1q_s32($bp.add(4), a1); }
-        if $vecs > 2 { vst1q_s32($bp.add(8), a2); }
-        if $vecs > 3 { vst1q_s32($bp.add(12), a3); }
-        if $vecs > 4 { vst1q_s32($bp.add(16), a4); }
-        if $vecs > 5 { vst1q_s32($bp.add(20), a5); }
-        if $vecs > 6 { vst1q_s32($bp.add(24), a6); }
-        if $vecs > 7 { vst1q_s32($bp.add(28), a7); }
-        if $vecs > 8 { vst1q_s32($bp.add(32), a8); }
-    }};
-}
-#[inline(never)]
-fn flat_tile14_flush_24(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
-    feats: *const [i32; TILE14_B_LEN],
-    ts: *const i32,
-    n: usize,
-) {
-    unsafe {
-        use std::arch::aarch64::*;
-        let bp = row_b.as_mut_ptr();
-        tile_flush_b!(bp, feats, ts, n, 6);
-        let gp = row_a.as_mut_ptr();
-        tile_flush_row!(gp, feats, ts, n, 0, 0, 6);
-        tile_flush_row!(gp, feats, ts, n, 1, 36, 6);
-        tile_flush_row!(gp, feats, ts, n, 2, 72, 6);
-        tile_flush_row!(gp, feats, ts, n, 3, 108, 6);
-        tile_flush_row!(gp, feats, ts, n, 4, 140, 5);
-        tile_flush_row!(gp, feats, ts, n, 5, 172, 5);
-        tile_flush_row!(gp, feats, ts, n, 6, 204, 5);
-        tile_flush_row!(gp, feats, ts, n, 7, 236, 5);
-        tile_flush_row!(gp, feats, ts, n, 8, 264, 4);
-        tile_flush_row!(gp, feats, ts, n, 9, 292, 4);
-        tile_flush_row!(gp, feats, ts, n, 10, 320, 4);
-        tile_flush_row!(gp, feats, ts, n, 11, 348, 4);
-        tile_flush_row!(gp, feats, ts, n, 12, 372, 3);
-        tile_flush_row!(gp, feats, ts, n, 13, 396, 3);
-        tile_flush_row!(gp, feats, ts, n, 14, 420, 3);
-        tile_flush_row!(gp, feats, ts, n, 15, 444, 3);
-        tile_flush_row!(gp, feats, ts, n, 16, 464, 2);
-        tile_flush_row!(gp, feats, ts, n, 17, 484, 2);
-        tile_flush_row!(gp, feats, ts, n, 18, 504, 2);
-        tile_flush_row!(gp, feats, ts, n, 19, 524, 2);
-        tile_flush_row!(gp, feats, ts, n, 20, 540, 1);
-        tile_flush_row!(gp, feats, ts, n, 21, 556, 1);
-        tile_flush_row!(gp, feats, ts, n, 22, 572, 1);
-        tile_flush_row!(gp, feats, ts, n, 23, 588, 1);
-    }
-}
-#[inline(never)]
-fn flat_tile14_flush_26(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
-    feats: *const [i32; TILE14_B_LEN],
-    ts: *const i32,
-    n: usize,
-) {
-    unsafe {
-        use std::arch::aarch64::*;
-        let bp = row_b.as_mut_ptr();
-        tile_flush_b!(bp, feats, ts, n, 7);
-        let gp = row_a.as_mut_ptr();
-        tile_flush_row!(gp, feats, ts, n, 0, 0, 7);
-        tile_flush_row!(gp, feats, ts, n, 1, 36, 7);
-        tile_flush_row!(gp, feats, ts, n, 2, 72, 6);
-        tile_flush_row!(gp, feats, ts, n, 3, 108, 6);
-        tile_flush_row!(gp, feats, ts, n, 4, 140, 6);
-        tile_flush_row!(gp, feats, ts, n, 5, 172, 6);
-        tile_flush_row!(gp, feats, ts, n, 6, 204, 5);
-        tile_flush_row!(gp, feats, ts, n, 7, 236, 5);
-        tile_flush_row!(gp, feats, ts, n, 8, 264, 5);
-        tile_flush_row!(gp, feats, ts, n, 9, 292, 5);
-        tile_flush_row!(gp, feats, ts, n, 10, 320, 4);
-        tile_flush_row!(gp, feats, ts, n, 11, 348, 4);
-        tile_flush_row!(gp, feats, ts, n, 12, 372, 4);
-        tile_flush_row!(gp, feats, ts, n, 13, 396, 4);
-        tile_flush_row!(gp, feats, ts, n, 14, 420, 3);
-        tile_flush_row!(gp, feats, ts, n, 15, 444, 3);
-        tile_flush_row!(gp, feats, ts, n, 16, 464, 3);
-        tile_flush_row!(gp, feats, ts, n, 17, 484, 3);
-        tile_flush_row!(gp, feats, ts, n, 18, 504, 2);
-        tile_flush_row!(gp, feats, ts, n, 19, 524, 2);
-        tile_flush_row!(gp, feats, ts, n, 20, 540, 2);
-        tile_flush_row!(gp, feats, ts, n, 21, 556, 2);
-        tile_flush_row!(gp, feats, ts, n, 22, 572, 1);
-        tile_flush_row!(gp, feats, ts, n, 23, 588, 1);
-        tile_flush_row!(gp, feats, ts, n, 24, 600, 1);
-        tile_flush_row!(gp, feats, ts, n, 25, 612, 1);
-    }
-}
-#[inline(never)]
-fn flat_tile14_flush_32(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
-    feats: *const [i32; TILE14_B_LEN],
-    ts: *const i32,
-    n: usize,
-) {
-    unsafe {
-        use std::arch::aarch64::*;
-        let bp = row_b.as_mut_ptr();
-        tile_flush_b!(bp, feats, ts, n, 8);
-        let gp = row_a.as_mut_ptr();
-        tile_flush_row!(gp, feats, ts, n, 0, 0, 8);
-        tile_flush_row!(gp, feats, ts, n, 1, 36, 8);
-        tile_flush_row!(gp, feats, ts, n, 2, 72, 8);
-        tile_flush_row!(gp, feats, ts, n, 3, 108, 8);
-        tile_flush_row!(gp, feats, ts, n, 4, 140, 7);
-        tile_flush_row!(gp, feats, ts, n, 5, 172, 7);
-        tile_flush_row!(gp, feats, ts, n, 6, 204, 7);
-        tile_flush_row!(gp, feats, ts, n, 7, 236, 7);
-        tile_flush_row!(gp, feats, ts, n, 8, 264, 6);
-        tile_flush_row!(gp, feats, ts, n, 9, 292, 6);
-        tile_flush_row!(gp, feats, ts, n, 10, 320, 6);
-        tile_flush_row!(gp, feats, ts, n, 11, 348, 6);
-        tile_flush_row!(gp, feats, ts, n, 12, 372, 5);
-        tile_flush_row!(gp, feats, ts, n, 13, 396, 5);
-        tile_flush_row!(gp, feats, ts, n, 14, 420, 5);
-        tile_flush_row!(gp, feats, ts, n, 15, 444, 5);
-        tile_flush_row!(gp, feats, ts, n, 16, 464, 4);
-        tile_flush_row!(gp, feats, ts, n, 17, 484, 4);
-        tile_flush_row!(gp, feats, ts, n, 18, 504, 4);
-        tile_flush_row!(gp, feats, ts, n, 19, 524, 4);
-        tile_flush_row!(gp, feats, ts, n, 20, 540, 3);
-        tile_flush_row!(gp, feats, ts, n, 21, 556, 3);
-        tile_flush_row!(gp, feats, ts, n, 22, 572, 3);
-        tile_flush_row!(gp, feats, ts, n, 23, 588, 3);
-        tile_flush_row!(gp, feats, ts, n, 24, 600, 2);
-        tile_flush_row!(gp, feats, ts, n, 25, 612, 2);
-        tile_flush_row!(gp, feats, ts, n, 26, 624, 2);
-        tile_flush_row!(gp, feats, ts, n, 27, 636, 2);
-        tile_flush_row!(gp, feats, ts, n, 28, 644, 1);
-        tile_flush_row!(gp, feats, ts, n, 29, 652, 1);
-        tile_flush_row!(gp, feats, ts, n, 30, 660, 1);
-        tile_flush_row!(gp, feats, ts, n, 31, 668, 1);
-    }
+#[inline(always)]
+unsafe fn tile14_sdot(
+    acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    let mut r = acc;
+    std::arch::asm!(
+        "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+        inout(vreg) r,
+        in(vreg) a,
+        in(vreg) b,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    r
 }
 
 #[inline(never)]
-fn flat_tile14_flush_35(
+unsafe fn flat_tile14_flush<const NF: usize>(
     row_a: &mut [i32; TILE14_GA_LEN],
     row_b: &mut [i32; TILE14_B_LEN],
-    feats: *const [i32; TILE14_B_LEN],
-    ts: *const i32,
+    feats: *const i8,
+    ts: *const i8,
     n: usize,
 ) {
-    unsafe {
-        use std::arch::aarch64::*;
-        let bp = row_b.as_mut_ptr();
-        tile_flush_b!(bp, feats, ts, n, 9);
-        let gp = row_a.as_mut_ptr();
-        tile_flush_row!(gp, feats, ts, n, 0, 0, 9);
-        tile_flush_row!(gp, feats, ts, n, 1, 36, 9);
-        tile_flush_row!(gp, feats, ts, n, 2, 72, 9);
-        tile_flush_row!(gp, feats, ts, n, 3, 108, 8);
-        tile_flush_row!(gp, feats, ts, n, 4, 140, 8);
-        tile_flush_row!(gp, feats, ts, n, 5, 172, 8);
-        tile_flush_row!(gp, feats, ts, n, 6, 204, 8);
-        tile_flush_row!(gp, feats, ts, n, 7, 236, 7);
-        tile_flush_row!(gp, feats, ts, n, 8, 264, 7);
-        tile_flush_row!(gp, feats, ts, n, 9, 292, 7);
-        tile_flush_row!(gp, feats, ts, n, 10, 320, 7);
-        tile_flush_row!(gp, feats, ts, n, 11, 348, 6);
-        tile_flush_row!(gp, feats, ts, n, 12, 372, 6);
-        tile_flush_row!(gp, feats, ts, n, 13, 396, 6);
-        tile_flush_row!(gp, feats, ts, n, 14, 420, 6);
-        tile_flush_row!(gp, feats, ts, n, 15, 444, 5);
-        tile_flush_row!(gp, feats, ts, n, 16, 464, 5);
-        tile_flush_row!(gp, feats, ts, n, 17, 484, 5);
-        tile_flush_row!(gp, feats, ts, n, 18, 504, 5);
-        tile_flush_row!(gp, feats, ts, n, 19, 524, 4);
-        tile_flush_row!(gp, feats, ts, n, 20, 540, 4);
-        tile_flush_row!(gp, feats, ts, n, 21, 556, 4);
-        tile_flush_row!(gp, feats, ts, n, 22, 572, 4);
-        tile_flush_row!(gp, feats, ts, n, 23, 588, 3);
-        tile_flush_row!(gp, feats, ts, n, 24, 600, 3);
-        tile_flush_row!(gp, feats, ts, n, 25, 612, 3);
-        tile_flush_row!(gp, feats, ts, n, 26, 624, 3);
-        tile_flush_row!(gp, feats, ts, n, 27, 636, 2);
-        tile_flush_row!(gp, feats, ts, n, 28, 644, 2);
-        tile_flush_row!(gp, feats, ts, n, 29, 652, 2);
-        tile_flush_row!(gp, feats, ts, n, 30, 660, 2);
-        tile_flush_row!(gp, feats, ts, n, 31, 668, 1);
-        tile_flush_row!(gp, feats, ts, n, 32, 672, 1);
-        tile_flush_row!(gp, feats, ts, n, 33, 676, 1);
-        tile_flush_row!(gp, feats, ts, n, 34, 680, 1);
+    use std::arch::aarch64::*;
+    let ng = (n + 3) >> 2;
+    let bp = row_b.as_mut_ptr();
+    let bvecs = (NF + 3) / 4;
+    let mut b0 = vld1q_s32(bp);
+    let mut b1 = if bvecs > 1 { vld1q_s32(bp.add(4)) } else { vdupq_n_s32(0) };
+    let mut b2 = if bvecs > 2 { vld1q_s32(bp.add(8)) } else { vdupq_n_s32(0) };
+    let mut b3 = if bvecs > 3 { vld1q_s32(bp.add(12)) } else { vdupq_n_s32(0) };
+    let mut b4 = if bvecs > 4 { vld1q_s32(bp.add(16)) } else { vdupq_n_s32(0) };
+    let mut b5 = if bvecs > 5 { vld1q_s32(bp.add(20)) } else { vdupq_n_s32(0) };
+    let mut b6 = if bvecs > 6 { vld1q_s32(bp.add(24)) } else { vdupq_n_s32(0) };
+    let mut b7 = if bvecs > 7 { vld1q_s32(bp.add(28)) } else { vdupq_n_s32(0) };
+    let mut b8 = if bvecs > 8 { vld1q_s32(bp.add(32)) } else { vdupq_n_s32(0) };
+    for g in 0..ng {
+        let block = feats.add(g * (TILE14_B_LEN * 4));
+        let tw = vld1q_dup_u32(ts.add(g * 4) as *const u32);
+        let tv = vreinterpretq_s8_u32(tw);
+        b0 = tile14_sdot(b0, tv, vreinterpretq_s8_s32(vld1q_s32(block as *const i32)));
+        if bvecs > 1 { b1 = tile14_sdot(b1, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(16) as *const i32))); }
+        if bvecs > 2 { b2 = tile14_sdot(b2, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(32) as *const i32))); }
+        if bvecs > 3 { b3 = tile14_sdot(b3, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(48) as *const i32))); }
+        if bvecs > 4 { b4 = tile14_sdot(b4, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(64) as *const i32))); }
+        if bvecs > 5 { b5 = tile14_sdot(b5, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(80) as *const i32))); }
+        if bvecs > 6 { b6 = tile14_sdot(b6, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(96) as *const i32))); }
+        if bvecs > 7 { b7 = tile14_sdot(b7, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(112) as *const i32))); }
+        if bvecs > 8 { b8 = tile14_sdot(b8, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(128) as *const i32))); }
     }
+    vst1q_s32(bp, b0);
+    if bvecs > 1 { vst1q_s32(bp.add(4), b1); }
+    if bvecs > 2 { vst1q_s32(bp.add(8), b2); }
+    if bvecs > 3 { vst1q_s32(bp.add(12), b3); }
+    if bvecs > 4 { vst1q_s32(bp.add(16), b4); }
+    if bvecs > 5 { vst1q_s32(bp.add(20), b5); }
+    if bvecs > 6 { vst1q_s32(bp.add(24), b6); }
+    if bvecs > 7 { vst1q_s32(bp.add(28), b7); }
+    if bvecs > 8 { vst1q_s32(bp.add(32), b8); }
+    let gp = row_a.as_mut_ptr();
+    macro_rules! flush_row {
+        ($i:literal, $off:literal) => {{
+            if NF > $i {
+                let vecs = (NF - $i + 3) / 4;
+                let rp = gp.add($off);
+                let mut a0 = vld1q_s32(rp);
+                let mut a1 = if vecs > 1 { vld1q_s32(rp.add(4)) } else { vdupq_n_s32(0) };
+                let mut a2 = if vecs > 2 { vld1q_s32(rp.add(8)) } else { vdupq_n_s32(0) };
+                let mut a3 = if vecs > 3 { vld1q_s32(rp.add(12)) } else { vdupq_n_s32(0) };
+                let mut a4 = if vecs > 4 { vld1q_s32(rp.add(16)) } else { vdupq_n_s32(0) };
+                let mut a5 = if vecs > 5 { vld1q_s32(rp.add(20)) } else { vdupq_n_s32(0) };
+                let mut a6 = if vecs > 6 { vld1q_s32(rp.add(24)) } else { vdupq_n_s32(0) };
+                let mut a7 = if vecs > 7 { vld1q_s32(rp.add(28)) } else { vdupq_n_s32(0) };
+                let mut a8 = if vecs > 8 { vld1q_s32(rp.add(32)) } else { vdupq_n_s32(0) };
+                for g in 0..ng {
+                    let fi = feats
+                        .add(g * (TILE14_B_LEN * 4))
+                        .add($i * 4);
+                    let w = vld1q_dup_u32(fi as *const u32);
+                    let va = vreinterpretq_s8_u32(w);
+                    a0 = tile14_sdot(a0, va, vreinterpretq_s8_s32(vld1q_s32(fi as *const i32)));
+                    if vecs > 1 { a1 = tile14_sdot(a1, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(16) as *const i32))); }
+                    if vecs > 2 { a2 = tile14_sdot(a2, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(32) as *const i32))); }
+                    if vecs > 3 { a3 = tile14_sdot(a3, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(48) as *const i32))); }
+                    if vecs > 4 { a4 = tile14_sdot(a4, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(64) as *const i32))); }
+                    if vecs > 5 { a5 = tile14_sdot(a5, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(80) as *const i32))); }
+                    if vecs > 6 { a6 = tile14_sdot(a6, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(96) as *const i32))); }
+                    if vecs > 7 { a7 = tile14_sdot(a7, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(112) as *const i32))); }
+                    if vecs > 8 { a8 = tile14_sdot(a8, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(128) as *const i32))); }
+                }
+                vst1q_s32(rp, a0);
+                if vecs > 1 { vst1q_s32(rp.add(4), a1); }
+                if vecs > 2 { vst1q_s32(rp.add(8), a2); }
+                if vecs > 3 { vst1q_s32(rp.add(12), a3); }
+                if vecs > 4 { vst1q_s32(rp.add(16), a4); }
+                if vecs > 5 { vst1q_s32(rp.add(20), a5); }
+                if vecs > 6 { vst1q_s32(rp.add(24), a6); }
+                if vecs > 7 { vst1q_s32(rp.add(28), a7); }
+                if vecs > 8 { vst1q_s32(rp.add(32), a8); }
+            }
+        }};
+    }
+    flush_row!(0, 0);
+    flush_row!(1, 36);
+    flush_row!(2, 72);
+    flush_row!(3, 108);
+    flush_row!(4, 140);
+    flush_row!(5, 172);
+    flush_row!(6, 204);
+    flush_row!(7, 236);
+    flush_row!(8, 264);
+    flush_row!(9, 292);
+    flush_row!(10, 320);
+    flush_row!(11, 348);
+    flush_row!(12, 372);
+    flush_row!(13, 396);
+    flush_row!(14, 420);
+    flush_row!(15, 444);
+    flush_row!(16, 464);
+    flush_row!(17, 484);
+    flush_row!(18, 504);
+    flush_row!(19, 524);
+    flush_row!(20, 540);
+    flush_row!(21, 556);
+    flush_row!(22, 572);
+    flush_row!(23, 588);
+    flush_row!(24, 600);
+    flush_row!(25, 612);
+    flush_row!(26, 624);
+    flush_row!(27, 636);
+    flush_row!(28, 644);
+    flush_row!(29, 652);
+    flush_row!(30, 660);
+    flush_row!(31, 668);
+    flush_row!(32, 672);
+    flush_row!(33, 676);
+    flush_row!(34, 680);
 }
+
 
 fn tile14_roll_only<const NF: usize>(
     row_a: &mut [i32; TILE14_GA_LEN],
@@ -2580,6 +2285,7 @@ struct FlatMixerCache {
     m2_row: *mut i32,
     m3_base: *mut i32,
     mout_base: *mut i32,
+    uses2: *mut u16,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -2589,6 +2295,7 @@ struct FlatMixerCache {
     m2_row: *mut i32,
     m3_base: *mut i32,
     mout_base: *mut i32,
+    uses2: *mut u16,
 }
 
 impl FlatMixerCache {
@@ -2603,6 +2310,7 @@ impl FlatMixerCache {
                 m2_row: std::ptr::null_mut(),
                 m3_base: std::ptr::null_mut(),
                 mout_base: std::ptr::null_mut(),
+                uses2: std::ptr::null_mut(),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -2613,6 +2321,7 @@ impl FlatMixerCache {
                 m2_row: std::ptr::null_mut(),
                 m3_base: std::ptr::null_mut(),
                 mout_base: std::ptr::null_mut(),
+                uses2: std::ptr::null_mut(),
             }
         }
     }
@@ -2625,6 +2334,14 @@ struct FlatRmCache {
     preds: [std::arch::aarch64::uint32x4_t; 3],
     upper_lo: std::arch::aarch64::uint16x8_t,
     upper_hi: std::arch::aarch64::uint16x8_t,
+    s: std::arch::aarch64::int16x8_t,
+    l: std::arch::aarch64::uint16x8_t,
+    r: std::arch::aarch64::uint16x8_t,
+    r0: std::arch::aarch64::uint16x8_t,
+    s_hi: std::arch::aarch64::int16x8_t,
+    l_hi: std::arch::aarch64::uint16x8_t,
+    r_hi: std::arch::aarch64::uint16x8_t,
+    r0_hi: std::arch::aarch64::uint16x8_t,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -2645,6 +2362,14 @@ impl FlatRmCache {
                 preds: [vdupq_n_u32(0); 3],
                 upper_lo: vdupq_n_u16(0),
                 upper_hi: vdupq_n_u16(0),
+                s: vdupq_n_s16(0),
+                l: vdupq_n_u16(0),
+                r: vdupq_n_u16(0),
+                r0: vdupq_n_u16(0),
+                s_hi: vdupq_n_s16(0),
+                l_hi: vdupq_n_u16(0),
+                r_hi: vdupq_n_u16(0),
+                r0_hi: vdupq_n_u16(0),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -2656,6 +2381,100 @@ impl FlatRmCache {
             }
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn flat_rm_small_advance(
+    cache: &mut FlatRmCache,
+    rows: *const usize,
+    bit: u32,
+    h_next: u16,
+) {
+    use std::arch::aarch64::*;
+    let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
+    let s_new = vaddq_s16(cache.s, vdupq_n_s16(d));
+    let idxv = vandq_u16(
+        vreinterpretq_u16_s16(s_new),
+        vdupq_n_u16(255),
+    );
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    macro_rules! load_x {
+        ($lane:literal, $a:expr) => {{
+            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
+            let row = *rows.add($a) as *const u16;
+            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
+        }};
+    }
+    load_x!(0, 0);
+    load_x!(1, 1);
+    load_x!(2, 2);
+    load_x!(4, 4);
+    load_x!(5, 5);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
+    let mask = vdupq_n_u16(0u16.wrapping_sub(bit as u16));
+    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    cache.s = s_new;
+    cache.l = x;
+    cache.r = r_new;
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn flat_rm_large_advance(
+    cache: &mut FlatRmCache,
+    rows: *const usize,
+    bit: u32,
+    h_next: u16,
+) {
+    use std::arch::aarch64::*;
+    let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
+    let vd = vdupq_n_s16(d);
+    let mask = vdupq_n_u16(0u16.wrapping_sub(bit as u16));
+    let s_new = vaddq_s16(cache.s, vd);
+    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    macro_rules! load_lo {
+        ($lane:literal, $a:expr) => {{
+            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
+            let row = *rows.add($a) as *const u16;
+            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
+        }};
+    }
+    load_lo!(0, 0);
+    load_lo!(1, 1);
+    load_lo!(2, 2);
+    load_lo!(3, 3);
+    load_lo!(4, 4);
+    load_lo!(5, 5);
+    load_lo!(7, 7);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
+    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    cache.s = s_new;
+    cache.l = x;
+    cache.r = r_new;
+
+    let s_new = vaddq_s16(cache.s_hi, vd);
+    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    macro_rules! load_hi {
+        ($lane:literal, $a:expr) => {{
+            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
+            let row = *rows.add($a) as *const u16;
+            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
+        }};
+    }
+    load_hi!(0, 8);
+    load_hi!(1, 9);
+    load_hi!(2, 10);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
+    let r_new = vbslq_u16(mask, cache.r_hi, cache.l_hi);
+    cache.s_hi = s_new;
+    cache.l_hi = x;
+    cache.r_hi = r_new;
 }
 
 /// Per-byte context indices carried in locals across the fused bit steps.
@@ -2699,8 +2518,8 @@ pub struct Model<
     tile14_cur_t: i32,
     tile14_cur_slot: usize,
     tile14_cur_nf: usize,
-    tile14_feat_buf: Vec<[i32; TILE14_B_LEN]>,
-    tile14_t_buf: Vec<i32>,
+    tile14_feat_buf: Vec<i8>,
+    tile14_t_buf: Vec<i8>,
     tile14_row_cnt: Vec<u8>,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
@@ -3140,8 +2959,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tile14_row_b = vec![[0i32; TILE14_B_LEN]; slots];
         self.tile14_ring_a = vec![0i32; self.fit_rows * slots * TILE14_GA_LEN];
         self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_B_LEN];
-        self.tile14_feat_buf = vec![[0i32; TILE14_B_LEN]; slots * TILE14_STRIDE];
-        self.tile14_t_buf = vec![0i32; slots * TILE14_STRIDE];
+        self.tile14_feat_buf = vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN];
+        self.tile14_t_buf = vec![0i8; slots * TILE14_STRIDE];
         self.tile14_row_cnt = vec![0u8; slots];
         let maps = if self.use_ext { 11usize } else { 8usize };
         let rm_total_rows: usize = if self.use_ext {
@@ -3634,22 +3453,27 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         for slot in 0..slots {
             let cnt = self.tile14_row_cnt[slot] as usize;
             if cnt > 0 {
-                let base = slot * TILE14_STRIDE;
-                let feats = unsafe { self.tile14_feat_buf.as_ptr().add(base) };
-                let ts = unsafe { self.tile14_t_buf.as_ptr().add(base) };
+                let feats = unsafe {
+                    self.tile14_feat_buf
+                        .as_ptr()
+                        .add(slot * TILE14_STRIDE * TILE14_B_LEN)
+                };
+                let ts = unsafe {
+                    self.tile14_t_buf.as_ptr().add(slot * TILE14_STRIDE)
+                };
                 let row_a = &mut self.tile14_row_a[slot];
                 let row_b = &mut self.tile14_row_b[slot];
                 match slot % 3 {
-                    0 => flat_tile14_flush_24(row_a, row_b, feats, ts, cnt),
+                    0 => unsafe { flat_tile14_flush::<24>(row_a, row_b, feats, ts, cnt) },
                     1 => if large_flush {
-                        flat_tile14_flush_26(row_a, row_b, feats, ts, cnt)
+                        unsafe { flat_tile14_flush::<26>(row_a, row_b, feats, ts, cnt) }
                     } else {
-                        flat_tile14_flush_24(row_a, row_b, feats, ts, cnt)
+                        unsafe { flat_tile14_flush::<24>(row_a, row_b, feats, ts, cnt) }
                     },
                     _ => if large_flush {
-                        flat_tile14_flush_35(row_a, row_b, feats, ts, cnt)
+                        unsafe { flat_tile14_flush::<35>(row_a, row_b, feats, ts, cnt) }
                     } else {
-                        flat_tile14_flush_32(row_a, row_b, feats, ts, cnt)
+                        unsafe { flat_tile14_flush::<32>(row_a, row_b, feats, ts, cnt) }
                     },
                 }
                 self.tile14_row_cnt[slot] = 0;
@@ -5095,23 +4919,30 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             };
             let mut nfe = nf;
             let fp = unsafe {
-                let fidx = slot * TILE14_STRIDE
-                    + *self.tile14_row_cnt.get_unchecked(slot) as usize;
-                self.tile14_feat_buf.as_mut_ptr().add(fidx) as *mut i32
+                let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
+                let g = cnt >> 2;
+                let smp = cnt & 3;
+                self.tile14_feat_buf
+                    .as_mut_ptr()
+                    .add(slot * TILE14_STRIDE * TILE14_B_LEN)
+                    .add(g * (TILE14_B_LEN * 4))
+                    .add(smp)
             };
+            let mut cur_feats = [0i32; TILE14_B_LEN];
+            let cur_fp = cur_feats.as_mut_ptr();
             if c < 3 {
             if SMALL {
                 unsafe {
-                    *fp.add(0) = flat_s(u as i32 - l32);
-                    *fp.add(1) = flat_s(ul as i32 - l32);
-                    *fp.add(2) = flat_s(ur as i32 - l32);
-                    *fp.add(3) = flat_s(ll as i32 - l32);
-                    *fp.add(4) = flat_s(uu as i32 - l32);
-                    *fp.add(5) = flat_s(uuu as i32 - l32);
-                    *fp.add(6) = flat_s(lll as i32 - l32);
-                    *fp.add(7) = flat_s(nne as i32 - l32);
-                    *fp.add(8) = flat_s(uur as i32 - l32);
-                    *fp.add(9) = flat_s(lul as i32 - l32);
+                    { let v = (flat_s(u as i32 - l32)); *cur_fp.add(0) = v; *fp.add(0 * 4) = v as i8; }
+                    { let v = (flat_s(ul as i32 - l32)); *cur_fp.add(1) = v; *fp.add(1 * 4) = v as i8; }
+                    { let v = (flat_s(ur as i32 - l32)); *cur_fp.add(2) = v; *fp.add(2 * 4) = v as i8; }
+                    { let v = (flat_s(ll as i32 - l32)); *cur_fp.add(3) = v; *fp.add(3 * 4) = v as i8; }
+                    { let v = (flat_s(uu as i32 - l32)); *cur_fp.add(4) = v; *fp.add(4 * 4) = v as i8; }
+                    { let v = (flat_s(uuu as i32 - l32)); *cur_fp.add(5) = v; *fp.add(5 * 4) = v as i8; }
+                    { let v = (flat_s(lll as i32 - l32)); *cur_fp.add(6) = v; *fp.add(6 * 4) = v as i8; }
+                    { let v = (flat_s(nne as i32 - l32)); *cur_fp.add(7) = v; *fp.add(7 * 4) = v as i8; }
+                    { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
+                    { let v = (flat_s(lul as i32 - l32)); *cur_fp.add(9) = v; *fp.add(9 * 4) = v as i8; }
                     match ch_t {
                         0 => {
                             let sc = self.src_cache;
@@ -5120,125 +4951,125 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
                             let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            *fp.add(10) = flat_s(raw_gu - raw_gl);
-                            *fp.add(11) = flat_s(raw_gul - raw_gl);
-                            *fp.add(12) = flat_s(raw_gur - raw_gl);
-                            *fp.add(13) = flat_s(raw_guu - raw_gl);
+                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
                             let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
-                            *fp.add(14) = flat_s(c2l - c2u);
-                            *fp.add(15) = flat_s(c2ul - c2l);
-                            *fp.add(16) = flat_s(c2ur - c2l);
-                            *fp.add(17) = flat_s(c2ll - c2l);
+                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
-                            *fp.add(18) = flat_s(raw_gll - raw_gl);
-                            *fp.add(19) = flat_s(raw_glul - raw_gl);
-                            *fp.add(20) = flat_s(raw_guul - raw_gl);
+                            { let v = (flat_s(raw_gll - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_glul - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guul - raw_gl)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
                             let c2_lx = if (INT || x > 0) { getw(-1, 0, 2) as i32 } else { 0 };
                             let c2_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 2) as i32 } else { 0 };
-                            *fp.add(21) = flat_s(raw_gl - l32);
-                            *fp.add(22) = flat_s(uul as i32 - l32);
-                            *fp.add(23) = flat_s(c2_lul - c2_lx);
+                            { let v = (flat_s(raw_gl - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(c2_lul - c2_lx)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         1 => {
                             let sc = self.src_cache;
                             let pc_up = up_prev(0);
-                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
-                            *fp.add(11) = flat_s(pc_left as i32 - l32);
-                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
                             let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
-                            *fp.add(14) = flat_s(pc_up - pc_ul);
-                            *fp.add(15) = flat_s(pc_left as i32 - pc_ll);
-                            *fp.add(16) = flat_s(pc_up - pc_uu);
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
                             let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
-                            *fp.add(17) = flat_s(c2l - c2u);
-                            *fp.add(18) = flat_s(c2ul - c2l);
-                            *fp.add(19) = flat_s(c2ur - c2l);
-                            *fp.add(20) = flat_s(c2ll - c2l);
-                            *fp.add(21) = flat_s(uul as i32 - l32);
+                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
                             let pc_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
-                            *fp.add(22) = flat_s(pc_ur - pc_left as i32);
-                            *fp.add(23) = flat_s(pc_lul - pc_left as i32);
+                            { let v = (flat_s(pc_ur - pc_left as i32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lul - pc_left as i32)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         _ => {
                             let pc_up = up_prev(1);
-                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
-                            *fp.add(11) = flat_s(pc_left as i32 - l32);
-                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
                             let pc_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
-                            *fp.add(21) = flat_s(pc_up - pc_ul);
-                            *fp.add(22) = flat_s(pc_left as i32 - pc_ll);
-                            *fp.add(23) = flat_s(pc_up - pc_uu);
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
                             let pc2_up = up_prev(0);
-                            *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
-                            *fp.add(14) = flat_s(pc2_left as i32 - l32);
-                            *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
+                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
                             let p2_ul = if (INT || y > 0) && (INT || x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let p2_up = if (INT || y > 0) { getw(0, -1, 0) as i32 } else { 0 };
-                            *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
-                            *fp.add(25) = flat_s(p2_up - p2_ul);
+                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(p2_up - p2_ul)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
                             let sc = self.src_cache;
                             let raw_gu = ((sc.u >> 8) & 255) as i32;
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
                             let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            *fp.add(16) = flat_s(raw_gu - raw_gl);
-                            *fp.add(17) = flat_s(raw_gul - raw_gl);
-                            *fp.add(18) = flat_s(raw_gur - raw_gl);
-                            *fp.add(19) = flat_s(raw_guu - raw_gl);
+                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
                             let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            *fp.add(26) = flat_s(pc2_left as i32 - p2_ll);
-                            *fp.add(27) = flat_s(pc2_up - p2_uu);
+                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *cur_fp.add(26) = v; *fp.add(26 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_up - p2_uu)); *cur_fp.add(27) = v; *fp.add(27 * 4) = v as i8; }
                             let g_lll = if (INT || x >= 3) { getw(-3, 0, 1) as i32 } else { 0 };
-                            *fp.add(28) = flat_s(g_lll - raw_gl);
+                            { let v = (flat_s(g_lll - raw_gl)); *cur_fp.add(28) = v; *fp.add(28 * 4) = v as i8; }
                             let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
                             let rmin_g_ur = if (INT || y > 0) && (INT || x + 1 < img.width as usize) {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
-                            *fp.add(29) = flat_s(rmin_g_lul - pc2_left as i32);
-                            *fp.add(30) = flat_s(rmin_g_ur - pc2_left as i32);
-                            *fp.add(31) = flat_s(uul as i32 - l32);
+                            { let v = (flat_s(rmin_g_lul - pc2_left as i32)); *cur_fp.add(29) = v; *fp.add(29 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_ur - pc2_left as i32)); *cur_fp.add(30) = v; *fp.add(30 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(31) = v; *fp.add(31 * 4) = v as i8; }
                             nfe = 32;
                         }
                     }
                 }
             } else {
                 unsafe {
-                    *fp.add(0) = flat_s(u as i32 - l32);
-                    *fp.add(1) = flat_s(ul as i32 - l32);
-                    *fp.add(2) = flat_s(ur as i32 - l32);
-                    *fp.add(3) = flat_s(ll as i32 - l32);
-                    *fp.add(4) = flat_s(uu as i32 - l32);
-                    *fp.add(5) = flat_s(uuu as i32 - l32);
-                    *fp.add(6) = flat_s(lll as i32 - l32);
-                    *fp.add(7) = flat_s(nne as i32 - l32);
-                    *fp.add(9) = flat_s(lul as i32 - l32);
+                    { let v = (flat_s(u as i32 - l32)); *cur_fp.add(0) = v; *fp.add(0 * 4) = v as i8; }
+                    { let v = (flat_s(ul as i32 - l32)); *cur_fp.add(1) = v; *fp.add(1 * 4) = v as i8; }
+                    { let v = (flat_s(ur as i32 - l32)); *cur_fp.add(2) = v; *fp.add(2 * 4) = v as i8; }
+                    { let v = (flat_s(ll as i32 - l32)); *cur_fp.add(3) = v; *fp.add(3 * 4) = v as i8; }
+                    { let v = (flat_s(uu as i32 - l32)); *cur_fp.add(4) = v; *fp.add(4 * 4) = v as i8; }
+                    { let v = (flat_s(uuu as i32 - l32)); *cur_fp.add(5) = v; *fp.add(5 * 4) = v as i8; }
+                    { let v = (flat_s(lll as i32 - l32)); *cur_fp.add(6) = v; *fp.add(6 * 4) = v as i8; }
+                    { let v = (flat_s(nne as i32 - l32)); *cur_fp.add(7) = v; *fp.add(7 * 4) = v as i8; }
+                    { let v = (flat_s(lul as i32 - l32)); *cur_fp.add(9) = v; *fp.add(9 * 4) = v as i8; }
                     match ch_t {
                         0 => {
                             let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
@@ -5257,21 +5088,21 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
                             let raw_g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
-                            *fp.add(8) = flat_s(getw(-3, -1, 0) as i32 - l32);
-                            *fp.add(10) = flat_s(raw_gu - raw_gl);
-                            *fp.add(11) = flat_s(raw_gul - raw_gl);
-                            *fp.add(12) = flat_s(getw(4, -1, 0) as i32 - l32);
-                            *fp.add(13) = flat_s(getw(7, -1, 0) as i32 - l32);
-                            *fp.add(14) = flat_s(c2l - c2u);
-                            *fp.add(15) = flat_s(c2ul - c2l);
-                            *fp.add(16) = flat_s(c2ur - c2l);
-                            *fp.add(17) = flat_s(c2ll - c2l);
-                            *fp.add(18) = flat_s(raw_gll - raw_gl);
-                            *fp.add(19) = flat_s(raw_glul - raw_gl);
-                            *fp.add(20) = flat_s(raw_guul - raw_gl);
-                            *fp.add(21) = flat_s(raw_g_l - l32);
-                            *fp.add(22) = flat_s(uul as i32 - l32);
-                            *fp.add(23) = flat_s(getw(2, -1, 0) as i32 - l32);
+                            { let v = (flat_s(getw(-3, -1, 0) as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(getw(4, -1, 0) as i32 - l32)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(getw(7, -1, 0) as i32 - l32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gll - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_glul - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guul - raw_gl)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(raw_g_l - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(getw(2, -1, 0) as i32 - l32)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         1 => {
@@ -5292,23 +5123,23 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             } else { 0 };
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
                             let pc_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
-                            *fp.add(8) = flat_s(uur as i32 - l32);
-                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
-                            *fp.add(11) = flat_s(pc_left as i32 - l32);
-                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            *fp.add(13) = flat_s(pc_left as i32 - pc_ul);
-                            *fp.add(14) = flat_s(getw(4, -1, 1) as i32 - l32);
-                            *fp.add(15) = flat_s(getw(9, -1, 1) as i32 - l32);
-                            *fp.add(16) = flat_s(pc_up - pc_uu);
-                            *fp.add(17) = flat_s(c2l - c2u);
-                            *fp.add(18) = flat_s(c2ul - c2l);
-                            *fp.add(19) = flat_s(c2ur - c2l);
-                            *fp.add(20) = flat_s(getw(2, -1, 1) as i32 - l32);
-                            *fp.add(21) = flat_s(uul as i32 - l32);
-                            *fp.add(22) = flat_s(pc_ur - pc_l);
-                            *fp.add(23) = flat_s(pc_lul - pc_l);
-                            *fp.add(24) = flat_s(getw(-3, -1, 1) as i32 - l32);
-                            *fp.add(25) = flat_s(pc_lll - pc_l);
+                            { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_ur - pc_l)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lul - pc_l)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lll - pc_l)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
                             nfe = 26;
                         }
                         _ => {
@@ -5334,32 +5165,32 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             } else { 0 };
                             let g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let p2_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
-                            *fp.add(8) = flat_s(uur as i32 - l32);
-                            *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32);
-                            *fp.add(11) = flat_s(pc_left as i32 - l32);
-                            *fp.add(12) = flat_s(pc_cur as i32 - pc_up);
-                            *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32);
-                            *fp.add(14) = flat_s(pc2_left as i32 - l32);
-                            *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up);
-                            *fp.add(16) = flat_s(raw_gu - raw_gl);
-                            *fp.add(17) = flat_s(raw_gul - raw_gl);
-                            *fp.add(18) = flat_s(raw_gur - raw_gl);
-                            *fp.add(19) = flat_s(raw_guu - raw_gl);
-                            *fp.add(20) = flat_s(pc_left as i32 - pc_ul);
-                            *fp.add(21) = flat_s(pc_up - pc_ul);
-                            *fp.add(22) = flat_s(pc_left as i32 - pc_ll);
-                            *fp.add(23) = flat_s(pc_up - raw_guu);
-                            *fp.add(24) = flat_s(pc2_left as i32 - p2_ul);
-                            *fp.add(25) = flat_s(p2_up - p2_ul);
-                            *fp.add(26) = flat_s(pc2_left as i32 - p2_ll);
-                            *fp.add(27) = flat_s(pc2_up - p2_uu);
-                            *fp.add(28) = flat_s(g_lll - g_l);
-                            *fp.add(29) = flat_s(rmin_g_lul - rmin_g_l);
-                            *fp.add(30) = flat_s(rmin_g_ur - rmin_g_l);
-                            *fp.add(31) = flat_s(uul as i32 - l32);
-                            *fp.add(32) = flat_s(p2_uu - rmin_g_l);
-                            *fp.add(33) = flat_s(g_lul - g_l);
-                            *fp.add(34) = flat_s(p2_lll - rmin_g_l);
+                            { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - raw_guu)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(p2_up - p2_ul)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *cur_fp.add(26) = v; *fp.add(26 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_up - p2_uu)); *cur_fp.add(27) = v; *fp.add(27 * 4) = v as i8; }
+                            { let v = (flat_s(g_lll - g_l)); *cur_fp.add(28) = v; *fp.add(28 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_lul - rmin_g_l)); *cur_fp.add(29) = v; *fp.add(29 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_ur - rmin_g_l)); *cur_fp.add(30) = v; *fp.add(30 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(31) = v; *fp.add(31 * 4) = v as i8; }
+                            { let v = (flat_s(p2_uu - rmin_g_l)); *cur_fp.add(32) = v; *fp.add(32 * 4) = v as i8; }
+                            { let v = (flat_s(g_lul - g_l)); *cur_fp.add(33) = v; *fp.add(33 * 4) = v as i8; }
+                            { let v = (flat_s(p2_lll - rmin_g_l)); *cur_fp.add(34) = v; *fp.add(34 * 4) = v as i8; }
                             nfe = 35;
                         }
                     }
@@ -5372,9 +5203,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
                     let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, fp),
-                        1 => tile14_dot4::<26>(base, fp),
-                        _ => tile14_dot4::<35>(base, fp),
+                        0 => tile14_dot4::<24>(base, cur_fp as *const i32),
+                        1 => tile14_dot4::<26>(base, cur_fp as *const i32),
+                        _ => tile14_dot4::<35>(base, cur_fp as *const i32),
                     };
                     let bias = 1 << (sh - 1);
                     let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
@@ -5390,15 +5221,15 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, fp),
-                        1 => tile14_dot::<26>(wp, fp),
-                        _ => tile14_dot::<35>(wp, fp),
+                        0 => tile14_dot::<24>(wp, cur_fp as *const i32),
+                        1 => tile14_dot::<26>(wp, cur_fp as *const i32),
+                        _ => tile14_dot::<35>(wp, cur_fp as *const i32),
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, fp),
-                        1 => tile14_dot::<24>(wp, fp),
-                        _ => tile14_dot::<32>(wp, fp),
+                        0 => tile14_dot::<24>(wp, cur_fp as *const i32),
+                        1 => tile14_dot::<24>(wp, cur_fp as *const i32),
+                        _ => tile14_dot::<32>(wp, cur_fp as *const i32),
                     }
                 };
                 self.flat_tile_pred =
@@ -5410,9 +5241,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, fp),
-                            1 => tile14_dot::<26>(wp, fp),
-                            _ => tile14_dot::<35>(wp, fp),
+                            0 => tile14_dot::<24>(wp, cur_fp as *const i32),
+                            1 => tile14_dot::<26>(wp, cur_fp as *const i32),
+                            _ => tile14_dot::<35>(wp, cur_fp as *const i32),
                         };
                         out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
                     };
@@ -5719,17 +5550,15 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         const SMALL: bool,
         const EXTRA: bool,
         const EXT: bool,
-        const BP: usize,
     >(
         &self,
         prefix: u32,
-        pd_base: usize,
+        target_bit: u32,
         ptrs: &FlatTablePtrs,
     ) {
-        if BP >= 7 {
+        if target_bit > 7 {
             return;
         }
-        let next_bit = BP + 1;
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
@@ -5767,7 +5596,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             (*ptrs.ct.get_unchecked(4))
                                 .add(vgetq_lane_u32::<3>(ix) as usize) as *const u32,
                         );
-                        if next_bit >= 4 {
+                        if target_bit >= 4 {
                             let ix = veorq_u32(ptrs.flat_ext_hashes_v, vps);
                             crate::tables::prefetch_l1_ptr(
                                 (*ptrs.ext.get_unchecked(0))
@@ -5987,8 +5816,8 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         let ext = EXT;
         let tblp = tblp;
         let tbl = tbl;
-        if CACHED {
-            self.prefetch_decode_next_both::<SMALL, EXTRA, EXT, BP>(prefix, pd_base, ptrs);
+        if CACHED && BP == 0 {
+            self.prefetch_decode_next_both::<SMALL, EXTRA, EXT>(prefix, 1, ptrs);
         }
         let prefix_byte = prefix & 255;
         let mut res_idx_cur = 0usize;
@@ -6179,7 +6008,71 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_upper_put_small!($a, upper);
                     }};
                 }
-                if SMALL {
+                if SMALL && BP < 8 && FUSED {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        let lv;
+                        let rv;
+                        if BP == 0 {
+                            let mut sa = [0i16; 8];
+                            let mut la = [0u16; 8];
+                            let mut ra = [0u16; 8];
+                            let mut r0a = [0u16; 8];
+                            macro_rules! init_map {
+                                ($a:expr) => {{
+                                    let pbyte = *preds_p.add($a);
+                                    let row = *rm_base_l.add($a) as *const u16;
+                                    let r0 = *row.add(FLAT_RM_R0_OFF);
+                                    let s0 = 128 - pbyte;
+                                    let idx = (s0 & 255) as usize;
+                                    let l0 = if s0 < 0 {
+                                        (*row.add(idx)).wrapping_add(r0)
+                                    } else {
+                                        *row.add(idx)
+                                    };
+                                    let r0v = *row.add((256 - pbyte) as usize);
+                                    sa[$a] = s0 as i16;
+                                    la[$a] = l0;
+                                    ra[$a] = r0v;
+                                    r0a[$a] = r0;
+                                }};
+                            }
+                            init_map!(0);
+                            init_map!(1);
+                            init_map!(2);
+                            init_map!(4);
+                            init_map!(5);
+                            rm_cache.s = vld1q_s16(sa.as_ptr());
+                            lv = vld1q_u16(la.as_ptr());
+                            rv = vld1q_u16(ra.as_ptr());
+                            rm_cache.l = lv;
+                            rm_cache.r = rv;
+                            rm_cache.r0 = vld1q_u16(r0a.as_ptr());
+                        } else {
+                            lv = rm_cache.l;
+                            rv = rm_cache.r;
+                        }
+                        upper_lo = vsubq_u16(lv, rv);
+                        if FUSED && BP < 7 {
+                            flat_rm_small_advance(
+                                rm_cache,
+                                rm_base_l,
+                                enc_bit,
+                                64u16 >> BP,
+                            );
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        rm_upper_lane!(0);
+                        rm_upper_lane!(1);
+                        rm_upper_lane!(2);
+                        rm_upper_lane!(3);
+                        rm_upper_lane!(4);
+                        rm_upper_lane!(5);
+                    }
+                } else if SMALL {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
@@ -6191,7 +6084,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
-                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
                         rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
                         rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
                     }
@@ -6203,6 +6095,87 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
+                    }
+                } else if ext && BP < 8 && FUSED {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        if BP == 0 {
+                            let mut sa = [0i16; 8];
+                            let mut la = [0u16; 8];
+                            let mut ra = [0u16; 8];
+                            let mut r0a = [0u16; 8];
+                            let mut sa2 = [0i16; 8];
+                            let mut la2 = [0u16; 8];
+                            let mut ra2 = [0u16; 8];
+                            let mut r0a2 = [0u16; 8];
+                            macro_rules! init_map {
+                                ($dst:ident, $lane:literal, $a:expr) => {{
+                                    let pbyte = *preds8_p.add($a) as i32;
+                                    let row = *rm_base_l.add($a) as *const u16;
+                                    let r0 = *row.add(FLAT_RM_R0_OFF);
+                                    let s0 = 128 - pbyte;
+                                    let idx = (s0 & 255) as usize;
+                                    let l0 = if s0 < 0 {
+                                        (*row.add(idx)).wrapping_add(r0)
+                                    } else {
+                                        *row.add(idx)
+                                    };
+                                    let r0v = *row.add((256 - pbyte) as usize);
+                                    $dst.0[$lane] = s0 as i16;
+                                    $dst.1[$lane] = l0;
+                                    $dst.2[$lane] = r0v;
+                                    $dst.3[$lane] = r0;
+                                }};
+                            }
+                            // Reuse macro with tuple refs via local mutable bindings
+                            let mut lo = (&mut sa, &mut la, &mut ra, &mut r0a);
+                            let mut hi = (&mut sa2, &mut la2, &mut ra2, &mut r0a2);
+                            init_map!(lo, 0, 0);
+                            init_map!(lo, 1, 1);
+                            init_map!(lo, 2, 2);
+                            init_map!(lo, 3, 3);
+                            init_map!(lo, 4, 4);
+                            init_map!(lo, 5, 5);
+                            init_map!(lo, 7, 7);
+                            init_map!(hi, 0, 8);
+                            init_map!(hi, 1, 9);
+                            init_map!(hi, 2, 10);
+                            rm_cache.s = vld1q_s16(sa.as_ptr());
+                            rm_cache.l = vld1q_u16(la.as_ptr());
+                            rm_cache.r = vld1q_u16(ra.as_ptr());
+                            rm_cache.r0 = vld1q_u16(r0a.as_ptr());
+                            rm_cache.s_hi = vld1q_s16(sa2.as_ptr());
+                            rm_cache.l_hi = vld1q_u16(la2.as_ptr());
+                            rm_cache.r_hi = vld1q_u16(ra2.as_ptr());
+                            rm_cache.r0_hi = vld1q_u16(r0a2.as_ptr());
+                            upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
+                            upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
+                        } else {
+                            upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
+                            upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
+                        }
+                        if BP < 7 {
+                            flat_rm_large_advance(
+                                rm_cache,
+                                rm_base_l,
+                                enc_bit,
+                                64u16 >> BP,
+                            );
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        rm_upper_lane!(0);
+                        rm_upper_lane!(1);
+                        rm_upper_lane!(2);
+                        rm_upper_lane!(3);
+                        rm_upper_lane!(4);
+                        rm_upper_lane!(5);
+                        rm_upper_lane!(7);
+                        rm_upper_lane!(8);
+                        rm_upper_lane!(9);
+                        rm_upper_lane!(10);
                     }
                 } else if ext {
                     #[cfg(target_arch = "aarch64")]
@@ -6288,7 +6261,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     vmovl_u16(vget_low_u16(upper_lo)),
                     vmovl_u16(vget_high_u16(upper_lo)),
                 );
-                if CACHED {
+                if CACHED && !SMALL {
                     rm_cache.upper_lo = upper_lo;
                     rm_cache.upper_hi = upper_hi;
                 }
@@ -6321,7 +6294,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     *inp.add(rm_base) = st!(vgetq_lane_s32::<0>(p0i));
                     *inp.add(rm_base + 1) = st!(vgetq_lane_s32::<1>(p0i));
                     *inp.add(rm_base + 2) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(rm_base + 3) = st!(vgetq_lane_s32::<3>(p0i));
                     *inp.add(rm_base + 4) = st!(vgetq_lane_s32::<0>(p1i));
                     *inp.add(rm_base + 6) = st!(vgetq_lane_s32::<1>(p1i));
                 } else {
@@ -6419,7 +6391,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 }
                 unsafe {
                     if SMALL {
-                        for a in 0..5usize {
+                        for a in [0usize, 1, 2, 4] {
                             *self.inputs.get_unchecked_mut(rm_base + a) = st!(pvals[a]);
                         }
                         *self.inputs.get_unchecked_mut(rm_base + 6) = st!(pvals[5]);
@@ -6512,6 +6484,28 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 out_sel = shifted | tile_q;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        macro_rules! update_cached_rm_mass {
+            ($bit:expr) => {{
+                if BP < 7 {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let mask = vdupq_n_u32(0u32.wrapping_sub($bit));
+                        let u0 = vmovl_u16(vget_low_u16(upper_lo));
+                        let u1 = vmovl_u16(vget_high_u16(upper_lo));
+                        let m0 = rm_cache.mass[0];
+                        let m1 = rm_cache.mass[1];
+                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                        if ext {
+                            let u2 = vmovl_u16(vget_low_u16(upper_hi));
+                            let m2 = rm_cache.mass[2];
+                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                        }
+                    }
+                }
+            }};
+        }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL {
             if !FUSED && !CACHED {
@@ -6601,6 +6595,8 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     sh,
                     unsafe { dec.unwrap_unchecked() },
                 );
+                #[cfg(target_arch = "aarch64")]
+                update_cached_rm_mass!(bit);
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
                     bit,
@@ -6762,12 +6758,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
             if CACHED {
-                let s2 = unsafe {
-                    self.mixer_pred
-                        .as_mut()
-                        .unwrap_unchecked()
-                        .bump_use_count_lr_large_at(sel2)
-                };
+                let s2 = Mixer::bump_use_count_lr_large_ptr(mix_cache.uses2, sel2);
                 let bit = Mixer::decode_update_three_n24_n8::<BP>(
                     p1,
                     p2,
@@ -6908,6 +6899,11 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
         let target = bit as i32 * 65535;
         let ext = EXT;
         let extra_on = EXTRA;
+        if CACHED && BP < 6 {
+            self.prefetch_decode_next_both::<SMALL, EXTRA, EXT>(
+                next_prefix, BP as u32 + 2, ptrs,
+            );
+        }
         {
             let idx = state.idx.as_ptr();
             let idx5 = state.ctx5_idx;
@@ -6985,7 +6981,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
             unsafe {
                 use std::arch::aarch64::*;
                 if CACHED {
-                    if BP < 7 {
+                    if !SMALL && BP < 7 {
                         let cache = rm_cache;
                         let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
                         let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
@@ -7213,8 +7209,10 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                             use std::arch::aarch64::*;
                             macro_rules! pf_ptr {
                                 ($p:expr, $idx:expr) => {{
-                                    let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    if !FUSED && !CACHED {
+                                        let ptr = ($p as *const u16).add($idx) as *const u32;
+                                        crate::tables::prefetch_l1_ptr_nomem(ptr);
+                                    }
                                 }};
                             }
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
@@ -7405,6 +7403,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     .unwrap_unchecked()
                     .row_base_ptr()
                     .add((ch_shift | tile_q) * 4),
+                uses2: std::ptr::null_mut(),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7428,6 +7427,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     .unwrap_unchecked()
                     .row_base_ptr()
                     .add((ch_shift | tile_q) * 4),
+                uses2: std::ptr::null_mut(),
             }
         }
     }
@@ -7454,10 +7454,9 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                     .row_base_ptr();
             } else {
                 cache.m1_base = self.mixer.row_base_ptr();
-                cache.m2_row = self
-                    .mixer_pred
-                    .as_ref()
-                    .unwrap_unchecked()
+                let mp = self.mixer_pred.as_ref().unwrap_unchecked();
+                cache.uses2 = mp.uses_raw_ptr();
+                cache.m2_row = mp
                     .row_base_ptr()
                     .add(self.sel2_base * 24);
                 #[cfg(target_arch = "aarch64")]
@@ -7511,6 +7510,14 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 ],
                 upper_lo: vdupq_n_u16(0),
                 upper_hi: vdupq_n_u16(0),
+                s: vdupq_n_s16(0),
+                l: vdupq_n_u16(0),
+                r: vdupq_n_u16(0),
+                r0: vdupq_n_u16(0),
+                s_hi: vdupq_n_s16(0),
+                l_hi: vdupq_n_u16(0),
+                r_hi: vdupq_n_u16(0),
+                r0_hi: vdupq_n_u16(0),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7554,6 +7561,14 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 },
                 upper_lo: vdupq_n_u16(0),
                 upper_hi: vdupq_n_u16(0),
+                s: vdupq_n_s16(0),
+                l: vdupq_n_u16(0),
+                r: vdupq_n_u16(0),
+                r0: vdupq_n_u16(0),
+                s_hi: vdupq_n_s16(0),
+                l_hi: vdupq_n_u16(0),
+                r_hi: vdupq_n_u16(0),
+                r0_hi: vdupq_n_u16(0),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7891,7 +7906,6 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_upd_small!(0, vgetq_lane_u32::<0>(r0));
                         rm_upd_small!(1, vgetq_lane_u32::<1>(r0));
                         rm_upd_small!(2, vgetq_lane_u32::<2>(r0));
-                        rm_upd_small!(3, vgetq_lane_u32::<3>(r0));
                         rm_upd_small!(4, vgetq_lane_u32::<0>(r1));
                         rm_upd_small!(5, vgetq_lane_u32::<1>(r1));
                     }
@@ -7917,7 +7931,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                         rm_end_small!(0, 0, true);
                         rm_end_small!(1, 1, true);
                         rm_end_small!(2, 2, true);
-                        rm_end_small!(3, 3, true);
+                        rm_end_small!(3, 3, false);
                         rm_end_small!(4, 4, true);
                         rm_end_small!(5, 6, true);
                     } else {
@@ -8057,7 +8071,7 @@ let slots = self.tile14_w.len() / TILE14_B_LEN;
                 let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
                 let idx = slot * TILE14_STRIDE + cnt;
                 *self.tile14_t_buf.as_mut_ptr().add(idx) =
-                    flat_s(byte as i32 - self.tile14_cur_t);
+                    flat_s(byte as i32 - self.tile14_cur_t) as i8;
                 *self.tile14_row_cnt.as_mut_ptr().add(slot) = (cnt + 1) as u8;
             }
         }

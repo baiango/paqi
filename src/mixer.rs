@@ -446,6 +446,45 @@ type Row24Cache = [std::arch::aarch64::int32x4_t; 6];
 type Row24Cache = [i32; 1];
 
 impl Mixer {
+    #[inline(always)]
+    pub fn uses_raw_ptr(&self) -> *mut u16 {
+        self.uses.as_ptr() as *mut u16
+    }
+
+    #[inline(always)]
+    pub fn bump_use_count_lr_large_ptr(uses: *mut u16, sel: usize) -> u32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let c: u32;
+            let sh: u32;
+            core::arch::asm!(
+                "ldrh {c:w}, [{p}, {i}, lsl #1]",
+                "cmp {c:w}, #8192",
+                "csinc {c:w}, {c:w}, {c:w}, hi",
+                "strh {c:w}, [{p}, {i}, lsl #1]",
+                "mov {sh:w}, #11",
+                "csinc {sh:w}, {sh:w}, {sh:w}, lo",
+                "cmp {c:w}, #1280",
+                "csinc {sh:w}, {sh:w}, {sh:w}, ls",
+                c = out(reg) c,
+                sh = out(reg) sh,
+                p = in(reg) uses,
+                i = in(reg) sel,
+                options(nostack)
+            );
+            sh
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let c = uses.add(sel);
+            if *c < 8193 {
+                *c += 1;
+            }
+            let u = *c as u16;
+            if u <= 1280 { 11 } else if u <= 8192 { 12 } else { 13 }
+        }
+    }
+
     /// Decode-fused small mixer chain: two width-16 gates and the width-5
     /// output gate. The bit is decoded after the output probability and all
     /// weight rows are updated in place without reloading them.
@@ -486,22 +525,28 @@ impl Mixer {
             let x3lo = vget_low_s32(x3);
             let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
             let mut va1 = vmull_high_s32(wa0, x0);
+            let mut va2 = vmull_s32(vget_low_s32(wa1), x1lo);
+            let mut va3 = vmull_high_s32(wa1, x1);
             let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
             let mut vb1 = vmull_high_s32(wb0, x0);
-            va0 = vmlal_s32(va0, vget_low_s32(wa1), x1lo);
-            va1 = vmlal_high_s32(va1, wa1, x1);
-            vb0 = vmlal_s32(vb0, vget_low_s32(wb1), x1lo);
-            vb1 = vmlal_high_s32(vb1, wb1, x1);
+            let mut vb2 = vmull_s32(vget_low_s32(wb1), x1lo);
+            let mut vb3 = vmull_high_s32(wb1, x1);
             va0 = vmlal_s32(va0, vget_low_s32(wa2), x2lo);
             va1 = vmlal_high_s32(va1, wa2, x2);
+            va2 = vmlal_s32(va2, vget_low_s32(wa3), x3lo);
+            va3 = vmlal_high_s32(va3, wa3, x3);
             vb0 = vmlal_s32(vb0, vget_low_s32(wb2), x2lo);
             vb1 = vmlal_high_s32(vb1, wb2, x2);
-            va0 = vmlal_s32(va0, vget_low_s32(wa3), x3lo);
-            va1 = vmlal_high_s32(va1, wa3, x3);
-            vb0 = vmlal_s32(vb0, vget_low_s32(wb3), x3lo);
-            vb1 = vmlal_high_s32(vb1, wb3, x3);
-            let dota = vaddvq_s64(vaddq_s64(va0, va1));
-            let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
+            vb2 = vmlal_s32(vb2, vget_low_s32(wb3), x3lo);
+            vb3 = vmlal_high_s32(vb3, wb3, x3);
+            let dota = vaddvq_s64(vaddq_s64(
+                vaddq_s64(va0, va1),
+                vaddq_s64(va2, va3),
+            ));
+            let dotb = vaddvq_s64(vaddq_s64(
+                vaddq_s64(vb0, vb1),
+                vaddq_s64(vb2, vb3),
+            ));
             let pra = squash_at(squash, (dota >> 16) as i32);
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let l0 = *stretch.get_unchecked(pra as usize) as i32;
@@ -697,10 +742,7 @@ impl Mixer {
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
-                vst1q_s32(
-                    pout,
-                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
-                );
+                vst1q_s32(pout, vsraq_n_s32::<13>(wout0, vmulq_s32(verr, xout0)));
                 bit
             } else {
                 let mut xout0 = vdupq_n_s32(0);
@@ -715,10 +757,7 @@ impl Mixer {
                 let bit = dec.decode(p as u32);
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
-                vst1q_s32(
-                    pout,
-                    vaddq_s32(wout0, vshrq_n_s32::<13>(vmulq_s32(verr, xout0))),
-                );
+                vst1q_s32(pout, vsraq_n_s32::<13>(wout0, vmulq_s32(verr, xout0)));
                 bit
             };
             let target = bit as i32 * 4096;
@@ -2847,22 +2886,28 @@ impl Mixer {
             let wb3 = vld1q_s32(pb.add(12));
             let mut va0 = vmull_s32(vget_low_s32(wa0), x0lo);
             let mut va1 = vmull_high_s32(wa0, x0);
+            let mut va2 = vmull_s32(vget_low_s32(wa1), x1lo);
+            let mut va3 = vmull_high_s32(wa1, x1);
             let mut vb0 = vmull_s32(vget_low_s32(wb0), x0lo);
             let mut vb1 = vmull_high_s32(wb0, x0);
-            va0 = vmlal_s32(va0, vget_low_s32(wa1), x1lo);
-            va1 = vmlal_high_s32(va1, wa1, x1);
-            vb0 = vmlal_s32(vb0, vget_low_s32(wb1), x1lo);
-            vb1 = vmlal_high_s32(vb1, wb1, x1);
+            let mut vb2 = vmull_s32(vget_low_s32(wb1), x1lo);
+            let mut vb3 = vmull_high_s32(wb1, x1);
             va0 = vmlal_s32(va0, vget_low_s32(wa2), x2lo);
             va1 = vmlal_high_s32(va1, wa2, x2);
+            va2 = vmlal_s32(va2, vget_low_s32(wa3), x3lo);
+            va3 = vmlal_high_s32(va3, wa3, x3);
             vb0 = vmlal_s32(vb0, vget_low_s32(wb2), x2lo);
             vb1 = vmlal_high_s32(vb1, wb2, x2);
-            va0 = vmlal_s32(va0, vget_low_s32(wa3), x3lo);
-            va1 = vmlal_high_s32(va1, wa3, x3);
-            vb0 = vmlal_s32(vb0, vget_low_s32(wb3), x3lo);
-            vb1 = vmlal_high_s32(vb1, wb3, x3);
-            let dota = vaddvq_s64(vaddq_s64(va0, va1));
-            let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
+            vb2 = vmlal_s32(vb2, vget_low_s32(wb3), x3lo);
+            vb3 = vmlal_high_s32(vb3, wb3, x3);
+            let dota = vaddvq_s64(vaddq_s64(
+                vaddq_s64(va0, va1),
+                vaddq_s64(va2, va3),
+            ));
+            let dotb = vaddvq_s64(vaddq_s64(
+                vaddq_s64(vb0, vb1),
+                vaddq_s64(vb2, vb3),
+            ));
             let pra = squash_at(squash, (dota >> 16) as i32);
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let target = bit as i32 * 4096;
