@@ -2341,6 +2341,85 @@ impl Mixer {
         }
     }
 
+    /// Fused width-8 output-mixer prediction and weight update.
+    #[inline(always)]
+    pub fn predict_update_n8_raw(
+        wp: *mut i32,
+        logits: &[i32],
+        bit: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = logits.as_ptr();
+            let w0 = vld1q_s32(wp);
+            let x0 = vld1q_s32(xp);
+            let w1 = vld1q_s32(wp.add(4));
+            let x1 = vld1q_s32(xp.add(4));
+            let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
+            a = vmlal_high_s32(a, w0, x0);
+            a = vmlal_s32(a, vget_low_s32(w1), vget_low_s32(x1));
+            a = vmlal_high_s32(a, w1, x1);
+            let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            let verr = vdupq_n_s32(err);
+            vst1q_s32(wp, vsraq_n_s32::<13>(w0, vmulq_s32(verr, x0)));
+            vst1q_s32(wp.add(4), vsraq_n_s32::<13>(w1, vmulq_s32(verr, x1)));
+            pr
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut dot = 0i64;
+            for i in 0..8usize {
+                dot += (*wp.add(i) as i64) * (logits[i] as i64);
+            }
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            for i in 0..8usize {
+                *wp.add(i) += (err * logits[i]) >> 13;
+            }
+            pr
+        }
+    }
+
+    /// Fused low-4-bit width-8 output-mixer prediction and weight update.
+    #[inline(always)]
+    pub fn predict_update_n8_lo4_raw(
+        wp: *mut i32,
+        logits: &[i32],
+        bit: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = logits.as_ptr();
+            let w0 = vld1q_s32(wp);
+            let x0 = vld1q_s32(xp);
+            let mut a = vmull_s32(vget_low_s32(w0), vget_low_s32(x0));
+            a = vmlal_high_s32(a, w0, x0);
+            let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            let verr = vdupq_n_s32(err);
+            vst1q_s32(wp, vsraq_n_s32::<13>(w0, vmulq_s32(verr, x0)));
+            pr
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut dot = 0i64;
+            for i in 0..4usize {
+                dot += (*wp.add(i) as i64) * (logits[i] as i64);
+            }
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            for i in 0..4usize {
+                *wp.add(i) += (err * logits[i]) >> 13;
+            }
+            pr
+        }
+    }
+
     /// Fused width-5 output-mixer prediction and weight update.
     #[inline(always)]
     pub fn predict_update_n5_raw(

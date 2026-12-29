@@ -5680,8 +5680,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(6) = self.flat_ext_logits[2];
                     *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
-                    self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n8_squash_at(mout_row, logits, squash)
+                    if FUSED {
+                        Mixer::predict_update_n8_raw(mout_row, logits, enc_bit, squash)
+                    } else {
+                        self.mixer_out.as_mut().unwrap_unchecked()
+                            .predict_n8_squash_at(mout_row, logits, squash)
+                    }
                 }
             } else {
                 unsafe {
@@ -5691,8 +5695,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(2) = l3;
                     *lp.add(3) = 0;
                     let logits = std::slice::from_raw_parts(lp, 4);
-                    self.mixer_out.as_mut().unwrap_unchecked()
-                        .predict_n8_lo4_squash_at(mout_row, logits, squash)
+                    if FUSED {
+                        Mixer::predict_update_n8_lo4_raw(mout_row, logits, enc_bit, squash)
+                    } else {
+                        self.mixer_out.as_mut().unwrap_unchecked()
+                            .predict_n8_lo4_squash_at(mout_row, logits, squash)
+                    }
                 }
             }
         }
@@ -6117,7 +6125,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
             );
         }
-        if !(SMALL && FUSED) {
+        if !FUSED {
             let logits = self.flat_logits.as_ptr();
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let sh = if SMALL {
