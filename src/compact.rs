@@ -5,8 +5,12 @@
 //! with round-to-nearest steps so the smaller field does not stall in a
 //! truncation dead zone.
 
-pub const SCHED_LARGE: [u8; 16] = [2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
-pub const SCHED_SMALL: [u8; 16] = [1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
+pub const SCHED_LARGE: [u8; 16] = [
+    254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 251,
+];
+pub const SCHED_SMALL: [u8; 16] = [
+    255, 255, 255, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 251,
+];
 
 pub struct Compact16 {
     slots: Vec<u16>,
@@ -177,7 +181,7 @@ impl Compact16 {
     pub fn update_alt2_value_sched(s: u16, bit: bool, sched: &[u8; 16]) -> u16 {
         let p = (s & 0x0fff) as i32;
         let n = (s >> 12) as u32;
-        let shift = sched[n as usize] as i32;
+        let shift = (sched[n as usize] as i8).unsigned_abs() as i32;
         let target = (bit as i32) * 4095;
         let round = 1 << (shift - 1);
         let np = (p + ((target - p + round) >> shift)) as u16;
@@ -215,12 +219,11 @@ impl Compact16 {
         let tbl = vld1q_u8(sched.as_ptr());
         let idx = vreinterpretq_u8_u16(n);
         let sh8 = vqtbl1q_u8(tbl, idx);
-        let shift_u = vandq_u16(vreinterpretq_u16_u8(sh8), vdupq_n_u16(0x00ff));
-        let shift_i = vreinterpretq_s16_u16(shift_u);
+        let shift_i = vreinterpretq_s16_u8(sh8);
         let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
         let pi = vreinterpretq_s16_u16(p);
         let diff = vsubq_s16(ti, pi);
-        let delta = vrshlq_s16(diff, vnegq_s16(shift_i));
+        let delta = vrshlq_s16(diff, shift_i);
         let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
         let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
         vorrq_u16(np, vshlq_n_u16::<12>(nn))
