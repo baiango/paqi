@@ -5013,31 +5013,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.out_fine_base += oo;
             self.out_coarse_base += oc;
         }
-        unsafe {
-            if SMALL {
-                let m3 = self.mixer3.as_ref().unwrap_unchecked();
-                m3.prefetch_uses(self.sel3_base);
-                m3.prefetch_row_16(self.sel3_base);
-                self.mixer.prefetch_uses(self.mix_gate);
-                let mout = self.mixer_out.as_ref().unwrap_unchecked();
-                mout.prefetch_use_count(self.out_coarse_base);
-                mout.prefetch_uses(self.out_coarse_base);
-                mout.prefetch_use_count(self.out_fine_base);
-                mout.prefetch_row_5(self.out_fine_base);
-                mout.prefetch_row_5((self.out_fine_base + 7).min(10239));
-            } else {
-                let mp = self.mixer_pred.as_ref().unwrap_unchecked();
-                mp.prefetch_uses(self.sel2_base);
-                mp.prefetch_row_24(self.sel2_base);
-                let m3 = self.mixer3.as_ref().unwrap_unchecked();
-                let mout = self.mixer_out.as_ref().unwrap_unchecked();
-                let base = (self.ch << 8) | 1;
-                let r3 = (base << 4) | ((self.left_byte as usize) >> 4);
-                let ro = (base << 4) | (((self.flat_tile_pred as usize) >> 4) & 15);
-                m3.prefetch_row_24(r3.min(m3.n_sets - 1));
-                mout.prefetch_row_8(ro.min(mout.n_sets - 1));
-            }
-        }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         let bm = self.big_mask as u32;
         if SMALL {
