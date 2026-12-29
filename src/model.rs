@@ -6437,7 +6437,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }};
                         }
-                        state.idx[0] = raw & ptrs.mask0;
+                        state.idx[0] = raw;
                         let i0 = veorq_u32(ptrs.dense_large_v, vps);
                         vst1q_u32(state.idx.as_mut_ptr().add(1), i0);
                         let i5 = ptrs.dense_h13 ^ ps;
