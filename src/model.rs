@@ -3848,6 +3848,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
     }
 
+    #[inline(always)]
+    pub fn start_byte_flat_full_c_flags<const C: usize, const SMALL: bool, const EXT: bool>(
+        &mut self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        interior: bool,
+        feat: bool,
+    ) {
+        if interior {
+            if feat {
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true>(
+                    img, x, y, C, 0,
+                )
+            } else {
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true>(
+                    img, x, y, C, 0,
+                )
+            }
+        } else {
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true>(
+                img, x, y, C, 0,
+            )
+        }
+    }
+
 
     #[inline(always)]
     pub fn start_byte_flat_full_c_dispatch(

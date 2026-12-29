@@ -1431,21 +1431,46 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_ptr();
-    for y in 0..h {
-        let row_off = y * w * 3;
-        for x in 0..w {
-            let px = row_off + x * 3;
-            macro_rules! encode_channel {
-                ($c:expr, $extra:expr) => {{
-                    let byte = unsafe { *samples.add(px + $c) as u8 };
-                    model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y);
-                    model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
-                    model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
-                }};
+    if SMALL {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                macro_rules! encode_channel {
+                    ($c:expr, $extra:expr) => {{
+                        let byte = unsafe { *samples.add(px + $c) as u8 };
+                        model.start_byte_flat_full_c::<$c, SMALL, EXT>(img, x, y);
+                        model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
+                        model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
+                    }};
+                }
+                encode_channel!(0, false);
+                encode_channel!(1, true);
+                encode_channel!(2, true);
             }
-            encode_channel!(0, false);
-            encode_channel!(1, true);
-            encode_channel!(2, true);
+        }
+    } else {
+        for y in 0..h {
+            let row_off = y * w * 3;
+            let row_interior = img.bits <= 8 && y >= 4;
+            for x in 0..w {
+                let px = row_off + x * 3;
+                let interior = row_interior && x >= 5 && x + 2 < w;
+                let feat = x + 9 < w;
+                macro_rules! encode_channel {
+                    ($c:expr, $extra:expr) => {{
+                        let byte = unsafe { *samples.add(px + $c) as u8 };
+                        model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
+                            img, x, y, interior, feat,
+                        );
+                        model.encode_flat_full_byte_fast::<SMALL, EXT, $extra>(enc, byte);
+                        model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
+                    }};
+                }
+                encode_channel!(0, false);
+                encode_channel!(1, true);
+                encode_channel!(2, true);
+            }
         }
     }
     Ok(())
