@@ -2290,7 +2290,6 @@ pub struct Model<
     flat_rm_bypass: bool,
     flat_ext_hashes: [u32; 4],
     flat_ext_idx: [u32; 4],
-    flat_ext_logits: [i32; 3],
     extra_ct: Vec<Compact16>,
     extra_masks: [u32; 4],
     extra_hashes: [u32; 4],
@@ -2532,7 +2531,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_bypass: false,
             flat_ext_hashes: [0; 4],
             flat_ext_idx: [0; 4],
-            flat_ext_logits: [0; 3],
             extra_ct,
             extra_masks,
             extra_hashes: [0; 4],
@@ -5121,6 +5119,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let prefix_byte = prefix & 255;
         let mut res_idx_cur = 0usize;
         let mut pd_idx_cur = 0usize;
+        let mut ext_logits = [0i32; 3];
         macro_rules! st {
             ($p:expr) => {
                 unsafe { *tbl.get_unchecked($p as usize) as i32 }
@@ -5156,8 +5155,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let idx = *self.flat_ext_idx.get_unchecked($e) as usize;
                         let p = *self.ext_ptrs.get_unchecked($e);
                         let slot = (*p.add(idx) & 0x0fff) as usize;
-                        *self.flat_ext_logits.get_unchecked_mut($e) =
-                            *tblp.get_unchecked(slot) as i32;
+                        ext_logits[$e] = *tblp.get_unchecked(slot) as i32;
                     }};
                 }
                 ext_lane_get!(0);
@@ -5569,9 +5567,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let logits = [
                         st!(pr_a),
                         st!(pr_b),
-                        self.flat_ext_logits[0],
-                        self.flat_ext_logits[1],
-                        self.flat_ext_logits[2],
+                        ext_logits[0],
+                        ext_logits[1],
+                        ext_logits[2],
                     ];
                     Mixer::predict_update_n5_raw(
                         mout_row, &logits, enc_bit, sh, squash,
@@ -5588,9 +5586,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let lp = self.flat_logits.as_mut_ptr();
                     *lp = st!(pr_a);
                     *lp.add(1) = st!(pr_b);
-                    *lp.add(2) = self.flat_ext_logits[0];
-                    *lp.add(3) = self.flat_ext_logits[1];
-                    *lp.add(4) = self.flat_ext_logits[2];
+                    *lp.add(2) = ext_logits[0];
+                    *lp.add(3) = ext_logits[1];
+                    *lp.add(4) = ext_logits[2];
                     let logits = std::slice::from_raw_parts(lp, 5);
                     self.mixer_out.as_mut().unwrap_unchecked()
                         .predict_n5_at(mout_row, logits, squash)
@@ -5681,9 +5679,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *lp.add(1) = l1;
                     *lp.add(2) = l3;
                     *lp.add(3) = 0;
-                    *lp.add(4) = self.flat_ext_logits[0];
-                    *lp.add(5) = self.flat_ext_logits[1];
-                    *lp.add(6) = self.flat_ext_logits[2];
+                    *lp.add(4) = ext_logits[0];
+                    *lp.add(5) = ext_logits[1];
+                    *lp.add(6) = ext_logits[2];
                     *lp.add(7) = 0;
                     let logits = std::slice::from_raw_parts(lp, 8);
                     if FUSED {
