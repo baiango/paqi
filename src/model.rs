@@ -4595,22 +4595,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
 
         self.ch = c.min(3);
-        self.extra_on = self.ch == 1 || self.ch == 2;
-        let gate_state = if AUX0 || aux == 0 {
-            let raw_high = if RGB3 || channels >= 3 {
-                self.src_cache.raw_high
+        if !RGB3 {
+            self.extra_on = self.ch == 1 || self.ch == 2;
+        }
+        let gate_state = if SMALL {
+            if AUX0 || aux == 0 {
+                let raw_high = if RGB3 || channels >= 3 {
+                    self.src_cache.raw_high
+                } else {
+                    activity >= 12
+                };
+                let t_high = act >= 2;
+                match (t_high, raw_high) {
+                    (false, false) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (true, true) => 3,
+                }
             } else {
-                activity >= 12
-            };
-            let t_high = act >= 2;
-            match (t_high, raw_high) {
-                (false, false) => 0,
-                (true, false) => 1,
-                (false, true) => 2,
-                (true, true) => 3,
+                act
             }
         } else {
-            act
+            0
         };
         {
             let ch_t = c.min(2);
@@ -5035,9 +5041,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.pd_ctx_a = 0;
         }
         self.left_byte = l as u8;
-        let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
-        let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
-        self.mix_gate = sel_base * 8;
+        let (gs, pst) = if SMALL {
+            let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+            let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
+            self.mix_gate = sel_base * 8;
+            ((sel_base >> 2) & 3, sel_base & 3)
+        } else {
+            (0, 0)
+        };
         {
             let act_u = act as usize;
             let dep0 = (activity == 0) as usize;
@@ -5058,8 +5069,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let act_sel = code >> 1;
             let dep_sel = code & 1;
-            let gs = (sel_base >> 2) & 3;
-            let pst = sel_base & 3;
             let mut orient_sel = orient as usize;
             if c == 1 && code == 0 && self.flat_blue_route != 0 {
                 orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
@@ -5131,15 +5140,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     * 2
                     + dep_sel)
                     * 8;
-            self.sel3_base = (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
-            let plat_sel = if SMALL { plateau as usize } else { (tp >> 2) & 3 };
-            let out_act = if SMALL { act_u } else { (tp >> 4) & 3 };
-            self.out_fine_base = ((((self.ch * 4 + gs) * 4 + out_act) * 4
-                + plat_sel)
-                * 4
-                + pst)
-                * 8;
-            self.out_coarse_base = (self.ch * 4 + 1) * 512;
+            if SMALL {
+                self.sel3_base =
+                    (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
+                let plat_sel = plateau as usize;
+                let out_act = act_u;
+                self.out_fine_base = ((((self.ch * 4 + gs) * 4 + out_act) * 4
+                    + plat_sel)
+                    * 4
+                    + pst)
+                    * 8;
+                self.out_coarse_base = (self.ch * 4 + 1) * 512;
+            }
         }
         if RGB3 || self.layout_channels == 3 {
             let raw_r_l = self.src_cache.l & 255;
@@ -5150,16 +5162,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 2
             };
-            let (om, o2, o3, oo, oc) = if c == 0 {
-                (gidx * 128, gidx * 4096, gidx * 128, gidx * 2048, 0)
+            if SMALL {
+                let (om, o2, o3, oo, oc) = if c == 0 {
+                    (gidx * 128, gidx * 4096, gidx * 128, gidx * 2048, 0)
+                } else {
+                    (256, 8192, 256, 4096, 4096)
+                };
+                self.mix_gate += om;
+                self.sel2_base += o2;
+                self.sel3_base += o3;
+                self.out_fine_base += oo;
+                self.out_coarse_base += oc;
+            } else if c == 0 {
+                self.sel2_base += gidx * 4096;
             } else {
-                (256, 8192, 256, 4096, 4096)
-            };
-            self.mix_gate += om;
-            self.sel2_base += o2;
-            self.sel3_base += o3;
-            self.out_fine_base += oo;
-            self.out_coarse_base += oc;
+                self.sel2_base += 8192;
+            }
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
@@ -5179,7 +5197,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             self.flat_tile_pred as u8
         };
-        if !(RGB3 && SMALL) {
+        if !RGB3 {
             self.prefix = 1;
             self.bitpos = 0;
         }
@@ -6448,7 +6466,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
     ) {
         let mut probs = [0u16; 8];
-        let mut prefix = if SMALL { 1 } else { self.prefix };
+        let mut prefix = 1;
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
