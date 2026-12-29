@@ -2677,9 +2677,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (i, c) in compact_tables.iter().enumerate() {
             flat_masks[i] = c.mask() as u32;
         }
-        let flat_ext16: Vec<Compact16> = (0..3)
-            .map(|_| Compact16::new_sched((cap.min(23) + 1).min(24), sched))
-            .collect();
+        let flat_ext16: Vec<Compact16> = if small28 {
+            (0..3)
+                .map(|_| Compact16::new_sched((cap.min(23) + 1).min(24), sched))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut flat_ext_masks = [0u32; 4];
         for (e, c) in flat_ext16.iter().enumerate() {
             flat_ext_masks[e] = c.mask() as u32;
@@ -2745,12 +2749,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             m
         } else {
-            let mut m = Mixer::with_lr_scaled(8, 3, 16384, 13);
+            let mut m = Mixer::with_lr_scaled(4, 3, 16384, 13);
             m.set_lane_val(3, 0);
-            m.set_lane_val(7, 0);
-            for lane in 4..7 {
-                m.set_lane_val(lane, 2048);
-            }
             m
         };
         let mut active_ctx = [0u8; NM];
@@ -4312,6 +4312,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             (0, 0, 0)
         };
         let bm = self.big_mask as u32;
+        if SMALL {
         self.flat_ext_hashes[0] = (if has_prev {
             mix2(
                 mix2(salt ^ 0x1111_0001, l),
@@ -4362,6 +4363,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             mix2(salt ^ 0x1000_0067, key)
         }) & bm;
+        } else {
+            self.flat_ext_hashes = [0; 4];
+        }
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
         if c == 0 {
@@ -5544,7 +5548,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if bitpos >= 4 {
+        if SMALL && bitpos >= 4 {
             unsafe {
                 macro_rules! ext_lane_get {
                     ($e:expr) => {{
@@ -6008,9 +6012,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (a.abs().wrapping_mul(a) >> 11).clamp(-512, 512);
             }
         } else {
-            let a = unsafe { *self.inputs.get_unchecked(16) };
+            let a = unsafe { *self.inputs.get_unchecked(0) };
             unsafe {
-                *self.inputs.get_unchecked_mut(15) = a.clamp(-384, 384);
+                *self.inputs.get_unchecked_mut(15) = a.clamp(-512, 512);
             }
         }
         let bit = bitpos as usize;
@@ -6256,10 +6260,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m3_row = p3;
             }
             let mout_row = if FUSED || CACHED {
-                unsafe { mix_cache.mout_base.add((prefix as usize) * 128) }
+                unsafe { mix_cache.mout_base.add((prefix as usize) * 64) }
             } else {
                 unsafe {
-                    self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 8)
+                    self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 4)
                 }
             };
             if !FUSED && !CACHED {
@@ -6295,7 +6299,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     p3,
                     mout_row,
                     view,
-                    &ext_logits,
                     tbl,
                     squash,
                     s2,
@@ -6370,8 +6373,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if bitpos >= 4 {
                     if FUSED {
                         Mixer::predict_update_n8_raw(
-                            mout_row, l0, l1, l3, ext_logits[0], ext_logits[1],
-                            ext_logits[2], enc_bit, squash,
+                            mout_row, l0, l1, l3, enc_bit, squash,
                         )
                     } else {
                         unsafe {
@@ -6379,12 +6381,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *lp = l0;
                             *lp.add(1) = l1;
                             *lp.add(2) = l3;
-                            *lp.add(4) = ext_logits[0];
-                            *lp.add(5) = ext_logits[1];
-                            *lp.add(6) = ext_logits[2];
-                            let logits = std::slice::from_raw_parts(lp, 8);
+                            *lp.add(3) = l1.clamp(-256, 256);
+                            let logits = std::slice::from_raw_parts(lp, 4);
                             self.mixer_out.as_mut().unwrap_unchecked()
-                                .predict_n8_squash_at(mout_row, logits, squash)
+                                .predict_n4_squash_at(mout_row, logits, squash)
                         }
                     }
                 } else if FUSED {
@@ -6397,9 +6397,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *lp = l0;
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
+                        *lp.add(3) = l1.clamp(-448, 448);
                         let logits = std::slice::from_raw_parts(lp, 4);
                         self.mixer_out.as_mut().unwrap_unchecked()
-                            .predict_n8_lo4_squash_at(mout_row, logits, squash)
+                            .predict_n4_squash_at(mout_row, logits, squash)
                     }
                 }
             }
@@ -6580,41 +6581,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if !SMALL {
-            if bitpos >= 4 {
-                let target12 = (bit * 4095) as u16;
-                let ext = ptrs.ext.as_ptr();
-                let extra = ptrs.extra.as_ptr();
-                if extra_on {
-                    unsafe {
-                        Compact16::update_alt2_six_ptrs(
-                            extra,
-                            ext,
-                            state.extra_idx.as_ptr(),
-                            state.ext_idx.as_ptr(),
-                            target12,
-                            &crate::compact::SCHED_LARGE,
-                        );
-                    }
-                } else {
-                    unsafe {
-                        Compact16::update_alt2_three_ptrs(
-                            ext,
-                            state.ext_idx.as_ptr(),
-                            target12,
-                            &crate::compact::SCHED_LARGE,
-                        );
-                    }
-                }
-            } else if extra_on {
-                unsafe {
-                    Compact16::update_alt2_three_ptrs(
-                        ptrs.extra.as_ptr(),
-                        state.extra_idx.as_ptr(),
-                        (bit * 4095) as u16,
-                        &crate::compact::SCHED_LARGE,
-                    );
-                }
+        if !SMALL && extra_on {
+            unsafe {
+                Compact16::update_alt2_three_ptrs(
+                    ptrs.extra.as_ptr(),
+                    state.extra_idx.as_ptr(),
+                    (bit * 4095) as u16,
+                    &crate::compact::SCHED_LARGE,
+                );
             }
         }
         if bitpos < 7 {
@@ -6752,32 +6726,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx5 = (ptrs.ctx5_hash ^ ps) as usize;
                     state.ctx5_idx = idx5;
                     crate::tables::prefetch_l1_ptr_nomem(ptrs.c5.add(idx5) as *const u32);
-                    if next_bit >= 4 {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            use std::arch::aarch64::*;
-                            macro_rules! pf_ptr {
-                                ($p:expr, $idx:expr) => {{
-                                    let ptr = ($p as *const u16).add($idx) as *const u32;
-                                    crate::tables::prefetch_l1_ptr_nomem(ptr);
-                                }};
-                            }
-                            let h = ptrs.flat_ext_hashes_v;
-                            let ix = veorq_u32(h, vps);
-                            vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
-                            pf_slot!(*ptrs.ext.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
-                            pf_slot!(*ptrs.ext.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
-                            pf_slot!(*ptrs.ext.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            for e in 0..3usize {
-                                let idx = ((self.flat_ext_hashes[e] ^ ps) & self.flat_ext_masks[e]) as usize;
-                                state.ext_idx[e] = idx as u32;
-                                pf_slot!(*ptrs.ext.get_unchecked(e), idx);
-                            }
-                        }
-                    }
                     if EXTRA {
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -6897,14 +6845,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
                     mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
                 }
-            } else if bitpos >= 4 {
-                let slice = unsafe { std::slice::from_raw_parts(logits, 8) };
-                let wp = self.mout_row;
-                mout.update_n8_shift_at(wp, bit, slice, sh);
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
                 let wp = self.mout_row;
-                mout.update_n8_lo4_shift_at(wp, bit, slice, sh);
+                mout.update_n4_shift_at(wp, bit, slice, sh);
             }
         }
     }
@@ -6979,7 +6923,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 8),
+                    .add((ch_shift | tile_q) * 4),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -7002,7 +6946,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 8),
+                    .add((ch_shift | tile_q) * 4),
             }
         }
     }
@@ -7062,7 +7006,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 8);
+                    .add((ch_shift | tile_q) * 4);
             }
         }
         cache
