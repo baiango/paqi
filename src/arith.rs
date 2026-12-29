@@ -53,10 +53,15 @@ impl Encoder {
             } else {
                 x1 = xmid + 1;
             }
-            while (x1 ^ x2) < (1 << 24) {
-                self.out.push((x2 >> 24) as u8);
-                x1 <<= 8;
-                x2 = (x2 << 8) | 255;
+            if (x1 ^ x2) < (1 << 24) {
+                loop {
+                    self.out.push((x2 >> 24) as u8);
+                    x1 <<= 8;
+                    x2 = (x2 << 8) | 255;
+                    if (x1 ^ x2) >= (1 << 24) {
+                        break;
+                    }
+                }
             }
         }
         self.x1 = x1;
