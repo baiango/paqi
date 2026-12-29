@@ -2287,6 +2287,25 @@ impl Default for SourceCache {
     }
 }
 
+/// Cached compact-table pointers for the fused flat-top5 byte loop. The
+/// underlying tables are fixed for the whole image, so the pointer arrays do
+/// not need to be reloaded from `Model` on every bit step.
+struct FlatTablePtrs {
+    ct: [*mut u16; 6],
+    ext: [*mut u16; 3],
+    extra: [*mut u16; 3],
+    c5: *mut u16,
+    ctxa: *mut u16,
+}
+
+/// Per-byte context indices carried in locals across the fused bit steps.
+struct FlatBitState {
+    idx: [u32; 8],
+    ext_idx: [u32; 4],
+    extra_idx: [u32; 4],
+    ctx5_idx: usize,
+}
+
 pub struct Model<
     const NM: usize = N_MODELS_V11,
     const NP: usize = N_PRED_EXPERTS_V14,
@@ -2340,7 +2359,6 @@ pub struct Model<
     out_fine_base: usize,
     out_coarse_base: usize,
     flat_logits: [i32; 8],
-    ct_ptrs: [*const u16; 6],
     ext_ptrs: [*const u16; 3],
     extra_ptrs: [*const u16; 3],
     ct_mut_ptrs: [*mut u16; 6],
@@ -2471,10 +2489,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut compact_tables = compact_tables;
         let mut flat_ext16 = flat_ext16;
         let mut extra_ct = extra_ct;
-        let mut ct_ptrs = [std::ptr::null::<u16>(); 6];
         let mut ct_mut_ptrs = [std::ptr::null_mut::<u16>(); 6];
         for (i, c) in compact_tables.iter_mut().enumerate() {
-            ct_ptrs[i] = c.slots_ptr();
             ct_mut_ptrs[i] = c.slots_ptr_mut();
         }
         let mut ext_ptrs = [std::ptr::null::<u16>(); 3];
@@ -2580,7 +2596,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             out_fine_base: 0,
             out_coarse_base: 0,
             flat_logits: [0; 8],
-            ct_ptrs,
             ext_ptrs,
             extra_ptrs,
             ct_mut_ptrs,
@@ -5202,10 +5217,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         left_hi: usize,
         tile_q: usize,
         sel2_base: usize,
-        c5_slots: *const u16,
+        state: &mut FlatBitState,
+        ptrs: &FlatTablePtrs,
         c5_mask: usize,
-        ct_ptrs: [*const u16; 6],
-        idx_ptr: *mut u32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
@@ -5213,6 +5227,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tbl = tbl;
         let prefix_byte = prefix & 255;
         let mut res_idx_cur = 0usize;
+        let mut res_raw_cur = 0u32;
         let mut pd_idx_cur = 0usize;
         let mut ext_logits = [0i32; 3];
         macro_rules! st {
@@ -5222,22 +5237,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         {
             unsafe {
-                let p0 = *ct_ptrs.get_unchecked(0);
-                let idx0 = if SMALL {
-                    *idx_ptr.add(0)
-                } else {
-                    *self.idx.get_unchecked(0)
-                } as usize;
+                let p0 = *ptrs.ct.get_unchecked(0);
+                let idx0 = *state.idx.get_unchecked(0) as usize;
                 let slot0 = (*p0.add(idx0) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(0) = *tblp.get_unchecked(slot0) as i32;
                 macro_rules! ct_lane_get {
                     ($a:expr) => {{
-                        let idx = if SMALL {
-                            *idx_ptr.add($a)
-                        } else {
-                            *self.idx.get_unchecked($a)
-                        } as usize;
-                        let p = *ct_ptrs.get_unchecked($a);
+                        let idx = *state.idx.get_unchecked($a) as usize;
+                        let p = *ptrs.ct.get_unchecked($a);
                         let slot = (*p.add(idx) & 0x0fff) as usize;
                         *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
                     }};
@@ -5255,8 +5262,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 macro_rules! ext_lane_get {
                     ($e:expr) => {{
-                        let idx = *self.flat_ext_idx.get_unchecked($e) as usize;
-                        let p = *self.ext_ptrs.get_unchecked($e);
+                        let idx = *state.ext_idx.get_unchecked($e) as usize;
+                        let p = *ptrs.ext.get_unchecked($e);
                         let slot = (*p.add(idx) & 0x0fff) as usize;
                         ext_logits[$e] = *tblp.get_unchecked(slot) as i32;
                     }};
@@ -5267,8 +5274,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if !SMALL {
-            let idx5 = self.flat_ctx5_idx;
-            let raw5 = unsafe { (*c5_slots.add(idx5) & 0x0fff) as usize };
+            let idx5 = state.ctx5_idx;
+            let raw5 = unsafe { (*ptrs.c5.add(idx5) & 0x0fff) as usize };
             unsafe {
                 *self.inputs.get_unchecked_mut(6) =
                     *tblp.get_unchecked(raw5) as i32;
@@ -5288,7 +5295,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
             let idx = (res_base | ((bitpos as usize) << 7) | bin) & 4095;
             let raw = unsafe {
-                let p16 = *res_slots.add(idx) & 0xffff;
+                let s = *res_slots.add(idx);
+                res_raw_cur = s;
+                let p16 = s & 0xffff;
                 ((p16 + 8) >> 4) as usize
             };
             res_idx_cur = idx;
@@ -5591,15 +5600,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if EXTRA {
             unsafe {
                 if SMALL {
-                    let idx = *self.extra_idx.get_unchecked(0) as usize;
-                    let p = *self.extra_ptrs.get_unchecked(0);
+                    let idx = *state.extra_idx.get_unchecked(0) as usize;
+                    let p = *ptrs.extra.get_unchecked(0);
                     let slot = (*p.add(idx) & 0x0fff) as usize;
                     *self.inputs.get_unchecked_mut(extra_base + 1) =
                         *tblp.get_unchecked(slot) as i32;
                 } else {
                     for e in 0..3usize {
-                        let idx = *self.extra_idx.get_unchecked(e) as usize;
-                        let p = *self.extra_ptrs.get_unchecked(e);
+                        let idx = *state.extra_idx.get_unchecked(e) as usize;
+                        let p = *ptrs.extra.get_unchecked(e);
                         let slot = (*p.add(idx) & 0x0fff) as usize;
                         *self.inputs.get_unchecked_mut(extra_base + e) =
                             *tblp.get_unchecked(slot) as i32;
@@ -5620,7 +5629,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if !FUSED {
                     self.pd_idx_a = idx_a;
                 }
-                let raw_a = (*self.ctx_a_slots_ptr.add(idx_a) & 0x0fff) as usize;
+                let raw_a = (*ptrs.ctxa.add(idx_a) & 0x0fff) as usize;
                 *self.inputs.get_unchecked_mut(23) = *tblp.get_unchecked(raw_a) as i32;
             }
         } else if !SMALL {
@@ -5685,13 +5694,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     bitpos,
                     next_prefix,
                     res_idx_cur,
+                    res_raw_cur,
                     pd_idx_cur,
                     res_slots,
                     res_upd,
-                    c5_slots,
+                    state,
+                    ptrs,
                     c5_mask,
-                    ct_ptrs,
-                    idx_ptr,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..16usize) };
@@ -5798,13 +5807,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     bitpos,
                     next_prefix,
                     res_idx_cur,
+                    res_raw_cur,
                     pd_idx_cur,
                     res_slots,
                     res_upd,
-                    c5_slots,
+                    state,
+                    ptrs,
                     c5_mask,
-                    ct_ptrs,
-                    idx_ptr,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..24usize) };
@@ -5881,32 +5890,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bitpos: u32,
         next_prefix: u32,
         res_idx: usize,
+        res_raw: u32,
         pd_idx_a: usize,
         res_slots: *mut u32,
         res_upd: *const u32,
-        c5_slots: *const u16,
+        state: &mut FlatBitState,
+        ptrs: &FlatTablePtrs,
         c5_mask: usize,
-        ct_ptrs: [*const u16; 6],
-        idx_ptr: *mut u32,
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
         let extra_on = EXTRA;
         {
-            let idx = if SMALL {
-                idx_ptr as *const u32
-            } else {
-                self.idx.as_ptr()
-            };
-            let idx5 = self.flat_ctx5_idx;
+            let idx = state.idx.as_ptr();
+            let idx5 = state.ctx5_idx;
             let target12 = (bit * 4095) as u16;
             if SMALL {
                 let sched = &crate::compact::SCHED_SMALL;
-                let ct = self.ct_mut_ptrs.as_ptr();
-                let ext = self.ext_mut_ptrs.as_ptr();
-                let extra = self.extra_mut_ptrs.as_ptr();
-                let ext_idx = self.flat_ext_idx.as_ptr();
-                let extra_idx = self.extra_idx.as_ptr();
+                let ct = ptrs.ct.as_ptr();
+                let ext = ptrs.ext.as_ptr();
+                let extra = ptrs.extra.as_ptr();
+                let ext_idx = state.ext_idx.as_ptr();
+                let extra_idx = state.extra_idx.as_ptr();
                 unsafe {
                     if bitpos >= 4 {
                         if extra_on {
@@ -5933,9 +5938,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             } else if ext {
-                let ct = self.ct_mut_ptrs.as_ptr();
-                let c5 = self.c5_slots_mut;
-                let ctxa = self.ctx_a_slots_mut;
+                let ct = ptrs.ct.as_ptr();
+                let c5 = ptrs.c5;
+                let ctxa = ptrs.ctxa;
                 unsafe {
                     Compact16::update_alt2_eight_ptrs(
                         ct,
@@ -5959,7 +5964,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let _ = target;
         unsafe {
             let idx = res_idx;
-            let s = *res_slots.add(idx);
+            let s = if FUSED { res_raw } else { *res_slots.add(idx) };
             let p = (s & 0xffff) as i32;
             let n = s >> 16;
             let word = *res_upd.add(n as usize);
@@ -6009,15 +6014,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             if bitpos >= 4 {
                 let target12 = (bit * 4095) as u16;
-                let ext = self.ext_mut_ptrs.as_ptr();
-                let extra = self.extra_mut_ptrs.as_ptr();
+                let ext = ptrs.ext.as_ptr();
+                let extra = ptrs.extra.as_ptr();
                 if extra_on {
                     unsafe {
                         Compact16::update_alt2_six_ptrs(
                             extra,
                             ext,
-                            self.extra_idx.as_ptr(),
-                            self.flat_ext_idx.as_ptr(),
+                            state.extra_idx.as_ptr(),
+                            state.ext_idx.as_ptr(),
                             target12,
                             &crate::compact::SCHED_LARGE,
                         );
@@ -6026,7 +6031,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     unsafe {
                         Compact16::update_alt2_three_ptrs(
                             ext,
-                            self.flat_ext_idx.as_ptr(),
+                            state.ext_idx.as_ptr(),
                             target12,
                             &crate::compact::SCHED_LARGE,
                         );
@@ -6035,8 +6040,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else if extra_on {
                 unsafe {
                     Compact16::update_alt2_three_ptrs(
-                        self.extra_mut_ptrs.as_ptr(),
-                        self.extra_idx.as_ptr(),
+                        ptrs.extra.as_ptr(),
+                        state.extra_idx.as_ptr(),
                         (bit * 4095) as u16,
                         &crate::compact::SCHED_LARGE,
                     );
@@ -6058,44 +6063,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }};
                     }
                     let idx0 = ((raw as u32) & mask0) as usize;
-                    *idx_ptr.add(0) = idx0 as u32;
+                    state.idx[0] = idx0 as u32;
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
                         let vps = vdupq_n_u32(ps);
                         let h = vld1q_u32(self.dense_hashes.as_ptr().add(1));
                         let ix = veorq_u32(h, vps);
-                        vst1q_u32(idx_ptr.add(1), ix);
+                        vst1q_u32(state.idx.as_mut_ptr().add(1), ix);
                         pf_ptr!(
-                            *ct_ptrs.get_unchecked(1),
+                            *ptrs.ct.get_unchecked(1),
                             vgetq_lane_u32::<0>(ix) as usize
                         );
                         pf_ptr!(
-                            *ct_ptrs.get_unchecked(2),
+                            *ptrs.ct.get_unchecked(2),
                             vgetq_lane_u32::<1>(ix) as usize
                         );
                         pf_ptr!(
-                            *ct_ptrs.get_unchecked(3),
+                            *ptrs.ct.get_unchecked(3),
                             vgetq_lane_u32::<2>(ix) as usize
                         );
                         pf_ptr!(
-                            *ct_ptrs.get_unchecked(4),
+                            *ptrs.ct.get_unchecked(4),
                             vgetq_lane_u32::<3>(ix) as usize
                         );
                         if next_bit >= 4 {
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
                             let ix = veorq_u32(h, vps);
-                            vst1q_u32(self.flat_ext_idx.as_mut_ptr(), ix);
+                            vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
                             pf_ptr!(
-                                *self.ext_ptrs.get_unchecked(0),
+                                *ptrs.ext.get_unchecked(0),
                                 vgetq_lane_u32::<0>(ix) as usize
                             );
                             pf_ptr!(
-                                *self.ext_ptrs.get_unchecked(1),
+                                *ptrs.ext.get_unchecked(1),
                                 vgetq_lane_u32::<1>(ix) as usize
                             );
                             pf_ptr!(
-                                *self.ext_ptrs.get_unchecked(2),
+                                *ptrs.ext.get_unchecked(2),
                                 vgetq_lane_u32::<2>(ix) as usize
                             );
                         }
@@ -6105,8 +6110,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         macro_rules! pf_ctx {
                             ($a:expr) => {{
                                 let idx = (*self.dense_hashes.get_unchecked($a) ^ ps) as usize;
-                                *idx_ptr.add($a) = idx as u32;
-                                pf_ptr!(*ct_ptrs.get_unchecked($a), idx);
+                                state.idx[$a] = idx as u32;
+                                pf_ptr!(*ptrs.ct.get_unchecked($a), idx);
                             }};
                         }
                         pf_ctx!(1);
@@ -6118,8 +6123,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 ($e:expr) => {{
                                     let idx =
                                         (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
-                                    *self.flat_ext_idx.get_unchecked_mut($e) = idx as u32;
-                                    pf_ptr!(*self.ext_ptrs.get_unchecked($e), idx);
+                                    state.ext_idx[$e] = idx as u32;
+                                    pf_ptr!(*ptrs.ext.get_unchecked($e), idx);
                                 }};
                             }
                             pf_ext16!(0);
@@ -6129,8 +6134,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     if EXTRA {
                         let idx = (self.extra_hashes[1] ^ ps) as usize;
-                        self.extra_idx[0] = idx as u32;
-                        pf_ptr!(*self.extra_ptrs.get_unchecked(0), idx);
+                        state.extra_idx[0] = idx as u32;
+                        pf_ptr!(*ptrs.extra.get_unchecked(0), idx);
                     }
                 }
             } else {
@@ -6159,27 +6164,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let h0 = vld1q_u32(self.dense_hashes.as_ptr());
                         let m0 = vld1q_u32(self.flat_masks.as_ptr());
                         let i0 = vandq_u32(veorq_u32(h0, vps), m0);
-                        vst1q_u32(self.idx.as_mut_ptr(), i0);
+                        vst1q_u32(state.idx.as_mut_ptr(), i0);
                         let h1 = vld1q_u32(self.dense_hashes.as_ptr().add(4));
                         let i1 = veorq_u32(h1, vps);
-                        vst1q_u32(self.idx.as_mut_ptr().add(4), i1);
-                        pf_slot!(*ct_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
-                        pf_slot!(*ct_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
-                        pf_slot!(*ct_ptrs.get_unchecked(3), vgetq_lane_u32::<3>(i0) as usize);
-                        pf_slot!(*ct_ptrs.get_unchecked(4), vgetq_lane_u32::<0>(i1) as usize);
-                        pf_slot!(*ct_ptrs.get_unchecked(5), vgetq_lane_u32::<1>(i1) as usize);
+                        vst1q_u32(state.idx.as_mut_ptr().add(4), i1);
+                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<1>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<2>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<3>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<0>(i1) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(5), vgetq_lane_u32::<1>(i1) as usize);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
                         for a in 0..6usize {
                             let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
-                            self.idx[a] = idx as u32;
-                            pf_slot!(*ct_ptrs.get_unchecked(a), idx);
+                            state.idx[a] = idx as u32;
+                            pf_slot!(*ptrs.ct.get_unchecked(a), idx);
                         }
                     }
                     let idx5 = (self.flat_ctx5_hash ^ ps) as usize;
-                    self.flat_ctx5_idx = idx5;
-                    crate::tables::prefetch_l1_ptr(c5_slots.add(idx5) as *const u32);
+                    state.ctx5_idx = idx5;
+                    crate::tables::prefetch_l1_ptr(ptrs.c5.add(idx5) as *const u32);
                     if next_bit >= 4 {
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -6192,17 +6197,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                             let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
                             let ix = veorq_u32(h, vps);
-                            vst1q_u32(self.flat_ext_idx.as_mut_ptr(), ix);
-                            pf_slot!(*self.ext_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
-                            pf_slot!(*self.ext_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
-                            pf_slot!(*self.ext_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
+                            vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
+                            pf_slot!(*ptrs.ext.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
+                            pf_slot!(*ptrs.ext.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
+                            pf_slot!(*ptrs.ext.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             for e in 0..3usize {
                                 let idx = ((self.flat_ext_hashes[e] ^ ps) & self.flat_ext_masks[e]) as usize;
-                                self.flat_ext_idx[e] = idx as u32;
-                                pf_slot!(*self.ext_ptrs.get_unchecked(e), idx);
+                                state.ext_idx[e] = idx as u32;
+                                pf_slot!(*ptrs.ext.get_unchecked(e), idx);
                             }
                         }
                     }
@@ -6218,17 +6223,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                             let h = vld1q_u32(self.extra_hashes.as_ptr());
                             let ix = veorq_u32(h, vps);
-                            vst1q_u32(self.extra_idx.as_mut_ptr(), ix);
-                            pf_slot!(*self.extra_ptrs.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
-                            pf_slot!(*self.extra_ptrs.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
-                            pf_slot!(*self.extra_ptrs.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
+                            vst1q_u32(state.extra_idx.as_mut_ptr(), ix);
+                            pf_slot!(*ptrs.extra.get_unchecked(0), vgetq_lane_u32::<0>(ix) as usize);
+                            pf_slot!(*ptrs.extra.get_unchecked(1), vgetq_lane_u32::<1>(ix) as usize);
+                            pf_slot!(*ptrs.extra.get_unchecked(2), vgetq_lane_u32::<2>(ix) as usize);
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             for e in 0..3usize {
                                 let idx = ((self.extra_hashes[e] ^ ps) & self.extra_masks[e]) as usize;
-                                self.extra_idx[e] = idx as u32;
-                                pf_slot!(*self.extra_ptrs.get_unchecked(e), idx);
+                                state.extra_idx[e] = idx as u32;
+                                pf_slot!(*ptrs.extra.get_unchecked(e), idx);
                             }
                         }
                     }
@@ -6251,25 +6256,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         if !FUSED {
             let next_prefix = (self.prefix << 1) | bit;
-            let (c5_slots, c5_mask) = match self.flat_c5_16.as_ref() {
-                Some(c5) => (c5.slots_ptr(), c5.mask()),
-                None => (std::ptr::null(), 0),
+            let ptrs = self.flat_table_ptrs();
+            let mut state = self.flat_bit_state();
+            let c5_mask = match self.flat_c5_16.as_ref() {
+                Some(c5) => c5.mask(),
+                None => 0,
             };
-            let ct_ptrs = self.ct_ptrs;
-            let idx_ptr = self.idx.as_mut_ptr();
             self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false>(
                 bit,
                 bitpos,
                 next_prefix,
                 self.flat_res_idx,
+                0,
                 self.pd_idx_a,
                 self.res_slots_ptr,
                 self.res_update_row,
-                c5_slots,
+                &mut state,
+                &ptrs,
                 c5_mask,
-                ct_ptrs,
-                idx_ptr,
             );
+            self.store_flat_bit_state(&state);
             self.prefix = next_prefix;
             self.bitpos = bitpos + 1;
         }
@@ -6340,6 +6346,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         true
     }
 
+    #[inline(always)]
+    fn flat_table_ptrs(&self) -> FlatTablePtrs {
+        FlatTablePtrs {
+            ct: self.ct_mut_ptrs,
+            ext: self.ext_mut_ptrs,
+            extra: self.extra_mut_ptrs,
+            c5: self.c5_slots_mut,
+            ctxa: self.ctx_a_slots_mut,
+        }
+    }
+
+    #[inline(always)]
+    fn flat_bit_state(&self) -> FlatBitState {
+        FlatBitState {
+            idx: self.idx,
+            ext_idx: self.flat_ext_idx,
+            extra_idx: self.extra_idx,
+            ctx5_idx: self.flat_ctx5_idx,
+        }
+    }
+
+    #[inline(always)]
+    fn store_flat_bit_state(&mut self, state: &FlatBitState) {
+        self.idx = state.idx;
+        self.flat_ext_idx = state.ext_idx;
+        self.extra_idx = state.extra_idx;
+        self.flat_ctx5_idx = state.ctx5_idx;
+    }
+
     #[inline]
     pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
@@ -6361,19 +6396,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let (c5_slots, c5_mask) = if SMALL {
-            (std::ptr::null(), 0)
+        let ptrs = self.flat_table_ptrs();
+        let mut state = self.flat_bit_state();
+        let c5_mask = if SMALL {
+            0
         } else {
-            let c5 = unsafe { self.flat_c5_16.as_ref().unwrap_unchecked() };
-            (c5.slots_ptr(), c5.mask())
-        };
-        let ct_ptrs = self.ct_ptrs;
-        let mut idx_local = [0u32; 5];
-        let idx_ptr = if SMALL {
-            idx_local.copy_from_slice(&self.idx[..5]);
-            idx_local.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
+            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -6384,7 +6412,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                        c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                        &mut state, &ptrs, c5_mask,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6398,6 +6426,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
+        self.store_flat_bit_state(&state);
         enc.encode_byte_probs(byte, &probs);
     }
 
@@ -6423,19 +6452,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let (c5_slots, c5_mask) = if SMALL {
-            (std::ptr::null(), 0)
+        let ptrs = self.flat_table_ptrs();
+        let mut state = self.flat_bit_state();
+        let c5_mask = if SMALL {
+            0
         } else {
-            let c5 = unsafe { self.flat_c5_16.as_ref().unwrap_unchecked() };
-            (c5.slots_ptr(), c5.mask())
-        };
-        let ct_ptrs = self.ct_ptrs;
-        let mut idx_local = [0u32; 5];
-        let idx_ptr = if SMALL {
-            idx_local.copy_from_slice(&self.idx[..5]);
-            idx_local.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
+            unsafe { self.flat_c5_16.as_ref().unwrap_unchecked().mask() }
         };
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -6445,7 +6467,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                    &mut state, &ptrs, c5_mask,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6460,6 +6482,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         bit_step!(5);
         bit_step!(6);
         bit_step!(7);
+        self.store_flat_bit_state(&state);
     }
 
     #[inline(always)]
@@ -6712,26 +6735,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let (c5_slots, c5_mask) = match self.flat_c5_16.as_ref() {
-            Some(c5) => (c5.slots_ptr(), c5.mask()),
-            None => (std::ptr::null(), 0),
+        let ptrs = self.flat_table_ptrs();
+        let mut state = self.flat_bit_state();
+        let c5_mask = match self.flat_c5_16.as_ref() {
+            Some(c5) => c5.mask(),
+            None => 0,
         };
-        let ct_ptrs = self.ct_ptrs;
-        let idx_ptr = self.idx.as_mut_ptr();
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                    &mut state, &ptrs, c5_mask,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                    &mut state, &ptrs, c5_mask,
                 )
             }
         } else if self.use_ext {
@@ -6740,14 +6763,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                    &mut state, &ptrs, c5_mask,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                    &mut state, &ptrs, c5_mask,
                 )
             }
         } else if self.extra_on {
@@ -6755,14 +6778,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                &mut state, &ptrs, c5_mask,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                c5_slots, c5_mask, ct_ptrs, idx_ptr,
+                &mut state, &ptrs, c5_mask,
             )
         }
     }
