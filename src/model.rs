@@ -2044,7 +2044,8 @@ fn tile14_chol_solve<const NF: usize>(
         }
     }
 }
-const FLAT_RM_ROW: usize = 288;
+const FLAT_RM_ROW: usize = 304;
+const FLAT_RM_BASE_OFF: usize = 288;
 const FLAT_RM_TAIL_MASK: [u16; 72] = [
     0, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0,
@@ -2092,125 +2093,165 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         use std::arch::aarch64::*;
         let one = vdupq_n_u16(1);
         let ptr = row.as_mut_ptr();
-        if len <= 8 {
-            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
-            let v = vld1q_u16(ptr);
-            vst1q_u16(ptr, vaddq_u16(v, mask));
-        } else {
-            let mut i = 0usize;
-            while i + 64 <= len {
-                let p0 = ptr.add(i);
-                let p1 = ptr.add(i + 8);
-                let p2 = ptr.add(i + 16);
-                let p3 = ptr.add(i + 24);
-                let p4 = ptr.add(i + 32);
-                let p5 = ptr.add(i + 40);
-                let p6 = ptr.add(i + 48);
-                let p7 = ptr.add(i + 56);
-                let v0 = vld1q_u16(p0);
-                let v1 = vld1q_u16(p1);
-                let v2 = vld1q_u16(p2);
-                let v3 = vld1q_u16(p3);
-                let v4 = vld1q_u16(p4);
-                let v5 = vld1q_u16(p5);
-                let v6 = vld1q_u16(p6);
-                let v7 = vld1q_u16(p7);
-                vst1q_u16(p0, vaddq_u16(v0, one));
-                vst1q_u16(p1, vaddq_u16(v1, one));
-                vst1q_u16(p2, vaddq_u16(v2, one));
-                vst1q_u16(p3, vaddq_u16(v3, one));
-                vst1q_u16(p4, vaddq_u16(v4, one));
-                vst1q_u16(p5, vaddq_u16(v5, one));
-                vst1q_u16(p6, vaddq_u16(v6, one));
-                vst1q_u16(p7, vaddq_u16(v7, one));
-                i += 64;
-            }
-            while i + 32 <= len {
-                let p0 = ptr.add(i);
-                let p1 = ptr.add(i + 8);
-                let p2 = ptr.add(i + 16);
-                let p3 = ptr.add(i + 24);
-                let v0 = vld1q_u16(p0);
-                let v1 = vld1q_u16(p1);
-                let v2 = vld1q_u16(p2);
-                let v3 = vld1q_u16(p3);
-                vst1q_u16(p0, vaddq_u16(v0, one));
-                vst1q_u16(p1, vaddq_u16(v1, one));
-                vst1q_u16(p2, vaddq_u16(v2, one));
-                vst1q_u16(p3, vaddq_u16(v3, one));
-                i += 32;
-            }
-            while i + 16 <= len {
-                let p0 = ptr.add(i);
-                let p1 = ptr.add(i + 8);
-                let v0 = vld1q_u16(p0);
-                let v1 = vld1q_u16(p1);
-                vst1q_u16(p0, vaddq_u16(v0, one));
-                vst1q_u16(p1, vaddq_u16(v1, one));
-                i += 16;
-            }
-            while i + 8 <= len {
-                let p = ptr.add(i);
-                let v = vld1q_u16(p);
-                vst1q_u16(p, vaddq_u16(v, one));
-                i += 8;
-            }
-            let rem = len - i;
-            if rem > 0 {
-                let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(rem * 8));
-                let p = ptr.add(i);
-                let v = vld1q_u16(p);
-                vst1q_u16(p, vaddq_u16(v, mask));
-            }
-        }
-        // Maintain the wrapped prefix extension row[256 + j] = row[j] - row[0]
-        // for j < 32 (used by the small-size queries on bits 2..7).
-        // Adding symbol r increments row[0..=r] (len = r + 1), so extension
-        // entries j >= len decrement by one and j < len stay unchanged.
-        if len < 32 {
-            let q = ptr.add(256);
-            if len < 8 {
-                let count = 8 - len;
-                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
-                let v0 = vld1q_u16(q);
-                let v1 = vld1q_u16(q.add(8));
-                let v2 = vld1q_u16(q.add(16));
-                let v3 = vld1q_u16(q.add(24));
-                vst1q_u16(q, vsubq_u16(v0, mask));
-                vst1q_u16(q.add(8), vsubq_u16(v1, one));
-                vst1q_u16(q.add(16), vsubq_u16(v2, one));
-                vst1q_u16(q.add(24), vsubq_u16(v3, one));
-            } else if len < 16 {
-                let count = 16 - len;
-                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
-                let v1 = vld1q_u16(q.add(8));
-                let v2 = vld1q_u16(q.add(16));
-                let v3 = vld1q_u16(q.add(24));
-                vst1q_u16(q.add(8), vsubq_u16(v1, mask));
-                vst1q_u16(q.add(16), vsubq_u16(v2, one));
-                vst1q_u16(q.add(24), vsubq_u16(v3, one));
-            } else if len < 24 {
-                let count = 24 - len;
-                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
-                let v2 = vld1q_u16(q.add(16));
-                let v3 = vld1q_u16(q.add(24));
-                vst1q_u16(q.add(16), vsubq_u16(v2, mask));
-                vst1q_u16(q.add(24), vsubq_u16(v3, one));
+        if len <= 128 {
+            if len <= 8 {
+                let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
+                let v = vld1q_u16(ptr);
+                vst1q_u16(ptr, vaddq_u16(v, mask));
             } else {
-                let count = 32 - len;
-                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
-                let v3 = vld1q_u16(q.add(24));
-                vst1q_u16(q.add(24), vsubq_u16(v3, mask));
+                let mut i = 0usize;
+                while i + 64 <= len {
+                    let p0 = ptr.add(i);
+                    let p1 = ptr.add(i + 8);
+                    let p2 = ptr.add(i + 16);
+                    let p3 = ptr.add(i + 24);
+                    let p4 = ptr.add(i + 32);
+                    let p5 = ptr.add(i + 40);
+                    let p6 = ptr.add(i + 48);
+                    let p7 = ptr.add(i + 56);
+                    let v0 = vld1q_u16(p0);
+                    let v1 = vld1q_u16(p1);
+                    let v2 = vld1q_u16(p2);
+                    let v3 = vld1q_u16(p3);
+                    let v4 = vld1q_u16(p4);
+                    let v5 = vld1q_u16(p5);
+                    let v6 = vld1q_u16(p6);
+                    let v7 = vld1q_u16(p7);
+                    vst1q_u16(p0, vaddq_u16(v0, one));
+                    vst1q_u16(p1, vaddq_u16(v1, one));
+                    vst1q_u16(p2, vaddq_u16(v2, one));
+                    vst1q_u16(p3, vaddq_u16(v3, one));
+                    vst1q_u16(p4, vaddq_u16(v4, one));
+                    vst1q_u16(p5, vaddq_u16(v5, one));
+                    vst1q_u16(p6, vaddq_u16(v6, one));
+                    vst1q_u16(p7, vaddq_u16(v7, one));
+                    i += 64;
+                }
+                while i + 32 <= len {
+                    let p0 = ptr.add(i);
+                    let p1 = ptr.add(i + 8);
+                    let p2 = ptr.add(i + 16);
+                    let p3 = ptr.add(i + 24);
+                    let v0 = vld1q_u16(p0);
+                    let v1 = vld1q_u16(p1);
+                    let v2 = vld1q_u16(p2);
+                    let v3 = vld1q_u16(p3);
+                    vst1q_u16(p0, vaddq_u16(v0, one));
+                    vst1q_u16(p1, vaddq_u16(v1, one));
+                    vst1q_u16(p2, vaddq_u16(v2, one));
+                    vst1q_u16(p3, vaddq_u16(v3, one));
+                    i += 32;
+                }
+                while i + 16 <= len {
+                    let p0 = ptr.add(i);
+                    let p1 = ptr.add(i + 8);
+                    let v0 = vld1q_u16(p0);
+                    let v1 = vld1q_u16(p1);
+                    vst1q_u16(p0, vaddq_u16(v0, one));
+                    vst1q_u16(p1, vaddq_u16(v1, one));
+                    i += 16;
+                }
+                while i + 8 <= len {
+                    let p = ptr.add(i);
+                    let v = vld1q_u16(p);
+                    vst1q_u16(p, vaddq_u16(v, one));
+                    i += 8;
+                }
+                let rem = len - i;
+                if rem > 0 {
+                    let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(rem * 8));
+                    let p = ptr.add(i);
+                    let v = vld1q_u16(p);
+                    vst1q_u16(p, vaddq_u16(v, mask));
+                }
+            }
+            // Maintain the wrapped-prefix extension used by cyclic RM queries.
+            // Add the symbol to row[0..len): extension entries j >= len
+            // decrement by one and j < len stay unchanged.
+            if len < 32 {
+                let q = ptr.add(256);
+                if len < 8 {
+                    let count = 8 - len;
+                    let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                    let v0 = vld1q_u16(q);
+                    let v1 = vld1q_u16(q.add(8));
+                    let v2 = vld1q_u16(q.add(16));
+                    let v3 = vld1q_u16(q.add(24));
+                    vst1q_u16(q, vsubq_u16(v0, mask));
+                    vst1q_u16(q.add(8), vsubq_u16(v1, one));
+                    vst1q_u16(q.add(16), vsubq_u16(v2, one));
+                    vst1q_u16(q.add(24), vsubq_u16(v3, one));
+                } else if len < 16 {
+                    let count = 16 - len;
+                    let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                    let v1 = vld1q_u16(q.add(8));
+                    let v2 = vld1q_u16(q.add(16));
+                    let v3 = vld1q_u16(q.add(24));
+                    vst1q_u16(q.add(8), vsubq_u16(v1, mask));
+                    vst1q_u16(q.add(16), vsubq_u16(v2, one));
+                    vst1q_u16(q.add(24), vsubq_u16(v3, one));
+                } else if len < 24 {
+                    let count = 24 - len;
+                    let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                    let v2 = vld1q_u16(q.add(16));
+                    let v3 = vld1q_u16(q.add(24));
+                    vst1q_u16(q.add(16), vsubq_u16(v2, mask));
+                    vst1q_u16(q.add(24), vsubq_u16(v3, one));
+                } else {
+                    let count = 32 - len;
+                    let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(count * 8));
+                    let v3 = vld1q_u16(q.add(24));
+                    vst1q_u16(q.add(24), vsubq_u16(v3, mask));
+                }
+            }
+        } else {
+            // Update the long prefix through a per-row logical offset and
+            // decrement only the short suffix row[len..256).
+            let base = ptr.add(FLAT_RM_BASE_OFF);
+            *base = (*base).wrapping_add(1);
+            let tailq = ptr.add(256);
+            let t0 = vld1q_u16(tailq);
+            let t1 = vld1q_u16(tailq.add(8));
+            let t2 = vld1q_u16(tailq.add(16));
+            let t3 = vld1q_u16(tailq.add(24));
+            vst1q_u16(tailq, vsubq_u16(t0, one));
+            vst1q_u16(tailq.add(8), vsubq_u16(t1, one));
+            vst1q_u16(tailq.add(16), vsubq_u16(t2, one));
+            vst1q_u16(tailq.add(24), vsubq_u16(t3, one));
+            let mut p = ptr.add(256);
+            let mut left = 256 - len;
+            while left >= 8 {
+                p = p.sub(8);
+                let v = vld1q_u16(p);
+                vst1q_u16(p, vsubq_u16(v, one));
+                left -= 8;
+            }
+            if left > 0 {
+                p = p.sub(8);
+                let mask = vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(left * 8));
+                let v = vld1q_u16(p);
+                vst1q_u16(p, vsubq_u16(v, mask));
             }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        for v in row[..len].iter_mut() {
-            *v = v.wrapping_add(1);
-        }
-        if len < 32 {
-            for j in len..32 {
+        if len <= 128 {
+            for v in row[..len].iter_mut() {
+                *v = v.wrapping_add(1);
+            }
+            if len < 32 {
+                for j in len..32 {
+                    let v = row[256 + j].wrapping_sub(1);
+                    row[256 + j] = v;
+                }
+            }
+        } else {
+            row[FLAT_RM_BASE_OFF] = row[FLAT_RM_BASE_OFF].wrapping_add(1);
+            for v in row[len..256].iter_mut() {
+                *v = v.wrapping_sub(1);
+            }
+            for j in 0..32 {
                 let v = row[256 + j].wrapping_sub(1);
                 row[256 + j] = v;
             }
@@ -3514,7 +3555,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = *row as u32;
+                    *masses_p.add($new) = (*row)
+                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
                     } else if a == 5 {
@@ -3713,7 +3755,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = ($rowoff + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = *row as u32;
+                    *masses_p.add($new) = (*row)
+                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -5518,9 +5561,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let end = start + half;
                         let s = *row.add(start) as u32;
                         let upper = if end <= 256 {
-                            s - *row.add(end) as u32
+                            s.wrapping_sub(*row.add(end) as u32) & 0xffff
                         } else {
-                            s + *row as u32 - *row.add(end - 256) as u32
+                            s.wrapping_add(*row as u32)
+                                .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                                .wrapping_sub(*row.add(end - 256) as u32)
+                                & 0xffff
                         };
                         *upper_p.add($a) = upper;
                     }};
@@ -5540,14 +5586,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         (row.add(start + h) as *const u16).read_unaligned(),
                                     )
                                 } else {
-                                    s.wrapping_add(*row).wrapping_sub(*row.add(start + h - 256))
+                                    s.wrapping_add(*row.add(FLAT_RM_BASE_OFF))
+                                        .wrapping_add(*row)
+                                        .wrapping_sub(*row.add(start + h - 256))
                                 }
                             } else if BP >= 8 && bitpos < 2 {
                                 let end = start + half;
                                 if end <= 256 {
                                     s.wrapping_sub(*row.add(end))
                                 } else {
-                                    s.wrapping_add(*row).wrapping_sub(*row.add(end - 256))
+                                    s.wrapping_add(*row.add(FLAT_RM_BASE_OFF))
+                                        .wrapping_add(*row)
+                                        .wrapping_sub(*row.add(end - 256))
                                 }
                             } else {
                                 s.wrapping_sub(*row.add(start + half))
@@ -5562,14 +5612,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         (row.add(start + h) as *const u16).read_unaligned() as u32,
                                     ) & 0xffff
                                 } else {
-                                    s + *row as u32 - *row.add(start + h - 256) as u32
+                                    s.wrapping_add(*row as u32)
+                                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                                        .wrapping_sub(*row.add(start + h - 256) as u32)
+                                        & 0xffff
                                 }
                             } else if BP >= 8 && bitpos < 2 {
                                 let end = start + half;
                                 if end <= 256 {
-                                    s - *row.add(end) as u32
+                                    s.wrapping_sub(*row.add(end) as u32) & 0xffff
                                 } else {
-                                    s + *row as u32 - *row.add(end - 256) as u32
+                                    s.wrapping_add(*row as u32)
+                                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                                        .wrapping_sub(*row.add(end - 256) as u32)
+                                        & 0xffff
                                 }
                             } else {
                                 s.wrapping_sub(*row.add(start + half) as u32) & 0xffff
@@ -7087,13 +7143,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let rows = self.flat_rm_cdf.len() / FLAT_RM_ROW;
                     let mut row = self.flat_rm_cdf.as_mut_ptr();
                     for _ in 0..rows {
+                        let base = *row.add(FLAT_RM_BASE_OFF);
+                        let vb = vdupq_n_u16(base);
                         let mut p = row;
                         let end = row.add(256);
                         while p.add(32) <= end {
-                            let v0 = vld1q_u16(p);
-                            let v1 = vld1q_u16(p.add(8));
-                            let v2 = vld1q_u16(p.add(16));
-                            let v3 = vld1q_u16(p.add(24));
+                            let v0 = vaddq_u16(vld1q_u16(p), vb);
+                            let v1 = vaddq_u16(vld1q_u16(p.add(8)), vb);
+                            let v2 = vaddq_u16(vld1q_u16(p.add(16)), vb);
+                            let v3 = vaddq_u16(vld1q_u16(p.add(24)), vb);
                             vst1q_u16(p, vshrq_n_u16::<1>(v0));
                             vst1q_u16(p.add(8), vshrq_n_u16::<1>(v1));
                             vst1q_u16(p.add(16), vshrq_n_u16::<1>(v2));
@@ -7101,7 +7159,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             p = p.add(32);
                         }
                         while p < end {
-                            *p >>= 1;
+                            *p = (*p).wrapping_add(base) >> 1;
                             p = p.add(1);
                         }
                         let r0 = vdupq_n_u16(*row);
@@ -7113,18 +7171,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vst1q_u16(row.add(264), vsubq_u16(v1, r0));
                         vst1q_u16(row.add(272), vsubq_u16(v2, r0));
                         vst1q_u16(row.add(280), vsubq_u16(v3, r0));
+                        *row.add(FLAT_RM_BASE_OFF) = 0;
                         row = row.add(FLAT_RM_ROW);
                     }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 for row in self.flat_rm_cdf.chunks_mut(FLAT_RM_ROW) {
+                    let base = row[FLAT_RM_BASE_OFF];
                     for v in row[..256].iter_mut() {
-                        *v >>= 1;
+                        *v = v.wrapping_add(base) >> 1;
                     }
                     let r0 = row[0];
                     for j in 0..32 {
                         row[256 + j] = row[j].wrapping_sub(r0);
                     }
+                    row[FLAT_RM_BASE_OFF] = 0;
                 }
             }
         }
