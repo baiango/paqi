@@ -2046,6 +2046,7 @@ fn tile14_chol_solve<const NF: usize>(
 }
 const FLAT_RM_ROW: usize = 304;
 const FLAT_RM_BASE_OFF: usize = 288;
+const FLAT_RM_R0_OFF: usize = 289;
 const FLAT_RM_TAIL_MASK: [u16; 72] = [
     0, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0,
@@ -2093,6 +2094,8 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         use std::arch::aarch64::*;
         let one = vdupq_n_u16(1);
         let ptr = row.as_mut_ptr();
+        let r0p = ptr.add(FLAT_RM_R0_OFF);
+        *r0p = (*r0p).wrapping_add(1);
         if len <= 128 {
             if len <= 8 {
                 let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
@@ -2236,6 +2239,7 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        row[FLAT_RM_R0_OFF] = row[FLAT_RM_R0_OFF].wrapping_add(1);
         if len <= 128 {
             for v in row[..len].iter_mut() {
                 *v = v.wrapping_add(1);
@@ -3616,8 +3620,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = (*row)
-                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
+                    *masses_p.add($new) = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
                     } else if a == 5 {
@@ -3816,8 +3819,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = ($rowoff + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
                     *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = (*row)
-                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
+                    *masses_p.add($new) = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -5628,8 +5630,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let upper = if end <= 256 {
                             s.wrapping_sub(*row.add(end) as u32) & 0xffff
                         } else {
-                            s.wrapping_add(*row as u32)
-                                .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                            s.wrapping_add(*row.add(FLAT_RM_R0_OFF) as u32)
                                 .wrapping_sub(*row.add(end - 256) as u32)
                                 & 0xffff
                         };
@@ -5651,8 +5652,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         (row.add(start + h) as *const u16).read_unaligned(),
                                     )
                                 } else {
-                                    s.wrapping_add(*row.add(FLAT_RM_BASE_OFF))
-                                        .wrapping_add(*row)
+                                    s.wrapping_add(*row.add(FLAT_RM_R0_OFF))
                                         .wrapping_sub(*row.add(start + h - 256))
                                 }
                             } else if BP >= 8 && bitpos < 2 {
@@ -5660,8 +5660,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 if end <= 256 {
                                     s.wrapping_sub(*row.add(end))
                                 } else {
-                                    s.wrapping_add(*row.add(FLAT_RM_BASE_OFF))
-                                        .wrapping_add(*row)
+                                    s.wrapping_add(*row.add(FLAT_RM_R0_OFF))
                                         .wrapping_sub(*row.add(end - 256))
                                 }
                             } else {
@@ -5677,8 +5676,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         (row.add(start + h) as *const u16).read_unaligned() as u32,
                                     ) & 0xffff
                                 } else {
-                                    s.wrapping_add(*row as u32)
-                                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                                    s.wrapping_add(*row.add(FLAT_RM_R0_OFF) as u32)
                                         .wrapping_sub(*row.add(start + h - 256) as u32)
                                         & 0xffff
                                 }
@@ -5687,8 +5685,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 if end <= 256 {
                                     s.wrapping_sub(*row.add(end) as u32) & 0xffff
                                 } else {
-                                    s.wrapping_add(*row as u32)
-                                        .wrapping_add(*row.add(FLAT_RM_BASE_OFF) as u32)
+                                    s.wrapping_add(*row.add(FLAT_RM_R0_OFF) as u32)
                                         .wrapping_sub(*row.add(end - 256) as u32)
                                         & 0xffff
                                 }
@@ -7209,7 +7206,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *p = (*p).wrapping_add(base) >> 1;
                             p = p.add(1);
                         }
-                        let r0 = vdupq_n_u16(*row);
+                        let r0v = *row;
+                        let r0 = vdupq_n_u16(r0v);
                         let v0 = vld1q_u16(row);
                         let v1 = vld1q_u16(row.add(8));
                         let v2 = vld1q_u16(row.add(16));
@@ -7219,6 +7217,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vst1q_u16(row.add(272), vsubq_u16(v2, r0));
                         vst1q_u16(row.add(280), vsubq_u16(v3, r0));
                         *row.add(FLAT_RM_BASE_OFF) = 0;
+                        *row.add(FLAT_RM_R0_OFF) = r0v;
                         row = row.add(FLAT_RM_ROW);
                     }
                 }
@@ -7233,6 +7232,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         row[256 + j] = row[j].wrapping_sub(r0);
                     }
                     row[FLAT_RM_BASE_OFF] = 0;
+                    row[FLAT_RM_R0_OFF] = r0;
                 }
             }
         }
