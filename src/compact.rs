@@ -18,6 +18,69 @@ pub struct Compact16 {
     pub(crate) sched: &'static [u8; 16],
 }
 
+#[cfg(target_arch = "aarch64")]
+macro_rules! st1_lane_u16 {
+    (0, $p:expr, $v:expr) => {
+        vst1q_lane_u16::<0>($p, $v)
+    };
+    (1, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[1], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (2, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[2], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (3, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[3], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (4, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[4], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (5, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[5], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (6, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[6], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+    (7, $p:expr, $v:expr) => {
+        core::arch::asm!(
+            "st1 {{v0.h}}[7], [{0}]",
+            in(reg) $p,
+            in("v0") $v,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
 impl Compact16 {
     pub fn new(bits: u32) -> Self {
         Self::new_sched(bits, &SCHED_LARGE)
@@ -145,8 +208,8 @@ impl Compact16 {
             s = vld1q_lane_u16::<0>(pa.add(ia), s);
             s = vld1q_lane_u16::<1>(pb.add(ib), s);
             let out = Self::update_alt2_vec(s, (bit as u16) * 4095, sched);
-            vst1q_lane_u16::<0>(pa.add(ia), out);
-            vst1q_lane_u16::<1>(pb.add(ib), out);
+            st1_lane_u16!(0, pa.add(ia), out);
+            st1_lane_u16!(1, pb.add(ib), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -255,11 +318,11 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -299,11 +362,11 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -346,12 +409,12 @@ impl Compact16 {
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(extra.add(ie), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(extra.add(ie), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, extra.add(ie), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -404,14 +467,14 @@ impl Compact16 {
             s = vld1q_lane_u16::<6>(p6.add(i6), s);
             s = vld1q_lane_u16::<7>(p7.add(i7), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
-            vst1q_lane_u16::<6>(p6.add(i6), out);
-            vst1q_lane_u16::<7>(p7.add(i7), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, p6.add(i6), out);
+            st1_lane_u16!(7, p7.add(i7), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -454,10 +517,10 @@ impl Compact16 {
             s = vld1q_lane_u16::<2>(p2.add(i2), s);
             s = vld1q_lane_u16::<3>(extra.add(ix), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(extra.add(ix), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, extra.add(ix), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -509,12 +572,12 @@ impl Compact16 {
             hi = vld1_lane_u16::<2>(p5.add(i5), hi);
             let s = vcombine_u16(lo, hi);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -573,14 +636,14 @@ impl Compact16 {
             s = vld1q_lane_u16::<6>(p6.add(i6), s);
             s = vld1q_lane_u16::<7>(p7.add(i7), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
-            vst1q_lane_u16::<6>(p6.add(i6), out);
-            vst1q_lane_u16::<7>(p7.add(i7), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, p6.add(i6), out);
+            st1_lane_u16!(7, p7.add(i7), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -629,12 +692,12 @@ impl Compact16 {
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -660,7 +723,7 @@ impl Compact16 {
             let i0 = *ia.add(0);
             let s = vld1q_lane_u16::<0>(p0.add(i0), vdupq_n_u16(0));
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
+            st1_lane_u16!(0, p0.add(i0), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -701,10 +764,10 @@ impl Compact16 {
             s = vld1q_lane_u16::<2>(p2.add(i2), s);
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -738,8 +801,8 @@ impl Compact16 {
             s = vld1q_lane_u16::<0>(p0.add(i0), s);
             s = vld1q_lane_u16::<1>(p1.add(i1), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -785,11 +848,11 @@ impl Compact16 {
             s = vld1q_lane_u16::<3>(p3.add(i3), s);
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -828,9 +891,9 @@ impl Compact16 {
             s = vld1q_lane_u16::<1>(p1.add(i1), s);
             s = vld1q_lane_u16::<2>(p2.add(i2), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -879,12 +942,12 @@ impl Compact16 {
             s = vld1q_lane_u16::<4>(p4.add(i4), s);
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -939,14 +1002,14 @@ impl Compact16 {
             hi = vld1_lane_u16::<3>(extra.add(idxe), hi);
             let s = vcombine_u16(lo, hi);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
-            vst1q_lane_u16::<6>(c5.add(idx5), out);
-            vst1q_lane_u16::<7>(extra.add(idxe), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, c5.add(idx5), out);
+            st1_lane_u16!(7, extra.add(idxe), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -997,12 +1060,12 @@ impl Compact16 {
             hi = vld1_lane_u16::<1>(p5.add(i5), hi);
             let s = vcombine_u16(lo, hi);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1041,9 +1104,9 @@ impl Compact16 {
             s = vld1q_lane_u16::<1>(p1.add(i1), s);
             s = vld1q_lane_u16::<2>(p2.add(i2), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1097,14 +1160,14 @@ impl Compact16 {
             s = vld1q_lane_u16::<6>(p6.add(idx5), s);
             s = vld1q_lane_u16::<7>(p7.add(idxe), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
-            vst1q_lane_u16::<6>(p6.add(idx5), out);
-            vst1q_lane_u16::<7>(p7.add(idxe), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, p6.add(idx5), out);
+            st1_lane_u16!(7, p7.add(idxe), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1159,13 +1222,13 @@ impl Compact16 {
             s = vld1q_lane_u16::<5>(p5.add(i5), s);
             s = vld1q_lane_u16::<6>(p6.add(idx5), s);
             let out = Self::update_alt2_vec(s, target, sched);
-            vst1q_lane_u16::<0>(p0.add(i0), out);
-            vst1q_lane_u16::<1>(p1.add(i1), out);
-            vst1q_lane_u16::<2>(p2.add(i2), out);
-            vst1q_lane_u16::<3>(p3.add(i3), out);
-            vst1q_lane_u16::<4>(p4.add(i4), out);
-            vst1q_lane_u16::<5>(p5.add(i5), out);
-            vst1q_lane_u16::<6>(p6.add(idx5), out);
+            st1_lane_u16!(0, p0.add(i0), out);
+            st1_lane_u16!(1, p1.add(i1), out);
+            st1_lane_u16!(2, p2.add(i2), out);
+            st1_lane_u16!(3, p3.add(i3), out);
+            st1_lane_u16!(4, p4.add(i4), out);
+            st1_lane_u16!(5, p5.add(i5), out);
+            st1_lane_u16!(6, p6.add(idx5), out);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
