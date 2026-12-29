@@ -2311,6 +2311,10 @@ struct FlatTablePtrs {
     mask0: u32,
     ctx5_hash: u32,
     extra_hash1: u32,
+    #[cfg(target_arch = "aarch64")]
+    dense_small: std::arch::aarch64::uint32x4_t,
+    #[cfg(target_arch = "aarch64")]
+    flat_ext_hashes_v: std::arch::aarch64::uint32x4_t,
 }
 
 /// Per-byte context indices carried in locals across the fused bit steps.
@@ -6062,7 +6066,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     {
                         use std::arch::aarch64::*;
                         let vps = vdupq_n_u32(ps);
-                        let h = vld1q_u32(self.dense_hashes.as_ptr().add(1));
+                        let h = ptrs.dense_small;
                         let ix = veorq_u32(h, vps);
                         vst1q_u32(state.idx.as_mut_ptr().add(1), ix);
                         pf_ptr!(
@@ -6082,7 +6086,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             vgetq_lane_u32::<3>(ix) as usize
                         );
                         if next_bit >= 4 {
-                            let h = vld1q_u32(self.flat_ext_hashes.as_ptr());
+                            let h = ptrs.flat_ext_hashes_v;
                             let ix = veorq_u32(h, vps);
                             vst1q_u32(state.ext_idx.as_mut_ptr(), ix);
                             pf_ptr!(
@@ -6352,6 +6356,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mask0: self.flat_masks[0],
             ctx5_hash: self.flat_ctx5_hash,
             extra_hash1: self.extra_hashes[1],
+            #[cfg(target_arch = "aarch64")]
+            dense_small: unsafe {
+                std::arch::aarch64::vld1q_u32(self.dense_hashes.as_ptr().add(1))
+            },
+            #[cfg(target_arch = "aarch64")]
+            flat_ext_hashes_v: unsafe {
+                std::arch::aarch64::vld1q_u32(self.flat_ext_hashes.as_ptr())
+            },
         }
     }
 
