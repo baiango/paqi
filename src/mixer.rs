@@ -692,12 +692,15 @@ impl Mixer {
             macro_rules! load_x {
                 ($i:expr) => {{ vld1q_s32(xp.add($i)) }};
             }
+            let x3 = load_x!(12);
+            let x4 = load_x!(16);
+            let x5 = load_x!(20);
             dot_step!(x0, wa0, wb0, wc0);
             dot_step!(x1, wa1, wb1, wc1);
             dot_step!(x2, wa2, wb2, wc2);
-            dot_step!(load_x!(12), wa3, wb3, wc3);
-            dot_step!(load_x!(16), wa4, wb4, wc4);
-            dot_step!(load_x!(20), wa5, wb5, wc5);
+            dot_step!(x3, wa3, wb3, wc3);
+            dot_step!(x4, wa4, wb4, wc4);
+            dot_step!(x5, wa5, wb5, wc5);
             let da = vaddq_s64(alo, ahi);
             let db = vaddq_s64(blo, bhi);
             let dc = vaddq_s64(clo, chi);
@@ -761,9 +764,9 @@ impl Mixer {
                     upd_step!(0, 0, x0, wa0, wb0, wc0);
                     upd_step!(4, 1, x1, wa1, wb1, wc1);
                     upd_step!(8, 2, x2, wa2, wb2, wc2);
-                    upd_step!(12, 3, load_x!(12), wa3, wb3, wc3);
-                    upd_step!(16, 4, load_x!(16), wa4, wb4, wc4);
-                    upd_step!(20, 5, load_x!(20), wa5, wb5, wc5);
+                    upd_step!(12, 3, x3, wa3, wb3, wc3);
+                    upd_step!(16, 4, x4, wa4, wb4, wc4);
+                    upd_step!(20, 5, x5, wa5, wb5, wc5);
                 }};
             }
             match s2 {
@@ -3601,8 +3604,6 @@ impl Mixer {
                 }};
             }
             dot_step!(4);
-            dot_step!(8);
-            dot_step!(12);
             let dota = vaddvq_s64(vaddq_s64(va0, va1));
             let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
             let pra = squash_at(squash, (dota >> 16) as i32);
@@ -3650,12 +3651,10 @@ impl Mixer {
             }
             upd_step!(0);
             upd_step!(4);
-            upd_step!(8);
-            upd_step!(12);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            for i in 0..16usize {
+            for i in 0..8usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> (13 - sa_exp);
                 *pb.add(i) += (eb * x) >> (13 - sb_exp);
