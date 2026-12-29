@@ -3489,18 +3489,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else {
             let cols = slots / 3;
-            let mut tx = (y & 1) ^ 1;
-            while tx < cols {
-                let slot = tx * 3;
-                self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
-                self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
-                tx += 2;
+            if (y & 2) == 0 {
+                let mut tx = (y & 1) ^ 1;
+                while tx < cols {
+                    let slot = tx * 3;
+                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                    self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
+                    tx += 2;
+                }
             }
-            let mut tx = (3usize.wrapping_add(y)) & 3;
-            while tx < cols {
-                let slot = tx * 3;
-                self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
-                tx += 4;
+            if (y & 4) == 0 {
+                let mut tx = (3usize.wrapping_add(y)) & 3;
+                while tx < cols {
+                    let slot = tx * 3;
+                    self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
+                    tx += 4;
+                }
             }
         }
     }
