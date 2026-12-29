@@ -65,7 +65,7 @@ fn current_header_is_readable_without_decode() {
     assert_eq!(h.flat_mode, codec::CURRENT_FLAT_MODE);
     assert!(matches!(
         h.color,
-        ColorMode::Diff | ColorMode::DiffAlt | ColorMode::RawBGR
+        ColorMode::Diff | ColorMode::DiffAlt | ColorMode::RawBGR | ColorMode::DiffRB
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -132,6 +132,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::Diff,
         ColorMode::DiffAlt,
         ColorMode::RawBGR,
+        ColorMode::DiffRB,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);

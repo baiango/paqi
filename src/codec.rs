@@ -187,7 +187,8 @@ fn validate_current_header(
         KIND_FLAT_V2 => {
             if (color != ColorMode::Diff
                 && color != ColorMode::DiffAlt
-                && color != ColorMode::RawBGR)
+                && color != ColorMode::RawBGR
+                && color != ColorMode::DiffRB)
                 || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires RGB/RGBA Diff".into());
@@ -1095,6 +1096,9 @@ fn encode_flat_top5_profile(
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if img.channels != 3 || img.bits != 8 {
         return ColorMode::Diff;
+    }
+    if img.samples.len() < 2_000_000 {
+        return ColorMode::DiffRB;
     }
     let w = img.width as usize;
     let h = img.height as usize;
