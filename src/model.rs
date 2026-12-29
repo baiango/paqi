@@ -5106,11 +5106,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         res_base: usize,
         res_slots: *mut u32,
         res_upd: *const u32,
+        pd_base: usize,
+        ch_shift: usize,
+        left_hi: usize,
+        tile_q: usize,
+        sel2_base: usize,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let ext = EXT;
-        let tblp = if SMALL { tblp } else { self.stretch_padded };
-        let tbl = if SMALL { tbl } else { self.stretch_tbl };
+        let tblp = tblp;
+        let tbl = tbl;
         let prefix_byte = prefix & 255;
         let mut res_idx_cur = 0usize;
         let mut pd_idx_cur = 0usize;
@@ -5456,9 +5461,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ext {
             unsafe {
-                let idx_a = ((self.ch) << 16)
-                    | (((prefix_byte as usize) & 255) << 8)
-                    | (self.pd_ctx_a as usize);
+                let idx_a = pd_base | (((prefix_byte as usize) & 255) << 8);
                 pd_idx_cur = idx_a;
                 if !FUSED {
                     self.pd_idx_a = idx_a;
@@ -5476,7 +5479,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let out_sel;
         {
             sel = if SMALL { self.mix_gate + bit } else { 0 };
-            sel2 = self.sel2_base + bit;
+            sel2 = sel2_base + bit;
             if SMALL {
                 let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
                 sel3 = self.sel3_base + bit;
@@ -5484,9 +5487,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let coarse = self.out_coarse_base + bit;
                 out_sel = mout.backoff_sel_small(fine, coarse);
             } else {
-                let shifted = ((self.ch << 8) | prefix as usize) << 4;
-                sel3 = shifted | ((self.left_byte as usize) >> 4);
-                out_sel = shifted | (((self.flat_tile_pred as usize) >> 4) & 15);
+                let shifted = ch_shift | ((prefix as usize) << 4);
+                sel3 = shifted | left_hi;
+                out_sel = shifted | tile_q;
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
@@ -5501,7 +5504,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe { self.mixer3.as_mut().unwrap_unchecked() }.sel = sel3;
                 unsafe { self.mixer_out.as_mut().unwrap_unchecked() }.sel = out_sel;
             }
-            let squash = if SMALL { squash_in } else { self.mixer.squash_table() };
+            let squash = squash_in;
             let p1 = self.mixer.row_ptr_mut(sel, 16);
             let p3 = unsafe {
                 self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 16)
@@ -5599,7 +5602,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         } else {
-            let squash = if SMALL { squash_in } else { self.mixer.squash_table() };
+            let squash = squash_in;
             let p1 = if BP == 0 {
                 self.mixer.row_ptr_mut(sel, 24)
             } else if BP < 8 {
@@ -6166,6 +6169,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_base = self.flat_res_base;
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
+        let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
+        let ch_shift = self.ch << 12;
+        let left_hi = (self.left_byte as usize) >> 4;
+        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let sel2_base = self.sel2_base;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -6174,6 +6182,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
+                        pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6207,6 +6216,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_base = self.flat_res_base;
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
+        let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
+        let ch_shift = self.ch << 12;
+        let left_hi = (self.left_byte as usize) >> 4;
+        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let sel2_base = self.sel2_base;
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -6214,6 +6228,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
                 prefix = next_prefix;
@@ -6475,16 +6490,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_base = self.flat_res_base;
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
+        let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
+        let ch_shift = self.ch << 12;
+        let left_hi = (self.left_byte as usize) >> 4;
+        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let sel2_base = self.sel2_base;
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 )
             }
         } else if self.use_ext {
@@ -6492,22 +6514,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.predict_flat_top5::<false, true, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 )
             }
         } else if self.extra_on {
             self.predict_flat_top5::<false, true, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
+                pd_base, ch_shift, left_hi, tile_q, sel2_base,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
+                pd_base, ch_shift, left_hi, tile_q, sel2_base,
             )
         }
     }
