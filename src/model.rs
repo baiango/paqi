@@ -5290,6 +5290,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *tblp.get_unchecked(raw) as i32;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        let (mut upper0, mut upper1, mut upper2) = unsafe {
+            use std::arch::aarch64::*;
+            (
+                vdupq_n_u32(0),
+                vdupq_n_u32(0),
+                vdupq_n_u32(0),
+            )
+        };
         {
             let half = res_half as usize;
             let mid = res_mid;
@@ -5304,6 +5313,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let rm_base_l = self.flat_rm_base.as_ptr();
                 let preds_p = self.flat_rm_preds.as_ptr();
                 let upper_p = self.flat_rm_upper.as_mut_ptr();
+                macro_rules! rm_upper_put {
+                    ($a:expr, $v:expr) => {{
+                        let v = $v;
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            if FUSED {
+                                use std::arch::aarch64::*;
+                                match $a {
+                                    0 => upper0 = vsetq_lane_u32::<0>(v, upper0),
+                                    1 => upper0 = vsetq_lane_u32::<1>(v, upper0),
+                                    2 => upper0 = vsetq_lane_u32::<2>(v, upper0),
+                                    3 => upper0 = vsetq_lane_u32::<3>(v, upper0),
+                                    4 => upper1 = vsetq_lane_u32::<0>(v, upper1),
+                                    5 => upper1 = vsetq_lane_u32::<1>(v, upper1),
+                                    6 => upper1 = vsetq_lane_u32::<2>(v, upper1),
+                                    7 => upper1 = vsetq_lane_u32::<3>(v, upper1),
+                                    8 => upper2 = vsetq_lane_u32::<0>(v, upper2),
+                                    9 => upper2 = vsetq_lane_u32::<1>(v, upper2),
+                                    10 => upper2 = vsetq_lane_u32::<2>(v, upper2),
+                                    _ => upper2 = vsetq_lane_u32::<3>(v, upper2),
+                                }
+                            } else {
+                                *upper_p.add($a) = v;
+                            }
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            *upper_p.add($a) = v;
+                        }
+                    }};
+                }
                 macro_rules! rm_upper_lane {
                     ($a:expr) => {{
                         let pbyte = *preds_p.add($a);
@@ -5316,7 +5356,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             s + *row as u32 - *row.add(end - 256) as u32
                         };
-                        *upper_p.add($a) = upper;
+                        rm_upper_put!($a, upper);
                     }};
                 }
                 // Derive all RM quantiser start indices with NEON subtract/mask
@@ -5332,7 +5372,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             s + *row as u32 - *row.add(end - 256) as u32
                         };
-                        *upper_p.add($a) = upper;
+                        rm_upper_put!($a, upper);
                     }};
                 }
                 if SMALL {
@@ -5433,8 +5473,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let scale = vdupq_n_f32(4096.0);
                 let lo = vdupq_n_s32(1);
                 let hi = vdupq_n_s32(4095);
-                let u0 = vld1q_u32(self.flat_rm_upper.as_ptr());
-                let u1 = vld1q_u32(self.flat_rm_upper.as_ptr().add(4));
+                let mask = vdupq_n_u32(0u32.wrapping_sub(enc_bit));
+                let u0 = if FUSED { upper0 } else { vld1q_u32(self.flat_rm_upper.as_ptr()) };
+                let u1 = if FUSED { upper1 } else { vld1q_u32(self.flat_rm_upper.as_ptr().add(4)) };
                 let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
                 let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
                 let n0 = vcvtq_f32_u32(vaddq_u32(u0, one_u));
@@ -5466,7 +5507,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *inp.add(rm_base + 7) = st!(vgetq_lane_s32::<3>(p1i));
                     if ext {
                         let off = 8usize;
-                        let u2 = vld1q_u32(self.flat_rm_upper.as_ptr().add(off));
+                        let u2 = if FUSED { upper2 } else { vld1q_u32(self.flat_rm_upper.as_ptr().add(off)) };
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
                         let n2 = vcvtq_f32_u32(vaddq_u32(u2, one_u));
                         let d2 = vcvtq_f32_u32(vaddq_u32(m2, two_u));
@@ -5480,11 +5521,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *inp.add(21) = st!(vgetq_lane_s32::<0>(p2i));
                         *inp.add(20) = st!(vgetq_lane_s32::<1>(p2i));
                         *inp.add(22) = st!(vgetq_lane_s32::<2>(p2i));
+                        if FUSED {
+                            let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+                            vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
+                        }
                     } else {
                         for i in 20..25usize {
                             *inp.add(i) = 0;
                         }
                     }
+                }
+                if FUSED {
+                    let n0b = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+                    let n1b = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1b);
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -5619,7 +5670,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mout_row = mout_row;
             }
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -5731,7 +5782,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             self.mout_row = mout_row;
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -5811,6 +5862,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXTRA: bool,
         const BP: usize,
         const EXT: bool,
+        const FUSED: bool,
     >(
         &mut self,
         bit: u32,
@@ -5900,26 +5952,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             *res_slots.add(idx) = s.wrapping_add(d as u32).wrapping_add(carry);
         }
         #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let u0 = vld1q_u32(self.flat_rm_upper.as_ptr());
-            let u1 = vld1q_u32(self.flat_rm_upper.as_ptr().add(4));
-            let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
-            let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
-            let d0 = vsubq_u32(m0, u0);
-            let d1 = vsubq_u32(m1, u1);
-            let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
-            let n0 = vbslq_u32(mask, u0, d0);
-            let n1 = vbslq_u32(mask, u1, d1);
-            vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0);
-            vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1);
-            if ext {
-                let off = 8usize;
-                let u2 = vld1q_u32(self.flat_rm_upper.as_ptr().add(off));
-                let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
-                let d2 = vsubq_u32(m2, u2);
-                let n2 = vbslq_u32(mask, u2, d2);
-                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2);
+        if !FUSED {
+            unsafe {
+                use std::arch::aarch64::*;
+                let u0 = vld1q_u32(self.flat_rm_upper.as_ptr());
+                let u1 = vld1q_u32(self.flat_rm_upper.as_ptr().add(4));
+                let m0 = vld1q_u32(self.flat_rm_mass.as_ptr());
+                let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
+                let d0 = vsubq_u32(m0, u0);
+                let d1 = vsubq_u32(m1, u1);
+                let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
+                let n0 = vbslq_u32(mask, u0, d0);
+                let n1 = vbslq_u32(mask, u1, d1);
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0);
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1);
+                if ext {
+                    let off = 8usize;
+                    let u2 = vld1q_u32(self.flat_rm_upper.as_ptr().add(off));
+                    let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
+                    let d2 = vsubq_u32(m2, u2);
+                    let n2 = vbslq_u32(mask, u2, d2);
+                    vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2);
+                }
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -6185,7 +6239,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 None => (std::ptr::null(), 0),
             };
             let ct_ptrs = self.ct_ptrs;
-            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT>(
+            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false>(
                 bit,
                 bitpos,
                 next_prefix,
