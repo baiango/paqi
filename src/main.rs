@@ -8,6 +8,9 @@ use paqi::codec::{self, EncodeOptions};
 use paqi::image::{self, ColorMode};
 use paqi::jpeg;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const COMMIT: &str = env!("PAQI_GIT_COMMIT");
+
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
 
@@ -32,6 +35,7 @@ OPTIONS:
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
   -h, --help            show this help
+  -V, --version         show version and commit
 
 The AV2 profile uses patched dav2d to convert an unmodified avmenc OBU into a
 PAQI entropy-coded .paqi stream; decompression of .paqi also uses patched
@@ -55,10 +59,14 @@ fn main() {
     }
 }
 
+fn usage_text() -> String {
+    format!("{USAGE}version {VERSION} (commit {COMMIT})\n")
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
-        print!("{USAGE}");
+        print!("{}", usage_text());
         return Ok(());
     };
     match cmd.as_str() {
@@ -66,10 +74,14 @@ fn run() -> Result<(), String> {
         "d" | "decompress" => decompress_cmd(&args[1..]),
         "info" => info_cmd(&args[1..]),
         "-h" | "--help" | "help" => {
-            print!("{USAGE}");
+            print!("{}", usage_text());
             Ok(())
         }
-        other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
+        "-V" | "--version" => {
+            println!("paqi {VERSION} (commit {COMMIT})");
+            Ok(())
+        }
+        other => Err(format!("unknown command '{other}'\n\n{}", usage_text())),
     }
 }
 
