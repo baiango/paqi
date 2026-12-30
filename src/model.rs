@@ -2106,7 +2106,9 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
         } else {
             let base = ptr.add(FLAT_RM_BASE_OFF);
             *base = (*base).wrapping_add(1);
-            add_range!(len, 256 - len, u16::MAX);
+            if len < 256 {
+                add_range!(len, 256 - len, u16::MAX);
+            }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
