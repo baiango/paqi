@@ -8518,7 +8518,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     use std::arch::aarch64::*;
                     let bv = vdupq_n_u8(byte);
                     let err = vsubq_u8(bv, vld1q_u8(preds8));
-                    let err = vsetq_lane_u8::<6>(0, err);
                     vst1q_u8(dst, err);
                 }
                 #[cfg(not(target_arch = "aarch64"))]
