@@ -51,10 +51,65 @@ const fn mix2(a: u32, b: u32) -> u32 {
     h ^ (h >> 13)
 }
 
+#[inline(always)]
+fn mix2_premul_first(a_mul: u32, b: u32) -> u32 {
+    let mut h = a_mul ^ b.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2545_F491);
+    h ^ (h >> 13)
+}
+
+#[inline(always)]
+fn mix2_premul_second(a: u32, b_mul: u32) -> u32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b_mul;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2545_F491);
+    h ^ (h >> 13)
+}
+
 /// Precomputed flat-top5 byte salts for aux == 0 and channels 0..2
 /// (`mix2((c + 1) * 0x9E37_79B1, 0x5EED_1234)`). Exact fallback remains for
 /// other aux/channel combinations.
 const FLAT_BYTE_SALTS: [u32; 3] = [0x9B07_4E84, 0xA8A9_C259, 0x1001_4C61];
+
+/// Pre-multiplied salt hash constants for the hot flat-top5 start path.
+/// Index 0..15 hold `(salt ^ label) * K1`; index 16 holds `salt * K2`.
+const FLAT_SALT_LABEL_COUNT: usize = 17;
+const FLAT_SALT_LABELS: [u32; 16] = [
+    0,
+    0xDDDD_EEEE,
+    0x1111_0003,
+    0x1111_0006,
+    0x1000_005F,
+    0x2222_0003,
+    0x2222_0006,
+    0x2222_0001,
+    0x2222_0002,
+    0x2222_0005,
+    0x1000_0067,
+    0x6D2B_79F5,
+    0x8888_0002,
+    0x5555_000A,
+    0x3333_000C,
+    0x3333_001E,
+];
+const fn build_flat_salt_premul() -> [u32; 3 * FLAT_SALT_LABEL_COUNT] {
+    let mut out = [0u32; 3 * FLAT_SALT_LABEL_COUNT];
+    let mut c = 0usize;
+    while c < 3 {
+        let salt = FLAT_BYTE_SALTS[c];
+        let mut i = 0usize;
+        while i < 16 {
+            out[c * FLAT_SALT_LABEL_COUNT + i] =
+                (salt ^ FLAT_SALT_LABELS[i]).wrapping_mul(0x9E37_79B1);
+            i += 1;
+        }
+        out[c * FLAT_SALT_LABEL_COUNT + 16] = salt.wrapping_mul(0x85EB_CA77);
+        c += 1;
+    }
+    out
+}
+const FLAT_SALT_PREMUL: [u32; 3 * FLAT_SALT_LABEL_COUNT] = build_flat_salt_premul();
 
 const fn mix2_const_first_bytes(a: u32) -> [u32; 256] {
     let mut t = [0u32; 256];
@@ -3208,6 +3263,7 @@ pub struct Model<
     left_red_bin_ptr: *const u8,
     flat_rm_q_ptr: *const u8,
     flat_rm_q_pair_ptr: *const u8,
+    flat_salt_premul: [u32; 3 * FLAT_SALT_LABEL_COUNT],
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -3493,6 +3549,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             left_red_bin_ptr: LEFT_RED_BIN.as_ptr(),
             flat_rm_q_ptr: FLAT_RM_Q.as_ptr(),
             flat_rm_q_pair_ptr: FLAT_RM_Q_PAIR.as_ptr(),
+            flat_salt_premul: FLAT_SALT_PREMUL,
         }
     }
 
@@ -5028,6 +5085,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }};
         }
+        macro_rules! mix_salt_first {
+            ($idx:expr, $label:expr, $x:expr $(,)?) => {{
+                let x = $x;
+                if AUX0 && C < 3 {
+                    let a_mul = self.flat_salt_premul[
+                        (C % 3) * FLAT_SALT_LABEL_COUNT + $idx
+                    ];
+                    mix2_premul_first(a_mul, x)
+                } else {
+                    mix2(salt ^ $label, x)
+                }
+            }};
+        }
+        macro_rules! mix_salt_second {
+            ($x:expr $(,)?) => {{
+                let x = $x;
+                if AUX0 && C < 3 {
+                    let b_mul = self.flat_salt_premul[
+                        (C % 3) * FLAT_SALT_LABEL_COUNT + 16
+                    ];
+                    mix2_premul_second(x, b_mul)
+                } else {
+                    mix2(x, salt)
+                }
+            }};
+        }
         if !SMALL {
             if c > 0 {
                 let rsh = c.min(3) as u32 * 8;
@@ -5037,7 +5120,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
                 };
-                h8 = mix2(salt ^ 0xDDDD_EEEE, (q << 8) | raw_l);
+                h8 = mix_salt_first!(1, 0xDDDD_EEEE, (q << 8) | raw_l);
             } else {
                 let sh = c.min(3) as u32 * 8 + 4;
                 let rl = (self.src_cache.l >> sh) & 15;
@@ -5046,8 +5129,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let rur = (self.src_cache.ur >> sh) & 15;
                 let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
                 let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
-                let base_spatial = mix2(mix2(pair_a, pair_b), salt);
-                h8 = mix2(salt ^ 0xDDDD_EEEE, base_spatial);
+                let base_spatial = mix_salt_second!(mix2(pair_a, pair_b));
+                h8 = mix_salt_first!(1, 0xDDDD_EEEE, base_spatial);
             }
         }
         // V21 unified directional cross-channel delta contexts (slots 4/5/7).
@@ -5089,7 +5172,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let h4_l = if (AUX0 || aux == 0) && c == 2 {
                     mix_lut(&T_H4_L_C2, l)
                 } else {
-                    mix2(salt ^ 0x1111_0003, l)
+                    mix_salt_first!(2, 0x1111_0003, l)
                 };
                 h4 = mix2(h4_l, mix_lut(&T_PDH_1234, pdh));
             }
@@ -5099,27 +5182,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else if (AUX0 || aux == 0) && c == 2 {
                     mix_lut(&T_H7_UR_C2, ur)
                 } else {
-                    mix2(salt ^ 0x1111_0006, ur)
+                    mix_salt_first!(3, 0x1111_0006, ur)
                 };
                 h7 = mix2(h7_ur, mix_lut(&T_PDUR_4567, pdur));
             }
-            h5 = mix2(
-                salt ^ 0x1000_005F,
+            h5 = mix_salt_first!(
+                4,
+                0x1000_005F,
                 ((gl as u32) << 8) | bgl as u32,
             );
             if c == 0 {
                 let raw_g_l = (self.src_cache.l >> 8) & 255;
-                h4 = mix2(
-                    salt ^ 0x2222_0003,
+                h4 = mix_salt_first!(
+                    5,
+                    0x2222_0003,
                     ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
                 );
                 let key7 = (((l >> 4) as u32) << 12)
                     | (((u >> 4) as u32) << 8)
                     | (((ul >> 4) as u32) << 4)
                     | ((ur >> 4) as u32);
-                h7 = mix2(salt ^ 0x2222_0006, key7);
+                h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
-                h4 = mix2(salt, (pc_cur << 8) | l);
+                h4 = mix_salt_first!(0, 0, (pc_cur << 8) | l);
             }
         }
         let has_prev2 = c > 1;
@@ -5159,7 +5244,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 side,
             )
         } else {
-            mix2(salt ^ 0x2222_0001, (cur_dh << 8) | l)
+            mix_salt_first!(7, 0x2222_0001, (cur_dh << 8) | l)
         }) & bm;
         self.flat_ext_hashes[1] = (if has_prev {
             let side = if has_prev2 {
@@ -5172,7 +5257,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 side,
             )
         } else {
-            mix2(salt ^ 0x2222_0002, (cur_dv << 8) | u)
+            mix_salt_first!(8, 0x2222_0002, (cur_dv << 8) | u)
         }) & bm;
         self.flat_ext_hashes[2] = (if SMALL {
             if has_prev {
@@ -5181,8 +5266,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     mix_lut(&T_PDUL_CONST, pdul),
                 )
             } else {
-                mix2(
-                    salt ^ 0x2222_0005,
+                mix_salt_first!(
+                    9,
+                    0x2222_0005,
                     (cur_dh << 12) | (cur_dv << 4) | (l >> 4),
                 )
             }
@@ -5195,7 +5281,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 ((bgl as u32) << 8) | bgu as u32
             };
-            mix2(salt ^ 0x1000_0067, key)
+            mix_salt_first!(10, 0x1000_0067, key)
         }) & bm;
             self.flat_ext_hashes[0] &= self.flat_ext_masks[0];
             self.flat_ext_hashes[1] &= self.flat_ext_masks[1];
@@ -5208,9 +5294,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 | ((u as u32) << 16)
                 | ((ul as u32) << 8)
                 | ur as u32;
-            h13 = mix2(salt, key13);
+            h13 = mix_salt_first!(0, 0, key13);
         } else if c == 2 {
-            h13 = mix2(salt, (pc2_cur << 8) | pc_cur);
+            h13 = mix_salt_first!(0, 0, (pc2_cur << 8) | pc_cur);
         } else if c == 1 {
             if (INT || x > 0)
                 && (INT || y > 0)
@@ -5228,20 +5314,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     2
                 };
                 let key = (l << 5) | (q << 2) | rel;
-                h13 = mix2(salt ^ 0x6D2B_79F5, key);
+                h13 = mix_salt_first!(11, 0x6D2B_79F5, key);
             } else {
                 let qd = grad8_byte(green_dd);
                 let in13 = if AUX0 || aux == 0 {
                     mix_lut(&T_SALT_L_C1, l)
                 } else {
-                    mix2(salt, l)
+                    mix_salt_first!(0, 0, l)
                 };
                 h13 = mix2(in13, mix2(u, qd));
             }
         } else {
             let r0 = getw(0, 0, 0);
             let g = getw(0, 0, 1);
-            h13 = mix2(mix2(mix2(salt, r0), mix2(g, l)), 0x0e);
+            h13 = mix2(mix2(mix_salt_first!(0, 0, r0), mix2(g, l)), 0x0e);
         }
         // V21 fifth context in the match input lane: previous channel's
         // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
@@ -5271,13 +5357,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ur & 255
                 };
                 if SMALL {
-                    self.extra_hashes[1] = mix2(
-                        salt ^ 0x8888_0002,
+                    self.extra_hashes[1] = mix_salt_first!(
+                        12,
+                        0x8888_0002,
                         ((pc_u >> 2) << 16) | ((pc_ur >> 2) << 8) | ((ur & 255) >> 2),
                     ) & self.extra_masks[0];
                 } else {
-                    self.extra_hashes[2] = mix2(
-                        salt ^ 0x5555_000A,
+                    self.extra_hashes[2] = mix_salt_first!(
+                        13,
+                        0x5555_000A,
                         ((pc_u >> 2) << 16) | ((pc_up >> 2) << 8) | ((u & 255) >> 2),
                     ) & self.extra_masks[2];
                 }
@@ -5285,13 +5373,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let pc2_u = pc2_cur & 255;
                 let pc2_l = pc2_left & 255;
                 if SMALL {
-                    self.extra_hashes[1] = mix2(
-                        salt ^ 0x3333_000C,
+                    self.extra_hashes[1] = mix_salt_first!(
+                        14,
+                        0x3333_000C,
                         (pc2_u << 16) | (pc2_l << 8) | (l & 255),
                     ) & self.extra_masks[0];
                 } else {
-                    self.extra_hashes[2] = mix2(
-                        salt ^ 0x3333_001E,
+                    self.extra_hashes[2] = mix_salt_first!(
+                        15,
+                        0x3333_001E,
                         (pc_u << 16) | (pc_up << 8) | (u & 255),
                     ) & self.extra_masks[2];
                 }
