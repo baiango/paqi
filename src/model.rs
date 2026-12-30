@@ -1695,11 +1695,14 @@ fn tile14_make_recip(den: i64) -> (u64, u32) {
     let dh = norm >> 32;
     let mut q1 = (1u64 << 63) / dh;
     let target95 = 1u128 << 95;
-    while (norm as u128) * (q1 as u128) > target95 {
+    let nd = norm as u128;
+    let mut p95 = (q1 as u128) * nd;
+    while p95 > target95 {
         q1 -= 1;
+        p95 -= nd;
     }
     let r0 = q1 << 32;
-    let p = (norm as u128) * (r0 as u128);
+    let p = (r0 as u128) * nd;
     let err = (1u128 << 127) - p;
     let e_hi = (err >> 64) as u64;
     let e_lo = err as u64;
@@ -1707,13 +1710,12 @@ fn tile14_make_recip(den: i64) -> (u64, u32) {
     let q = (r0 as u128) * (e_hi as u128);
     let mut r = r0 + (((q + (p_lo >> 64)) >> 63) as u64);
     let target127 = 1u128 << 127;
-    let mut prod = (r as u128) * (norm as u128);
+    let mut prod = (r as u128) * nd;
     while prod > target127 {
         r -= 1;
-        prod = (r as u128) * (norm as u128);
+        prod -= nd;
     }
     let mut rem = target127 - prod;
-    let nd = norm as u128;
     while rem >= nd {
         r += 1;
         rem -= nd;
@@ -1769,18 +1771,17 @@ fn tile14_isqrt_round_shift64(s: u64) -> u64 {
             rr = (r as u128) * (r as u128);
         }
         while rr > n {
+            rr -= ((r as u128) << 1) - 1;
             r -= 1;
-            rr = (r as u128) * (r as u128);
         }
-        while ((r as u128 + 1) * (r as u128 + 1)) <= n {
-            r += 1;
-            rr = (r as u128) * (r as u128);
+    }
+    loop {
+        let next = rr + ((r as u128) << 1) + 1;
+        if next > n {
+            break;
         }
-    } else {
-        while ((r as u128 + 1) * (r as u128 + 1)) <= n {
-            r += 1;
-            rr = (r as u128) * (r as u128);
-        }
+        rr = next;
+        r += 1;
     }
     let lo = n - rr;
     let up = rr + (r as u128) * 2 + 1 - n;
