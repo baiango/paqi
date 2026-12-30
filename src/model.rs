@@ -7077,15 +7077,30 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else if ext {
                 let ct = ptrs.ct.as_ptr();
                 let ctxa = ptrs.ctxa;
-                unsafe {
-                    Compact16::update_alt2_seven_ptrs(
-                        ct,
-                        ctxa,
-                        idx,
-                        pd_idx_a,
-                        target12,
-                        &crate::compact::SCHED_LARGE,
-                    );
+                if extra_on {
+                    unsafe {
+                        Compact16::update_alt2_eight_ptrs(
+                            ct,
+                            ctxa,
+                            *ptrs.extra.get_unchecked(2),
+                            idx,
+                            pd_idx_a,
+                            *state.extra_idx.get_unchecked(2) as usize,
+                            target12,
+                            &crate::compact::SCHED_LARGE,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        Compact16::update_alt2_seven_ptrs(
+                            ct,
+                            ctxa,
+                            idx,
+                            pd_idx_a,
+                            target12,
+                            &crate::compact::SCHED_LARGE,
+                        );
+                    }
                 }
             } else {
                 unsafe {
@@ -7174,7 +7189,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if !SMALL && extra_on {
+        if !SMALL && extra_on && !ext {
             unsafe {
                 Compact16::update_alt2_one_ptr(
                     *ptrs.extra.get_unchecked(2),
