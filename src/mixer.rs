@@ -840,7 +840,10 @@ impl Mixer {
                 let wout0 = vld1q_s32(pout);
                 let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
                 acc = vmlal_high_s32(acc, wout0, xout0);
-                let p = squash_centered(squash_ctr, (vaddvq_s64(acc) >> 16) as i32);
+                let sums = pair_sum_dup_s64(acc);
+                let narrowed = vshrn_n_s64::<16>(sums);
+                let idxv = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
+                let p = *squash_ctr.offset(vget_lane_s32::<0>(idxv) as isize) as i32;
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
@@ -861,7 +864,10 @@ impl Mixer {
                 let wout0 = vld1q_s32(pout);
                 let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
                 acc = vmlal_high_s32(acc, wout0, xout0);
-                let p = squash_centered(squash_ctr, (vaddvq_s64(acc) >> 16) as i32);
+                let sums = pair_sum_dup_s64(acc);
+                let narrowed = vshrn_n_s64::<16>(sums);
+                let idxv = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
+                let p = *squash_ctr.offset(vget_lane_s32::<0>(idxv) as isize) as i32;
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
