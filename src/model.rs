@@ -1678,7 +1678,6 @@ fn tile14_roll_only<const NF: usize>(
     tot_b: &mut [i32; TILE14_B_LEN],
     ring_a: &mut [i32],
     ring_b: &mut [i32],
-    have_old: bool,
 ) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -1693,12 +1692,8 @@ fn tile14_roll_only<const NF: usize>(
                 let idx = off + c * 4;
                 let v = vld1q_s32(rap.add(idx));
                 let tot = vld1q_s32(tap.add(idx));
-                let nt = if have_old {
-                    let old = vld1q_s32(rga.add(idx));
-                    vsubq_s32(vaddq_s32(tot, v), old)
-                } else {
-                    vaddq_s32(tot, v)
-                };
+                let old = vld1q_s32(rga.add(idx));
+                let nt = vsubq_s32(vaddq_s32(tot, v), old);
                 vst1q_s32(tap.add(idx), nt);
                 vst1q_s32(rga.add(idx), v);
                 vst1q_s32(rap.add(idx), zero);
@@ -1711,12 +1706,8 @@ fn tile14_roll_only<const NF: usize>(
             let idx = c * 4;
             let v = vld1q_s32(rbp.add(idx));
             let tot = vld1q_s32(tbp.add(idx));
-            let nt = if have_old {
-                let old = vld1q_s32(rgb.add(idx));
-                vsubq_s32(vaddq_s32(tot, v), old)
-            } else {
-                vaddq_s32(tot, v)
-            };
+            let old = vld1q_s32(rgb.add(idx));
+            let nt = vsubq_s32(vaddq_s32(tot, v), old);
             vst1q_s32(tbp.add(idx), nt);
             vst1q_s32(rgb.add(idx), v);
             vst1q_s32(rbp.add(idx), zero);
@@ -1729,13 +1720,13 @@ fn tile14_roll_only<const NF: usize>(
             for j in i..NF {
                 let k = off + j - i;
                 let v = row_a[k];
-                let old = if have_old { ring_a[k] } else { 0 };
+                let old = ring_a[k];
                 tot_a[k] = tot_a[k].wrapping_add(v).wrapping_sub(old);
                 ring_a[k] = v;
                 row_a[k] = 0;
             }
             let v = row_b[i];
-            let old = if have_old { ring_b[i] } else { 0 };
+            let old = ring_b[i];
             tot_b[i] = tot_b[i].wrapping_add(v).wrapping_sub(old);
             ring_b[i] = v;
             row_b[i] = 0;
@@ -2055,6 +2046,18 @@ const FLAT_RM_SUFFIX_MASK: [u16; 72] = [
 ];
 /// Companded local-error quantisation for the V21 residual map context.
 const FLAT_RM_Q: [u8; 256] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
+const fn build_flat_rm_q_pair() -> [u8; 512] {
+    let mut t = [0u8; 512];
+    let mut i = 0usize;
+    while i < 256 {
+        let q = FLAT_RM_Q[i];
+        t[i] = q << 1;
+        t[256 + i] = (q << 1) | 1;
+        i += 1;
+    }
+    t
+}
+static FLAT_RM_Q_PAIR: [u8; 512] = build_flat_rm_q_pair();
 
 const fn build_rm_tail_masks() -> [[u16; 8]; 9] {
     let mut out = [[0u16; 8]; 9];
@@ -3835,7 +3838,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let prev = y - 1;
         let ring_idx = prev % self.fit_rows;
-        let have_old = prev >= self.fit_rows;
         let ring_base_a = ring_idx * slots * TILE14_GA_LEN;
         let ring_base_b = ring_idx * slots * TILE14_B_LEN;
         let large = !SMALL;
@@ -3850,24 +3852,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ring_b = &mut self.tile14_ring_b[off_b..off_b + TILE14_B_LEN];
             match slot % 3 {
                 0 => tile14_roll_only::<24>(
-                    row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old,
+                    row_a, row_b, tot_a, tot_b, ring_a, ring_b,
                 ),
                 1 => if large {
                     tile14_roll_only::<26>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old,
+                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
                     )
                 } else {
                     tile14_roll_only::<24>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old,
+                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
                     )
                 },
                 _ => if large {
                     tile14_roll_only::<35>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old,
+                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
                     )
                 } else {
                     tile14_roll_only::<32>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b, have_old,
+                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
                     )
                 },
             }
@@ -4223,7 +4225,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let vzero = vdupq_n_s16(0);
                 let vone = vdupq_n_u16(1);
                 let sb_mask = vdupq_n_u16(if c != 0 { 0x7ffc } else { 0x400 });
-                let vextra = vdupq_n_u16(((self.flat_res_pbyte as u16) >> 3) & 16);
                 macro_rules! abs_avg {
                     ($off:expr, $dst:expr) => {{
                         let ls = vmovl_s8(vld1_s8(left.add($off) as *const i8));
@@ -4271,7 +4272,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             m = in(vreg) sb_mask,
                             options(pure, nomem, nostack, preserves_flags)
                         );
-                        sb = vorrq_u16(sb, vextra);
                         vst1q_u16(sbs.as_mut_ptr().add($off), sb);
                     }};
                 }
@@ -4295,6 +4295,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     >> 3)
                     .min(255) as u8;
             }
+            #[cfg(target_arch = "aarch64")]
+            let qbase = unsafe {
+                let extra_off = ((self.flat_res_pbyte as usize) >> 7) << 8;
+                FLAT_RM_Q_PAIR.as_ptr().add(extra_off)
+            };
             let cq = c & 3;
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             let cdf_cq = cdf_ptr.wrapping_add((cq & 3) * FLAT_RM_ROW);
@@ -4314,15 +4319,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ($a:expr, $rowoff:expr) => {{
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
+                    #[cfg(target_arch = "aarch64")]
+                    let q = *qbase.add(eavg) as usize;
+                    #[cfg(not(target_arch = "aarch64"))]
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
                         let bin3 = ((self.flat_tile_pred as u32 >> 4) & 15) as usize;
-                        (q << 6) | (bin3 << 2)
+                        #[cfg(target_arch = "aarch64")]
+                        let q7 = q >> 1;
+                        #[cfg(not(target_arch = "aarch64"))]
+                        let q7 = q;
+                        (q7 << 6) | (bin3 << 2)
                     } else {
                         #[cfg(target_arch = "aarch64")]
-                        let sb = *sbs.get_unchecked(a) as usize;
+                        {
+                            let sb = *sbs.get_unchecked(a) as usize;
+                            (q << 4) | sb
+                        }
                         #[cfg(not(target_arch = "aarch64"))]
-                        let sb = {
+                        {
                             let p = (*prev_ch.add(a) as i8).unsigned_abs() as usize;
                             let mut bin = (p * 2 > eavg) as usize
                                 + (p > eavg) as usize
@@ -4335,9 +4350,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let ulv = *up_left.add(a) as i8 as i32;
                             let urv = *up_right.add(a) as i8 as i32;
                             let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
-                            (sgn << 10) | (bin << 2) | (((self.flat_res_pbyte as usize) >> 3) & 16)
-                        };
-                        (q << 5) | sb
+                            let sb = (sgn << 10) | (bin << 2) | (((self.flat_res_pbyte as usize) >> 3) & 16);
+                            (q << 5) | sb
+                        }
                     };
                     let map_base = cdf_cq.add($rowoff * FLAT_RM_ROW);
                     let row = map_base.add(h * FLAT_RM_ROW);
