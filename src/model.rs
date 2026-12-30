@@ -5642,7 +5642,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             c8((l32 + u32) / 2 + (ur32 - ul32) / 4)
         };
-        let cc_horiz = if c > 0 {
+        let cc_horiz = if SMALL {
+            0
+        } else if c > 0 {
             l.wrapping_add(pc_cur).wrapping_sub(pc_left) & 255
         } else {
             flat_b(l32 + flat_s(l32 - ll32) / 2) as u32
@@ -5667,8 +5669,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if v13_blue_flat3 && activity != 0 {
                 e = 0;
             }
-            let blue = flat_c(blue_med + e.clamp(-16, 16));
-            flat_b(blue - g0) as u32
+            if SMALL {
+                0
+            } else {
+                let blue = flat_c(blue_med + e.clamp(-16, 16));
+                flat_b(blue - g0) as u32
+            }
+        } else if SMALL {
+            0
         } else if c == 1 {
             let mut p = l.wrapping_add(pc_left).wrapping_sub(pc_cur) & 255;
 
@@ -5748,6 +5756,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         if !(SMALL && C == 2 && INT && FEAT) {
             self.pred_bytes[2] = p2_value as u8;
+        }
+        if !SMALL {
             self.pred_bytes[3] = p21 as u8;
         }
         let old23 = if chroma {
@@ -6537,7 +6547,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     p0 as u8,
                     p1 as u8,
                     p2_value as u8,
-                    p21 as u8,
+                    0,
                     p4_value as u8,
                 ];
                 let pred_bytes = pred_bytes_local.as_ptr();
