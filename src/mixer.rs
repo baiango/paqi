@@ -536,6 +536,21 @@ unsafe fn load_pair_s32(
     (a, b)
 }
 
+/// Duplicate the horizontal pairwise sum of a two-lane i64 vector back into
+/// both lanes with one ADDP.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pair_sum_dup_s64(v: std::arch::aarch64::int64x2_t) -> std::arch::aarch64::int64x2_t {
+    let out: std::arch::aarch64::int64x2_t;
+    core::arch::asm!(
+        "addp {out:v}.2d, {v:v}.2d, {v:v}.2d",
+        out = out(vreg) out,
+        v = in(vreg) v,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
+}
+
 impl Mixer {
     #[inline(always)]
     pub fn uses_raw_ptr(&self) -> *mut u16 {
@@ -774,25 +789,25 @@ impl Mixer {
             let wa4 = pa_cache[4];
             let wb4 = vld1q_s32(pb.add(16));
             let wc4 = vld1q_s32(pc.add(16));
-            let mut alo = vdupq_n_s64(0);
-            let mut ahi = vdupq_n_s64(0);
-            let mut blo = vdupq_n_s64(0);
-            let mut bhi = vdupq_n_s64(0);
-            let mut clo = vdupq_n_s64(0);
-            let mut chi = vdupq_n_s64(0);
+            let x0lo = vget_low_s32(x0);
+            let mut da = vmull_s32(vget_low_s32(wa0), x0lo);
+            let mut db = vmull_s32(vget_low_s32(wb0), x0lo);
+            let mut dc = vmull_s32(vget_low_s32(wc0), x0lo);
+            da = vmlal_high_s32(da, wa0, x0);
+            db = vmlal_high_s32(db, wb0, x0);
+            dc = vmlal_high_s32(dc, wc0, x0);
             macro_rules! dot_step {
                 ($x:expr, $wa:expr, $wb:expr, $wc:expr) => {{
                     let x = $x;
                     let xlo = vget_low_s32(x);
-                    alo = vmlal_s32(alo, vget_low_s32($wa), xlo);
-                    ahi = vmlal_high_s32(ahi, $wa, x);
-                    blo = vmlal_s32(blo, vget_low_s32($wb), xlo);
-                    bhi = vmlal_high_s32(bhi, $wb, x);
-                    clo = vmlal_s32(clo, vget_low_s32($wc), xlo);
-                    chi = vmlal_high_s32(chi, $wc, x);
+                    da = vmlal_s32(da, vget_low_s32($wa), xlo);
+                    da = vmlal_high_s32(da, $wa, x);
+                    db = vmlal_s32(db, vget_low_s32($wb), xlo);
+                    db = vmlal_high_s32(db, $wb, x);
+                    dc = vmlal_s32(dc, vget_low_s32($wc), xlo);
+                    dc = vmlal_high_s32(dc, $wc, x);
                 }};
             }
-            dot_step!(x0, wa0, wb0, wc0);
             dot_step!(x1, wa1, wb1, wc1);
             dot_step!(x2, wa2, wb2, wc2);
             dot_step!(x3, wa3, wb3, wc3);
@@ -800,9 +815,8 @@ impl Mixer {
             // Pack all three 64-bit gate dots, narrow them together, and
             // clamp every index to signed 12 bits with one saturating shift
             // pair instead of loading vector min/max constants.
-            let sums_ab = vpaddq_s64(vaddq_s64(alo, ahi), vaddq_s64(blo, bhi));
-            let sums_c = vaddq_s64(clo, chi);
-            let sums_cc = vpaddq_s64(sums_c, sums_c);
+            let sums_ab = vpaddq_s64(da, db);
+            let sums_cc = pair_sum_dup_s64(dc);
             let shifted = vcombine_s32(
                 vshrn_n_s64::<16>(sums_ab),
                 vshrn_n_s64::<16>(sums_cc),
