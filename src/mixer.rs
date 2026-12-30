@@ -85,9 +85,16 @@ fn squash_at(tbl: &'static [i16; 4096], x: i32) -> i32 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn sat12(x: i32) -> i32 {
+    use std::arch::aarch64::*;
+    let narrowed = vshr_n_s32::<20>(vqshl_n_s32::<20>(vdup_n_s32(x)));
+    vget_lane_s32::<0>(narrowed)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 unsafe fn squash_centered(tbl: *const i16, x: i32) -> i32 {
-    let xc = x.clamp(-2047, 2047);
-    *tbl.offset(xc as isize) as i32
+    *tbl.offset(sat12(x) as isize) as i32
 }
 
 #[inline(always)]
@@ -587,14 +594,12 @@ impl Mixer {
             va1 = vmlal_high_s32(va1, wa1, x1);
             vb0 = vmlal_s32(vb0, vget_low_s32(wb1), x1lo);
             vb1 = vmlal_high_s32(vb1, wb1, x1);
-            // Pair both 64-bit gate dots, narrow and clamp both lanes with
-            // vector max/min before the centered probability/logit loads.
+            // Pair both 64-bit gate dots, narrow both lanes, and clamp each
+            // index to signed 12 bits before the centered table loads.
+            // Saturating shifts avoid loading vector min/max constants.
             let sums = vpaddq_s64(vaddq_s64(va0, va1), vaddq_s64(vb0, vb1));
             let shifted = vshrn_n_s64::<16>(sums);
-            let clamped = vmin_s32(
-                vmax_s32(shifted, vdup_n_s32(-2047)),
-                vdup_n_s32(2047),
-            );
+            let clamped = vshr_n_s32::<20>(vqshl_n_s32::<20>(shifted));
             let xa = vget_lane_s32::<0>(clamped);
             let xb = vget_lane_s32::<1>(clamped);
             let pra = *squash_ctr.offset(xa as isize) as i32;
@@ -792,21 +797,17 @@ impl Mixer {
             dot_step!(x2, wa2, wb2, wc2);
             dot_step!(x3, wa3, wb3, wc3);
             dot_step!(x4, wa4, wb4, wc4);
-            // Pack all three 64-bit gate dots and clamp the three narrowed
-            // indices with one vector min/max pair.
+            // Pack all three 64-bit gate dots, narrow them together, and
+            // clamp every index to signed 12 bits with one saturating shift
+            // pair instead of loading vector min/max constants.
             let sums_ab = vpaddq_s64(vaddq_s64(alo, ahi), vaddq_s64(blo, bhi));
             let sums_c = vaddq_s64(clo, chi);
             let sums_cc = vpaddq_s64(sums_c, sums_c);
-            let clamped = vminq_s32(
-                vmaxq_s32(
-                    vcombine_s32(
-                        vshrn_n_s64::<16>(sums_ab),
-                        vshrn_n_s64::<16>(sums_cc),
-                    ),
-                    vdupq_n_s32(-2047),
-                ),
-                vdupq_n_s32(2047),
+            let shifted = vcombine_s32(
+                vshrn_n_s64::<16>(sums_ab),
+                vshrn_n_s64::<16>(sums_cc),
             );
+            let clamped = vshrq_n_s32::<20>(vqshlq_n_s32::<20>(shifted));
             let xa = vgetq_lane_s32::<0>(clamped);
             let xb = vgetq_lane_s32::<1>(clamped);
             let xc = vgetq_lane_s32::<2>(clamped);

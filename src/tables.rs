@@ -53,6 +53,9 @@ fn build_flat_squash() -> [i16; 4096] {
         let p = 4096.0 / (1.0 + libm::exp(-x / 244.0));
         *slot = p.round().clamp(1.0, 4095.0) as i16;
     }
+    // Signed 12-bit saturation maps the low end to -2048; keep it
+    // identical to the previous -2047 clamp entry.
+    t[0] = t[1];
     t
 }
 
@@ -85,6 +88,7 @@ fn build_flat_gate_logit() -> [i16; 4096] {
         t[i] = stretch[p];
         i += 1;
     }
+    t[0] = t[1];
     t
 }
 
