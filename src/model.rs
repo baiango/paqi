@@ -5969,9 +5969,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let mut ra = [0u16; 8];
                             let mut r0a = [0u16; 8];
                             macro_rules! init_map {
-                                ($a:expr) => {{
+                                ($a:expr, $row:expr) => {{
                                     let pbyte = *preds_p.add($a);
-                                    let row = *rm_base_l.add($a) as *const u16;
+                                    let row = $row;
                                     let r0 = *row.add(FLAT_RM_R0_OFF);
                                     let s0 = 128 - pbyte;
                                     let idx = (s0 & 255) as usize;
@@ -5991,11 +5991,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     r0a[$a] = r0;
                                 }};
                             }
-                            init_map!(0);
-                            init_map!(1);
-                            init_map!(2);
-                            init_map!(4);
-                            init_map!(5);
+                            let (rp0, rp1) = load_row_pair!(rm_base_l, "0");
+                            let rp2 = *rm_base_l.add(2) as *const u16;
+                            let (rp4, rp5) = load_row_pair!(rm_base_l, "32");
+                            init_map!(0, rp0);
+                            init_map!(1, rp1);
+                            init_map!(2, rp2);
+                            init_map!(4, rp4);
+                            init_map!(5, rp5);
                             rm_cache.s = vld1q_s16(sa.as_ptr());
                             lv = vld1q_u16(la.as_ptr());
                             rv = vld1q_u16(ra.as_ptr());
@@ -6064,9 +6067,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let mut ra2 = [0u16; 8];
                             let mut r0a2 = [0u16; 8];
                             macro_rules! init_map {
-                                ($dst:ident, $lane:literal, $a:expr) => {{
+                                ($dst:ident, $lane:literal, $a:expr, $row:expr) => {{
                                     let pbyte = *preds8_p.add($a) as i32;
-                                    let row = *rm_base_l.add($a) as *const u16;
+                                    let row = $row;
                                     let r0 = *row.add(FLAT_RM_R0_OFF);
                                     let s0 = 128 - pbyte;
                                     let idx = (s0 & 255) as usize;
@@ -6089,16 +6092,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             // Reuse macro with tuple refs via local mutable bindings
                             let mut lo = (&mut sa, &mut la, &mut ra, &mut r0a);
                             let mut hi = (&mut sa2, &mut la2, &mut ra2, &mut r0a2);
-                            init_map!(lo, 0, 0);
-                            init_map!(lo, 1, 1);
-                            init_map!(lo, 2, 2);
-                            init_map!(lo, 3, 3);
-                            init_map!(lo, 4, 4);
-                            init_map!(lo, 5, 5);
-                            init_map!(lo, 7, 7);
-                            init_map!(hi, 0, 8);
-                            init_map!(hi, 1, 9);
-                            init_map!(hi, 2, 10);
+                            let (rp0, rp1) = load_row_pair!(rm_base_l, "0");
+                            let (rp2, rp3) = load_row_pair!(rm_base_l, "16");
+                            let (rp4, rp5) = load_row_pair!(rm_base_l, "32");
+                            let (rp7, rp8) = load_row_pair!(rm_base_l, "56");
+                            let (rp9, rp10) = load_row_pair!(rm_base_l, "72");
+                            init_map!(lo, 0, 0, rp0);
+                            init_map!(lo, 1, 1, rp1);
+                            init_map!(lo, 2, 2, rp2);
+                            init_map!(lo, 3, 3, rp3);
+                            init_map!(lo, 4, 4, rp4);
+                            init_map!(lo, 5, 5, rp5);
+                            init_map!(lo, 7, 7, rp7);
+                            init_map!(hi, 0, 8, rp8);
+                            init_map!(hi, 1, 9, rp9);
+                            init_map!(hi, 2, 10, rp10);
                             rm_cache.s = vld1q_s16(sa.as_ptr());
                             rm_cache.l = vld1q_u16(la.as_ptr());
                             rm_cache.r = vld1q_u16(ra.as_ptr());
