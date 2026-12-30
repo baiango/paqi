@@ -2892,8 +2892,8 @@ pub struct Model<
     raw_prev: Vec<u32>,
     raw_cur: Vec<u32>,
     pred_bytes: [u8; 5],
-    stretch_tbl: &'static [i16; 4096],
-    stretch_padded: &'static [i16; 4097],
+    stretch_tbl: &'static [i16; 4097],
+    stretch_slot: *const i16,
     flat_squash_center: *const i16,
     flat_gate_logit_center: *const i16,
     flat_l3_448_center: *const i16,
@@ -3152,8 +3152,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_prev: Vec::new(),
             raw_cur: Vec::new(),
             pred_bytes: [0; 5],
-            stretch_tbl: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH),
-            stretch_padded: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_PADDED),
+            stretch_tbl: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_PADDED),
+            stretch_slot: if small28 {
+                std::ptr::null()
+            } else {
+                std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_SLOT).as_ptr()
+            },
             flat_squash_center: unsafe { flat_squash.as_ptr().add(2048) },
             flat_gate_logit_center: unsafe {
                 std::sync::LazyLock::force(&crate::tables::FLAT_GATE_LOGIT)
@@ -6154,8 +6158,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         enc_bit: u32,
         prefix: u32,
         next_prefix: u32,
-        tblp: &'static [i16; 4097],
-        tbl: &'static [i16; 4096],
+        tblp: *const i16,
+        tbl: &'static [i16; 4097],
         squash_in: &'static [i16; 4096],
         res_pbyte: u8,
         res_bin: &'static [u8; 512],
@@ -6197,13 +6201,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 let p0 = *ptrs.ct.get_unchecked(0);
                 let idx0 = *state.idx.get_unchecked(0) as usize;
-                let slot0 = (*p0.add(idx0) & 0x0fff) as usize;
-                let in0 = *tblp.get_unchecked(slot0) as i32;
+                let raw0 = *p0.add(idx0);
+                let slot0 = if SMALL { (raw0 & 0x0fff) as usize } else { raw0 as usize };
+                let in0 = *tblp.add(slot0) as i32;
                 if SMALL {
                     let idx = *state.idx.get_unchecked(4) as usize;
                     let p = *ptrs.ct.get_unchecked(4);
-                    let slot = (*p.add(idx) & 0x0fff) as usize;
-                    let in1 = *tblp.get_unchecked(slot) as i32;
+                    let raw = *p.add(idx);
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                    let in1 = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(self.inputs.as_ptr(), "0", in0 as u32, in1 as u32);
                     #[cfg(not(target_arch = "aarch64"))]
@@ -6216,8 +6222,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         ($a:expr) => {{
                             let idx = *state.idx.get_unchecked($a) as usize;
                             let p = *ptrs.ct.get_unchecked($a);
-                            let slot = (*p.add(idx) & 0x0fff) as usize;
-                            *tblp.get_unchecked(slot) as i32
+                            let raw = *p.add(idx);
+                            let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                            *tblp.add(slot) as i32
                         }};
                     }
                     let in1 = ct_lane_val!(1);
@@ -6251,8 +6258,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($e:expr) => {{
                         let idx = *state.ext_idx.get_unchecked($e) as usize;
                         let p = *ptrs.ext.get_unchecked($e);
-                        let slot = (*p.add(idx) & 0x0fff) as usize;
-                        ext_logits[$e] = *tblp.get_unchecked(slot) as i32;
+                        let raw = *p.add(idx);
+                        let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                        ext_logits[$e] = *tblp.add(slot) as i32;
                     }};
                 }
                 ext_lane_get!(0);
@@ -6286,7 +6294,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             unsafe {
                 *self.inputs.get_unchecked_mut(res_pos) =
-                    *tblp.get_unchecked(raw) as i32;
+                    *tbl.get_unchecked(raw) as i32;
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -6890,8 +6898,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if SMALL {
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
-                    let slot = (*p.add(idx) & 0x0fff) as usize;
-                    let val = *tblp.get_unchecked(slot) as i32;
+                    let raw = *p.add(idx);
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                    let val = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(
                         self.inputs.as_ptr(),
@@ -6906,9 +6915,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     let idx = *state.extra_idx.get_unchecked(2) as usize;
                     let p = *ptrs.extra.get_unchecked(2);
-                    let slot = (*p.add(idx) & 0x0fff) as usize;
+                    let raw = *p.add(idx);
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                     *self.inputs.get_unchecked_mut(15) =
-                        *tblp.get_unchecked(slot) as i32;
+                        *tblp.add(slot) as i32;
                 }
             }
         } else if bitpos == 0 {
@@ -6925,11 +6935,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if !FUSED && !CACHED {
                     self.pd_idx_a = idx_a;
                 }
-                let raw_a = (*ptrs.ctxa.add(idx_a) & 0x0fff) as usize;
+                let raw_a = *ptrs.ctxa.add(idx_a);
+                let slot_a = if SMALL { (raw_a & 0x0fff) as usize } else { raw_a as usize };
                 if SMALL {
-                    *self.inputs.get_unchecked_mut(7) = *tblp.get_unchecked(raw_a) as i32;
+                    *self.inputs.get_unchecked_mut(7) = *tblp.add(slot_a) as i32;
                 } else {
-                    *self.inputs.get_unchecked_mut(19) = *tblp.get_unchecked(raw_a) as i32;
+                    *self.inputs.get_unchecked_mut(19) = *tblp.add(slot_a) as i32;
                 }
             }
         } else if !SMALL {
@@ -8094,7 +8105,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
         let mut prefix = 1u32;
-        let tblp = self.stretch_padded;
+        let tblp: *const i16 = if SMALL { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;
@@ -8165,7 +8176,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let mut probs = [0u16; 8];
         let mut prefix = 1;
-        let tblp = self.stretch_padded;
+        let tblp: *const i16 = if SMALL { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;
@@ -8229,7 +8240,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         byte: u8,
     ) {
         let mut prefix = self.prefix;
-        let tblp = self.stretch_padded;
+        let tblp: *const i16 = if SMALL { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;
@@ -8513,7 +8524,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn predict(&mut self) -> i32 {
         let prefix = self.prefix;
-        let tblp = self.stretch_padded;
+        let tblp: *const i16 = if self.small28 { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;

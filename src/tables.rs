@@ -95,6 +95,21 @@ fn build_flat_gate_logit() -> [i16; 4096] {
 pub static FLAT_SQUASH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_squash);
 pub static FLAT_STRETCH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_stretch);
 pub static FLAT_STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_flat_stretch_padded);
+
+fn build_flat_stretch_slot() -> [i16; 65536] {
+    let stretch = LazyLock::force(&FLAT_STRETCH);
+    let mut t = [0i16; 65536];
+    let mut i = 0usize;
+    while i < 65536 {
+        t[i] = stretch[i & 0x0fff];
+        i += 1;
+    }
+    t
+}
+
+/// Flat-top5 compact-slot stretch table indexed by the full 16-bit packed
+/// probability/count word so large-profile decode lookups need no mask.
+pub static FLAT_STRETCH_SLOT: LazyLock<[i16; 65536]> = LazyLock::new(build_flat_stretch_slot);
 pub static FLAT_GATE_LOGIT: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_gate_logit);
 
 pub(crate) const FLAT_L3_MIN: i32 = -10235;
