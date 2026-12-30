@@ -81,11 +81,11 @@ Example output:
 
 ```
 input   bench/kodak/kodim05.png  (768x512, 3 channels, 8 bit, 1.12 MiB)
-model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour G / R-G / B-G
-output  kodim05.paq  388177 bytes  (7.90 bpp, 32.9% of raw)
-png     785610 bytes  (15.98 bpp, 49.4% of PNG, input file)
-time    load 0.00s, encode 0.50s (0.79 Mpx/s)
-verify  ok, bit exact (0.80s)
+model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour B / R-B / G-B
+output  kodim05.paq  377954 bytes  (7.69 bpp, 32.0% of raw)
+png     785610 bytes  (15.98 bpp, 48.1% of PNG, input file)
+time    load 0.01s, encode 0.22s (1.75 Mpx/s)
+verify  ok, bit exact (0.28s)
 ```
 
 Options:
@@ -125,27 +125,26 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
-Measured at commit `a121d488e622394c80ed57a5adfc92917d5f490c` (`a121d48`).
+Measured at commit `366938d133788d95cbce114477b163aa26c70af7` (`366938d`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |
 | --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,039,339 B** | EMMA 5,143,359 B |
+| VN low-contrast (4 × 1600×900) | **5,037,118 B** | EMMA 5,143,359 B |
 | Kodak (24 × 768×512) | **7,323,109 B** | EMMA 9,214,201 B |
 
-VN4 per-image sizes: BG1 1,533,151 B; BG10 1,397,803 B; BG265 1,188,457 B;
-BG88 919,928 B. The VN4 target budget is 5,040,492 B (1,153 B margin); Kodak24
+VN4 per-image sizes: BG1 1,532,273 B; BG10 1,397,433 B; BG265 1,188,138 B;
+BG88 919,274 B. The VN4 target budget is 5,040,492 B (3,374 B margin); Kodak24
 remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
 
 All timings below were measured single-threaded, one core per image on an
-Apple M4 host (EMMA via Wine; timings vary with host load). PAQI and paq8px
-encode/decode timings were re-measured at commit `a121d48` with the host
-otherwise idle. paq8px timings are representative single-image measurements
-(`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`); its total archive sizes
-are from the recorded full-suite reference run. JXL, EMMA, WebP and PNG
-timings are recorded reference runs. PNG uses Pillow `compress_level=6`; WebP
-uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
-`cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
+Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings were
+measured at commit `366938d`; paq8px timings are representative single-image
+measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`) from the same
+host, while its total archive sizes are from the recorded full-suite reference
+run. JXL, EMMA, WebP and PNG timings are recorded reference runs. PNG uses
+Pillow `compress_level=6`; WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL
+uses `cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
 
 Corpus and comparison references:
 - The VN4 corpus consists of four 1600×900 RGBA visual-novel backgrounds
@@ -165,7 +164,7 @@ Corpus and comparison references:
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
 | paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
-| **PAQI** | **7,323,109** | **0.195 s** (4.67 s total) | **0.267 s** (6.41 s total) |
+| **PAQI** | **7,323,109** | **0.192 s** (4.61 s total) | **0.265 s** (6.37 s total) |
 | EMMA | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
 | JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
@@ -176,7 +175,7 @@ Corpus and comparison references:
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
-| **PAQI** | **5,039,339** | **1.324 s** (5.29 s total) | **1.706 s** (6.83 s total) |
+| **PAQI** | **5,037,118** | **1.400 s** (5.60 s total) | **1.783 s** (7.13 s total) |
 | EMMA | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
@@ -191,7 +190,7 @@ format is fixed to the flat-top5 profile: there is no level or profile switch.
 
 Every sample is coded **MSB-first, bit by bit**. For 8-bit RGB/RGBA the encoder
 first applies a reversible colour transform chosen from sampled
-spatial-residual entropy: G / R−G / B−G, R−B / G−B / B (default for 8-bit RGB
+spatial-residual entropy: G / R−G / B−G, B / R−B / G−B (default for 8-bit RGB
 under 2M samples), or alternatives centred on red, green, blue, or raw channel
 orders; RGBA uses G / R−G / B−G. Probabilities are 12-bit and fed to a
 carryless binary arithmetic coder. Verified structural images (constant,
@@ -231,7 +230,7 @@ RGBA alpha routes in the feature mask.
 * **Residual/CDF banks:** six residual maps in the small profile and eight or
   eleven on large streams (extended mode), grouped around the predictors and
   tile/nearest references. Each map uses adaptive CDF rows (normalized at
-  98,304 mass small / 106,000 large) with mass/upper summaries, wrapped-prefix
+  98,304 mass small / 105,900 large) with mass/upper summaries, wrapped-prefix
   tail rows, and logical row-zero/row-base state; the small profile updates
   its five active CDF maps every fourth byte while large profiles update each
   map every byte.
@@ -243,9 +242,10 @@ RGBA alpha routes in the feature mask.
 * **Counters and implementation:** compact 16-bit counters with adaptive
   schedules and NEON-vectorized updates/gathers, branchless mixer and
   arithmetic-coder paths, paired AArch64 loads/stores for mixer/RM state and
-  fused probability-logit tables, deferred byte-probability encoding, fused
-  per-byte encode/decode paths, cached per-byte table/mixer/RM state, and
-  low-clobber prefetch hints. Counter, mixer-weight and tile-predictor
+  fused probability-logit / 16-bit compact-slot stretch tables, deferred
+  byte-probability encoding, fused per-byte encode/decode paths, cached
+  per-byte table/mixer/RM state, and low-clobber prefetch hints. Counter,
+  mixer-weight and tile-predictor
   arithmetic is integer, including the fixed-point tile Cholesky solve
   described above; the residual/CDF prior quotient is computed in `f32` from
   exactly representable 16-bit quantities.
