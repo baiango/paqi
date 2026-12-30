@@ -753,7 +753,7 @@ impl Mixer {
             bit
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let _ = (squash_ctr, gate_ctr);
             dec.renorm();
             let mut dota = 0i64;
@@ -994,7 +994,7 @@ impl Mixer {
             bit
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let _ = (pa_cache, squash_ctr, gate_ctr, l3_clamp);
             let mut dota = 0i64;
             let mut dotb = 0i64;
@@ -3103,7 +3103,7 @@ impl Mixer {
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             for i in 0..20usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> 11;
@@ -3157,7 +3157,7 @@ impl Mixer {
             (pra, prb)
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let mut dota = 0i64;
             let mut dotb = 0i64;
             for i in 0..8usize {
@@ -3206,7 +3206,7 @@ impl Mixer {
             pr
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let logits = [l0, l1, l2, ((3 * l0 + l1 - l2) / 2).clamp(-448, 448)];
             let mut dot = 0i64;
             for i in 0..4usize {
@@ -3249,7 +3249,7 @@ impl Mixer {
             pr
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let logits = [l0, l1, l2, ((3 * l0 + l1 - l2) / 2).clamp(-640, 640)];
             let mut dot = 0i64;
             for i in 0..4usize {
@@ -3296,7 +3296,7 @@ impl Mixer {
             pr
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let logits = [l0, l1, e0, e1, e2];
             let mut dot = 0i64;
             for i in 0..5usize {
@@ -3474,7 +3474,7 @@ impl Mixer {
             (pra, prb, prc)
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             let mut dota = 0i64;
             let mut dotb = 0i64;
             let mut dotc = 0i64;
@@ -3494,8 +3494,8 @@ impl Mixer {
             for i in 0..20usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> 11;
-                *pb.add(i) += (eb * x) >> sb;
-                *pc.add(i) += (ec * x) >> 12;
+                *pb.add(i) += ((eb * x) + (1 << (sb - 1))) >> sb;
+                *pc.add(i) += ((ec * x) + (1 << 11)) >> 12;
             }
             (pra, prb, prc)
         }
@@ -3877,7 +3877,7 @@ impl Mixer {
             upd_step!(4);
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             for i in 0..8usize {
                 let x = inputs[i];
                 *pa.add(i) += (ea * x) >> (13 - sa_exp);

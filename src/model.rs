@@ -1529,6 +1529,7 @@ fn flat_tile14_add_35(row_a: &mut [i32; TILE14_GA_LEN], row_b: &mut [i32; TILE14
         }
     }
 }
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn tile14_sdot(
     acc: std::arch::aarch64::int32x4_t,
@@ -1546,6 +1547,7 @@ unsafe fn tile14_sdot(
     r
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 unsafe fn flat_tile14_flush<const NF: usize>(
     row_a: &mut [i32; TILE14_GA_LEN],
@@ -1668,6 +1670,44 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     flush_row!(32, 672);
     flush_row!(33, 676);
     flush_row!(34, 680);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(never)]
+unsafe fn flat_tile14_flush<const NF: usize>(
+    row_a: &mut [i32; TILE14_GA_LEN],
+    row_b: &mut [i32; TILE14_B_LEN],
+    feats: *const i8,
+    ts: *const i8,
+    n: usize,
+) {
+    let ng = (n + 3) >> 2;
+    for g in 0..ng {
+        let base = g * (TILE14_B_LEN * 4);
+        let tbase = g * 4;
+        for j in 0..NF {
+            let mut acc = 0i32;
+            for q in 0..4 {
+                let f = *feats.add(base + j * 4 + q) as i32;
+                let t = *ts.add(tbase + q) as i32;
+                acc = acc.wrapping_add(f.wrapping_mul(t));
+            }
+            row_b[j] = row_b[j].wrapping_add(acc);
+        }
+        for i in 0..NF {
+            let off = TILE14_GA_OFF[i];
+            for j in i..NF {
+                let mut acc = 0i32;
+                for q in 0..4 {
+                    let fi = *feats.add(base + i * 4 + q) as i32;
+                    let fj = *feats.add(base + j * 4 + q) as i32;
+                    acc = acc.wrapping_add(fi.wrapping_mul(fj));
+                }
+                let idx = off + j - i;
+                row_a[idx] = row_a[idx].wrapping_add(acc);
+            }
+        }
+    }
 }
 
 
@@ -2536,7 +2576,6 @@ struct FlatTablePtrs {
     flat_ext_hashes_v: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     dense_large_v: std::arch::aarch64::uint32x4_t,
-    #[cfg(target_arch = "aarch64")]
     dense_h13: u32,
 }
 
@@ -2652,7 +2691,7 @@ pub(crate) struct FlatRmCache {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-struct FlatRmCache {
+pub(crate) struct FlatRmCache {
     mass: [u32; 16],
     preds: [u32; 16],
     upper: [u16; 16],
@@ -2729,6 +2768,27 @@ macro_rules! load_row_pair {
             );
         }
         (a as *const u16, b as *const u16)
+    }};
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+macro_rules! load_row_pair {
+    ($rows:expr, $imm:expr) => {{
+        let base = $rows as *const usize;
+        let off = match $imm {
+            "256" => 32usize,
+            "272" => 34usize,
+            "288" => 36usize,
+            "312" => 39usize,
+            "328" => 41usize,
+            _ => unreachable!(),
+        };
+        unsafe {
+            (
+                *base.add(off) as *const u16,
+                *base.add(off + 1) as *const u16,
+            )
+        }
     }};
 }
 
@@ -6833,7 +6893,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(0);
                         rm_upper_lane!(1);
                         rm_upper_lane!(2);
-                        rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
@@ -8259,7 +8318,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             dense_large_v: unsafe {
                 std::arch::aarch64::vld1q_u32(self.dense_hashes.as_ptr().add(1))
             },
-            #[cfg(target_arch = "aarch64")]
             dense_h13: if SMALL {
                 self.dense_hashes[4]
             } else {
@@ -8351,6 +8409,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .row_base_ptr();
             } else {
                 cache.m1_base = self.mixer.row_base_ptr();
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    cache.m1_base = self.mixer.row_ptr_mut(self.mix_gate, 20);
+                }
                 let mp = self.mixer_pred.as_ref().unwrap_unchecked();
                 cache.uses2 = mp.uses_raw_ptr();
                 cache.m2_row = mp
@@ -8394,6 +8456,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut cache = self.load_flat_mixer_cache();
         unsafe {
             cache.m1_base = self.mixer.row_base_ptr();
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                cache.m1_base = self.mixer.row_ptr_mut(self.mix_gate, 20);
+            }
             cache.m2_row = self
                 .mixer_pred
                 .as_ref()
