@@ -6072,26 +6072,50 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p0 = *ptrs.ct.get_unchecked(0);
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let slot0 = (*p0.add(idx0) & 0x0fff) as usize;
-                *self.inputs.get_unchecked_mut(0) = *tblp.get_unchecked(slot0) as i32;
+                let in0 = *tblp.get_unchecked(slot0) as i32;
                 if SMALL {
                     let idx = *state.idx.get_unchecked(4) as usize;
                     let p = *ptrs.ct.get_unchecked(4);
                     let slot = (*p.add(idx) & 0x0fff) as usize;
-                    *self.inputs.get_unchecked_mut(1) = *tblp.get_unchecked(slot) as i32;
+                    let in1 = *tblp.get_unchecked(slot) as i32;
+                    #[cfg(target_arch = "aarch64")]
+                    store_pair_w!(self.inputs.as_ptr(), "0", in0 as u32, in1 as u32);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        *self.inputs.get_unchecked_mut(0) = in0;
+                        *self.inputs.get_unchecked_mut(1) = in1;
+                    }
                 } else {
-                    macro_rules! ct_lane_get {
+                    macro_rules! ct_lane_val {
                         ($a:expr) => {{
                             let idx = *state.idx.get_unchecked($a) as usize;
                             let p = *ptrs.ct.get_unchecked($a);
                             let slot = (*p.add(idx) & 0x0fff) as usize;
-                            *self.inputs.get_unchecked_mut($a) = *tblp.get_unchecked(slot) as i32;
+                            *tblp.get_unchecked(slot) as i32
                         }};
                     }
-                    ct_lane_get!(1);
-                    ct_lane_get!(2);
-                    ct_lane_get!(3);
-                    ct_lane_get!(4);
-                    ct_lane_get!(5);
+                    let in1 = ct_lane_val!(1);
+                    let in2 = ct_lane_val!(2);
+                    let in3 = ct_lane_val!(3);
+                    let in4 = ct_lane_val!(4);
+                    let in5 = ct_lane_val!(5);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let inp = self.inputs.as_mut_ptr();
+                        store_pair_w!(inp, "0", in0 as u32, in1 as u32);
+                        store_pair_w!(inp, "8", in2 as u32, in3 as u32);
+                        store_pair_w!(inp, "16", in4 as u32, in5 as u32);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let inp = self.inputs.as_mut_ptr();
+                        *inp.add(0) = in0;
+                        *inp.add(1) = in1;
+                        *inp.add(2) = in2;
+                        *inp.add(3) = in3;
+                        *inp.add(4) = in4;
+                        *inp.add(5) = in5;
+                    }
                 }
             }
         }
@@ -6548,19 +6572,52 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
-                    *inp.add(2) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(3) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(4) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(5) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(6) = st!(vgetq_lane_s32::<1>(p1i));
+                    let p2 = st!(vgetq_lane_s32::<0>(p0i));
+                    let p3 = st!(vgetq_lane_s32::<1>(p0i));
+                    let p4 = st!(vgetq_lane_s32::<2>(p0i));
+                    let p5 = st!(vgetq_lane_s32::<0>(p1i));
+                    let p6 = st!(vgetq_lane_s32::<1>(p1i));
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        store_pair_w!(inp, "8", p2 as u32, p3 as u32);
+                        store_pair_w!(inp, "16", p4 as u32, p5 as u32);
+                        *inp.add(6) = p6;
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        *inp.add(2) = p2;
+                        *inp.add(3) = p3;
+                        *inp.add(4) = p4;
+                        *inp.add(5) = p5;
+                        *inp.add(6) = p6;
+                    }
                 } else {
-                    *inp.add(9) = st!(vgetq_lane_s32::<0>(p0i));
-                    *inp.add(10) = st!(vgetq_lane_s32::<1>(p0i));
-                    *inp.add(11) = st!(vgetq_lane_s32::<2>(p0i));
-                    *inp.add(12) = st!(vgetq_lane_s32::<3>(p0i));
-                    *inp.add(13) = st!(vgetq_lane_s32::<0>(p1i));
-                    *inp.add(14) = st!(vgetq_lane_s32::<3>(p1i));
-                    *inp.add(6) = st!(vgetq_lane_s32::<1>(p1i));
+                    {
+                        let p9 = st!(vgetq_lane_s32::<0>(p0i));
+                        let p10 = st!(vgetq_lane_s32::<1>(p0i));
+                        let p11 = st!(vgetq_lane_s32::<2>(p0i));
+                        let p12 = st!(vgetq_lane_s32::<3>(p0i));
+                        let p13 = st!(vgetq_lane_s32::<0>(p1i));
+                        let p14 = st!(vgetq_lane_s32::<3>(p1i));
+                        let p6 = st!(vgetq_lane_s32::<1>(p1i));
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            store_pair_w!(inp, "36", p9 as u32, p10 as u32);
+                            store_pair_w!(inp, "44", p11 as u32, p12 as u32);
+                            store_pair_w!(inp, "52", p13 as u32, p14 as u32);
+                            *inp.add(6) = p6;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            *inp.add(9) = p9;
+                            *inp.add(10) = p10;
+                            *inp.add(11) = p11;
+                            *inp.add(12) = p12;
+                            *inp.add(13) = p13;
+                            *inp.add(14) = p14;
+                            *inp.add(6) = p6;
+                        }
+                    }
                     if ext {
                         let off = 8usize;
                         let u2 = vmovl_u16(vget_low_u16(upper_hi));
@@ -6582,9 +6639,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             ),
                             hi,
                         );
-                        *inp.add(17) = st!(vgetq_lane_s32::<0>(p2i));
-                        *inp.add(16) = st!(vgetq_lane_s32::<1>(p2i));
-                        *inp.add(18) = st!(vgetq_lane_s32::<2>(p2i));
+                        let p17 = st!(vgetq_lane_s32::<0>(p2i));
+                        let p16 = st!(vgetq_lane_s32::<1>(p2i));
+                        let p18 = st!(vgetq_lane_s32::<2>(p2i));
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            store_pair_w!(inp, "64", p16 as u32, p17 as u32);
+                            *inp.add(18) = p18;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            *inp.add(17) = p17;
+                            *inp.add(16) = p16;
+                            *inp.add(18) = p18;
+                        }
                         if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
                             #[cfg(target_arch = "aarch64")]
@@ -6599,9 +6667,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }
                     } else {
-                        *inp.add(16) = 0;
-                        *inp.add(17) = 0;
-                        *inp.add(18) = 0;
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            store_pair_w!(inp, "64", 0u32, 0u32);
+                            *inp.add(18) = 0;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            *inp.add(16) = 0;
+                            *inp.add(17) = 0;
+                            *inp.add(18) = 0;
+                        }
                     }
                 }
                 if FUSED && BP < 7 {
