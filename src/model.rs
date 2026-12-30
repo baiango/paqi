@@ -6379,7 +6379,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bias_pos = if SMALL { 5usize } else { 7usize };
         let res_pos = bias_pos + 1;
         let rm_base = bias_pos + 2;
-        if !SMALL {
+        if !SMALL && (!CACHED || !cfg!(target_arch = "aarch64")) {
             let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
@@ -6848,6 +6848,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else {
                     {
+                        let res_in_val = if CACHED {
+                            unsafe {
+                                let pbyte = res_pbyte as i32;
+                                let delta_idx = (res_mid + 255 - pbyte) as usize;
+                                let bin = *res_bin.get_unchecked(delta_idx) as usize;
+                                let idx = if CACHED {
+                                    ((bitpos as usize) << 7) | bin
+                                } else {
+                                    res_base | ((bitpos as usize) << 7) | bin
+                                };
+                                let s = *res_slots.add(idx);
+                                res_raw_cur = s;
+                                let p16 = s & 0xffff;
+                                let raw = ((p16 + 8) >> 4) as usize;
+                                res_idx_cur = idx;
+                                if !FUSED && !CACHED {
+                                    self.flat_res_idx = idx;
+                                }
+                                *tbl.get_unchecked(raw) as i32
+                            }
+                        } else {
+                            0i32
+                        };
                         let p9 = st!(vgetq_lane_s32::<0>(p0i));
                         let p10 = st!(vgetq_lane_s32::<1>(p0i));
                         let p11 = st!(vgetq_lane_s32::<2>(p0i));
@@ -6857,10 +6880,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let p6 = st!(vgetq_lane_s32::<1>(p1i));
                         #[cfg(target_arch = "aarch64")]
                         {
-                            store_pair_w!(inp, "36", p9 as u32, p10 as u32);
-                            store_pair_w!(inp, "44", p11 as u32, p12 as u32);
-                            store_pair_w!(inp, "52", p13 as u32, p14 as u32);
-                            *inp.add(6) = p6;
+                            if CACHED {
+                                store_pair_w!(inp, "32", res_in_val as u32, p6 as u32);
+                                store_pair_w!(inp, "40", p9 as u32, p10 as u32);
+                                store_pair_w!(inp, "48", p11 as u32, p12 as u32);
+                                store_pair_w!(inp, "56", p13 as u32, p14 as u32);
+                            } else {
+                                let _ = res_in_val;
+                                store_pair_w!(inp, "36", p9 as u32, p10 as u32);
+                                store_pair_w!(inp, "44", p11 as u32, p12 as u32);
+                                store_pair_w!(inp, "52", p13 as u32, p14 as u32);
+                                *inp.add(6) = p6;
+                            }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
@@ -6894,7 +6925,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             store_pair_w!(inp, "64", p16 as u32, p17 as u32);
-                            *inp.add(15) = p18;
+                            if CACHED {
+                                *inp.add(6) = p18;
+                            } else {
+                                *inp.add(15) = p18;
+                            }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
@@ -6919,7 +6954,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             store_pair_w!(inp, "64", 0u32, 0u32);
-                            *inp.add(15) = 0;
+                            if CACHED {
+                                *inp.add(6) = 0;
+                            } else {
+                                *inp.add(15) = 0;
+                            }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
