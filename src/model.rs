@@ -6883,13 +6883,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             store_pair_w!(inp, "64", p16 as u32, p17 as u32);
-                            *inp.add(18) = p18;
+                            *inp.add(15) = p18;
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             *inp.add(17) = p17;
                             *inp.add(16) = p16;
-                            *inp.add(18) = p18;
+                            *inp.add(15) = p18;
                         }
                         if FUSED && BP < 7 {
                             let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
@@ -6908,13 +6908,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(target_arch = "aarch64")]
                         {
                             store_pair_w!(inp, "64", 0u32, 0u32);
-                            *inp.add(18) = 0;
+                            *inp.add(15) = 0;
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
                             *inp.add(16) = 0;
                             *inp.add(17) = 0;
-                            *inp.add(18) = 0;
+                            *inp.add(15) = 0;
                         }
                     }
                 }
@@ -6976,18 +6976,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
                             *self.inputs.get_unchecked_mut(16) = st!(pvals[9]);
                             *self.inputs.get_unchecked_mut(17) = st!(pvals[8]);
-                            *self.inputs.get_unchecked_mut(18) = st!(pvals[10]);
+                            *self.inputs.get_unchecked_mut(15) = st!(pvals[10]);
                             *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
                         } else {
                             *self.inputs.get_unchecked_mut(14) = 0;
                             *self.inputs.get_unchecked_mut(16) = 0;
                             *self.inputs.get_unchecked_mut(17) = 0;
-                            *self.inputs.get_unchecked_mut(18) = 0;
+                            *self.inputs.get_unchecked_mut(15) = 0;
                         }
                     }
                 }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        let mut deferred_extra = 0i32;
         if EXTRA {
             unsafe {
                 if SMALL {
@@ -7012,15 +7014,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let p = *ptrs.extra.get_unchecked(2);
                     let raw = *p.add(idx);
                     let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
-                    *self.inputs.get_unchecked_mut(15) =
-                        *tblp.add(slot) as i32;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        deferred_extra = *tblp.add(slot) as i32;
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        *self.inputs.get_unchecked_mut(18) =
+                            *tblp.add(slot) as i32;
+                    }
                 }
             }
         } else if bitpos == 0 {
             if SMALL {
                 self.inputs[7] = 0;
             } else {
-                self.inputs[15] = 0;
+                self.inputs[18] = 0;
             }
         }
         if ext {
@@ -7035,11 +7044,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if SMALL {
                     *self.inputs.get_unchecked_mut(7) = *tblp.add(slot_a) as i32;
                 } else {
-                    *self.inputs.get_unchecked_mut(19) = *tblp.add(slot_a) as i32;
+                    let val_a = *tblp.add(slot_a) as i32;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if EXTRA {
+                            store_pair_w!(
+                                self.inputs.as_ptr(),
+                                "72",
+                                deferred_extra as u32,
+                                val_a as u32
+                            );
+                        } else {
+                            *self.inputs.get_unchecked_mut(19) = val_a;
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        *self.inputs.get_unchecked_mut(19) = val_a;
+                    }
                 }
             }
         } else if !SMALL {
-            self.inputs[19] = 0;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if EXTRA {
+                    store_pair_w!(
+                        self.inputs.as_ptr(),
+                        "72",
+                        deferred_extra as u32,
+                        0u32
+                    );
+                } else {
+                    self.inputs[19] = 0;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                self.inputs[19] = 0;
+            }
         }
         let bit = bitpos as usize;
         let cached_small = CACHED || (FUSED && SMALL);
