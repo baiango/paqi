@@ -3511,7 +3511,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            if y < 3 {
+            if y < 11 {
                 let mut tx = 0usize;
                 while tx < cols {
                     let slot = tx * 3;
