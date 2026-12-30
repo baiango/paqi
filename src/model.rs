@@ -3011,7 +3011,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let m3_init = if small28 { 5 } else { 10 };
         let out_init = if small28 { 2 } else { 3 };
         let mut mixer = Mixer::with_lr_scaled(mixer_n, mixer_init, mix1_sets, lr1);
-        let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, 14, 20480, lr1);
+        let pred_init = if small28 { 14 } else { 16 };
+        let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, 20480, lr1);
         let m3_sets = if small28 { 640 } else { 16384 };
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
@@ -3350,7 +3351,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL { 40i32 } else { match ci { 0 => 12, 1 => 21, _ => 20 } };
+        let ridge = if SMALL { 40i32 } else { match ci { 0 => 14, 1 => 21, _ => 20 } };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
