@@ -233,6 +233,35 @@ impl Header {
 
 fn crc32_image(img: &ImageData) -> u32 {
     let two = img.bits == 16;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        let mut crc = 0xffff_ffffu32;
+        unsafe {
+            if two {
+                for &s in &img.samples {
+                    crc = crc32_hw(crc, (s >> 8) as u8);
+                    crc = crc32_hw(crc, s as u8);
+                }
+            } else {
+                use std::arch::aarch64::*;
+                let ptr = img.samples.as_ptr();
+                let n = img.samples.len();
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    let v = vld1q_u16(ptr.add(i));
+                    let bytes = vmovn_u16(v);
+                    let w = vget_lane_u64(vreinterpret_u64_u8(bytes), 0);
+                    crc = crc32_hw_qword(crc, w);
+                    i += 8;
+                }
+                while i < n {
+                    crc = crc32_hw(crc, *ptr.add(i) as u8);
+                    i += 1;
+                }
+            }
+        }
+        return !crc;
+    }
     let mut crc = 0xffff_ffffu32;
     for &s in &img.samples {
         if two {
@@ -241,6 +270,30 @@ fn crc32_image(img: &ImageData) -> u32 {
         crc = crc32_step(crc, s as u8);
     }
     !crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn crc32_hw(mut crc: u32, b: u8) -> u32 {
+    core::arch::asm!(
+        "crc32b {crc:w}, {crc:w}, {b:w}",
+        crc = inout(reg) crc,
+        b = in(reg) b as u32,
+        options(nostack, preserves_flags, nomem)
+    );
+    crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn crc32_hw_qword(mut crc: u32, word: u64) -> u32 {
+    core::arch::asm!(
+        "crc32x {crc:w}, {crc:w}, {word:x}",
+        crc = inout(reg) crc,
+        word = in(reg) word,
+        options(nostack, preserves_flags, nomem)
+    );
+    crc
 }
 
 /// Reflected CRC-32 (polynomial `0xEDB8_8320`) byte table, built once.
@@ -263,6 +316,16 @@ pub(crate) fn crc32_step(crc: u32, b: u8) -> u32 {
 }
 
 pub(crate) fn crc32_bytes(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        let mut crc = 0xffff_ffffu32;
+        unsafe {
+            for &b in data {
+                crc = crc32_hw(crc, b);
+            }
+        }
+        return !crc;
+    }
     let mut crc = 0xffff_ffffu32;
     for &b in data {
         crc = crc32_step(crc, b);
