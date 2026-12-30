@@ -1777,38 +1777,119 @@ unsafe fn flat_tile14_flush<const NF: usize>(
             }
         }};
     }
-    flush_row!(0, 0);
-    flush_row!(1, 36);
-    flush_row!(2, 72);
-    flush_row!(3, 108);
-    flush_row!(4, 140);
-    flush_row!(5, 172);
-    flush_row!(6, 204);
-    flush_row!(7, 236);
-    flush_row!(8, 264);
-    flush_row!(9, 292);
-    flush_row!(10, 320);
-    flush_row!(11, 348);
-    flush_row!(12, 372);
-    flush_row!(13, 396);
-    flush_row!(14, 420);
-    flush_row!(15, 444);
-    flush_row!(16, 464);
-    flush_row!(17, 484);
-    flush_row!(18, 504);
-    flush_row!(19, 524);
-    flush_row!(20, 540);
-    flush_row!(21, 556);
-    flush_row!(22, 572);
-    flush_row!(23, 588);
-    flush_row!(24, 600);
-    flush_row!(25, 612);
-    flush_row!(26, 624);
-    flush_row!(27, 636);
-    flush_row!(28, 644);
-    flush_row!(29, 652);
-    flush_row!(30, 660);
-    flush_row!(31, 668);
+    macro_rules! flush_pair {
+        ($i:literal, $j:literal, $oi:literal, $oj:literal) => {{
+            if NF > $j {
+                let vi = (NF - $i + 3) / 4;
+                let vj = (NF - $j + 3) / 4;
+                let rpi = gp.add($oi);
+                let mut a0 = vld1q_s32(rpi);
+                let mut a1 = if vi > 1 { vld1q_s32(rpi.add(4)) } else { vdupq_n_s32(0) };
+                let mut a2 = if vi > 2 { vld1q_s32(rpi.add(8)) } else { vdupq_n_s32(0) };
+                let mut a3 = if vi > 3 { vld1q_s32(rpi.add(12)) } else { vdupq_n_s32(0) };
+                let mut a4 = if vi > 4 { vld1q_s32(rpi.add(16)) } else { vdupq_n_s32(0) };
+                let mut a5 = if vi > 5 { vld1q_s32(rpi.add(20)) } else { vdupq_n_s32(0) };
+                let mut a6 = if vi > 6 { vld1q_s32(rpi.add(24)) } else { vdupq_n_s32(0) };
+                let mut a7 = if vi > 7 { vld1q_s32(rpi.add(28)) } else { vdupq_n_s32(0) };
+                let mut a8 = if vi > 8 { vld1q_s32(rpi.add(32)) } else { vdupq_n_s32(0) };
+                let rpj = gp.add($oj);
+                let mut b0 = vld1q_s32(rpj);
+                let mut b1 = if vj > 1 { vld1q_s32(rpj.add(4)) } else { vdupq_n_s32(0) };
+                let mut b2 = if vj > 2 { vld1q_s32(rpj.add(8)) } else { vdupq_n_s32(0) };
+                let mut b3 = if vj > 3 { vld1q_s32(rpj.add(12)) } else { vdupq_n_s32(0) };
+                let mut b4 = if vj > 4 { vld1q_s32(rpj.add(16)) } else { vdupq_n_s32(0) };
+                let mut b5 = if vj > 5 { vld1q_s32(rpj.add(20)) } else { vdupq_n_s32(0) };
+                let mut b6 = if vj > 6 { vld1q_s32(rpj.add(24)) } else { vdupq_n_s32(0) };
+                let mut b7 = if vj > 7 { vld1q_s32(rpj.add(28)) } else { vdupq_n_s32(0) };
+                for g in 0..ng {
+                    let fi = feats
+                        .add(g * (TILE14_B_LEN * 4))
+                        .add($i * 4);
+                    let wbi = vld1q_dup_u32(fi as *const u32);
+                    let vai = vreinterpretq_s8_u32(wbi);
+                    let wbj = vld1q_dup_u32(fi.add(16) as *const u32);
+                    let vaj = vreinterpretq_s8_u32(wbj);
+                    let w0 = vreinterpretq_s8_s32(vld1q_s32(fi as *const i32));
+                    a0 = tile14_sdot(a0, vai, w0);
+                    if vi > 1 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(16) as *const i32));
+                        a1 = tile14_sdot(a1, vai, w);
+                        b0 = tile14_sdot(b0, vaj, w);
+                    }
+                    if vi > 2 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(32) as *const i32));
+                        a2 = tile14_sdot(a2, vai, w);
+                        b1 = tile14_sdot(b1, vaj, w);
+                    }
+                    if vi > 3 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(48) as *const i32));
+                        a3 = tile14_sdot(a3, vai, w);
+                        b2 = tile14_sdot(b2, vaj, w);
+                    }
+                    if vi > 4 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(64) as *const i32));
+                        a4 = tile14_sdot(a4, vai, w);
+                        b3 = tile14_sdot(b3, vaj, w);
+                    }
+                    if vi > 5 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(80) as *const i32));
+                        a5 = tile14_sdot(a5, vai, w);
+                        b4 = tile14_sdot(b4, vaj, w);
+                    }
+                    if vi > 6 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(96) as *const i32));
+                        a6 = tile14_sdot(a6, vai, w);
+                        b5 = tile14_sdot(b5, vaj, w);
+                    }
+                    if vi > 7 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(112) as *const i32));
+                        a7 = tile14_sdot(a7, vai, w);
+                        b6 = tile14_sdot(b6, vaj, w);
+                    }
+                    if vi > 8 {
+                        let w = vreinterpretq_s8_s32(vld1q_s32(fi.add(128) as *const i32));
+                        a8 = tile14_sdot(a8, vai, w);
+                        b7 = tile14_sdot(b7, vaj, w);
+                    }
+                }
+                vst1q_s32(rpi, a0);
+                if vi > 1 { vst1q_s32(rpi.add(4), a1); }
+                if vi > 2 { vst1q_s32(rpi.add(8), a2); }
+                if vi > 3 { vst1q_s32(rpi.add(12), a3); }
+                if vi > 4 { vst1q_s32(rpi.add(16), a4); }
+                if vi > 5 { vst1q_s32(rpi.add(20), a5); }
+                if vi > 6 { vst1q_s32(rpi.add(24), a6); }
+                if vi > 7 { vst1q_s32(rpi.add(28), a7); }
+                if vi > 8 { vst1q_s32(rpi.add(32), a8); }
+                vst1q_s32(rpj, b0);
+                if vj > 1 { vst1q_s32(rpj.add(4), b1); }
+                if vj > 2 { vst1q_s32(rpj.add(8), b2); }
+                if vj > 3 { vst1q_s32(rpj.add(12), b3); }
+                if vj > 4 { vst1q_s32(rpj.add(16), b4); }
+                if vj > 5 { vst1q_s32(rpj.add(20), b5); }
+                if vj > 6 { vst1q_s32(rpj.add(24), b6); }
+                if vj > 7 { vst1q_s32(rpj.add(28), b7); }
+            } else if NF > $i {
+                flush_row!($i, $oi);
+            }
+        }};
+    }
+    flush_pair!(0, 4, 0, 140);
+    flush_pair!(8, 12, 264, 372);
+    flush_pair!(16, 20, 464, 540);
+    flush_pair!(24, 28, 600, 644);
+    flush_pair!(1, 5, 36, 172);
+    flush_pair!(9, 13, 292, 396);
+    flush_pair!(17, 21, 484, 556);
+    flush_pair!(25, 29, 612, 652);
+    flush_pair!(2, 6, 72, 204);
+    flush_pair!(10, 14, 320, 420);
+    flush_pair!(18, 22, 504, 572);
+    flush_pair!(26, 30, 624, 660);
+    flush_pair!(3, 7, 108, 236);
+    flush_pair!(11, 15, 348, 444);
+    flush_pair!(19, 23, 524, 588);
+    flush_pair!(27, 31, 636, 668);
     flush_row!(32, 672);
     flush_row!(33, 676);
     flush_row!(34, 680);
