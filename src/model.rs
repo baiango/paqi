@@ -2432,6 +2432,51 @@ macro_rules! load_row_pair {
 }
 
 #[cfg(target_arch = "aarch64")]
+macro_rules! store_pair_x {
+    ($p:expr, $imm:expr, $a:expr, $b:expr) => {{
+        unsafe {
+            core::arch::asm!(
+                concat!("stp {a}, {b}, [{p}, #", $imm, "]"),
+                p = in(reg) $p,
+                a = in(reg) $a,
+                b = in(reg) $b,
+                options(nostack, preserves_flags)
+            );
+        }
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! store_pair_w {
+    ($p:expr, $imm:expr, $a:expr, $b:expr) => {{
+        unsafe {
+            core::arch::asm!(
+                concat!("stp {a:w}, {b:w}, [{p}, #", $imm, "]"),
+                p = in(reg) $p,
+                a = in(reg) $a,
+                b = in(reg) $b,
+                options(nostack, preserves_flags)
+            );
+        }
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! store_pair_h {
+    ($p:expr, $imm:expr, $a:expr, $b:expr) => {{
+        let v: u32 = ($a as u32) | (($b as u32) << 8);
+        unsafe {
+            core::arch::asm!(
+                concat!("strh {v:w}, [{p}, #", $imm, "]"),
+                p = in(reg) $p,
+                v = in(reg) v,
+                options(nostack, preserves_flags)
+            );
+        }
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn select_vec_u32(
     mask: std::arch::aarch64::uint32x4_t,
@@ -3803,7 +3848,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let cq = c & 3;
             const RM_ROW_OFF: [usize; 8] = [0, 256, 512, 768, 1024, 1280, 1536, 1792];
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
-            macro_rules! rm_setup {
+            macro_rules! rm_calc {
                 ($new:expr, $a:expr) => {{
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
@@ -3837,8 +3882,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
-                    *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = *row.add(FLAT_RM_R0_OFF) as u32;
+                    let mass = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
                     } else if a == 5 {
@@ -3846,24 +3890,69 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
-                    *preds_p.add($new) = pbyte;
+                    (row as usize, mass, pbyte)
                 }};
             }
+            #[cfg(target_arch = "aarch64")]
+            macro_rules! rm_pair_small {
+                ($n0:expr, $a0:expr, $n1:expr, $a1:expr, $xoff:expr, $woff:expr) => {{
+                    let (r0, m0, p0) = rm_calc!($n0, $a0);
+                    let (r1, m1, p1) = rm_calc!($n1, $a1);
+                    store_pair_x!(bases_p, $xoff, r0, r1);
+                    store_pair_w!(masses_p, $woff, m0, m1);
+                    store_pair_w!(preds_p, $woff, p0 as u32, p1 as u32);
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
+            macro_rules! rm_setup_a {
+                ($new:expr, $a:expr) => {{
+                    let (r, m, p) = rm_calc!($new, $a);
+                    *bases_p.add($new) = r;
+                    *masses_p.add($new) = m;
+                    *preds_p.add($new) = p;
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
             if SMALL {
-                rm_setup!(0, 0);
-                rm_setup!(1, 1);
-                rm_setup!(2, 2);
-                rm_setup!(4, 4);
-                rm_setup!(5, 6);
+                rm_pair_small!(0, 0, 1, 1, "0", "0");
+                rm_setup_a!(2, 2);
+                rm_pair_small!(4, 4, 5, 6, "32", "16");
             } else {
-                rm_setup!(0, 0);
-                rm_setup!(1, 1);
-                rm_setup!(2, 2);
-                rm_setup!(3, 3);
-                rm_setup!(4, 4);
-                rm_setup!(5, 5);
-                rm_setup!(6, 6);
-                rm_setup!(7, 7);
+                rm_setup_a!(0, 0);
+                rm_setup_a!(1, 1);
+                rm_setup_a!(2, 2);
+                rm_setup_a!(3, 3);
+                rm_setup_a!(4, 4);
+                rm_setup_a!(5, 5);
+                rm_setup_a!(6, 6);
+                rm_setup_a!(7, 7);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                macro_rules! rm_setup {
+                    ($new:expr, $a:expr) => {{
+                        let (r, m, p) = rm_calc!($new, $a);
+                        *bases_p.add($new) = r;
+                        *masses_p.add($new) = m;
+                        *preds_p.add($new) = p;
+                    }};
+                }
+                if SMALL {
+                    rm_setup!(0, 0);
+                    rm_setup!(1, 1);
+                    rm_setup!(2, 2);
+                    rm_setup!(4, 4);
+                    rm_setup!(5, 6);
+                } else {
+                    rm_setup!(0, 0);
+                    rm_setup!(1, 1);
+                    rm_setup!(2, 2);
+                    rm_setup!(3, 3);
+                    rm_setup!(4, 4);
+                    rm_setup!(5, 5);
+                    rm_setup!(6, 6);
+                    rm_setup!(7, 7);
+                }
             }
         }
     }
@@ -3998,8 +4087,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let cq = c & 3;
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
-            macro_rules! rm_setup {
-                ($new:expr, $a:expr, $rowoff:expr) => {{
+            macro_rules! rm_calc {
+                ($a:expr, $rowoff:expr) => {{
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
@@ -4029,8 +4118,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let base = ($rowoff + h) * FLAT_RM_ROW;
                     let row = cdf_ptr.add(base);
-                    *bases_p.add($new) = row as usize;
-                    *masses_p.add($new) = *row.add(FLAT_RM_R0_OFF) as u32;
+                    let mass = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -4044,19 +4132,59 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
-                    *preds_p.add($new) = pbyte as u8;
+                    (row as usize, mass, pbyte as u8)
                 }};
             }
-            rm_setup!(0, 0, 0);
-            rm_setup!(1, 1, 2048);
-            rm_setup!(2, 2, 4096);
-            rm_setup!(3, 3, 6144);
-            rm_setup!(4, 4, 8192);
-            rm_setup!(5, 5, 10240);
-            rm_setup!(7, 7, 14336);
-            rm_setup!(8, 8, 15360);
-            rm_setup!(9, 9, 17408);
-            rm_setup!(10, 10, 19456);
+            #[cfg(target_arch = "aarch64")]
+            macro_rules! rm_pair {
+                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $woff:expr, $hoff:expr) => {{
+                    let (r0, m0, p0) = rm_calc!($a0, $o0);
+                    let (r1, m1, p1) = rm_calc!($a1, $o1);
+                    store_pair_x!(bases_p, $xoff, r0, r1);
+                    store_pair_w!(masses_p, $woff, m0, m1);
+                    store_pair_h!(preds_p, $hoff, p0, p1);
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
+            macro_rules! rm_pair_tail {
+                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $woff:expr) => {{
+                    let (r0, m0, p0) = rm_calc!($a0, $o0);
+                    let (r1, m1, p1) = rm_calc!($a1, $o1);
+                    store_pair_x!(bases_p, $xoff, r0, r1);
+                    store_pair_w!(masses_p, $woff, m0, m1);
+                    *preds_p.add($n0) = p0;
+                    *preds_p.add($n1) = p1;
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                rm_pair!(0, 0, 0, 1, 1, 2048, "0", "0", "0");
+                rm_pair!(2, 2, 4096, 3, 3, 6144, "16", "8", "2");
+                rm_pair!(4, 4, 8192, 5, 5, 10240, "32", "16", "4");
+                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "56", "28");
+                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "72", "36");
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                macro_rules! rm_setup {
+                    ($new:expr, $a:expr, $rowoff:expr) => {{
+                        let (r, m, p) = rm_calc!($a, $rowoff);
+                        *bases_p.add($new) = r;
+                        *masses_p.add($new) = m;
+                        *preds_p.add($new) = p;
+                    }};
+                }
+                rm_setup!(0, 0, 0);
+                rm_setup!(1, 1, 2048);
+                rm_setup!(2, 2, 4096);
+                rm_setup!(3, 3, 6144);
+                rm_setup!(4, 4, 8192);
+                rm_setup!(5, 5, 10240);
+                rm_setup!(7, 7, 14336);
+                rm_setup!(8, 8, 15360);
+                rm_setup!(9, 9, 17408);
+                rm_setup!(10, 10, 19456);
+            }
         }
     }
 
