@@ -6634,9 +6634,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p0f = vdivq_f32(q0, d0);
                 let p1f = vdivq_f32(q1, d1);
                 // The RM interval invariant upper <= mass keeps the exact
-                // quotient below 4096, so only the lower clamp is needed.
-                let p0i = vmaxq_s32(vcvtq_s32_f32(p0f), lo);
-                let p1i = vmaxq_s32(vcvtq_s32_f32(p1f), lo);
+                // quotient below 4096; index 0 and 1 of FLAT_STRETCH are
+                // identical, so no probability clamp is needed before the
+                // stretch lookup.
+                let p0i = vcvtq_s32_f32(p0f);
+                let p1i = vcvtq_s32_f32(p1f);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
                     let p2 = st!(vgetq_lane_s32::<0>(p0i));
@@ -6703,10 +6705,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
                         let n2 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u2), qbias));
                         let d2 = vcvtq_f32_u32(vaddq_u32(m2, one_u));
-                        let p2i = vmaxq_s32(
-                            vcvtq_s32_f32(vdivq_f32(n2, d2)),
-                            lo,
-                        );
+                        let p2i = vcvtq_s32_f32(vdivq_f32(n2, d2));
                         let p17 = st!(vgetq_lane_s32::<0>(p2i));
                         let p16 = st!(vgetq_lane_s32::<1>(p2i));
                         let p18 = st!(vgetq_lane_s32::<2>(p2i));
