@@ -214,7 +214,7 @@ RGBA alpha routes in the feature mask.
   red/green and 8-row blue cadences; large-profile solves stagger red/green
   columns by row parity and solve blue on a 15-row cadence, with row-startup
   full-column seeds. The Gram matrix and RHS
-  use exact wrapping integer accumulation (ridge 40 small / 15·21·17 large),
+  use exact wrapping integer accumulation (ridge 40 small / 12·21·20 large),
   then a deterministic fixed-point Cholesky solve:
   - Cholesky factors `L` are stored in Q49 `i64`; products use the high 64
     bits of signed 128-bit multiplication (Q34) accumulated in `i64`.
