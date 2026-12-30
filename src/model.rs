@@ -6274,7 +6274,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
             // RGBA/RGB allow c <= 3, transfer_act <= 3 and bin <= 31, so
             // the disjoint bit fields always fit in 4096 slots.
-            let idx = res_base | ((bitpos as usize) << 7) | bin;
+            let idx = if CACHED {
+                ((bitpos as usize) << 7) | bin
+            } else {
+                res_base | ((bitpos as usize) << 7) | bin
+            };
             let raw = unsafe {
                 let s = *res_slots.add(idx);
                 res_raw_cur = s;
@@ -8171,7 +8175,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_pbyte = self.flat_res_pbyte;
         let res_bin = self.flat_bin_table;
         let res_base = self.flat_res_base;
-        let res_slots = self.res_slots_ptr;
+        let res_slots = unsafe { self.res_slots_ptr.add(res_base) };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 12;
