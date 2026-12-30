@@ -6438,7 +6438,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let mut sa = [0i16; 8];
                             let mut la = [0u16; 8];
                             let mut ra = [0u16; 8];
-                            let mut r0a = [0u16; 8];
                             macro_rules! init_map {
                                 ($a:expr, $row:expr) => {{
                                     let pbyte = *preds_p.add($a);
@@ -6459,7 +6458,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     sa[$a] = s0 as i16;
                                     la[$a] = l0;
                                     ra[$a] = r0v;
-                                    r0a[$a] = r0;
                                 }};
                             }
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
@@ -6475,7 +6473,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             rv = vld1q_u16(ra.as_ptr());
                             rm_cache.l = lv;
                             rm_cache.r = rv;
-                            rm_cache.r0 = vld1q_u16(r0a.as_ptr());
+                            rm_cache.r0 = rm_cache.r0v_lo;
                         } else {
                             lv = rm_cache.l;
                             rv = rm_cache.r;
@@ -6532,11 +6530,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let mut sa = [0i16; 8];
                             let mut la = [0u16; 8];
                             let mut ra = [0u16; 8];
-                            let mut r0a = [0u16; 8];
                             let mut sa2 = [0i16; 8];
                             let mut la2 = [0u16; 8];
                             let mut ra2 = [0u16; 8];
-                            let mut r0a2 = [0u16; 8];
                             macro_rules! init_map {
                                 ($dst:ident, $lane:literal, $a:expr, $row:expr) => {{
                                     let pbyte = *preds8_p.add($a) as i32;
@@ -6557,12 +6553,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     $dst.0[$lane] = s0 as i16;
                                     $dst.1[$lane] = l0;
                                     $dst.2[$lane] = r0v;
-                                    $dst.3[$lane] = r0;
                                 }};
                             }
                             // Reuse macro with tuple refs via local mutable bindings
-                            let mut lo = (&mut sa, &mut la, &mut ra, &mut r0a);
-                            let mut hi = (&mut sa2, &mut la2, &mut ra2, &mut r0a2);
+                            let mut lo = (&mut sa, &mut la, &mut ra);
+                            let mut hi = (&mut sa2, &mut la2, &mut ra2);
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
                             let (rp2, rp3) = load_row_pair!(rm_base_l, "272");
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
@@ -6581,11 +6576,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             rm_cache.s = vld1q_s16(sa.as_ptr());
                             rm_cache.l = vld1q_u16(la.as_ptr());
                             rm_cache.r = vld1q_u16(ra.as_ptr());
-                            rm_cache.r0 = vld1q_u16(r0a.as_ptr());
+                            rm_cache.r0 = rm_cache.r0v_lo;
                             rm_cache.s_hi = vld1q_s16(sa2.as_ptr());
                             rm_cache.l_hi = vld1q_u16(la2.as_ptr());
                             rm_cache.r_hi = vld1q_u16(ra2.as_ptr());
-                            rm_cache.r0_hi = vld1q_u16(r0a2.as_ptr());
+                            rm_cache.r0_hi = rm_cache.r0v_hi;
                             upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
                             upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
                         } else {
