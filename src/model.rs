@@ -7585,6 +7585,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ) as u32;
                 prefix = (prefix << 1) | bit;
                 byte = (byte << 1) | bit as u8;
+                if SMALL {
+                    dec.renorm();
+                }
             }};
         }
         bit_step!(0);

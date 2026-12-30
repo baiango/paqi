@@ -516,7 +516,7 @@ impl Mixer {
                 let dot = vaddvq_s64(acc)
                     + (*pout.add(4) as i64) * (ext_logits[2] as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
-                let bit = dec.decode(p as u32);
+                let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_small_advance(
@@ -535,7 +535,7 @@ impl Mixer {
                 let dot = (*pout as i64) * (l0 as i64)
                     + (*pout.add(1) as i64) * (l1 as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
-                let bit = dec.decode(p as u32);
+                let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_small_advance(
@@ -579,7 +579,7 @@ impl Mixer {
                     dot += (*pout.add(i) as i64) * (logits[i] as i64);
                 }
                 let p = squash_at(squash, (dot >> 16) as i32);
-                let bit = dec.decode(p as u32);
+                let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_small_advance(
@@ -595,7 +595,7 @@ impl Mixer {
                 let dot = (*pout as i64) * (l0 as i64)
                     + (*pout.add(1) as i64) * (l1 as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
-                let bit = dec.decode(p as u32);
+                let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_small_advance(

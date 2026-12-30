@@ -121,23 +121,32 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline(always)]
-    pub fn decode(&mut self, p: u32) -> u32 {
+    pub fn decode_raw(&mut self, p: u32) -> u32 {
         debug_assert!((1..4096).contains(&p));
         let range = (self.x2 - self.x1) as u64;
         let xmid = self.x1 + ((range * p as u64) >> 12) as u32;
-        let bit;
         if self.x <= xmid {
-            bit = 1;
             self.x2 = xmid;
+            1
         } else {
-            bit = 0;
             self.x1 = xmid + 1;
+            0
         }
+    }
+
+    #[inline(always)]
+    pub fn renorm(&mut self) {
         while (self.x1 ^ self.x2) < (1 << 24) {
             self.x1 <<= 8;
             self.x2 = (self.x2 << 8) | 255;
             self.x = (self.x << 8) | self.next_byte() as u32;
         }
+    }
+
+    #[inline(always)]
+    pub fn decode(&mut self, p: u32) -> u32 {
+        let bit = self.decode_raw(p);
+        self.renorm();
         bit
     }
 }
