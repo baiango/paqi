@@ -5192,16 +5192,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ((gl as u32) << 8) | bgl as u32,
             );
             if c == 0 {
-                let raw_g_l = (self.src_cache.l >> 8) & 255;
                 h4 = mix_salt_first!(
                     5,
                     0x2222_0003,
-                    ((l as u32) << 16) | ((u as u32) << 8) | raw_g_l,
+                    ((l as u32) << 16) | ((u as u32) << 8) | gl,
                 );
-                let key7 = (((l >> 4) as u32) << 12)
-                    | (((u >> 4) as u32) << 8)
-                    | (((ul >> 4) as u32) << 4)
-                    | ((ur >> 4) as u32);
+                // Quantised source-domain colour neighbourhood of the
+                // left sample, which is more informative for red than the
+                // coarse four-neighbour spatial key.
+                let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1);
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
                 h4 = mix_salt_first!(0, 0, (pc_cur << 8) | l);
@@ -5330,8 +5329,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h13 = mix2(mix2(mix_salt_first!(0, 0, r0), mix2(g, l)), 0x0e);
         }
         // V21 fifth context in the match input lane: previous channel's
-        // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
-        // channel for red and blue, red for green).
+        // raw-source neighbourhood. The large profile keeps full byte
+        // precision for c==1 and quantises c==2 to six bits per component
+        // to balance context detail against hash-table density.
         if c == 1 || c == 2 {
             let pch = c - 1;
             let pc_up = if interior {
@@ -5366,7 +5366,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_hashes[2] = mix_salt_first!(
                         13,
                         0x5555_000A,
-                        ((pc_u >> 2) << 16) | ((pc_up >> 2) << 8) | ((u & 255) >> 2),
+                        (pc_u << 16) | (pc_up << 8) | (u & 255),
                     ) & self.extra_masks[2];
                 }
             } else {
@@ -5382,7 +5382,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_hashes[2] = mix_salt_first!(
                         15,
                         0x3333_001E,
-                        (pc_u << 16) | (pc_up << 8) | (u & 255),
+                        ((pc_u & 0xFC) << 16) | ((pc_up & 0xFC) << 8) | (u & 0xFC),
                     ) & self.extra_masks[2];
                 }
             }
