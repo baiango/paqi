@@ -4638,14 +4638,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             macro_rules! rm_pair_tail {
                 ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $wi0:expr) => {{
-                    let (r0, m0, p0) = rm_calc!($a0, $o0);
-                    let (r1, m1, p1) = rm_calc!($a1, $o1);
+                    let (r0, m0, _p0) = rm_calc!($a0, $o0);
+                    let (r1, m1, _p1) = rm_calc!($a1, $o1);
                     store_pair_x!(bases_p, $xoff, r0, r1);
                     let mp = masses_p as *mut u16;
                     *mp.add($wi0 * 2) = m0;
                     *mp.add(($wi0 + 1) * 2) = m1;
-                    *preds_p.add($n0) = p0;
-                    *preds_p.add($n1) = p1;
+                    if !INT {
+                        *preds_p.add($n0) = _p0;
+                        *preds_p.add($n1) = _p1;
+                    }
                 }};
             }
             #[cfg(target_arch = "aarch64")]
@@ -4655,6 +4657,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_pair!(4, 4, 8192, 5, 5, 10240, "288", 4, "4");
                 rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "312", 7);
                 rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "328", 9);
+                // flat_tile_pred, flat_right2_pred, flat_left2_pred and
+                // flat_raw_up are contiguous u8 fields; copy all four map
+                // predictions for maps 7..=10 in one unaligned word move.
+                if INT {
+                    let packed = std::ptr::read_unaligned(
+                        (&self.flat_tile_pred as *const u8) as *const u32,
+                    );
+                    std::ptr::write_unaligned(
+                        preds_p.add(7) as *mut u32,
+                        packed,
+                    );
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
