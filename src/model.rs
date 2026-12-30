@@ -3893,6 +3893,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let cq = c & 3;
             const RM_ROW_OFF: [usize; 8] = [0, 256, 512, 768, 1024, 1280, 1536, 1792];
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
+            let cdf_cq = cdf_ptr.wrapping_add((cq & 3) * FLAT_RM_ROW);
+            // Keep the channel-offset base opaque so each map folds the
+            // quantised index into one umaddl plus its fixed map offset.
+            #[cfg(target_arch = "aarch64")]
+            let cdf_cq = unsafe {
+                let mut p = cdf_cq;
+                core::arch::asm!(
+                    "/* {p} */",
+                    p = inout(reg) p,
+                    options(nomem, nostack, preserves_flags)
+                );
+                p
+            };
             macro_rules! rm_calc {
                 ($new:expr, $a:expr) => {{
                     let a = $a;
@@ -3921,12 +3934,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let h = if a == 7 {
                         let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
-                        (q << 5) | (bin3 << 2) | (cq & 3)
+                        (q << 5) | (bin3 << 2)
                     } else {
-                        (q << 4) | (bin << 2) | (cq & 3)
+                        (q << 4) | (bin << 2)
                     };
-                    let base = (RM_ROW_OFF[$new] + h) * FLAT_RM_ROW;
-                    let row = cdf_ptr.add(base);
+                    let map_base = cdf_cq.add(RM_ROW_OFF[$new] * FLAT_RM_ROW);
+                    let row = map_base.add(h * FLAT_RM_ROW);
                     let mass = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred
@@ -4132,6 +4145,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let cq = c & 3;
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
+            let cdf_cq = cdf_ptr.wrapping_add((cq & 3) * FLAT_RM_ROW);
+            // Keep the channel-offset base opaque so each map folds the
+            // quantised index into one umaddl plus its fixed map offset.
+            #[cfg(target_arch = "aarch64")]
+            let cdf_cq = unsafe {
+                let mut p = cdf_cq;
+                core::arch::asm!(
+                    "/* {p} */",
+                    p = inout(reg) p,
+                    options(nomem, nostack, preserves_flags)
+                );
+                p
+            };
             macro_rules! rm_calc {
                 ($a:expr, $rowoff:expr) => {{
                     let a = $a;
@@ -4139,7 +4165,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
                         let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
-                        (q << 6) | (bin3 << 2) | (cq & 3)
+                        (q << 6) | (bin3 << 2)
                     } else {
                         #[cfg(target_arch = "aarch64")]
                         let sb = *sbs.get_unchecked(a) as usize;
@@ -4159,10 +4185,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
                             (sgn << 10) | (bin << 2)
                         };
-                        (q << 5) | sb | (cq & 3)
+                        (q << 5) | sb
                     };
-                    let base = ($rowoff + h) * FLAT_RM_ROW;
-                    let row = cdf_ptr.add(base);
+                    let map_base = cdf_cq.add($rowoff * FLAT_RM_ROW);
+                    let row = map_base.add(h * FLAT_RM_ROW);
                     let mass = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a >= 8 {
                         match a {
