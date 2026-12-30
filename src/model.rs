@@ -2414,6 +2414,22 @@ pub(crate) unsafe fn flat_rm_large_mass_update<const EXT: bool>(
 }
 
 #[cfg(target_arch = "aarch64")]
+macro_rules! load_row_pair {
+    ($rows:expr, $imm:expr) => {{
+        let a: usize;
+        let b: usize;
+        core::arch::asm!(
+            concat!("ldp {r0}, {r1}, [{p}, #", $imm, "]"),
+            r0 = out(reg) a,
+            r1 = out(reg) b,
+            p = in(reg) $rows,
+            options(nostack, preserves_flags, readonly)
+        );
+        (a as *const u16, b as *const u16)
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) unsafe fn flat_rm_small_advance(
     cache: &mut FlatRmCache,
@@ -2430,18 +2446,18 @@ pub(crate) unsafe fn flat_rm_small_advance(
     );
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    macro_rules! load_x {
-        ($lane:literal, $a:expr) => {{
-            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
-            let row = *rows.add($a) as *const u16;
-            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
-        }};
-    }
-    load_x!(0, 0);
-    load_x!(1, 1);
-    load_x!(2, 2);
-    load_x!(4, 4);
-    load_x!(5, 5);
+    let (p0, p1) = load_row_pair!(rows, "0");
+    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
+    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    x = vld1q_lane_u16::<0>(p0.add(idx0), x);
+    x = vld1q_lane_u16::<1>(p1.add(idx1), x);
+    let p2 = *rows.add(2) as *const u16;
+    x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u16::<2>(idxv) as usize), x);
+    let (p4, p5) = load_row_pair!(rows, "32");
+    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
+    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    x = vld1q_lane_u16::<4>(p4.add(idx4), x);
+    x = vld1q_lane_u16::<5>(p5.add(idx5), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let mask = vdupq_n_u16(0u16.wrapping_sub(bit as u16));
     let r_new = vbslq_u16(mask, cache.r, cache.l);
@@ -2466,20 +2482,23 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    macro_rules! load_lo {
-        ($lane:literal, $a:expr) => {{
-            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
-            let row = *rows.add($a) as *const u16;
-            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
-        }};
-    }
-    load_lo!(0, 0);
-    load_lo!(1, 1);
-    load_lo!(2, 2);
-    load_lo!(3, 3);
-    load_lo!(4, 4);
-    load_lo!(5, 5);
-    load_lo!(7, 7);
+    let (p0, p1) = load_row_pair!(rows, "0");
+    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
+    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    x = vld1q_lane_u16::<0>(p0.add(idx0), x);
+    x = vld1q_lane_u16::<1>(p1.add(idx1), x);
+    let (p2, p3) = load_row_pair!(rows, "16");
+    let idx2 = vgetq_lane_u16::<2>(idxv) as usize;
+    let idx3 = vgetq_lane_u16::<3>(idxv) as usize;
+    x = vld1q_lane_u16::<2>(p2.add(idx2), x);
+    x = vld1q_lane_u16::<3>(p3.add(idx3), x);
+    let (p4, p5) = load_row_pair!(rows, "32");
+    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
+    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    x = vld1q_lane_u16::<4>(p4.add(idx4), x);
+    x = vld1q_lane_u16::<5>(p5.add(idx5), x);
+    let (p7, p8) = load_row_pair!(rows, "56");
+    x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = vbslq_u16(mask, cache.r, cache.l);
     cache.s = s_new;
@@ -2490,16 +2509,10 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    macro_rules! load_hi {
-        ($lane:literal, $a:expr) => {{
-            let idx = vgetq_lane_u16::<$lane>(idxv) as usize;
-            let row = *rows.add($a) as *const u16;
-            x = vld1q_lane_u16::<$lane>(row.add(idx), x);
-        }};
-    }
-    load_hi!(0, 8);
-    load_hi!(1, 9);
-    load_hi!(2, 10);
+    let (p9, p10) = load_row_pair!(rows, "72");
+    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u16::<0>(idxv) as usize), x);
+    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
+    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
     let r_new = vbslq_u16(mask, cache.r_hi, cache.l_hi);
     cache.s_hi = s_new;
