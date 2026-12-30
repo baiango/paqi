@@ -4450,11 +4450,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             img.samples.as_ptr().add((y * img.width as usize + x) * channels)
         };
         let getw = |dx: isize, dy: isize, cc: usize| -> u32 {
-            if SMALL {
-                f.get_window(xi + dx, yi + dy, cc, feat_interior)
-            } else if feat_interior {
+            if feat_interior {
                 let off = dy * stride as isize + dx * chn + cc as isize;
                 unsafe { (*base_row.offset(off) & 0xff) as u32 }
+            } else if SMALL {
+                f.get_window(xi + dx, yi + dy, cc, false)
             } else {
                 f.get(xi + dx, yi + dy, cc)
             }
