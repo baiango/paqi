@@ -2418,13 +2418,15 @@ macro_rules! load_row_pair {
     ($rows:expr, $imm:expr) => {{
         let a: usize;
         let b: usize;
-        core::arch::asm!(
-            concat!("ldp {r0}, {r1}, [{p}, #", $imm, "]"),
-            r0 = out(reg) a,
-            r1 = out(reg) b,
-            p = in(reg) $rows,
-            options(nostack, preserves_flags, readonly)
-        );
+        unsafe {
+            core::arch::asm!(
+                concat!("ldp {r0}, {r1}, [{p}, #", $imm, "]"),
+                r0 = out(reg) a,
+                r1 = out(reg) b,
+                p = in(reg) $rows,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
         (a as *const u16, b as *const u16)
     }};
 }
@@ -7833,19 +7835,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let abs16 = vabsq_s16(vmovl_s8(ds));
                     vst1_u8(dst, vmovn_u16(vreinterpretq_u16_s16(abs16)));
                     if do_update {
-                        macro_rules! rm_upd_small {
-                            ($a:expr, $r:expr) => {{
-                                let row_ptr = *bases.add($a) as *mut u16;
-                                let row =
-                                    std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                        let (b0, b1) = load_row_pair!(bases, "0");
+                        let b2 = *bases.add(2) as *const u16;
+                        let (b4, b5) = load_row_pair!(bases, "32");
+                        macro_rules! rm_upd_small_row {
+                            ($row:expr, $r:expr) => {{
+                                let row = std::slice::from_raw_parts_mut(
+                                    $row as *mut u16, FLAT_RM_ROW,
+                                );
                                 flat_rm_cdf_add(row, $r as usize + 1);
                             }};
                         }
-                        rm_upd_small!(0, vgetq_lane_u32::<0>(r0));
-                        rm_upd_small!(1, vgetq_lane_u32::<1>(r0));
-                        rm_upd_small!(2, vgetq_lane_u32::<2>(r0));
-                        rm_upd_small!(4, vgetq_lane_u32::<0>(r1));
-                        rm_upd_small!(5, vgetq_lane_u32::<1>(r1));
+                        rm_upd_small_row!(b0, vgetq_lane_u32::<0>(r0));
+                        rm_upd_small_row!(b1, vgetq_lane_u32::<1>(r0));
+                        rm_upd_small_row!(b2, vgetq_lane_u32::<2>(r0));
+                        rm_upd_small_row!(b4, vgetq_lane_u32::<0>(r1));
+                        rm_upd_small_row!(b5, vgetq_lane_u32::<1>(r1));
                     }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
@@ -7904,26 +7909,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                macro_rules! rm_upd_ext {
-                    ($a:expr) => {{
+                let (b0, b1) = load_row_pair!(bases, "0");
+                let (b2, b3) = load_row_pair!(bases, "16");
+                let (b4, b5) = load_row_pair!(bases, "32");
+                let (b7, b8) = load_row_pair!(bases, "56");
+                let (b9, b10) = load_row_pair!(bases, "72");
+                macro_rules! rm_upd_ext_row {
+                    ($row:expr, $a:expr) => {{
                         unsafe {
                             let r = *dst.add($a) as usize;
-                            let row_ptr = *bases.add($a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                            let row = std::slice::from_raw_parts_mut(
+                                $row as *mut u16, FLAT_RM_ROW,
+                            );
                             flat_rm_cdf_add(row, r + 1);
                         }
                     }};
                 }
-                rm_upd_ext!(0);
-                rm_upd_ext!(1);
-                rm_upd_ext!(2);
-                rm_upd_ext!(3);
-                rm_upd_ext!(4);
-                rm_upd_ext!(5);
-                rm_upd_ext!(7);
-                rm_upd_ext!(8);
-                rm_upd_ext!(9);
-                rm_upd_ext!(10);
+                rm_upd_ext_row!(b0, 0);
+                rm_upd_ext_row!(b1, 1);
+                rm_upd_ext_row!(b2, 2);
+                rm_upd_ext_row!(b3, 3);
+                rm_upd_ext_row!(b4, 4);
+                rm_upd_ext_row!(b5, 5);
+                rm_upd_ext_row!(b7, 7);
+                rm_upd_ext_row!(b8, 8);
+                rm_upd_ext_row!(b9, 9);
+                rm_upd_ext_row!(b10, 10);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
