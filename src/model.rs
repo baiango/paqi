@@ -4198,6 +4198,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 use std::arch::aarch64::*;
                 let vzero = vdupq_n_s16(0);
                 let vone = vdupq_n_u16(1);
+                let sb_mask = vdupq_n_u16(if c != 0 { 0x7ffc } else { 0x400 });
                 macro_rules! abs_avg {
                     ($off:expr, $dst:expr) => {{
                         let ls = vmovl_s8(vld1_s8(left.add($off) as *const i8));
@@ -4238,6 +4239,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
                             sb = vorrq_u16(sb, vshlq_n_u16::<2>(b));
                         }
+                        let mut sb = sb;
+                        core::arch::asm!(
+                            "and {v:v}.16b, {v:v}.16b, {m:v}.16b",
+                            v = inout(vreg) sb,
+                            m = in(vreg) sb_mask,
+                            options(pure, nomem, nostack, preserves_flags)
+                        );
                         vst1q_u16(sbs.as_mut_ptr().add($off), sb);
                     }};
                 }
