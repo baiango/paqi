@@ -6495,14 +6495,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 vcombine_u16(vmovn_u32(preds_v0), vmovn_u32(preds_v1));
                             let v128 = vdupq_n_u16(128);
                             let vzero = vdupq_n_u16(0);
+                            let vmask = vdupq_n_u16(255);
                             let s_lo = vsubq_u16(v128, preds_lo);
+                            let idx_lo = vandq_u16(s_lo, vmask);
                             let mut la = vdupq_n_u16(0);
                             let mut ra = vdupq_n_u16(0);
                             macro_rules! load_map {
                                 ($lane:literal, $a:literal, $row:expr) => {{
-                                    let pbyte = vgetq_lane_u16::<$a>(preds_lo) as i32;
+                                    let idx = vgetq_lane_u16::<$a>(idx_lo) as usize;
                                     let row = $row;
-                                    let idx = ((128 - pbyte) & 255) as usize;
                                     la = vld1q_lane_u16::<$lane>(row.add(idx), la);
                                     ra = vld1q_lane_u16::<$lane>(
                                         row.add(idx ^ 128),
@@ -6583,19 +6584,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let preds_v = vld1q_u8(preds8_p);
                             let v128 = vdupq_n_u16(128);
                             let vzero = vdupq_n_u16(0);
+                            let vmask = vdupq_n_u16(255);
                             let preds_lo = vmovl_u8(vget_low_u8(preds_v));
                             let preds_hi = vmovl_high_u8(preds_v);
                             let s_lo = vsubq_u16(v128, preds_lo);
                             let s_hi = vsubq_u16(v128, preds_hi);
+                            let idx_lo = vandq_u16(s_lo, vmask);
+                            let idx_hi = vandq_u16(s_hi, vmask);
                             let mut la = vdupq_n_u16(0);
                             let mut ra = vdupq_n_u16(0);
                             let mut la2 = vdupq_n_u16(0);
                             let mut ra2 = vdupq_n_u16(0);
                             macro_rules! load_map {
-                                ($la_v:ident, $ra_v:ident, $lane:literal, $a:literal, $row:expr) => {{
-                                    let pbyte = vgetq_lane_u8::<$a>(preds_v) as i32;
+                                ($la_v:ident, $ra_v:ident, $idx_v:ident, $lane:literal, $p_lane:literal, $row:expr) => {{
+                                    let idx =
+                                        vgetq_lane_u16::<$p_lane>($idx_v) as usize;
                                     let row = $row;
-                                    let idx = ((128 - pbyte) & 255) as usize;
                                     $la_v = vld1q_lane_u16::<$lane>(row.add(idx), $la_v);
                                     $ra_v = vld1q_lane_u16::<$lane>(row.add(idx ^ 128), $ra_v);
                                 }};
@@ -6605,16 +6609,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
                             let (rp7, rp8) = load_row_pair!(rm_base_l, "312");
                             let (rp9, rp10) = load_row_pair!(rm_base_l, "328");
-                            load_map!(la, ra, 0, 0, rp0);
-                            load_map!(la, ra, 1, 1, rp1);
-                            load_map!(la, ra, 2, 2, rp2);
-                            load_map!(la, ra, 3, 3, rp3);
-                            load_map!(la, ra, 4, 4, rp4);
-                            load_map!(la, ra, 5, 5, rp5);
-                            load_map!(la, ra, 7, 7, rp7);
-                            load_map!(la2, ra2, 0, 8, rp8);
-                            load_map!(la2, ra2, 1, 9, rp9);
-                            load_map!(la2, ra2, 2, 10, rp10);
+                            load_map!(la, ra, idx_lo, 0, 0, rp0);
+                            load_map!(la, ra, idx_lo, 1, 1, rp1);
+                            load_map!(la, ra, idx_lo, 2, 2, rp2);
+                            load_map!(la, ra, idx_lo, 3, 3, rp3);
+                            load_map!(la, ra, idx_lo, 4, 4, rp4);
+                            load_map!(la, ra, idx_lo, 5, 5, rp5);
+                            load_map!(la, ra, idx_lo, 7, 7, rp7);
+                            load_map!(la2, ra2, idx_hi, 0, 0, rp8);
+                            load_map!(la2, ra2, idx_hi, 1, 1, rp9);
+                            load_map!(la2, ra2, idx_hi, 2, 2, rp10);
                             let r0_lo = rm_cache.r0v_lo;
                             let r0_hi = rm_cache.r0v_hi;
                             let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
