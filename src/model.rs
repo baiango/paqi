@@ -3013,7 +3013,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_update_row = flat_res.update_row_ptr();
         let mixer_n = if small28 { 8usize } else { 20usize };
         let lr1 = 12u32;
-        let mix1_sets = if small28 { 640 } else { 40 };
+        let mix1_sets = if small28 { 640 } else { 80 };
         let mixer_init = if small28 { 5 } else { 10 };
         let m3_init = if small28 { 5 } else { 10 };
         let out_init = if small28 { 2 } else { 3 };
@@ -5915,8 +5915,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if !SMALL {
-            let x = self.sel2_base >> 8;
-            self.mix_gate = ((x & 0x70) >> 1) | (x & 7);
+            let grp = (self.sel2_base >> 9) & 0x38;
+            self.mix_gate = (grp << 1) | ((self.flat_res_pbyte as usize >> 4) & 15);
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
