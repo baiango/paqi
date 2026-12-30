@@ -2953,7 +2953,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
-                let b = if small28 { cap.min(19) } else { cap.min(22) };
+                let b = if small28 { cap.min(19) } else { cap.min(23) };
                 Compact16::new_sched((b + 1).min(24), sched)
             })
             .collect();
