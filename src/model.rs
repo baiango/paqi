@@ -3200,10 +3200,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     | (((s2.wrapping_add(s1)) & 0xff) << 16)
                     | ((a & 0xff) << 24)
             };
-            self.raw_cur[x - 1] = l;
-            let u = self.raw_prev[x];
-            let ul = self.raw_prev[x - 1];
-            let ur = self.raw_prev[x + 1];
+            // Callers of the fast window satisfy x >= 5 and x + 2 < w,
+            // and the vectors were resized to w above.
+            unsafe {
+                *self.raw_cur.get_unchecked_mut(x - 1) = l;
+            }
+            let (u, ul, ur) = unsafe {
+                (
+                    *self.raw_prev.get_unchecked(x),
+                    *self.raw_prev.get_unchecked(x - 1),
+                    *self.raw_prev.get_unchecked(x + 1),
+                )
+            };
             let raw_high = raw_activity_high(l, u, ul);
             let med = med_packed(l, u, ul, ch);
             self.src_cache = SourceCache {
@@ -6251,7 +6259,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pbyte = res_pbyte as i32;
             let delta_idx = (res_mid + 255 - pbyte) as usize;
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
-            let idx = (res_base | ((bitpos as usize) << 7) | bin) & 4095;
+            // RGBA/RGB allow c <= 3, transfer_act <= 3 and bin <= 31, so
+            // the disjoint bit fields always fit in 4096 slots.
+            let idx = res_base | ((bitpos as usize) << 7) | bin;
             let raw = unsafe {
                 let s = *res_slots.add(idx);
                 res_raw_cur = s;
@@ -7861,15 +7871,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             cache.m2_row = self
                 .mixer_pred
                 .as_ref()
-                .unwrap()
+                .unwrap_unchecked()
                 .row_base_ptr()
                 .add(self.sel2_base * 20);
         }
-        cache.large_s2 = self
-            .mixer_pred
-            .as_mut()
-            .unwrap()
-            .bump_use_count_lr_large_block(self.sel2_base);
+        cache.large_s2 = unsafe {
+            self.mixer_pred
+                .as_mut()
+                .unwrap_unchecked()
+                .bump_use_count_lr_large_block(self.sel2_base)
+        };
         cache
     }
 
@@ -7881,12 +7892,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             cache.m3_base = self
                 .mixer3
                 .as_ref()
-                .unwrap()
+                .unwrap_unchecked()
                 .row_base_ptr()
                 .add(self.sel3_base * 8);
-            cache.mout_base = self.mixer_out.as_ref().unwrap().row_base_ptr();
+            cache.mout_base = self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr();
         }
-        let mout = self.mixer_out.as_mut().unwrap();
+        let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
         let out_base = mout.backoff_sel_small_block(self.out_fine_base, self.out_coarse_base);
         cache.small_out_base = out_base;
         cache
