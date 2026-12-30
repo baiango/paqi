@@ -2813,7 +2813,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { [3u32, 3, 7] } else { [1, 1, 3] };
-        let fit_rows = if small28 { 14 } else { 9 };
+        let fit_rows = if small28 { 14 } else { 12 };
         let sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
         } else {
@@ -3679,10 +3679,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 1;
                 }
             }
-            let y14 = y % 14;
-            let nf35_active = (3..=6).contains(&y14);
+            let y15 = y % 15;
+            let nf35_active = (3..=6).contains(&y15);
             if nf35_active || y < 3 {
-                let mut tx = if nf35_active { y14 - 3 } else { y & 3 };
+                let mut tx = if nf35_active { y15 - 3 } else { y & 3 };
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
@@ -8423,7 +8423,7 @@ mod tests {
         let mut large =
             Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new(2_000_000);
         assert!(!large.small28);
-        assert_eq!(large.fit_rows, 9);
+        assert_eq!(large.fit_rows, 12);
         assert_eq!(large.t17_shift, [10, 11, 11]);
 
         let (w, h) = (8usize, 4usize);
