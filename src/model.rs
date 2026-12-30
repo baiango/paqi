@@ -6162,7 +6162,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
-                let alpha = vdupq_n_f32(0.5);
+                let bias = vdupq_n_f32(2048.0);
                 let beta = vdupq_n_f32(1.0);
                 let scale = vdupq_n_f32(4096.0);
                 let lo = vdupq_n_s32(1);
@@ -6190,12 +6190,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vld1q_u32(self.flat_rm_mass.as_ptr()),
                     vld1q_u32(self.flat_rm_mass.as_ptr().add(4)),
                 );
-                let n0 = vaddq_f32(vcvtq_f32_u32(u0), alpha);
-                let n1 = vaddq_f32(vcvtq_f32_u32(u1), alpha);
+                let q0 = vfmaq_f32(bias, vcvtq_f32_u32(u0), scale);
+                let q1 = vfmaq_f32(bias, vcvtq_f32_u32(u1), scale);
                 let d0 = vaddq_f32(vcvtq_f32_u32(m0), beta);
                 let d1 = vaddq_f32(vcvtq_f32_u32(m1), beta);
-                let q0 = vmulq_f32(n0, scale);
-                let q1 = vmulq_f32(n1, scale);
                 let p0f = vdivq_f32(q0, d0);
                 let p1f = vdivq_f32(q1, d1);
                 let p0i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p0f), lo), hi);
@@ -6227,11 +6225,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                         #[cfg(not(target_arch = "aarch64"))]
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
-                        let n2 = vaddq_f32(vcvtq_f32_u32(u2), alpha);
+                        let n2 = vfmaq_f32(bias, vcvtq_f32_u32(u2), scale);
                         let d2 = vaddq_f32(vcvtq_f32_u32(m2), beta);
                         let p2i = vminq_s32(
                             vmaxq_s32(
-                                vcvtq_s32_f32(vdivq_f32(vmulq_f32(n2, scale), d2)),
+                                vcvtq_s32_f32(vdivq_f32(n2, d2)),
                                 lo,
                             ),
                             hi,
