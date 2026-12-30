@@ -6537,9 +6537,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             unsafe {
                 use std::arch::aarch64::*;
                 let qbias = vdupq_n_u32(2048);
-                let beta = vdupq_n_f32(1.0);
                 let lo = vdupq_n_s32(1);
-                let hi = vdupq_n_s32(4095);
                 let mask = vdupq_n_u32(0u32.wrapping_sub(enc_bit));
                 let (u0, u1) = (
                     vmovl_u16(vget_low_u16(upper_lo)),
@@ -6568,12 +6566,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // shift/add before the conversion matches the FMA exactly.
                 let q0 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u0), qbias));
                 let q1 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u1), qbias));
-                let d0 = vaddq_f32(vcvtq_f32_u32(m0), beta);
-                let d1 = vaddq_f32(vcvtq_f32_u32(m1), beta);
+                // mass <= 0xffff converts exactly to f32, so adding one in
+                // integer before conversion matches float(mass) + 1.0.
+                let one_u = vreinterpretq_u32_s32(lo);
+                let d0 = vcvtq_f32_u32(vaddq_u32(m0, one_u));
+                let d1 = vcvtq_f32_u32(vaddq_u32(m1, one_u));
                 let p0f = vdivq_f32(q0, d0);
                 let p1f = vdivq_f32(q1, d1);
-                let p0i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p0f), lo), hi);
-                let p1i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(p1f), lo), hi);
+                // The RM interval invariant upper <= mass keeps the exact
+                // quotient below 4096, so only the lower clamp is needed.
+                let p0i = vmaxq_s32(vcvtq_s32_f32(p0f), lo);
+                let p1i = vmaxq_s32(vcvtq_s32_f32(p1f), lo);
                 let inp = self.inputs.as_mut_ptr();
                 if SMALL {
                     let p2 = st!(vgetq_lane_s32::<0>(p0i));
@@ -6639,13 +6642,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         #[cfg(not(target_arch = "aarch64"))]
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
                         let n2 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u2), qbias));
-                        let d2 = vaddq_f32(vcvtq_f32_u32(m2), beta);
-                        let p2i = vminq_s32(
-                            vmaxq_s32(
-                                vcvtq_s32_f32(vdivq_f32(n2, d2)),
-                                lo,
-                            ),
-                            hi,
+                        let d2 = vcvtq_f32_u32(vaddq_u32(m2, one_u));
+                        let p2i = vmaxq_s32(
+                            vcvtq_s32_f32(vdivq_f32(n2, d2)),
+                            lo,
                         );
                         let p17 = st!(vgetq_lane_s32::<0>(p2i));
                         let p16 = st!(vgetq_lane_s32::<1>(p2i));
