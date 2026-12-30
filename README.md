@@ -147,6 +147,18 @@ timings are recorded reference runs. PNG uses Pillow `compress_level=6`; WebP
 uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
 `cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
 
+Corpus and comparison references:
+- The VN4 corpus consists of four 1600×900 RGBA visual-novel backgrounds
+  (`BG (1)`, `BG (10)`, `BG (265)`, `BG (88)`) from Quark_Yifu's
+  [Visual Novel Backgrounds 431 Image BG Set](https://quarkyifu.itch.io/visual-novel-backgrounds-431-mage-bg-set)
+  (public domain / CC0 per the asset page). The images are not redistributed
+  in Git; the expected local reference location is `bench/vn/` (ignored by
+  the repository), and their SHA-256 hashes are recorded in
+  `docs/lowcontrast_manifest.json`.
+- Kodak24 is the standard 24-image Kodak lossless suite. Other image-codec
+  benchmark comparisons follow
+  [WangXuan95/Image-Compression-Benchmark](https://github.com/WangXuan95/Image-Compression-Benchmark).
+
 ### Kodak24 — 24 × 768×512
 
 | codec | total bytes | encode / image | decode / image |
