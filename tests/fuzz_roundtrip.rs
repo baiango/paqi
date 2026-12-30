@@ -62,6 +62,7 @@ fn randomised_flat_top5_roundtrips() {
                     | paqi::ColorMode::RawBRG
                     | paqi::ColorMode::MixBGR
                     | paqi::ColorMode::DiffBR
+                    | paqi::ColorMode::DiffRBAlt
             ));
         }
     }

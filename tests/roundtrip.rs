@@ -72,6 +72,7 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::RawBRG
             | ColorMode::MixBGR
             | ColorMode::DiffBR
+            | ColorMode::DiffRBAlt
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -142,6 +143,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::RawBRG,
         ColorMode::MixBGR,
         ColorMode::DiffBR,
+        ColorMode::DiffRBAlt,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);

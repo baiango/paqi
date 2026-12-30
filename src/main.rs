@@ -574,6 +574,7 @@ fn color_name(mode: ColorMode) -> &'static str {
         ColorMode::RawBRG => "B / R / G",
         ColorMode::MixBGR => "G / B-G / R",
         ColorMode::DiffBR => "R / B-R / G-R",
+        ColorMode::DiffRBAlt => "G-B / B / R-B",
     }
 }
 
