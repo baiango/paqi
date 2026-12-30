@@ -7339,6 +7339,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ext = EXT;
         let extra_on = EXTRA;
         let mut next_state = *state;
+        if !CACHED || SMALL {
         if bitpos < 7 {
             let pb = next_prefix & 255;
             let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
@@ -7453,6 +7454,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
+        }
         }
 
 
@@ -7630,7 +7632,67 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 );
             }
         }
-        *state = next_state;
+        if CACHED && !SMALL {
+            if bitpos < 7 {
+                let pb = next_prefix & 255;
+                let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+                let raw = ptrs.direct_base | (pb << 8);
+
+                unsafe {
+                    macro_rules! pf_slot {
+                        ($p:expr, $idx:expr) => {{
+                            if !CACHED && !FUSED {
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            }
+                        }};
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    let vps = {
+                        use std::arch::aarch64::*;
+                        vdupq_n_u32(ps)
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        macro_rules! pf_ptr {
+                            ($p:expr, $idx:expr) => {{
+                                let ptr = ($p as *const u16).add($idx) as *const u32;
+                                crate::tables::prefetch_l1_ptr_nomem(ptr);
+                            }};
+                        }
+                        state.idx[0] = raw;
+                        let i0 = veorq_u32(ptrs.dense_large_v, vps);
+                        vst1q_u32(state.idx.as_mut_ptr().add(1), i0);
+                        let i5 = ptrs.dense_h13 ^ ps;
+                        state.idx[5] = i5 as u32;
+                        pf_slot!(*ptrs.ct.get_unchecked(1), vgetq_lane_u32::<0>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(2), vgetq_lane_u32::<1>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(3), vgetq_lane_u32::<2>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(4), vgetq_lane_u32::<3>(i0) as usize);
+                        pf_slot!(*ptrs.ct.get_unchecked(5), i5 as usize);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        self.dense_hashes[0] = raw ^ ps;
+                        for a in 0..6usize {
+                            let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
+                            state.idx[a] = idx as u32;
+                            pf_slot!(*ptrs.ct.get_unchecked(a), idx);
+                        }
+                    }
+                    if EXTRA {
+                        let idx = (ptrs.extra_hash2 ^ ps) as usize;
+                        state.extra_idx[2] = idx as u32;
+                        pf_slot!(*ptrs.extra.get_unchecked(2), idx);
+                    }
+                }
+
+            }
+        }
+        if !CACHED || SMALL {
+            *state = next_state;
+        }
     }
 
     #[inline(always)]
