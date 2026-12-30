@@ -6162,6 +6162,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "aarch64")]
+        let mut deferred_p6 = 0i32;
+        #[cfg(target_arch = "aarch64")]
         let (mut upper_lo, mut upper_hi) = unsafe {
             use std::arch::aarch64::*;
             (vdupq_n_u16(0), vdupq_n_u16(0))
@@ -6581,7 +6583,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     {
                         store_pair_w!(inp, "8", p2 as u32, p3 as u32);
                         store_pair_w!(inp, "16", p4 as u32, p5 as u32);
-                        *inp.add(6) = p6;
+                        if EXTRA {
+                            deferred_p6 = p6;
+                        } else {
+                            *inp.add(6) = p6;
+                        }
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
@@ -6756,8 +6762,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
                     let slot = (*p.add(idx) & 0x0fff) as usize;
-                    *self.inputs.get_unchecked_mut(7) =
-                        *tblp.get_unchecked(slot) as i32;
+                    let val = *tblp.get_unchecked(slot) as i32;
+                    #[cfg(target_arch = "aarch64")]
+                    store_pair_w!(
+                        self.inputs.as_ptr(),
+                        "24",
+                        deferred_p6 as u32,
+                        val as u32
+                    );
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        *self.inputs.get_unchecked_mut(7) = val;
+                    }
                 } else {
                     let idx = *state.extra_idx.get_unchecked(2) as usize;
                     let p = *ptrs.extra.get_unchecked(2);
