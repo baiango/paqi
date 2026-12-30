@@ -7552,7 +7552,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
         let mut prefix = 1u32;
-        let mut byte = 0u8;
         let tblp = self.stretch_padded;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
@@ -7584,7 +7583,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     Some(&mut *dec),
                 ) as u32;
                 prefix = (prefix << 1) | bit;
-                byte = (byte << 1) | bit as u8;
                 if SMALL {
                     dec.renorm();
                 }
@@ -7601,7 +7599,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
         }
-        byte
+        (prefix & 0xff) as u8
     }
 
     #[inline(always)]
