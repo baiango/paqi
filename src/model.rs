@@ -3521,9 +3521,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            let y10 = y % 12;
-            if (1..=4).contains(&y10) {
-                let mut tx = y10 - 1;
+            let y12 = (y + 10) % 12;
+            if (1..=4).contains(&y12) {
+                let mut tx = y12 - 1;
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
