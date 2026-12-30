@@ -130,8 +130,8 @@ Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |
 | --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,037,118 B** | EMMA 5,143,359 B |
-| Kodak (24 × 768×512) | **7,323,109 B** | EMMA 9,214,201 B |
+| VN low-contrast (4 × 1600×900) | **5,037,118 B** | EMMA GDCC'20 5,143,359 B |
+| Kodak (24 × 768×512) | **7,323,109 B** | EMMA GDCC'20 9,214,201 B |
 
 VN4 per-image sizes: BG1 1,532,273 B; BG10 1,397,433 B; BG265 1,188,138 B;
 BG88 919,274 B. The VN4 target budget is 5,040,492 B (3,374 B margin); Kodak24
@@ -143,10 +143,12 @@ Kodak24/VN4 tables were measured at commit `366938d`; the screenshot table was
 measured fresh at commit `9df9462`. paq8px timings are representative
 single-image measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`,
 and the screenshot for its `-8S` row); its full-suite archive sizes for
-Kodak24/VN4 are from the recorded reference run. EMMA, JXL, WebP and PNG
-timings in the Kodak24/VN4 tables are recorded reference runs; the screenshot
-rows were measured fresh on the same host. PNG uses Pillow `compress_level=6`;
-WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
+Kodak24/VN4 are from the recorded reference run. EMMA is the GDCC'20
+`emma_c.exe`/`emma_d.exe` build dated 2020-11-07 (the binaries carry no
+version string; this is distinct from the older v0.1.25 GUI EMMA); EMMA, JXL,
+WebP and PNG timings in the Kodak24/VN4 tables are recorded reference runs; the
+screenshot rows were measured fresh on the same host. PNG uses Pillow
+`compress_level=6`; WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
 `cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
 
 Corpus and comparison references:
@@ -168,7 +170,7 @@ Corpus and comparison references:
 | paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
 | paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
 | **PAQI** | **7,323,109** | **0.192 s** (4.61 s total) | **0.265 s** (6.37 s total) |
-| EMMA | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
+| EMMA GDCC'20 | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
 | JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
 | PNG | 15,876,041 | 0.0165 s (0.396 s total) | 0.0054 s (0.129 s total) |
@@ -179,7 +181,7 @@ Corpus and comparison references:
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
 | **PAQI** | **5,037,118** | **1.400 s** (5.60 s total) | **1.783 s** (7.13 s total) |
-| EMMA | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
+| EMMA GDCC'20 | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
 | PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
@@ -197,7 +199,7 @@ produces 526,075 B (4.77 s encode / 5.17 s decode), both pixel-exact.
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 331,885 | ~445 s | ~443 s |
 | **PAQI** | **449,848** | **3.11 s** | **3.57 s** |
-| EMMA | 530,075 | 29.2 s | 25.6 s |
+| EMMA GDCC'20 | 530,075 | 29.2 s | 25.6 s |
 | JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
 | WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
 | PNG | 1,465,224 | 0.093 s | 0.023 s |
