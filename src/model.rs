@@ -2072,13 +2072,15 @@ const fn build_rm_tail_masks() -> [[u16; 8]; 9] {
 static RM_TAIL_MASKS: [[u16; 8]; 9] = build_rm_tail_masks();
 
 #[inline(always)]
-fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
+fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
         let ptr = row.as_mut_ptr();
-        let r0p = ptr.add(FLAT_RM_R0_OFF);
-        *r0p = (*r0p).wrapping_add(1);
+        if SMALL {
+            let r0p = ptr.add(FLAT_RM_R0_OFF);
+            *r0p = (*r0p).wrapping_add(1);
+        }
         if len <= 8 {
             let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
             let v = vld1q_u16(ptr);
@@ -2092,18 +2094,28 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
                     let sign = vdupq_n_u16($sign);
                     let mut p = ptr;
                     while left >= 32 {
-                        let p0 = p;
-                        let p1 = p.add(8);
-                        let p2 = p.add(16);
-                        let p3 = p.add(24);
-                        let v0 = vld1q_u16(p0);
-                        let v1 = vld1q_u16(p1);
-                        let v2 = vld1q_u16(p2);
-                        let v3 = vld1q_u16(p3);
-                        vst1q_u16(p0, vaddq_u16(v0, sign));
-                        vst1q_u16(p1, vaddq_u16(v1, sign));
-                        vst1q_u16(p2, vaddq_u16(v2, sign));
-                        vst1q_u16(p3, vaddq_u16(v3, sign));
+                        let v0: uint16x8_t;
+                        let v1: uint16x8_t;
+                        let v2: uint16x8_t;
+                        let v3: uint16x8_t;
+                        core::arch::asm!(
+                            "ld1 {{v0.8h, v1.8h, v2.8h, v3.8h}}, [{p}]",
+                            out("v0") v0,
+                            out("v1") v1,
+                            out("v2") v2,
+                            out("v3") v3,
+                            p = in(reg) p,
+                            options(readonly, nostack, preserves_flags)
+                        );
+                        vst1q_u16_x4(
+                            p as *mut u16,
+                            uint16x8x4_t(
+                                vaddq_u16(v0, sign),
+                                vaddq_u16(v1, sign),
+                                vaddq_u16(v2, sign),
+                                vaddq_u16(v3, sign),
+                            ),
+                        );
                         p = p.add(32);
                         left -= 32;
                     }
@@ -2142,18 +2154,28 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
                 if left > 8 {
                     let sign = vdupq_n_u16(u16::MAX);
                     while left >= 32 {
-                        let p0 = p;
-                        let p1 = p.add(8);
-                        let p2 = p.add(16);
-                        let p3 = p.add(24);
-                        let v0 = vld1q_u16(p0);
-                        let v1 = vld1q_u16(p1);
-                        let v2 = vld1q_u16(p2);
-                        let v3 = vld1q_u16(p3);
-                        vst1q_u16(p0, vaddq_u16(v0, sign));
-                        vst1q_u16(p1, vaddq_u16(v1, sign));
-                        vst1q_u16(p2, vaddq_u16(v2, sign));
-                        vst1q_u16(p3, vaddq_u16(v3, sign));
+                        let v0: uint16x8_t;
+                        let v1: uint16x8_t;
+                        let v2: uint16x8_t;
+                        let v3: uint16x8_t;
+                        core::arch::asm!(
+                            "ld1 {{v0.8h, v1.8h, v2.8h, v3.8h}}, [{p}]",
+                            out("v0") v0,
+                            out("v1") v1,
+                            out("v2") v2,
+                            out("v3") v3,
+                            p = in(reg) p,
+                            options(readonly, nostack, preserves_flags)
+                        );
+                        vst1q_u16_x4(
+                            p as *mut u16,
+                            uint16x8x4_t(
+                                vaddq_u16(v0, sign),
+                                vaddq_u16(v1, sign),
+                                vaddq_u16(v2, sign),
+                                vaddq_u16(v3, sign),
+                            ),
+                        );
                         p = p.add(32);
                         left -= 32;
                     }
@@ -2187,7 +2209,9 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        row[FLAT_RM_R0_OFF] = row[FLAT_RM_R0_OFF].wrapping_add(1);
+        if SMALL {
+            row[FLAT_RM_R0_OFF] = row[FLAT_RM_R0_OFF].wrapping_add(1);
+        }
         if len <= 128 {
             for v in row[..len].iter_mut() {
                 *v = v.wrapping_add(1);
@@ -4317,7 +4341,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let map_base = cdf_cq.add($rowoff * FLAT_RM_ROW);
                     let row = map_base.add(h * FLAT_RM_ROW);
-                    let mass = *row.add(FLAT_RM_R0_OFF) as u32;
+                    let mass = (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -6466,7 +6490,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let upper = if end < 256 {
                             s.wrapping_sub(*row.add(end) as u32) & 0xffff
                         } else {
-                            s.wrapping_add(*row.add(FLAT_RM_R0_OFF) as u32)
+                            s.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32,
+                            )
                                 .wrapping_sub(*row.add(end - 256) as u32)
                                 & 0xffff
                         };
@@ -6485,11 +6511,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let mut upper = s.wrapping_sub(e);
                         #[cfg(not(target_arch = "aarch64"))]
                         if end >= 256 {
-                            upper = upper.wrapping_add(*row.add(FLAT_RM_R0_OFF));
+                            upper = upper.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
+                            );
                         }
                         #[cfg(target_arch = "aarch64")]
                         if BP >= 8 && end >= 256 {
-                            upper = upper.wrapping_add(*row.add(FLAT_RM_R0_OFF));
+                            upper = upper.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
+                            );
                         }
                         rm_upper_put_small!($a, upper);
                     }};
@@ -8632,7 +8662,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 let row = std::slice::from_raw_parts_mut(
                                     $row as *mut u16, FLAT_RM_ROW,
                                 );
-                                flat_rm_cdf_add(row, $r as usize + 1);
+                                flat_rm_cdf_add::<true>(row, $r as usize + 1);
                             }};
                         }
                         rm_upd_small_row!(b0, vgetq_lane_u8::<0>(errv) as u32);
@@ -8652,7 +8682,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     let r = (byte as usize + 256 - pred) & 255;
                                     let row_ptr = *bases.add(32 + $a) as *mut u16;
                                     let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                                    flat_rm_cdf_add(row, r + 1);
+                                    flat_rm_cdf_add::<true>(row, r + 1);
                                 }
                                 *dst.add($dstidx) =
                                     flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
@@ -8709,7 +8739,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let row = std::slice::from_raw_parts_mut(
                                 $row as *mut u16, FLAT_RM_ROW,
                             );
-                            flat_rm_cdf_add(row, r + 1);
+                            flat_rm_cdf_add::<false>(row, r + 1);
                         }
                     }};
                 }
@@ -8731,7 +8761,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if do_update {
                             let row_ptr = *bases.add(32 + a) as *mut u16;
                             let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            flat_rm_cdf_add(row, r + 1);
+                            flat_rm_cdf_add::<SMALL>(row, r + 1);
                         }
                         *dst.add(a) =
                             flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
@@ -8752,23 +8782,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let mut p = row;
                         let end = row.add(256);
                         while p.add(32) <= end {
-                            let v0 = vaddq_u16(vld1q_u16(p), vb);
-                            let v1 = vaddq_u16(vld1q_u16(p.add(8)), vb);
-                            let v2 = vaddq_u16(vld1q_u16(p.add(16)), vb);
-                            let v3 = vaddq_u16(vld1q_u16(p.add(24)), vb);
-                            vst1q_u16(p, vshrq_n_u16::<1>(v0));
-                            vst1q_u16(p.add(8), vshrq_n_u16::<1>(v1));
-                            vst1q_u16(p.add(16), vshrq_n_u16::<1>(v2));
-                            vst1q_u16(p.add(24), vshrq_n_u16::<1>(v3));
+                            let v0: uint16x8_t;
+                            let v1: uint16x8_t;
+                            let v2: uint16x8_t;
+                            let v3: uint16x8_t;
+                            core::arch::asm!(
+                                "ld1 {{v0.8h, v1.8h, v2.8h, v3.8h}}, [{p}]",
+                                out("v0") v0,
+                                out("v1") v1,
+                                out("v2") v2,
+                                out("v3") v3,
+                                p = in(reg) p,
+                                options(readonly, nostack, preserves_flags)
+                            );
+                            vst1q_u16_x4(
+                                p,
+                                uint16x8x4_t(
+                                    vshrq_n_u16::<1>(vaddq_u16(v0, vb)),
+                                    vshrq_n_u16::<1>(vaddq_u16(v1, vb)),
+                                    vshrq_n_u16::<1>(vaddq_u16(v2, vb)),
+                                    vshrq_n_u16::<1>(vaddq_u16(v3, vb)),
+                                ),
+                            );
                             p = p.add(32);
                         }
                         while p < end {
                             *p = (*p).wrapping_add(base) >> 1;
                             p = p.add(1);
                         }
-                        let r0v = *row;
-                        *row.add(FLAT_RM_BASE_OFF) = 0;
-                        *row.add(FLAT_RM_R0_OFF) = r0v;
+                        if SMALL {
+                            let r0v = *row;
+                            *row.add(FLAT_RM_BASE_OFF) = 0;
+                            *row.add(FLAT_RM_R0_OFF) = r0v;
+                        } else {
+                            *row.add(FLAT_RM_BASE_OFF) = 0;
+                        }
                         row = row.add(FLAT_RM_ROW);
                     }
                 }
@@ -8780,7 +8828,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let r0 = row[0];
                     row[FLAT_RM_BASE_OFF] = 0;
-                    row[FLAT_RM_R0_OFF] = r0;
+                    if SMALL {
+                        row[FLAT_RM_R0_OFF] = r0;
+                    }
                 }
             }
         }
