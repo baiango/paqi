@@ -475,6 +475,8 @@ impl Mixer {
         stretch: &'static [i16; 4096],
         squash: &'static [i16; 4096],
         dec: &mut crate::arith::Decoder<'_>,
+        rm_cache: &mut crate::model::FlatRmCache,
+        rm_rows: *const usize,
     ) -> u32 {
         debug_assert!(inputs.len() >= 8);
         #[cfg(target_arch = "aarch64")]
@@ -516,6 +518,12 @@ impl Mixer {
                     + (*pout.add(4) as i64) * (ext_logits[2] as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_small_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
                 vst1q_s32(
@@ -529,6 +537,12 @@ impl Mixer {
                     + (*pout.add(1) as i64) * (l1 as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_small_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 let err = bit as i32 * 4096 - p;
                 *pout += (err * l0) >> 13;
                 *pout.add(1) += (err * l1) >> 13;
@@ -567,6 +581,12 @@ impl Mixer {
                 }
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_small_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 let err = bit as i32 * 4096 - p;
                 for i in 0..5usize {
                     *pout.add(i) += (err * logits[i]) >> 13;
@@ -577,6 +597,12 @@ impl Mixer {
                     + (*pout.add(1) as i64) * (l1 as i64);
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_small_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 let err = bit as i32 * 4096 - p;
                 *pout += (err * l0) >> 13;
                 *pout.add(1) += (err * l1) >> 13;

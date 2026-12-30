@@ -2339,7 +2339,7 @@ impl FlatMixerCache {
 
 /// Cached RM quantizer vectors across the fused bits.
 #[cfg(target_arch = "aarch64")]
-struct FlatRmCache {
+pub(crate) struct FlatRmCache {
     mass: [std::arch::aarch64::uint32x4_t; 3],
     preds: [std::arch::aarch64::uint32x4_t; 3],
     r0v_lo: std::arch::aarch64::uint16x8_t,
@@ -2399,7 +2399,7 @@ impl FlatRmCache {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn flat_rm_small_advance(
+pub(crate) unsafe fn flat_rm_small_advance(
     cache: &mut FlatRmCache,
     rows: *const usize,
     bit: u32,
@@ -6577,18 +6577,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tbl,
                     squash,
                     unsafe { dec.unwrap_unchecked() },
+                    rm_cache,
+                    self.flat_rm_base.as_ptr(),
                 );
-                #[cfg(target_arch = "aarch64")]
-                if BP < 7 {
-                    unsafe {
-                        flat_rm_small_advance(
-                            rm_cache,
-                            self.flat_rm_base.as_ptr(),
-                            bit,
-                            64u16 >> BP,
-                        );
-                    }
-                }
                 #[cfg(target_arch = "aarch64")]
                 update_cached_rm_mass!(bit);
                 let nx = (prefix << 1) | bit;
