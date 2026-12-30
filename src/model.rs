@@ -4798,27 +4798,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         getw(-1, -1, 0) as i32,
                     )
                 };
-                let (wg, wd) = (1, 1);
-                let mut best = l;
-                let mut best_cost =
-                    wg * (g0 - g_l).abs() + wd * flat_s(d0 - d_l).abs();
-                let cost = wg * (g0 - g_u).abs() + wd * flat_s(d0 - d_u).abs();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = u;
-                }
-                let cost = wg * (g0 - g_ur).abs() + wd * flat_s(d0 - d_ur).abs();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = ur;
-                }
-                let cost = wg * (g0 - g_ul).abs() + wd * flat_s(d0 - d_ul).abs();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = ul;
-                }
+                let cl = (g0 - g_l).abs() + flat_s(d0 - d_l).abs();
+                let cu = (g0 - g_u).abs() + flat_s(d0 - d_u).abs();
+                let cur = (g0 - g_ur).abs() + flat_s(d0 - d_ur).abs();
+                let cul = (g0 - g_ul).abs() + flat_s(d0 - d_ul).abs();
+                let take_u = cu < cl;
+                let best1 = if take_u { u } else { l };
+                let cost1 = if take_u { cu } else { cl };
+                let take_ur = cur < cost1;
+                let best2 = if take_ur { ur } else { best1 };
+                let cost2 = if take_ur { cur } else { cost1 };
+                let take_ul = cul < cost2;
+                let best3 = if take_ul { ul } else { best2 };
+                let best_cost = if take_ul { cul } else { cost2 };
                 best_cost_out = best_cost;
-                best
+                best3
             }
         } else if p10a_apply {
             p10a_p
@@ -4855,13 +4849,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     activity >= 12
                 };
-                let t_high = act >= 2;
-                match (t_high, raw_high) {
-                    (false, false) => 0,
-                    (true, false) => 1,
-                    (false, true) => 2,
-                    (true, true) => 3,
-                }
+                let t_high = (act >= 2) as usize;
+                t_high + ((raw_high as usize) << 1)
             } else {
                 act
             }
