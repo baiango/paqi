@@ -4495,15 +4495,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
-                let vzero = vdupq_n_s16(0);
                 let vone = vdupq_n_u16(1);
-                let sb_mask = vdupq_n_u16(if c != 0 { 0x7ffc } else { 0x400 });
+                let sb_mask = vdupq_n_u16(0x400);
                 macro_rules! finish_half {
                     ($acc:expr, $sum:expr, $dst:expr) => {{
                         let eavgv = vshrq_n_u16::<3>($acc);
                         vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(eavgv));
-                        let sg = vandq_u16(vcgeq_s16($sum, vzero), vone);
-                        (eavgv, vshlq_n_u16::<10>(sg))
+                        let shifted: uint16x8_t;
+                        let sb: uint16x8_t;
+                        core::arch::asm!(
+                            "ushr {shifted:v}.8h, {sum:v}.8h, #5",
+                            "bic {sb:v}.16b, {mask:v}.16b, {shifted:v}.16b",
+                            shifted = out(vreg) shifted,
+                            sb = out(vreg) sb,
+                            sum = in(vreg) $sum,
+                            mask = in(vreg) sb_mask,
+                            options(pure, nomem, nostack, preserves_flags)
+                        );
+                        (eavgv, sb)
                     }};
                 }
                 macro_rules! add_prev {
@@ -4515,18 +4524,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, $eavg), vone));
                         b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
                         vorrq_u16($sb, vshlq_n_u16::<2>(b))
-                    }};
-                }
-                macro_rules! mask_sb {
-                    ($sbs:expr) => {{
-                        let mut sb = $sbs;
-                        core::arch::asm!(
-                            "and {v:v}.16b, {v:v}.16b, {m:v}.16b",
-                            v = inout(vreg) sb,
-                            m = in(vreg) sb_mask,
-                            options(pure, nomem, nostack, preserves_flags)
-                        );
-                        sb
                     }};
                 }
                 let l16 = vld1q_s8(left as *const i8);
@@ -4583,8 +4580,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     (sb0, sb1)
                 };
-                vst1q_u16(sbs.as_mut_ptr(), mask_sb!(sb0));
-                vst1q_u16(sbs.as_mut_ptr().add(8), mask_sb!(sb1));
+                vst1q_u16(sbs.as_mut_ptr(), sb0);
+                vst1q_u16(sbs.as_mut_ptr().add(8), sb1);
             }
             #[cfg(not(target_arch = "aarch64"))]
             for a in 0..11usize {
