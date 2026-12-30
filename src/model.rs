@@ -6539,7 +6539,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m1_row = p1;
                 self.m3_row = p3;
             }
-            if bitpos < 7 {
+            if bitpos < 7 && !CACHED {
                 unsafe {
                     crate::tables::prefetch_l1_ptr(p3.add(8) as *const u32);
                     crate::tables::prefetch_l1_ptr(p3.add(15) as *const u32);
