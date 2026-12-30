@@ -2771,11 +2771,13 @@ struct FlatBitState {
     extra_idx: [u32; 3],
 }
 
+#[repr(C)]
 pub struct Model<
     const NM: usize = N_MODELS_V11,
     const NP: usize = N_PRED_EXPERTS_V14,
     const NI: usize = N_INPUTS_V14,
 > {
+    flat_rm_base: [usize; 16],
     flat_act: u8,
     flat_med_ref: u8,
     flat_orient: u8,
@@ -2840,7 +2842,6 @@ pub struct Model<
     flat_res: Option<CounterTable>,
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
-    flat_rm_base: [usize; 16],
     flat_rm_mass: [u32; 16],
     flat_rm_upper: [u16; 16],
     flat_rm_preds: [i32; 16],
