@@ -3275,7 +3275,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL { 40i32 } else { match ci { 0 => 12, 1 => 24, _ => 8 } };
+        let ridge = if SMALL { 40i32 } else { match ci { 0 => 12, 1 => 23, _ => 12 } };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
