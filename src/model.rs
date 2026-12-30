@@ -448,43 +448,91 @@ const TILE14_CHOL_OFF: [usize; 35] = [
     561, 595,
 ];
 
-/// Vector integer dot product for a padded 14/17/26-feature tile row.
+/// Sample-index table for selecting one lane of a deinterleaved feature block.
+#[cfg(target_arch = "aarch64")]
+static TILE14_SAMPLE_TBL: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+];
+
+/// Gather 16 int8 features for one sample from a 4-sample interleaved block.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn tile14_dot<const NF: usize>(w: *const i32, f: *const i32) -> i32 {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let fp = f;
-        let mut acc = vdupq_n_s32(0);
-        for c in 0..((NF + 3) / 4) {
-            let off = c * 4;
-            acc = vaddq_s32(acc, vmulq_s32(vld1q_s32(w.add(off)), vld1q_s32(fp.add(off))));
-        }
-        vaddvq_s32(acc)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe {
-            let mut d = 0i32;
-            for k in 0..NF {
-                d += *w.add(k) * *f.add(k);
-            }
-            d
-        }
-    }
+unsafe fn tile14_feat16(feat: *const i8, smp: usize) -> std::arch::aarch64::int8x16_t {
+    use std::arch::aarch64::*;
+    let f = vld4q_s8(feat);
+    let idx = vld1q_u8(TILE14_SAMPLE_TBL.as_ptr().add(smp * 16));
+    let u = uint8x16x4_t(
+        vreinterpretq_u8_s8(f.0),
+        vreinterpretq_u8_s8(f.1),
+        vreinterpretq_u8_s8(f.2),
+        vreinterpretq_u8_s8(f.3),
+    );
+    vreinterpretq_s8_u8(vqtbl4q_u8(u, idx))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc16(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let fh = vmovl_s8(vget_high_s8(f));
+    let wl = vld1q_s16(w);
+    let wh = vld1q_s16(w.add(8));
+    let mut a = acc;
+    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
+    a = vmlal_high_s16(a, wl, fl);
+    a = vmlal_s16(a, vget_low_s16(wh), vget_low_s16(fh));
+    a = vmlal_high_s16(a, wh, fh);
+    a
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc8(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let wl = vld1q_s16(w);
+    let mut a = acc;
+    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
+    a = vmlal_high_s16(a, wl, fl);
+    a
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc4(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let wl = vld1_s16(w);
+    vaddq_s32(acc, vmull_s16(wl, vget_low_s16(fl)))
 }
 
 /// Vector dot product against four neighboring tile weight rows
 /// (left2, own, right, right2), sharing each feature load.
 #[inline(always)]
 fn tile14_dot4<const NF: usize>(
-    w0: *const i32,
-    f: *const i32,
+    w0: *const i16,
+    feat: *const i8,
+    smp: usize,
 ) -> [i32; 4] {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        let fp = f;
         let step = 3 * TILE14_B_LEN;
         let w1 = w0.add(2 * step);
         let w2 = w1.add(step);
@@ -493,13 +541,35 @@ fn tile14_dot4<const NF: usize>(
         let mut acc1 = vdupq_n_s32(0);
         let mut acc2 = vdupq_n_s32(0);
         let mut acc3 = vdupq_n_s32(0);
-        for c in 0..((NF + 3) / 4) {
-            let off = c * 4;
-            let x = vld1q_s32(fp.add(off));
-            acc0 = vaddq_s32(acc0, vmulq_s32(vld1q_s32(w0.add(off)), x));
-            acc1 = vaddq_s32(acc1, vmulq_s32(vld1q_s32(w1.add(off)), x));
-            acc2 = vaddq_s32(acc2, vmulq_s32(vld1q_s32(w2.add(off)), x));
-            acc3 = vaddq_s32(acc3, vmulq_s32(vld1q_s32(w3.add(off)), x));
+        let full = NF / 16;
+        for c in 0..full {
+            let off = c * 16;
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            acc0 = tile14_acc16(acc0, w0.add(off), f);
+            acc1 = tile14_acc16(acc1, w1.add(off), f);
+            acc2 = tile14_acc16(acc2, w2.add(off), f);
+            acc3 = tile14_acc16(acc3, w3.add(off), f);
+        }
+        let off = full * 16;
+        let rem = NF % 16;
+        if rem > 8 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            acc0 = tile14_acc16(acc0, w0.add(off), f);
+            acc1 = tile14_acc16(acc1, w1.add(off), f);
+            acc2 = tile14_acc16(acc2, w2.add(off), f);
+            acc3 = tile14_acc16(acc3, w3.add(off), f);
+        } else if rem > 4 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            acc0 = tile14_acc8(acc0, w0.add(off), f);
+            acc1 = tile14_acc8(acc1, w1.add(off), f);
+            acc2 = tile14_acc8(acc2, w2.add(off), f);
+            acc3 = tile14_acc8(acc3, w3.add(off), f);
+        } else if rem > 0 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            acc0 = tile14_acc4(acc0, w0.add(off), f);
+            acc1 = tile14_acc4(acc1, w1.add(off), f);
+            acc2 = tile14_acc4(acc2, w2.add(off), f);
+            acc3 = tile14_acc4(acc3, w3.add(off), f);
         }
         [
             vaddvq_s32(acc0),
@@ -518,12 +588,51 @@ fn tile14_dot4<const NF: usize>(
                 let w = w0.add(mul * step);
                 let mut d = 0i32;
                 for k in 0..NF {
-                    d += *w.add(k) * *f.add(k);
+                    d += *w.add(k) as i32 * *feat.add(k * 4 + smp) as i32;
                 }
                 out[j] = d;
             }
             out
         }
+    }
+}
+
+/// Vector integer dot product for a padded tile weight row.
+#[inline(always)]
+fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc = vdupq_n_s32(0);
+        let full = NF / 16;
+        for c in 0..full {
+            let off = c * 16;
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            acc = tile14_acc16(acc, w.add(off), f);
+        }
+        let off = full * 16;
+        let rem = NF % 16;
+        if rem > 0 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            if rem > 8 {
+                acc = tile14_acc16(acc, w.add(off), f);
+            } else if rem > 4 {
+                acc = tile14_acc8(acc, w.add(off), f);
+            } else {
+                acc = tile14_acc4(acc, w.add(off), f);
+            }
+        }
+        vaddvq_s32(acc)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut d = 0i32;
+        unsafe {
+            for k in 0..NF {
+                d += *w.add(k) as i32 * *feat.add(k * 4 + smp) as i32;
+            }
+        }
+        d
     }
 }
 
@@ -1956,7 +2065,7 @@ fn tile14_isqrt_round_shift64(s: u64) -> u64 {
 fn tile14_chol_solve<const NF: usize>(
     aug: *const i32,
     rhs: *const i32,
-    w_out: &mut [i32],
+    w_out: &mut [i16],
     shift: i32,
 ) {
     let mut chol = std::mem::MaybeUninit::<[i64; TILE14_CHOL_LEN]>::uninit();
@@ -2112,7 +2221,7 @@ fn tile14_chol_solve<const NF: usize>(
             };
             *wp.add(k) = rounded
                 .clamp(-(TILE14_CLAMP as i64), TILE14_CLAMP as i64)
-                as i32;
+                as i16;
         }
     }
 }
@@ -3156,7 +3265,8 @@ pub struct Model<
     fit_rows: usize,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
-    tile14_w: Vec<i32>,
+    // Tile weights stay in the solver's +/-8192 range, so i16 is exact.
+    tile14_w: Vec<i16>,
     tile14_tot_a: Vec<[i32; TILE14_GA_LEN]>,
     tile14_tot_b: Vec<[i32; TILE14_B_LEN]>,
     tile14_row_a: Vec<[i32; TILE14_GA_LEN]>,
@@ -3663,14 +3773,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.use_ext = !self.small28 && channels == 3;
         let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
         let slots = cols * 3;
-        self.tile14_w = vec![0i32; slots * TILE14_B_LEN];
+        self.tile14_w = vec![0i16; slots * TILE14_B_LEN];
         self.tile14_tot_a = vec![[0i32; TILE14_GA_LEN]; slots];
         self.tile14_tot_b = vec![[0i32; TILE14_B_LEN]; slots];
         self.tile14_row_a = vec![[0i32; TILE14_GA_LEN]; slots];
         self.tile14_row_b = vec![[0i32; TILE14_B_LEN]; slots];
         self.tile14_ring_a = vec![0i32; self.fit_rows * slots * TILE14_GA_LEN];
         self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_B_LEN];
-        self.tile14_feat_buf = vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN];
+        // Keep 64 bytes of tail padding for the final 16-byte feature chunk load.
+        self.tile14_feat_buf = vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN + 64];
         self.tile14_t_buf = vec![0i8; slots * TILE14_STRIDE];
         self.tile14_row_cnt = vec![0u8; slots];
         let maps = if self.use_ext { 11usize } else { 8usize };
@@ -4064,7 +4175,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let id = list[k] as usize;
                     let dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
                     self.tile14_w[base + k] =
-                        (dv << (sh - 8)).clamp(-TILE14_CLAMP, TILE14_CLAMP);
+                        (dv << (sh - 8)).clamp(-TILE14_CLAMP, TILE14_CLAMP)
+                            as i16;
                 }
             }
             return;
@@ -5783,31 +5895,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 _ => 26,
             };
             let mut nfe = nf;
-            let fp = unsafe {
+            let (fp, feat_base, smp) = unsafe {
                 let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
                 let g = cnt >> 2;
                 let smp = cnt & 3;
-                self.tile14_feat_buf
+                let feat_base = self.tile14_feat_buf
                     .as_mut_ptr()
                     .add(slot * TILE14_STRIDE * TILE14_B_LEN)
-                    .add(g * (TILE14_B_LEN * 4))
-                    .add(smp)
+                    .add(g * (TILE14_B_LEN * 4));
+                (feat_base.add(smp), feat_base as *const i8, smp)
             };
-            let mut cur_feats = [0i32; TILE14_B_LEN];
-            let cur_fp = cur_feats.as_mut_ptr();
             if c < 3 {
             if SMALL {
                 unsafe {
-                    { let v = (flat_s(u as i32 - l32)); *cur_fp.add(0) = v; *fp.add(0 * 4) = v as i8; }
-                    { let v = (flat_s(ul as i32 - l32)); *cur_fp.add(1) = v; *fp.add(1 * 4) = v as i8; }
-                    { let v = (flat_s(ur as i32 - l32)); *cur_fp.add(2) = v; *fp.add(2 * 4) = v as i8; }
-                    { let v = (flat_s(ll as i32 - l32)); *cur_fp.add(3) = v; *fp.add(3 * 4) = v as i8; }
-                    { let v = (flat_s(uu as i32 - l32)); *cur_fp.add(4) = v; *fp.add(4 * 4) = v as i8; }
-                    { let v = (flat_s(uuu as i32 - l32)); *cur_fp.add(5) = v; *fp.add(5 * 4) = v as i8; }
-                    { let v = (flat_s(lll as i32 - l32)); *cur_fp.add(6) = v; *fp.add(6 * 4) = v as i8; }
-                    { let v = (flat_s(nne as i32 - l32)); *cur_fp.add(7) = v; *fp.add(7 * 4) = v as i8; }
-                    { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
-                    { let v = (flat_s(lul as i32 - l32)); *cur_fp.add(9) = v; *fp.add(9 * 4) = v as i8; }
+                    { let v = (flat_s(u as i32 - l32)); *fp.add(0 * 4) = v as i8; }
+                    { let v = (flat_s(ul as i32 - l32)); *fp.add(1 * 4) = v as i8; }
+                    { let v = (flat_s(ur as i32 - l32)); *fp.add(2 * 4) = v as i8; }
+                    { let v = (flat_s(ll as i32 - l32)); *fp.add(3 * 4) = v as i8; }
+                    { let v = (flat_s(uu as i32 - l32)); *fp.add(4 * 4) = v as i8; }
+                    { let v = (flat_s(uuu as i32 - l32)); *fp.add(5 * 4) = v as i8; }
+                    { let v = (flat_s(lll as i32 - l32)); *fp.add(6 * 4) = v as i8; }
+                    { let v = (flat_s(nne as i32 - l32)); *fp.add(7 * 4) = v as i8; }
+                    { let v = (flat_s(uur as i32 - l32)); *fp.add(8 * 4) = v as i8; }
+                    { let v = (flat_s(lul as i32 - l32)); *fp.add(9 * 4) = v as i8; }
                     match ch_t {
                         0 => {
                             let sc = self.src_cache;
@@ -5816,55 +5926,55 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
                             let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *fp.add(13 * 4) = v as i8; }
                             let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
-                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
-                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
-                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *fp.add(17 * 4) = v as i8; }
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(raw_gll - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(raw_glul - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guul - raw_gl)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gll - raw_gl)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_glul - raw_gl)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guul - raw_gl)); *fp.add(20 * 4) = v as i8; }
                             let c2_lx = if (INT || x > 0) { getw(-1, 0, 2) as i32 } else { 0 };
                             let c2_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 2) as i32 } else { 0 };
-                            { let v = (flat_s(raw_gl - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(c2_lul - c2_lx)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gl - l32)); *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(c2_lul - c2_lx)); *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         1 => {
                             let sc = self.src_cache;
                             let pc_up = up_prev(0);
-                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
                             let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *fp.add(16 * 4) = v as i8; }
                             let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
-                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(21 * 4) = v as i8; }
                             let pc_ur = if INT {
                                 src_ch0(self.src_cache.ur) as i32
                             } else if y > 0 && x + 1 < img.width as usize {
@@ -5873,46 +5983,46 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
-                            { let v = (flat_s(pc_ur - pc_left as i32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(pc_lul - pc_left as i32)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(pc_ur - pc_left as i32)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lul - pc_left as i32)); *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         _ => {
                             let pc_up = up_prev(1);
-                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
                             let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *fp.add(23 * 4) = v as i8; }
                             let pc2_up = up_prev(0);
-                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_left as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *fp.add(15 * 4) = v as i8; }
                             let p2_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
                             let p2_up = pc2_up;
-                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
-                            { let v = (flat_s(p2_up - p2_ul)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(p2_up - p2_ul)); *fp.add(25 * 4) = v as i8; }
                             let sc = self.src_cache;
                             let raw_gu = ((sc.u >> 8) & 255) as i32;
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
                             let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *fp.add(19 * 4) = v as i8; }
                             let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *cur_fp.add(26) = v; *fp.add(26 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_up - p2_uu)); *cur_fp.add(27) = v; *fp.add(27 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *fp.add(26 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_up - p2_uu)); *fp.add(27 * 4) = v as i8; }
                             let g_lll = if (INT || x >= 3) { getw(-3, 0, 1) as i32 } else { 0 };
-                            { let v = (flat_s(g_lll - raw_gl)); *cur_fp.add(28) = v; *fp.add(28 * 4) = v as i8; }
+                            { let v = (flat_s(g_lll - raw_gl)); *fp.add(28 * 4) = v as i8; }
                             let rmin_g_lul = if (INT || x >= 2) && (INT || y > 0) {
                                 getw(-2, -1, 0) as i32
                             } else { 0 };
@@ -5921,24 +6031,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else if y > 0 && x + 1 < img.width as usize {
                                 getw(1, -1, 0) as i32
                             } else { 0 };
-                            { let v = (flat_s(rmin_g_lul - pc2_left as i32)); *cur_fp.add(29) = v; *fp.add(29 * 4) = v as i8; }
-                            { let v = (flat_s(rmin_g_ur - pc2_left as i32)); *cur_fp.add(30) = v; *fp.add(30 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(31) = v; *fp.add(31 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_lul - pc2_left as i32)); *fp.add(29 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_ur - pc2_left as i32)); *fp.add(30 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(31 * 4) = v as i8; }
                             nfe = 32;
                         }
                     }
                 }
             } else {
                 unsafe {
-                    { let v = (flat_s(u as i32 - l32)); *cur_fp.add(0) = v; *fp.add(0 * 4) = v as i8; }
-                    { let v = (flat_s(ul as i32 - l32)); *cur_fp.add(1) = v; *fp.add(1 * 4) = v as i8; }
-                    { let v = (flat_s(ur as i32 - l32)); *cur_fp.add(2) = v; *fp.add(2 * 4) = v as i8; }
-                    { let v = (flat_s(ll as i32 - l32)); *cur_fp.add(3) = v; *fp.add(3 * 4) = v as i8; }
-                    { let v = (flat_s(uu as i32 - l32)); *cur_fp.add(4) = v; *fp.add(4 * 4) = v as i8; }
-                    { let v = (flat_s(uuu as i32 - l32)); *cur_fp.add(5) = v; *fp.add(5 * 4) = v as i8; }
-                    { let v = (flat_s(lll as i32 - l32)); *cur_fp.add(6) = v; *fp.add(6 * 4) = v as i8; }
-                    { let v = (flat_s(nne as i32 - l32)); *cur_fp.add(7) = v; *fp.add(7 * 4) = v as i8; }
-                    { let v = (flat_s(lul as i32 - l32)); *cur_fp.add(9) = v; *fp.add(9 * 4) = v as i8; }
+                    { let v = (flat_s(u as i32 - l32)); *fp.add(0 * 4) = v as i8; }
+                    { let v = (flat_s(ul as i32 - l32)); *fp.add(1 * 4) = v as i8; }
+                    { let v = (flat_s(ur as i32 - l32)); *fp.add(2 * 4) = v as i8; }
+                    { let v = (flat_s(ll as i32 - l32)); *fp.add(3 * 4) = v as i8; }
+                    { let v = (flat_s(uu as i32 - l32)); *fp.add(4 * 4) = v as i8; }
+                    { let v = (flat_s(uuu as i32 - l32)); *fp.add(5 * 4) = v as i8; }
+                    { let v = (flat_s(lll as i32 - l32)); *fp.add(6 * 4) = v as i8; }
+                    { let v = (flat_s(nne as i32 - l32)); *fp.add(7 * 4) = v as i8; }
+                    { let v = (flat_s(lul as i32 - l32)); *fp.add(9 * 4) = v as i8; }
                     match ch_t {
                         0 => {
                             let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
@@ -5957,21 +6067,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
                             let raw_g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
-                            { let v = (flat_s(getw(-3, -1, 0) as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(getw(4, -1, 0) as i32 - l32)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
-                            { let v = (flat_s(getw(7, -1, 0) as i32 - l32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
-                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
-                            { let v = (flat_s(c2ll - c2l)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gll - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(raw_glul - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guul - raw_gl)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(raw_g_l - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(getw(2, -1, 0) as i32 - l32)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(getw(-3, -1, 0) as i32 - l32)); *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(getw(4, -1, 0) as i32 - l32)); *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(getw(7, -1, 0) as i32 - l32)); *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2ll - c2l)); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gll - raw_gl)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_glul - raw_gl)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guul - raw_gl)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(raw_g_l - l32)); *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(getw(2, -1, 0) as i32 - l32)); *fp.add(23 * 4) = v as i8; }
                             nfe = 24;
                         }
                         1 => {
@@ -5994,23 +6104,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else { 0 };
                             let pc_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
                             let pc_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
-                            { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_uu)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
-                            { let v = (flat_s(c2l - c2u)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(c2ul - c2l)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(c2ur - c2l)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
-                            { let v = (flat_s(pc_ur - pc_l)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(pc_lul - pc_l)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
-                            { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
-                            { let v = (flat_s(pc_lll - pc_l)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
+                            { let v = (flat_s(uur as i32 - l32)); *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_uu)); *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(c2l - c2u)); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(c2ul - c2l)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(c2ur - c2l)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_ur - pc_l)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lul - pc_l)); *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(pc_lll - pc_l)); *fp.add(25 * 4) = v as i8; }
                             nfe = 26;
                         }
                         _ => {
@@ -6038,32 +6148,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else { 0 };
                             let g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let p2_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
-                            { let v = (flat_s(uur as i32 - l32)); *cur_fp.add(8) = v; *fp.add(8 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *cur_fp.add(10) = v; *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *cur_fp.add(11) = v; *fp.add(11 * 4) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_up)); *cur_fp.add(12) = v; *fp.add(12 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *cur_fp.add(13) = v; *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_left as i32 - l32)); *cur_fp.add(14) = v; *fp.add(14 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *cur_fp.add(15) = v; *fp.add(15 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gu - raw_gl)); *cur_fp.add(16) = v; *fp.add(16 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gul - raw_gl)); *cur_fp.add(17) = v; *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(raw_gur - raw_gl)); *cur_fp.add(18) = v; *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guu - raw_gl)); *cur_fp.add(19) = v; *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *cur_fp.add(20) = v; *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_ul)); *cur_fp.add(21) = v; *fp.add(21 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ll)); *cur_fp.add(22) = v; *fp.add(22 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - raw_guu)); *cur_fp.add(23) = v; *fp.add(23 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *cur_fp.add(24) = v; *fp.add(24 * 4) = v as i8; }
-                            { let v = (flat_s(p2_up - p2_ul)); *cur_fp.add(25) = v; *fp.add(25 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *cur_fp.add(26) = v; *fp.add(26 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_up - p2_uu)); *cur_fp.add(27) = v; *fp.add(27 * 4) = v as i8; }
-                            { let v = (flat_s(g_lll - g_l)); *cur_fp.add(28) = v; *fp.add(28 * 4) = v as i8; }
-                            { let v = (flat_s(rmin_g_lul - rmin_g_l)); *cur_fp.add(29) = v; *fp.add(29 * 4) = v as i8; }
-                            { let v = (flat_s(rmin_g_ur - rmin_g_l)); *cur_fp.add(30) = v; *fp.add(30 * 4) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *cur_fp.add(31) = v; *fp.add(31 * 4) = v as i8; }
-                            { let v = (flat_s(p2_uu - rmin_g_l)); *cur_fp.add(32) = v; *fp.add(32 * 4) = v as i8; }
-                            { let v = (flat_s(g_lul - g_l)); *cur_fp.add(33) = v; *fp.add(33 * 4) = v as i8; }
-                            { let v = (flat_s(p2_lll - rmin_g_l)); *cur_fp.add(34) = v; *fp.add(34 * 4) = v as i8; }
+                            { let v = (flat_s(uur as i32 - l32)); *fp.add(8 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *fp.add(13 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_cur as i32 - pc2_up)); *fp.add(15 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gu - raw_gl)); *fp.add(16 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gul - raw_gl)); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(raw_guu - raw_gl)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - pc_ul)); *fp.add(21 * 4) = v as i8; }
+                            { let v = (flat_s(pc_left as i32 - pc_ll)); *fp.add(22 * 4) = v as i8; }
+                            { let v = (flat_s(pc_up - raw_guu)); *fp.add(23 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ul)); *fp.add(24 * 4) = v as i8; }
+                            { let v = (flat_s(p2_up - p2_ul)); *fp.add(25 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_left as i32 - p2_ll)); *fp.add(26 * 4) = v as i8; }
+                            { let v = (flat_s(pc2_up - p2_uu)); *fp.add(27 * 4) = v as i8; }
+                            { let v = (flat_s(g_lll - g_l)); *fp.add(28 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_lul - rmin_g_l)); *fp.add(29 * 4) = v as i8; }
+                            { let v = (flat_s(rmin_g_ur - rmin_g_l)); *fp.add(30 * 4) = v as i8; }
+                            { let v = (flat_s(uul as i32 - l32)); *fp.add(31 * 4) = v as i8; }
+                            { let v = (flat_s(p2_uu - rmin_g_l)); *fp.add(32 * 4) = v as i8; }
+                            { let v = (flat_s(g_lul - g_l)); *fp.add(33 * 4) = v as i8; }
+                            { let v = (flat_s(p2_lll - rmin_g_l)); *fp.add(34 * 4) = v as i8; }
                             nfe = 35;
                         }
                     }
@@ -6076,9 +6186,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
                     let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, cur_fp as *const i32),
-                        1 => tile14_dot4::<26>(base, cur_fp as *const i32),
-                        _ => tile14_dot4::<35>(base, cur_fp as *const i32),
+                        0 => tile14_dot4::<24>(base, feat_base, smp),
+                        1 => tile14_dot4::<26>(base, feat_base, smp),
+                        _ => tile14_dot4::<35>(base, feat_base, smp),
                     };
                     let bias = 1 << (sh - 1);
                     let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
@@ -6094,15 +6204,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, cur_fp as *const i32),
-                        1 => tile14_dot::<26>(wp, cur_fp as *const i32),
-                        _ => tile14_dot::<35>(wp, cur_fp as *const i32),
+                        0 => tile14_dot::<24>(wp, feat_base, smp),
+                        1 => tile14_dot::<26>(wp, feat_base, smp),
+                        _ => tile14_dot::<35>(wp, feat_base, smp),
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, cur_fp as *const i32),
-                        1 => tile14_dot::<24>(wp, cur_fp as *const i32),
-                        _ => tile14_dot::<32>(wp, cur_fp as *const i32),
+                        0 => tile14_dot::<24>(wp, feat_base, smp),
+                        1 => tile14_dot::<24>(wp, feat_base, smp),
+                        _ => tile14_dot::<32>(wp, feat_base, smp),
                     }
                 };
                 self.flat_tile_pred =
@@ -6114,9 +6224,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, cur_fp as *const i32),
-                            1 => tile14_dot::<26>(wp, cur_fp as *const i32),
-                            _ => tile14_dot::<35>(wp, cur_fp as *const i32),
+                            0 => tile14_dot::<24>(wp, feat_base, smp),
+                            1 => tile14_dot::<26>(wp, feat_base, smp),
+                            _ => tile14_dot::<35>(wp, feat_base, smp),
                         };
                         out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
                     };
