@@ -6536,9 +6536,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use std::arch::aarch64::*;
-                let bias = vdupq_n_f32(2048.0);
+                let qbias = vdupq_n_u32(2048);
                 let beta = vdupq_n_f32(1.0);
-                let scale = vdupq_n_f32(4096.0);
                 let lo = vdupq_n_s32(1);
                 let hi = vdupq_n_s32(4095);
                 let mask = vdupq_n_u32(0u32.wrapping_sub(enc_bit));
@@ -6564,8 +6563,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     vld1q_u32(self.flat_rm_mass.as_ptr()),
                     vld1q_u32(self.flat_rm_mass.as_ptr().add(4)),
                 );
-                let q0 = vfmaq_f32(bias, vcvtq_f32_u32(u0), scale);
-                let q1 = vfmaq_f32(bias, vcvtq_f32_u32(u1), scale);
+                // 4096*upper + 2048 is an exact integer and exactly
+                // representable in f32 (at most 17 significant bits), so
+                // shift/add before the conversion matches the FMA exactly.
+                let q0 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u0), qbias));
+                let q1 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u1), qbias));
                 let d0 = vaddq_f32(vcvtq_f32_u32(m0), beta);
                 let d1 = vaddq_f32(vcvtq_f32_u32(m1), beta);
                 let p0f = vdivq_f32(q0, d0);
@@ -6636,7 +6638,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                         #[cfg(not(target_arch = "aarch64"))]
                         let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
-                        let n2 = vfmaq_f32(bias, vcvtq_f32_u32(u2), scale);
+                        let n2 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u2), qbias));
                         let d2 = vaddq_f32(vcvtq_f32_u32(m2), beta);
                         let p2i = vminq_s32(
                             vmaxq_s32(
