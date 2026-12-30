@@ -4316,18 +4316,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let vzero = vdupq_n_s16(0);
                 let vone = vdupq_n_u16(1);
                 let sb_mask = vdupq_n_u16(if c != 0 { 0x7ffc } else { 0x400 });
-                macro_rules! abs_avg {
-                    ($off:expr, $dst:expr) => {{
-                        let ls = vmovl_s8(vld1_s8(left.add($off) as *const i8));
-                        let us = vmovl_s8(vld1_s8(up.add($off) as *const i8));
-                        let uls = vmovl_s8(vld1_s8(up_left.add($off) as *const i8));
-                        let urs = vmovl_s8(vld1_s8(up_right.add($off) as *const i8));
-                        let l2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vld1_s8(left2.add($off) as *const i8),
-                        )));
-                        let u2 = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                            vld1_s8(up2.add($off) as *const i8),
-                        )));
+                macro_rules! abs_avg_half {
+                    ($ls:expr, $us:expr, $uls:expr, $urs:expr, $l2s:expr, $u2s:expr, $dst:expr) => {{
+                        let ls = $ls;
+                        let us = $us;
+                        let uls = $uls;
+                        let urs = $urs;
+                        let l2 = vreinterpretq_u16_s16(vabsq_s16($l2s));
+                        let u2 = vreinterpretq_u16_s16(vabsq_s16($u2s));
                         let l = vreinterpretq_u16_s16(vabsq_s16(ls));
                         let u = vreinterpretq_u16_s16(vabsq_s16(us));
                         let ul = vreinterpretq_u16_s16(vabsq_s16(uls));
@@ -4344,30 +4340,68 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             vaddq_s16(uls, urs),
                         );
                         let sg = vandq_u16(vcgeq_s16(sum, vzero), vone);
-                        let mut sb = vshlq_n_u16::<10>(sg);
-                        if c != 0 {
-                            let pv = vreinterpretq_u16_s16(vabsq_s16(vmovl_s8(
-                                vld1_s8(prev_ch.add($off) as *const i8),
-                            )));
-                            let p2 = vshlq_n_u16::<1>(pv);
-                            let e8 = vaddq_u16(eavgv, vdupq_n_u16(8));
-                            let mut b = vandq_u16(vcgtq_u16(p2, eavgv), vone);
-                            b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, eavgv), vone));
-                            b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
-                            sb = vorrq_u16(sb, vshlq_n_u16::<2>(b));
-                        }
-                        let mut sb = sb;
+                        (eavgv, vshlq_n_u16::<10>(sg))
+                    }};
+                }
+                macro_rules! add_prev {
+                    ($pvs:expr, $eavg:expr, $sb:expr, $v8:expr) => {{
+                        let pv = vreinterpretq_u16_s16(vabsq_s16($pvs));
+                        let p2 = vshlq_n_u16::<1>(pv);
+                        let e8 = vaddq_u16($eavg, $v8);
+                        let mut b = vandq_u16(vcgtq_u16(p2, $eavg), vone);
+                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, $eavg), vone));
+                        b = vaddq_u16(b, vandq_u16(vcgtq_u16(pv, e8), vone));
+                        vorrq_u16($sb, vshlq_n_u16::<2>(b))
+                    }};
+                }
+                macro_rules! mask_sb {
+                    ($sbs:expr) => {{
+                        let mut sb = $sbs;
                         core::arch::asm!(
                             "and {v:v}.16b, {v:v}.16b, {m:v}.16b",
                             v = inout(vreg) sb,
                             m = in(vreg) sb_mask,
                             options(pure, nomem, nostack, preserves_flags)
                         );
-                        vst1q_u16(sbs.as_mut_ptr().add($off), sb);
+                        sb
                     }};
                 }
-                abs_avg!(0, 0);
-                abs_avg!(8, 8);
+                let l16 = vld1q_s8(left as *const i8);
+                let u16v = vld1q_s8(up as *const i8);
+                let ul16 = vld1q_s8(up_left as *const i8);
+                let ur16 = vld1q_s8(up_right as *const i8);
+                let l2_16 = vld1q_s8(left2 as *const i8);
+                let u2_16 = vld1q_s8(up2 as *const i8);
+                let (eavg0, sb0) = abs_avg_half!(
+                    vmovl_s8(vget_low_s8(l16)),
+                    vmovl_s8(vget_low_s8(u16v)),
+                    vmovl_s8(vget_low_s8(ul16)),
+                    vmovl_s8(vget_low_s8(ur16)),
+                    vmovl_s8(vget_low_s8(l2_16)),
+                    vmovl_s8(vget_low_s8(u2_16)),
+                    0
+                );
+                let (eavg1, sb1) = abs_avg_half!(
+                    vmovl_s8(vget_high_s8(l16)),
+                    vmovl_s8(vget_high_s8(u16v)),
+                    vmovl_s8(vget_high_s8(ul16)),
+                    vmovl_s8(vget_high_s8(ur16)),
+                    vmovl_s8(vget_high_s8(l2_16)),
+                    vmovl_s8(vget_high_s8(u2_16)),
+                    8
+                );
+                let (sb0, sb1) = if c != 0 {
+                    let p16 = vld1q_s8(prev_ch as *const i8);
+                    let v8 = vdupq_n_u16(8);
+                    (
+                        add_prev!(vmovl_s8(vget_low_s8(p16)), eavg0, sb0, v8),
+                        add_prev!(vmovl_s8(vget_high_s8(p16)), eavg1, sb1, v8),
+                    )
+                } else {
+                    (sb0, sb1)
+                };
+                vst1q_u16(sbs.as_mut_ptr(), mask_sb!(sb0));
+                vst1q_u16(sbs.as_mut_ptr().add(8), mask_sb!(sb1));
             }
             #[cfg(not(target_arch = "aarch64"))]
             for a in 0..11usize {
