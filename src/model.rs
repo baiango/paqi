@@ -3522,10 +3522,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 1;
                 }
             }
-            let y13 = y % 13;
-            let nf35_active = (3..=6).contains(&y13);
+            let y14 = y % 14;
+            let nf35_active = (3..=6).contains(&y14);
             if nf35_active || y < 3 {
-                let mut tx = if nf35_active { y13 - 3 } else { y & 3 };
+                let mut tx = if nf35_active { y14 - 3 } else { y & 3 };
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
