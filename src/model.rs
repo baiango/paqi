@@ -5311,11 +5311,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let act_u = act as usize;
             let dep0 = (activity == 0) as usize;
             let mut code = act_u * 2 + dep0;
-            if c == 2 && code == 0 && blue_red_only {
-                code = 3;
-            }
-            if c == 2 && code == 1 && blue_eg != 0 {
-                code = 7;
+            if c == 2 {
+                if SMALL {
+                    let take_red = code == 0 && blue_red_only;
+                    let take_eg = code == 1 && blue_eg != 0;
+                    code = if take_red { 3 } else if take_eg { 7 } else { code };
+                } else {
+                    if code == 0 && blue_red_only {
+                        code = 3;
+                    }
+                    if code == 1 && blue_eg != 0 {
+                        code = 7;
+                    }
+                }
             }
             if c == 1 && sat_r {
                 // V5 green saturation mixer2 routing: 0->5, 2/3->7.
@@ -5359,36 +5367,74 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     3
                 };
             }
-            if v7_blue_interior && code == 0 && best_cost_out == 0 {
-                orient_sel = if left_exact { 0 } else { 3 };
-            }
-            if v7_blue_interior && code == 1 && b7_eg == 0 && b7_er != 0 {
-                orient_sel = 3;
-            }
-            if v7_blue_interior && code == 7 {
-                if b7_er == 0 {
-                    orient_sel = 0;
-                } else if b7_er == b7_eg {
-                    orient_sel = 3;
+            if v7_blue_interior {
+                if SMALL {
+                    let d_orient = 1 + (dgrad <= 0) as usize;
+                    let ori0 = if best_cost_out == 0 {
+                        if left_exact { 0 } else { 3 }
+                    } else {
+                        orient_sel
+                    };
+                    let ori1 = if b7_eg == 0 && b7_er != 0 { 3 } else { orient_sel };
+                    let ori7 = if b7_er == 0 {
+                        0
+                    } else if b7_er == b7_eg {
+                        3
+                    } else {
+                        orient_sel
+                    };
+                    let ori2 = if best_cost_out == 0 {
+                        0
+                    } else if best_cost_out == 1 {
+                        3
+                    } else {
+                        d_orient
+                    };
+                    let ori3 = if v13_blue_flat4 {
+                        0
+                    } else if v13_blue_flat3 {
+                        3
+                    } else {
+                        d_orient
+                    };
+                    let o0 = if code == 0 { ori0 } else { orient_sel };
+                    let o1 = if code == 1 { ori1 } else { o0 };
+                    let o2 = if code == 2 { ori2 } else { o1 };
+                    let o3 = if code == 3 { ori3 } else { o2 };
+                    orient_sel = if code == 7 { ori7 } else { o3 };
+                } else {
+                    if code == 0 && best_cost_out == 0 {
+                        orient_sel = if left_exact { 0 } else { 3 };
+                    }
+                    if code == 1 && b7_eg == 0 && b7_er != 0 {
+                        orient_sel = 3;
+                    }
+                    if code == 7 {
+                        if b7_er == 0 {
+                            orient_sel = 0;
+                        } else if b7_er == b7_eg {
+                            orient_sel = 3;
+                        }
+                    }
+                    if code == 2 {
+                        orient_sel = if best_cost_out == 0 {
+                            0
+                        } else if best_cost_out == 1 {
+                            3
+                        } else {
+                            1 + (dgrad <= 0) as usize
+                        };
+                    }
+                    if code == 3 {
+                        orient_sel = if v13_blue_flat4 {
+                            0
+                        } else if v13_blue_flat3 {
+                            3
+                        } else {
+                            1 + (dgrad <= 0) as usize
+                        };
+                    }
                 }
-            }
-            if v7_blue_interior && code == 2 {
-                orient_sel = if best_cost_out == 0 {
-                    0
-                } else if best_cost_out == 1 {
-                    3
-                } else {
-                    1 + (dgrad <= 0) as usize
-                };
-            }
-            if v7_blue_interior && code == 3 {
-                orient_sel = if v13_blue_flat4 {
-                    0
-                } else if v13_blue_flat3 {
-                    3
-                } else {
-                    1 + (dgrad <= 0) as usize
-                };
             }
             let tp = self.flat_tile_pred as usize;
             let sel2_q = if SMALL { (med >> 4) as usize & 15 } else { (tp >> 5) & 15 };
