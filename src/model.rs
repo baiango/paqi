@@ -1826,9 +1826,23 @@ fn tile14_div_round(num: i128, rec: (u64, u32)) -> i64 {
 }
 
 #[inline(always)]
+fn tile14_isqrt_u64(s: u64) -> u64 {
+    let mut x = (s as f64).sqrt() as u64;
+    if (x as u128) * (x as u128) > s as u128 {
+        x -= 1;
+    } else {
+        let n = x + 1;
+        if (n as u128) * (n as u128) <= s as u128 {
+            x = n;
+        }
+    }
+    x
+}
+
+#[inline(always)]
 fn tile14_isqrt_round_shift64(s: u64) -> u64 {
     debug_assert!(s > 0);
-    let t = s.isqrt();
+    let t = tile14_isqrt_u64(s);
     let rem = s - t * t;
     let mut r = (t << 32) + (rem << 31) / t;
     let n = (s as u128) << 64;
