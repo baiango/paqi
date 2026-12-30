@@ -2583,12 +2583,12 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
     let m0 = cache.mass[0];
     let m1 = cache.mass[1];
-    cache.mass[0] = select_vec_u32(mask_u32, u0, vsubq_u32(m0, u0));
-    cache.mass[1] = select_vec_u32(mask_u32, u1, vsubq_u32(m1, u1));
+    cache.mass[0] = vbslq_u32(mask_u32, u0, vsubq_u32(m0, u0));
+    cache.mass[1] = vbslq_u32(mask_u32, u1, vsubq_u32(m1, u1));
     if EXT {
         let u2 = vmovl_u16(vget_low_u16(cache.upper_hi));
         let m2 = cache.mass[2];
-        cache.mass[2] = select_vec_u32(mask_u32, u2, vsubq_u32(m2, u2));
+        cache.mass[2] = vbslq_u32(mask_u32, u2, vsubq_u32(m2, u2));
     }
     let mask = vreinterpretq_u16_u32(mask_u32);
     let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
@@ -2677,8 +2677,8 @@ pub(crate) unsafe fn flat_rm_small_update(
     let u1 = vmovl_u16(vget_high_u16(upper));
     let m0 = cache.mass[0];
     let m1 = cache.mass[1];
-    cache.mass[0] = select_vec_u32(mask_u32, u0, vsubq_u32(m0, u0));
-    cache.mass[1] = select_vec_u32(mask_u32, u1, vsubq_u32(m1, u1));
+    cache.mass[0] = vbslq_u32(mask_u32, u0, vsubq_u32(m0, u0));
+    cache.mass[1] = vbslq_u32(mask_u32, u1, vsubq_u32(m1, u1));
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
