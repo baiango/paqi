@@ -3521,10 +3521,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
+            if y < 3 {
+                let mut tx = 0usize;
+                while tx < cols {
+                    let slot = tx * 3;
+                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                    self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
+                    tx += 1;
+                }
+            }
             let y12 = (y + 10) % 12;
             let nf35_active = (1..=4).contains(&y12);
             if nf35_active || y < 3 {
                 let mut tx = if nf35_active { y12 - 1 } else { y & 3 };
+                while tx < cols {
+                    let slot = tx * 3;
+                    self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
+                    tx += 4;
+                }
+            }
+            if y == 3 {
+                let mut tx = 3usize;
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
