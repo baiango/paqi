@@ -59,22 +59,14 @@ fn mix2_premul_first(a_mul: u32, b: u32) -> u32 {
     h ^ (h >> 13)
 }
 
-#[inline(always)]
-fn mix2_premul_second(a: u32, b_mul: u32) -> u32 {
-    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b_mul;
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2545_F491);
-    h ^ (h >> 13)
-}
-
 /// Precomputed flat-top5 byte salts for aux == 0 and channels 0..2
 /// (`mix2((c + 1) * 0x9E37_79B1, 0x5EED_1234)`). Exact fallback remains for
 /// other aux/channel combinations.
 const FLAT_BYTE_SALTS: [u32; 3] = [0x9B07_4E84, 0xA8A9_C259, 0x1001_4C61];
 
 /// Pre-multiplied salt hash constants for the hot flat-top5 start path.
-/// Index 0..15 hold `(salt ^ label) * K1`; index 16 holds `salt * K2`.
-const FLAT_SALT_LABEL_COUNT: usize = 17;
+/// Index 0..15 hold `(salt ^ label) * K1`.
+const FLAT_SALT_LABEL_COUNT: usize = 16;
 const FLAT_SALT_LABELS: [u32; 16] = [
     0,
     0xDDDD_EEEE,
@@ -104,7 +96,6 @@ const fn build_flat_salt_premul() -> [u32; 3 * FLAT_SALT_LABEL_COUNT] {
                 (salt ^ FLAT_SALT_LABELS[i]).wrapping_mul(0x9E37_79B1);
             i += 1;
         }
-        out[c * FLAT_SALT_LABEL_COUNT + 16] = salt.wrapping_mul(0x85EB_CA77);
         c += 1;
     }
     out
@@ -162,19 +153,6 @@ fn mix_lut(table: &[u32; 256], x: u32) -> u32 {
     unsafe { *table.get_unchecked((x & 0xff) as usize) }
 }
 
-/// Exact precomputed `mix2(hi4, lo4)` for the two inner 4-bit pairs of the
-/// slot-8 2x2 quantised context hash (`(hi4 << 4) | lo4`, each nibble 0..15).
-const fn q4_pair_mix_lut() -> [u32; 256] {
-    let mut out = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        out[i] = mix2((i >> 4) as u32, (i & 15) as u32);
-        i += 1;
-    }
-    out
-}
-
-const Q4_PAIR_MIX: [u32; 256] = q4_pair_mix_lut();
 
 struct Frame<'a> {
     img: &'a ImageData,
@@ -5119,19 +5097,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }};
         }
-        macro_rules! mix_salt_second {
-            ($x:expr $(,)?) => {{
-                let x = $x;
-                if AUX0 && C < 3 {
-                    let b_mul = self.flat_salt_premul[
-                        (C % 3) * FLAT_SALT_LABEL_COUNT + 16
-                    ];
-                    mix2_premul_second(x, b_mul)
-                } else {
-                    mix2(x, salt)
-                }
-            }};
-        }
         if !SMALL {
             if c > 0 {
                 let rsh = c.min(3) as u32 * 8;
@@ -5143,15 +5108,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 h8 = mix_salt_first!(1, 0xDDDD_EEEE, (q << 8) | raw_l);
             } else {
-                let sh = c.min(3) as u32 * 8 + 4;
-                let rl = (self.src_cache.l >> sh) & 15;
-                let ru = (self.src_cache.u >> sh) & 15;
-                let rul = (self.src_cache.ul >> sh) & 15;
-                let rur = (self.src_cache.ur >> sh) & 15;
-                let pair_a = Q4_PAIR_MIX[((rl << 4) | ru) as usize];
-                let pair_b = Q4_PAIR_MIX[((rul << 4) | rur) as usize];
-                let base_spatial = mix_salt_second!(mix2(pair_a, pair_b));
-                h8 = mix_salt_first!(1, 0xDDDD_EEEE, base_spatial);
+                // Quantised source-domain colour neighbourhood of the
+                // up-right sample, giving red a cross-channel neighbour
+                // context alongside the exact four-neighbour h13 context.
+                let raw_ur = self.src_cache.ur;
+                let ur1 = (raw_ur >> 8) & 255;
+                let ur2 = ((raw_ur >> 16) & 255).wrapping_sub(ur1) & 255;
+                let key = ((ur1 >> 2) << 16) | ((ur2 >> 2) << 8) | (ur >> 1);
+                h8 = mix_salt_first!(1, 0xDDDD_EEEE, key);
             }
         }
         // V21 unified directional cross-channel delta contexts (slots 4/5/7).
@@ -5213,14 +5177,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ((gl as u32) << 8) | bgl as u32,
             );
             if c == 0 {
+                // Quantised source-domain colour neighbourhoods of the up
+                // and left samples use h4 and h7 respectively; h8 carries
+                // the up-right neighbourhood above.
                 h4 = mix_salt_first!(
                     5,
                     0x2222_0003,
-                    ((l as u32) << 16) | ((u as u32) << 8) | gl,
+                    ((gu >> 2) << 16) | ((bgu >> 2) << 8) | (u >> 1),
                 );
-                // Quantised source-domain colour neighbourhood of the
-                // left sample, which is more informative for red than the
-                // coarse four-neighbour spatial key.
                 let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1);
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
