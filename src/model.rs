@@ -5913,7 +5913,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             let tp = self.flat_tile_pred as usize;
-            let sel2_q = if SMALL { (med >> 4) as usize & 15 } else { (tp >> 5) & 15 };
+            let sel2_q = if SMALL {
+                (med >> 4) as usize & 15
+            } else {
+                ((tp >> 5) & 7) | (((self.flat_res_pbyte as usize) >> 4) & 8)
+            };
             self.sel2_base =
                 ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
                     + orient_sel)
