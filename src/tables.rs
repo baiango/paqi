@@ -176,7 +176,7 @@ pub fn q8(v: u32) -> u32 {
 
 /// Quantise a signed gradient into a 4 bit code (sign + magnitude bucket).
 #[inline]
-fn grad_code(d: i32) -> u32 {
+const fn grad_code(d: i32) -> u32 {
     let a = d.unsigned_abs();
     let m = match a {
         0 => 0,
@@ -200,21 +200,31 @@ pub fn grad(d: i32) -> u32 {
 
 /// Lookup form for byte differences in `-255..=255`, the only range the pixel
 /// model produces. Bit-identical to [`grad`] in range; other inputs fall back.
-pub static GRAD_SIGNED: LazyLock<[u8; 511]> = LazyLock::new(|| {
+const fn build_grad_signed() -> [u8; 511] {
     let mut t = [0u8; 511];
-    for (i, slot) in t.iter_mut().enumerate() {
-        *slot = grad_code(i as i32 - 255) as u8;
+    let mut i = 0usize;
+    while i < 511 {
+        t[i] = grad_code(i as i32 - 255) as u8;
+        i += 1;
     }
     t
-});
+}
+
+static GRAD_SIGNED: [u8; 511] = build_grad_signed();
 
 #[inline]
 pub fn grad8(d: i32) -> u32 {
     if (-255..=255).contains(&d) {
-        GRAD_SIGNED[(d + 255) as usize] as u32
+        unsafe { *GRAD_SIGNED.get_unchecked((d + 255) as usize) as u32 }
     } else {
         grad(d)
     }
+}
+
+#[inline(always)]
+pub fn grad8_byte(d: i32) -> u32 {
+    debug_assert!((-128..=127).contains(&d));
+    unsafe { *GRAD_SIGNED.get_unchecked((d + 255) as usize) as u32 }
 }
 
 #[cfg(test)]
@@ -234,6 +244,9 @@ mod tests {
     fn grad_lookup_matches_branch_form() {
         for d in -1024..=1024 {
             assert_eq!(grad8(d), grad(d), "d={d}");
+        }
+        for d in -128..=127 {
+            assert_eq!(grad8_byte(d), grad(d), "d={d}");
         }
     }
 

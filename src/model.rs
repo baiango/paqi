@@ -12,7 +12,7 @@ use crate::compact::Compact16;
 use crate::counter::CounterTable;
 use crate::image::ImageData;
 use crate::mixer::Mixer;
-use crate::tables::grad8;
+use crate::tables::grad8_byte;
 
 
 
@@ -4817,7 +4817,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let key = (l << 5) | (q << 2) | rel;
                 h13 = mix2(salt ^ 0x6D2B_79F5, key);
             } else {
-                let qd = grad8(green_dd);
+                let qd = grad8_byte(green_dd);
                 let in13 = if AUX0 || aux == 0 {
                     mix_lut(&T_SALT_L_C1, l)
                 } else {
