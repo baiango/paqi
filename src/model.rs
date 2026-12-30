@@ -7644,6 +7644,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if bitpos < 7 {
                 let pb = next_prefix & 255;
                 let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+                #[cfg(not(target_arch = "aarch64"))]
                 let raw = ptrs.direct_base | (pb << 8);
 
                 unsafe {
@@ -7669,7 +7670,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }};
                         }
-                        state.idx[0] = raw;
+                        state.idx[0] = pb << 8;
                         let i0 = veorq_u32(ptrs.dense_large_v, vps);
                         vst1q_u32(state.idx.as_mut_ptr().add(1), i0);
                         let i5 = ptrs.dense_h13 ^ ps;
@@ -8182,8 +8183,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let ptrs = self.flat_table_ptrs::<SMALL>();
+        #[allow(unused_mut)]
+        let mut ptrs = self.flat_table_ptrs::<SMALL>();
+        #[cfg(target_arch = "aarch64")]
+        if !SMALL {
+            ptrs.ct[0] = unsafe { ptrs.ct[0].add(ptrs.direct_base as usize) };
+        }
         let mut state = self.flat_bit_state();
+        #[cfg(target_arch = "aarch64")]
+        if !SMALL {
+            state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
+        }
         let mut mix_cache = if SMALL {
             self.load_flat_small_fused_mixer_cache()
         } else {
