@@ -4210,6 +4210,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         x: usize,
         y: usize,
         c: usize,
+        pred_bytes: *const u8,
     ) {
         let c = if C < 3 { C } else { c };
         if !RGB3 && self.flat_rm_err_cur.is_empty() {
@@ -4347,7 +4348,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else if a == 5 {
                         self.flat_med_ref as i32
                     } else {
-                        *self.pred_bytes.get_unchecked(a) as i32
+                        *pred_bytes.add(a) as i32
                     };
                     (row as usize, mass, pbyte)
                 }};
@@ -4381,7 +4382,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             if SMALL {
                 let packed_head = std::ptr::read_unaligned(
-                    std::ptr::addr_of!(self.pred_bytes) as *const u32,
+                    pred_bytes as *const u32,
                 );
                 std::ptr::write_unaligned(preds8_p as *mut u32, packed_head);
                 rm_pair_small!(0, 0, 1, 1, "256", "0");
@@ -4442,7 +4443,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let c = if C < 3 { C } else { c };
         if SMALL || !EXT {
-            self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(x, y, c);
+            let pred_bytes = self.pred_bytes.as_ptr();
+            self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(
+                x, y, c, pred_bytes,
+            );
             return;
         }
         if !RGB3 && self.flat_rm_err_cur.is_empty() {
@@ -5464,8 +5468,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let qmax = lw.max(uw).max(ulw).max(urw);
         let qmid = lw + uw + ulw + urw - qmin - qmax;
         let p1 = out(qmid / 2 + sp_d / 2);
-        self.pred_bytes[0] = p0 as u8;
-        self.pred_bytes[1] = p1 as u8;
+        if !(SMALL && C == 2 && INT && FEAT) {
+            self.pred_bytes[0] = p0 as u8;
+            self.pred_bytes[1] = p1 as u8;
+        }
         let mut p16 = if c < 3 && (INT || x >= 2) && (INT || y >= 2) {
             if all_eq {
                 l
@@ -5623,8 +5629,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             p16
         };
-        self.pred_bytes[2] = p2_value as u8;
-        self.pred_bytes[3] = p21 as u8;
+        if !(SMALL && C == 2 && INT && FEAT) {
+            self.pred_bytes[2] = p2_value as u8;
+            self.pred_bytes[3] = p21 as u8;
+        }
         let old23 = if chroma {
             flat_b(u32 + 3 * flat_s(l32 - ul32) / 4) as u32
         } else {
@@ -5740,7 +5748,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             p23
         };
-        self.pred_bytes[4] = p4_value as u8;
+        if !(SMALL && C == 2 && INT && FEAT) {
+            self.pred_bytes[4] = p4_value as u8;
+        }
 
 
         self.ch = c.min(3);
@@ -6406,7 +6416,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.mix_gate =
                 ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);
         }
-        self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
+        if SMALL {
+            if C == 2 && INT && FEAT {
+                let pred_bytes_local = [
+                    p0 as u8,
+                    p1 as u8,
+                    p2_value as u8,
+                    p21 as u8,
+                    p4_value as u8,
+                ];
+                let pred_bytes = pred_bytes_local.as_ptr();
+                self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(
+                    x, y, c, pred_bytes,
+                );
+            } else {
+                let pred_bytes = self.pred_bytes.as_ptr();
+                self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(
+                    x, y, c, pred_bytes,
+                );
+            }
+        } else {
+            self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
+        }
         if SMALL {
             self.dense_hashes[4] = h13;
         } else {
