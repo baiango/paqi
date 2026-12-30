@@ -3240,7 +3240,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let out_init = if small28 { 2 } else { 3 };
         let mut mixer = Mixer::with_lr_scaled(mixer_n, mixer_init, mix1_sets, lr1);
         let pred_init = if small28 { 14 } else { 16 };
-        let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, 20480, lr1);
+        let mp_sets = if small28 { 20480 } else { 5 * 6 * 256 };
+        let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, mp_sets, lr1);
         let m3_sets = if small28 { 640 } else { 3 * 256 * 9 };
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
@@ -6155,14 +6156,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let sel2_q = if SMALL {
                 (med >> 4) as usize & 15
             } else {
-                ((tp >> 5) & 7) | (((self.flat_res_pbyte as usize) >> 4) & 8)
+                let b = LEFT_RED_BIN[tp & 255] as usize;
+                let tile_q = (b + 2) / 4;
+                let res_hi = ((self.flat_res_pbyte as usize) >> 7) & 1;
+                tile_q * 2 + res_hi
             };
-            self.sel2_base =
-                ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
-                    + orient_sel)
-                    * 2
-                    + dep_sel)
-                    * 8;
+            if SMALL {
+                self.sel2_base =
+                    ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
+                        + orient_sel)
+                        * 2
+                        + dep_sel)
+                        * 8;
+            } else {
+                let raw_l = (self.src_cache.l & 255) as usize;
+                let gidx = if raw_l == 0 { 0 } else if raw_l >= 128 { 1 } else { 2 };
+                let group = if c == 0 { gidx } else { 2 + c.min(2) };
+                self.sel2_base =
+                    ((((group * 6 + sel2_q) * 4 + act_sel) * 4
+                        + orient_sel)
+                        * 2
+                        + dep_sel)
+                        * 8;
+            }
             if SMALL {
                 self.sel3_base =
                     (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
@@ -6196,10 +6212,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.sel3_base += o3;
                 self.out_fine_base += oo;
                 self.out_coarse_base += oc;
-            } else if c == 0 {
-                self.sel2_base += gidx * 4096;
-            } else {
-                self.sel2_base += 8192;
             }
         }
         if !SMALL {
