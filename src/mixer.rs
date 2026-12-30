@@ -453,40 +453,12 @@ impl Mixer {
 
     #[inline(always)]
     pub fn bump_use_count_lr_large_ptr(uses: *mut u16, sel: usize) -> u32 {
-        #[cfg(target_arch = "aarch64")]
         unsafe {
-            let c: u32;
-            let sh: u32;
-            let t: u32;
-            core::arch::asm!(
-                "ldrh {c:w}, [{p}, {i}, lsl #1]",
-                "cmp {c:w}, #8192",
-                "csinc {c:w}, {c:w}, {c:w}, hi",
-                "strh {c:w}, [{p}, {i}, lsl #1]",
-                "mov {sh:w}, #10",
-                "mov {t:w}, #12",
-                "cmp {c:w}, #1280",
-                "csel {sh:w}, {sh:w}, {t:w}, ls",
-                "mov {t:w}, #13",
-                "cmp {c:w}, #8192",
-                "csel {sh:w}, {t:w}, {sh:w}, hi",
-                c = out(reg) c,
-                sh = out(reg) sh,
-                t = out(reg) t,
-                p = in(reg) uses,
-                i = in(reg) sel,
-                options(nostack)
-            );
-            sh
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        unsafe {
-            let c = uses.add(sel);
-            if *c < 8193 {
-                *c += 1;
-            }
-            let u = *c as u16;
-            if u <= 1280 { 10 } else if u <= 8192 { 12 } else { 13 }
+            let p = uses.add(sel);
+            let old = *p as u32;
+            let c = if old > 8192 { old } else { old + 1 };
+            *p = c as u16;
+            if c <= 1280 { 10 } else if c <= 8192 { 12 } else { 13 }
         }
     }
 
@@ -1194,41 +1166,7 @@ impl Mixer {
     #[inline(always)]
     pub fn bump_use_count_lr_large_at(&mut self, sel: usize) -> u32 {
         debug_assert!(sel < self.uses.len());
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let c: u32;
-            let s: u32;
-            let t: u32;
-            core::arch::asm!(
-                "ldrh {c:w}, [{p}, {i}, lsl #1]",
-                "cmp {c:w}, #8192",
-                "csinc {c:w}, {c:w}, {c:w}, hi",
-                "strh {c:w}, [{p}, {i}, lsl #1]",
-                "mov {s:w}, #10",
-                "mov {t:w}, #12",
-                "cmp {c:w}, #1280",
-                "csel {s:w}, {s:w}, {t:w}, ls",
-                "mov {t:w}, #13",
-                "cmp {c:w}, #8192",
-                "csel {s:w}, {t:w}, {s:w}, hi",
-                c = out(reg) c,
-                s = out(reg) s,
-                t = out(reg) t,
-                p = in(reg) self.uses.as_mut_ptr(),
-                i = in(reg) sel,
-                options(nostack)
-            );
-            s
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let c = unsafe { self.uses.get_unchecked_mut(sel) };
-            if *c < 8193 {
-                *c += 1;
-            }
-            let u = *c as u16;
-            if u <= 1280 { 10 } else if u <= 8192 { 12 } else { 13 }
-        }
+        unsafe { Self::bump_use_count_lr_large_ptr(self.uses.as_mut_ptr(), sel) }
     }
 
     #[inline(always)]
