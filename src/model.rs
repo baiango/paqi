@@ -3023,7 +3023,7 @@ pub struct Model<
     flat_orient: u8,
     flat_plateau: u8,
     flat_dep: u8,
-    flat_tile_pred: i32,
+    flat_tile_pred: u8,
     flat_right_pred: i32,
     flat_right2_pred: i32,
     flat_left2_pred: i32,
@@ -4188,7 +4188,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         {
                             let mut b = *bins.get_unchecked(a) as usize;
                             if a == 6 {
-                                b = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                                b = (self.flat_tile_pred >> 6) as usize;
                             }
                             b
                         }
@@ -4199,13 +4199,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 + (p > eavg) as usize
                                 + (p > eavg + 8) as usize;
                             if a == 6 {
-                                b = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                                b = (self.flat_tile_pred >> 6) as usize;
                             }
                             b
                         }
                     };
                     let h = if a == 7 {
-                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                        let bin3 = ((self.flat_tile_pred >> 4) & 7) as usize;
                         (q << 5) | (bin3 << 2)
                     } else {
                         (q << 4) | (bin << 2)
@@ -4214,7 +4214,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let row = map_base.add(h * FLAT_RM_ROW);
                     let mass = *row.add(FLAT_RM_R0_OFF) as u32;
                     let pbyte = if a == 6 || a == 7 {
-                        self.flat_tile_pred
+                        self.flat_tile_pred as i32
                     } else if a == 5 {
                         self.flat_med_ref as i32
                     } else {
@@ -4465,7 +4465,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             #[cfg(target_arch = "aarch64")]
             let qbase = unsafe {
-                let extra_off = ((self.flat_res_pbyte as usize) >> 7) << 8;
+                let extra_off = ((self.flat_res_pbyte as usize) & 0x80) << 1;
                 FLAT_RM_Q_PAIR.as_ptr().add(extra_off)
             };
             let cq = c & 3;
@@ -4492,7 +4492,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(not(target_arch = "aarch64"))]
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
-                        let tile_b = (self.flat_tile_pred as usize) & 255;
+                        let tile_b = self.flat_tile_pred as usize;
                         let bin3 = LEFT_RED_BIN[tile_b] as usize;
                         #[cfg(target_arch = "aarch64")]
                         let q7 = q >> 1;
@@ -4512,7 +4512,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 + (p > eavg) as usize
                                 + (p > eavg + 8) as usize;
                             if a == 6 {
-                                bin = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+                                bin = (self.flat_tile_pred >> 6) as usize;
                             }
                             let lv = *left.add(a) as i8 as i32;
                             let uv = *up.add(a) as i8 as i32;
@@ -4533,7 +4533,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             _ => self.flat_raw_up,
                         }
                     } else if a == 6 || a == 7 {
-                        self.flat_tile_pred
+                        self.flat_tile_pred as i32
                     } else if a == 5 {
                         self.flat_med_ref as i32
                     } else {
@@ -5909,7 +5909,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let own = pred(d[1]);
                     let right = pred(d[2]);
                     let right2 = pred(d[3]);
-                    self.flat_tile_pred = own;
+                    self.flat_tile_pred = own as u8;
                     right_pred_val = right;
                     self.flat_right2_pred = right2;
                     self.flat_left2_pred = left2;
@@ -5929,7 +5929,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 };
                 self.flat_tile_pred =
-                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as i32;
+                    out(l32 + ((dot + (1 << (sh - 1))) >> sh)) as u8;
                 if EXT {
                     let own = self.flat_tile_pred as u32;
                     let pred_slot = |ns: usize| -> u32 {
@@ -5968,7 +5968,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.tile14_cur_slot = slot;
                 self.tile14_cur_nf = nfe;
             } else {
-                self.flat_tile_pred = l32;
+                self.flat_tile_pred = l32 as u8;
                 right_pred_val = l32;
                 self.flat_right2_pred = l32;
                 self.flat_left2_pred = l32;
@@ -6030,7 +6030,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         self.left_byte = l as u8;
         let (gs, pst) = if SMALL {
-            let gate_ps = ((self.flat_tile_pred as u32 >> 6) & 3) as usize;
+            let gate_ps = (self.flat_tile_pred >> 6) as usize;
             let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
             self.mix_gate = sel_base * 8;
             ((sel_base >> 2) & 3, sel_base & 3)
@@ -6170,9 +6170,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let sel2_q = if SMALL {
                 (med >> 4) as usize & 15
             } else {
-                let b = LEFT_RED_BIN[tp & 255] as usize;
+                let b = LEFT_RED_BIN[tp] as usize;
                 let tile_q = (b + 2) / 4;
-                let res_hi = ((self.flat_res_pbyte as usize) >> 7) & 1;
+                let res_hi = (self.flat_res_pbyte as usize) >> 7;
                 tile_q * 2 + res_hi
             };
             if SMALL {
@@ -6233,11 +6233,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let gidx = LEFT_RED_BIN[raw_l] as usize;
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
-            let tile = (self.flat_tile_pred as usize) & 255;
+            let tile = self.flat_tile_pred as usize;
             let raw_hi = (((self.flat_raw_up as usize) & 255) >= 192) as usize;
             let tile_bin = LEFT_RED_BIN[tile] as usize;
             self.mix_gate =
-                ((((grp * 16 + ((res >> 4) & 15)) * 9 + tile_bin) << 1) | raw_hi);
+                ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
@@ -6252,7 +6252,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_res_pbyte = if EXT {
             right_pred_val as u8
         } else {
-            self.flat_tile_pred as u8
+            self.flat_tile_pred
         };
         if !RGB3 {
             self.prefix = 1;
@@ -8265,7 +8265,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ch_shift_m3 = self.ch * (256 * 9);
             let ch_shift_out = self.ch << 15;
             let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-            let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+            let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
                 pa: [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))],
                 m1_base: std::ptr::null_mut(),
@@ -8292,7 +8292,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ch_shift_m3 = self.ch * (256 * 9);
             let ch_shift_out = self.ch << 15;
             let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-            let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+            let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
                 pa: [0; 1],
                 m1_base: std::ptr::null_mut(),
@@ -8353,7 +8353,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let ch_shift_m3 = self.ch * (256 * 9);
                 let ch_shift_out = self.ch << 15;
                 let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-                let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+                let tile_q = (self.flat_tile_pred as usize) >> 1;
                 cache.m3_base = self
                     .mixer3
                     .as_ref()
@@ -8607,7 +8607,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
         let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+        let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         #[allow(unused_mut)]
         let mut ptrs = self.flat_table_ptrs::<SMALL>();
@@ -8697,7 +8697,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
         let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+        let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -8761,7 +8761,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
         let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+        let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -9058,7 +9058,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
         let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
-        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
+        let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = if self.small28 {
             self.flat_table_ptrs::<true>()
