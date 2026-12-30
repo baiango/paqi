@@ -18,9 +18,9 @@ USAGE:
   paqi decompress <file.paqi> [-o <out.y4m>]
   paqi info <file.paq>
 
-Every image uses the fixed G / R-G / B-G 8-bit colour path and the flat-top5
-image profile by default. Containers are self-describing, so decompression
-needs no profile flag.
+Every image uses an automatically selected reversible 8-bit colour transform
+and the flat-top5 image profile by default. Containers are self-describing, so
+decompression needs no profile flag.
 
 OPTIONS:
   -o, --output <path>   output file
@@ -203,14 +203,18 @@ fn compress_cmd(args: &[String]) -> Result<(), String> {
         img.bits,
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
-    println!(
-        "model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour {}",
-        color_name(ColorMode::Auto.resolved(img.channels, img.bits))
-    );
-
     let t1 = Instant::now();
     let coded = codec::encode(&img, a.opts, suggest_ext(&a.input))?;
     let enc_time = t1.elapsed();
+    let selected_color = coded
+        .get(6)
+        .copied()
+        .and_then(|c| ColorMode::from_u8(c).ok())
+        .unwrap_or(ColorMode::None);
+    println!(
+        "model   flat-top5 profile, 21 contexts + 5 predictors, lr 2^-12, count limit 15, colour {}",
+        color_name(selected_color)
+    );
 
     std::fs::write(&a.output, &coded).map_err(|e| format!("{}: {e}", a.output.display()))?;
     let pixels = img.width as u64 * img.height as u64;
