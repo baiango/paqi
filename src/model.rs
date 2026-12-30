@@ -4290,7 +4290,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let has_prev2 = c > 1;
-        let (p2dh, p2dv, pdul) = if has_prev {
+        let (p2dh, p2dv, pdul) = if SMALL && has_prev {
             let pch = c - 1;
             let pc_ul = getw(-1, -1, pch) & 0xff;
             let (a, b) = if has_prev2 {
@@ -4365,10 +4365,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             mix2(salt ^ 0x1000_0067, key)
         }) & bm;
-        } else {
-            self.flat_ext_hashes = [0; 4];
-        }
-        if SMALL {
             self.flat_ext_hashes[0] &= self.flat_ext_masks[0];
             self.flat_ext_hashes[1] &= self.flat_ext_masks[1];
             self.flat_ext_hashes[2] &= self.flat_ext_masks[2];
@@ -4514,12 +4510,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_ct[0].prefetch_premasked::<SMALL>(idx);
                 }
             }
-            // Prefetch the first ext-table lines before the bit loop; every
-            // byte needs them from bit 4 onward.
-            for e in 0..3usize {
-                let base = *self.ext_ptrs.get_unchecked(e) as *const u16;
-                let idx = (*self.flat_ext_hashes.get_unchecked(e) ^ ps) as usize;
-                crate::tables::prefetch_l1_ptr_nomem(base.add(idx) as *const u32);
+            // Prefetch the first ext-table lines before the bit loop; small
+            // images need them from bit 4 onward. Large images drop ext tables.
+            if SMALL {
+                for e in 0..3usize {
+                    let base = *self.ext_ptrs.get_unchecked(e) as *const u16;
+                    let idx = (*self.flat_ext_hashes.get_unchecked(e) ^ ps) as usize;
+                    crate::tables::prefetch_l1_ptr_nomem(base.add(idx) as *const u32);
+                }
             }
         }
         // Five byte predictors into contiguous slots 0..4.
