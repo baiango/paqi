@@ -3510,7 +3510,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else {
             let cols = slots / 3;
-            if (y & 2) == 0 {
+            let ym = y % 6;
+            if ym == 1 || ym == 2 {
                 let mut tx = (y & 1) ^ 1;
                 while tx < cols {
                     let slot = tx * 3;
@@ -3519,8 +3520,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            if (y & 12) == 4 || (y < 16 && (y & 4) == 0) {
-                let mut tx = (3usize.wrapping_add(y)) & 3;
+            let y10 = y % 10;
+            if (1..=4).contains(&y10) {
+                let mut tx = y10 - 1;
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
