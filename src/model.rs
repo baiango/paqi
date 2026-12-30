@@ -6484,45 +6484,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let lv;
                         let rv;
                         if BP == 0 {
-                            let mut sa = [0i16; 8];
-                            let mut la = [0u16; 8];
-                            let mut ra = [0u16; 8];
-                            macro_rules! init_map {
-                                ($a:expr, $row:expr) => {{
-                                    let pbyte = *preds_p.add($a);
+                            let preds_v0 = vld1q_u32(preds_p as *const u32);
+                            let preds_v1 = vld1q_u32(preds_p.add(4) as *const u32);
+                            let preds_lo =
+                                vcombine_u16(vmovn_u32(preds_v0), vmovn_u32(preds_v1));
+                            let v128 = vdupq_n_u16(128);
+                            let vzero = vdupq_n_u16(0);
+                            let s_lo = vsubq_u16(v128, preds_lo);
+                            let mut la = vdupq_n_u16(0);
+                            let mut ra = vdupq_n_u16(0);
+                            macro_rules! load_map {
+                                ($lane:literal, $a:literal, $row:expr) => {{
+                                    let pbyte = vgetq_lane_u16::<$a>(preds_lo) as i32;
                                     let row = $row;
-                                    let r0 = *row.add(FLAT_RM_R0_OFF);
-                                    let s0 = 128 - pbyte;
-                                    let idx = (s0 & 255) as usize;
-                                    let l0 = if s0 < 0 {
-                                        (*row.add(idx)).wrapping_add(r0)
-                                    } else {
-                                        *row.add(idx)
-                                    };
-                                    let r0v = if pbyte == 0 {
-                                        (*row).wrapping_sub(r0)
-                                    } else {
-                                        *row.add((256 - pbyte) as usize)
-                                    };
-                                    sa[$a] = s0 as i16;
-                                    la[$a] = l0;
-                                    ra[$a] = r0v;
+                                    let idx = ((128 - pbyte) & 255) as usize;
+                                    la = vld1q_lane_u16::<$lane>(row.add(idx), la);
+                                    ra = vld1q_lane_u16::<$lane>(
+                                        row.add(idx ^ 128),
+                                        ra,
+                                    );
                                 }};
                             }
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
                             let rp2 = *rm_base_l.add(34) as *const u16;
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
-                            init_map!(0, rp0);
-                            init_map!(1, rp1);
-                            init_map!(2, rp2);
-                            init_map!(4, rp4);
-                            init_map!(5, rp5);
-                            rm_cache.s = vld1q_s16(sa.as_ptr());
-                            lv = vld1q_u16(la.as_ptr());
-                            rv = vld1q_u16(ra.as_ptr());
+                            load_map!(0, 0, rp0);
+                            load_map!(1, 1, rp1);
+                            load_map!(2, 2, rp2);
+                            load_map!(4, 4, rp4);
+                            load_map!(5, 5, rp5);
+                            let r0_lo = rm_cache.r0v_lo;
+                            let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
+                            let zero_lo = vceqq_u16(preds_lo, vzero);
+                            rm_cache.s = vreinterpretq_s16_u16(s_lo);
+                            lv = vaddq_u16(la, vandq_u16(r0_lo, neg_lo));
+                            rv = vsubq_u16(ra, vandq_u16(r0_lo, zero_lo));
                             rm_cache.l = lv;
                             rm_cache.r = rv;
-                            rm_cache.r0 = rm_cache.r0v_lo;
+                            rm_cache.r0 = r0_lo;
                         } else {
                             lv = rm_cache.l;
                             rv = rm_cache.r;
@@ -6576,60 +6575,55 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     {
                         use std::arch::aarch64::*;
                         if BP == 0 {
-                            let mut sa = [0i16; 8];
-                            let mut la = [0u16; 8];
-                            let mut ra = [0u16; 8];
-                            let mut sa2 = [0i16; 8];
-                            let mut la2 = [0u16; 8];
-                            let mut ra2 = [0u16; 8];
-                            macro_rules! init_map {
-                                ($dst:ident, $lane:literal, $a:expr, $row:expr) => {{
-                                    let pbyte = *preds8_p.add($a) as i32;
+                            let preds_v = vld1q_u8(preds8_p);
+                            let v128 = vdupq_n_u16(128);
+                            let vzero = vdupq_n_u16(0);
+                            let preds_lo = vmovl_u8(vget_low_u8(preds_v));
+                            let preds_hi = vmovl_high_u8(preds_v);
+                            let s_lo = vsubq_u16(v128, preds_lo);
+                            let s_hi = vsubq_u16(v128, preds_hi);
+                            let mut la = vdupq_n_u16(0);
+                            let mut ra = vdupq_n_u16(0);
+                            let mut la2 = vdupq_n_u16(0);
+                            let mut ra2 = vdupq_n_u16(0);
+                            macro_rules! load_map {
+                                ($la_v:ident, $ra_v:ident, $lane:literal, $a:literal, $row:expr) => {{
+                                    let pbyte = vgetq_lane_u8::<$a>(preds_v) as i32;
                                     let row = $row;
-                                    let r0 = *row.add(FLAT_RM_R0_OFF);
-                                    let s0 = 128 - pbyte;
-                                    let idx = (s0 & 255) as usize;
-                                    let l0 = if s0 < 0 {
-                                        (*row.add(idx)).wrapping_add(r0)
-                                    } else {
-                                        *row.add(idx)
-                                    };
-                                    let r0v = if pbyte == 0 {
-                                        (*row).wrapping_sub(r0)
-                                    } else {
-                                        *row.add((256 - pbyte) as usize)
-                                    };
-                                    $dst.0[$lane] = s0 as i16;
-                                    $dst.1[$lane] = l0;
-                                    $dst.2[$lane] = r0v;
+                                    let idx = ((128 - pbyte) & 255) as usize;
+                                    $la_v = vld1q_lane_u16::<$lane>(row.add(idx), $la_v);
+                                    $ra_v = vld1q_lane_u16::<$lane>(row.add(idx ^ 128), $ra_v);
                                 }};
                             }
-                            // Reuse macro with tuple refs via local mutable bindings
-                            let mut lo = (&mut sa, &mut la, &mut ra);
-                            let mut hi = (&mut sa2, &mut la2, &mut ra2);
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
                             let (rp2, rp3) = load_row_pair!(rm_base_l, "272");
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
                             let (rp7, rp8) = load_row_pair!(rm_base_l, "312");
                             let (rp9, rp10) = load_row_pair!(rm_base_l, "328");
-                            init_map!(lo, 0, 0, rp0);
-                            init_map!(lo, 1, 1, rp1);
-                            init_map!(lo, 2, 2, rp2);
-                            init_map!(lo, 3, 3, rp3);
-                            init_map!(lo, 4, 4, rp4);
-                            init_map!(lo, 5, 5, rp5);
-                            init_map!(lo, 7, 7, rp7);
-                            init_map!(hi, 0, 8, rp8);
-                            init_map!(hi, 1, 9, rp9);
-                            init_map!(hi, 2, 10, rp10);
-                            rm_cache.s = vld1q_s16(sa.as_ptr());
-                            rm_cache.l = vld1q_u16(la.as_ptr());
-                            rm_cache.r = vld1q_u16(ra.as_ptr());
-                            rm_cache.r0 = rm_cache.r0v_lo;
-                            rm_cache.s_hi = vld1q_s16(sa2.as_ptr());
-                            rm_cache.l_hi = vld1q_u16(la2.as_ptr());
-                            rm_cache.r_hi = vld1q_u16(ra2.as_ptr());
-                            rm_cache.r0_hi = rm_cache.r0v_hi;
+                            load_map!(la, ra, 0, 0, rp0);
+                            load_map!(la, ra, 1, 1, rp1);
+                            load_map!(la, ra, 2, 2, rp2);
+                            load_map!(la, ra, 3, 3, rp3);
+                            load_map!(la, ra, 4, 4, rp4);
+                            load_map!(la, ra, 5, 5, rp5);
+                            load_map!(la, ra, 7, 7, rp7);
+                            load_map!(la2, ra2, 0, 8, rp8);
+                            load_map!(la2, ra2, 1, 9, rp9);
+                            load_map!(la2, ra2, 2, 10, rp10);
+                            let r0_lo = rm_cache.r0v_lo;
+                            let r0_hi = rm_cache.r0v_hi;
+                            let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
+                            let neg_hi = vcltzq_s16(vreinterpretq_s16_u16(s_hi));
+                            let zero_lo = vceqq_u16(preds_lo, vzero);
+                            let zero_hi = vceqq_u16(preds_hi, vzero);
+                            rm_cache.s = vreinterpretq_s16_u16(s_lo);
+                            rm_cache.l = vaddq_u16(la, vandq_u16(r0_lo, neg_lo));
+                            rm_cache.r = vsubq_u16(ra, vandq_u16(r0_lo, zero_lo));
+                            rm_cache.r0 = r0_lo;
+                            rm_cache.s_hi = vreinterpretq_s16_u16(s_hi);
+                            rm_cache.l_hi = vaddq_u16(la2, vandq_u16(r0_hi, neg_hi));
+                            rm_cache.r_hi = vsubq_u16(ra2, vandq_u16(r0_hi, zero_hi));
+                            rm_cache.r0_hi = r0_hi;
                             upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
                             upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
                         } else {
