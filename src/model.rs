@@ -2615,7 +2615,7 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let (p7, p8) = load_row_pair!(rows, "56");
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
-    let r_new = select_vec_u16(mask, cache.r, cache.l);
+    let r_new = vbslq_u16(mask, cache.r, cache.l);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
