@@ -3522,8 +3522,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             let y12 = (y + 10) % 12;
-            if (1..=4).contains(&y12) {
-                let mut tx = y12 - 1;
+            let nf35_active = (1..=4).contains(&y12);
+            if nf35_active || y < 3 {
+                let mut tx = if nf35_active { y12 - 1 } else { y & 3 };
                 while tx < cols {
                     let slot = tx * 3;
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
@@ -7583,9 +7584,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     Some(&mut *dec),
                 ) as u32;
                 prefix = (prefix << 1) | bit;
-                if SMALL {
-                    dec.renorm();
-                }
             }};
         }
         bit_step!(0);

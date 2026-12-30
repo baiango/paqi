@@ -481,6 +481,7 @@ impl Mixer {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
+            dec.renorm();
             let xp = inputs.as_ptr();
             let x0 = vld1q_s32(xp);
             let x1 = vld1q_s32(xp.add(4));
@@ -561,6 +562,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            dec.renorm();
             let mut dota = 0i64;
             let mut dotb = 0i64;
             for i in 0..8usize {
