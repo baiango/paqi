@@ -4282,7 +4282,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
-                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 7) as usize;
+                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 15) as usize;
                         (q << 6) | (bin3 << 2)
                     } else {
                         #[cfg(target_arch = "aarch64")]
