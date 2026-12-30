@@ -612,10 +612,12 @@ impl Mixer {
             let eb = target - prb;
             let va = vdupq_n_s32(ea);
             let vb = vdupq_n_s32(eb);
-            vst1q_s32(pa, vsraq_n_s32::<11>(wa0, vmulq_s32(va, x0)));
-            vst1q_s32(pb, vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0)));
-            vst1q_s32(pa.add(4), vsraq_n_s32::<11>(wa1, vmulq_s32(va, x1)));
-            vst1q_s32(pb.add(4), vsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1)));
+            let nwa0 = vsraq_n_s32::<11>(wa0, vmulq_s32(va, x0));
+            let nwa1 = vsraq_n_s32::<11>(wa1, vmulq_s32(va, x1));
+            let nwb0 = vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0));
+            let nwb1 = vsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1));
+            std::ptr::write(pa as *mut [int32x4_t; 2], [nwa0, nwa1]);
+            std::ptr::write(pb as *mut [int32x4_t; 2], [nwb0, nwb1]);
             dec.renorm();
             bit
         }
