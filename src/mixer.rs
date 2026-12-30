@@ -536,6 +536,25 @@ unsafe fn load_pair_s32(
     (a, b)
 }
 
+/// Load inputs starting at lane 8 (32-byte displacement) with one LDP.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_pair_s32_32(
+    p: *const i32,
+) -> (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t) {
+    use std::arch::aarch64::*;
+    let a: int32x4_t;
+    let b: int32x4_t;
+    core::arch::asm!(
+        "ldp {a:q}, {b:q}, [{p}, #32]",
+        a = out(vreg) a,
+        b = out(vreg) b,
+        p = in(reg) p,
+        options(nostack, preserves_flags, readonly)
+    );
+    (a, b)
+}
+
 /// Duplicate the horizontal pairwise sum of a two-lane i64 vector back into
 /// both lanes with one ADDP.
 #[cfg(target_arch = "aarch64")]
@@ -797,7 +816,7 @@ impl Mixer {
             let x01 = load_pair_s32(xp);
             let x0 = x01.0;
             let x1 = x01.1;
-            let x23 = load_pair_s32(xp.add(8));
+            let x23 = load_pair_s32_32(xp);
             let x2 = x23.0;
             let x3 = x23.1;
             let x4 = vld1q_s32(xp.add(16));
@@ -917,7 +936,11 @@ impl Mixer {
             let vsh_b = vdupq_n_s32(-(s2 as i32));
             macro_rules! upd_pair {
                 ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
-                    let xs = load_pair_s32(xp.add($i0));
+                    let xs = if $i0 == 0 {
+                        load_pair_s32(xp)
+                    } else {
+                        load_pair_s32_32(xp)
+                    };
                     let x0 = xs.0;
                     let x1 = xs.1;
                     pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
