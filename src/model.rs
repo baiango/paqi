@@ -7077,7 +7077,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     if bitpos >= 4 {
                         if extra_on {
-                            Compact16::update_alt2_small_high6(
+                            Compact16::update_alt2_small_high6::<CACHED>(
                                 ct0,
                                 i0,
                                 ct4,
@@ -7090,7 +7090,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 sched,
                             );
                         } else {
-                            Compact16::update_alt2_small_high5(
+                            Compact16::update_alt2_small_high5::<CACHED>(
                                 ct0,
                                 i0,
                                 ct4,
@@ -7102,11 +7102,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         }
                     } else if extra_on {
-                        Compact16::update_alt2_small_low3(
+                        Compact16::update_alt2_small_low3::<CACHED>(
                             ct0, i0, ct4, i4, extra, ix, target12, sched,
                         );
                     } else {
-                        Compact16::update_alt2_small_low2(
+                        Compact16::update_alt2_small_low2::<CACHED>(
                             ct0, i0, ct4, i4, target12, sched,
                         );
                     }

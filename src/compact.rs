@@ -81,6 +81,74 @@ macro_rules! st1_lane_u16 {
     };
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn st1_lanes2(
+    out: std::arch::aarch64::uint16x8_t,
+    p0: *mut u16, p1: *mut u16,
+) {
+    core::arch::asm!(
+            "st1 {{v0.h}}[0], [{p0}]",
+            "st1 {{v0.h}}[1], [{p1}]",
+        in("v0") out,
+        p0 = in(reg) p0, p1 = in(reg) p1,
+        options(nostack, preserves_flags)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn st1_lanes3(
+    out: std::arch::aarch64::uint16x8_t,
+    p0: *mut u16, p1: *mut u16, p2: *mut u16,
+) {
+    core::arch::asm!(
+            "st1 {{v0.h}}[0], [{p0}]",
+            "st1 {{v0.h}}[1], [{p1}]",
+            "st1 {{v0.h}}[2], [{p2}]",
+        in("v0") out,
+        p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2,
+        options(nostack, preserves_flags)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn st1_lanes5(
+    out: std::arch::aarch64::uint16x8_t,
+    p0: *mut u16, p1: *mut u16, p2: *mut u16, p3: *mut u16, p4: *mut u16,
+) {
+    core::arch::asm!(
+            "st1 {{v0.h}}[0], [{p0}]",
+            "st1 {{v0.h}}[1], [{p1}]",
+            "st1 {{v0.h}}[2], [{p2}]",
+            "st1 {{v0.h}}[3], [{p3}]",
+            "st1 {{v0.h}}[4], [{p4}]",
+        in("v0") out,
+        p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3, p4 = in(reg) p4,
+        options(nostack, preserves_flags)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn st1_lanes6(
+    out: std::arch::aarch64::uint16x8_t,
+    p0: *mut u16, p1: *mut u16, p2: *mut u16, p3: *mut u16, p4: *mut u16, p5: *mut u16,
+) {
+    core::arch::asm!(
+            "st1 {{v0.h}}[0], [{p0}]",
+            "st1 {{v0.h}}[1], [{p1}]",
+            "st1 {{v0.h}}[2], [{p2}]",
+            "st1 {{v0.h}}[3], [{p3}]",
+            "st1 {{v0.h}}[4], [{p4}]",
+            "st1 {{v0.h}}[5], [{p5}]",
+        in("v0") out,
+        p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3, p4 = in(reg) p4, p5 = in(reg) p5,
+        options(nostack, preserves_flags)
+    );
+}
+
 impl Compact16 {
     pub fn new(bits: u32) -> Self {
         Self::new_sched(bits, &SCHED_LARGE)
@@ -1167,7 +1235,7 @@ impl Compact16 {
     /// Small-path split-context updates: ct0, ct4, optional extended contexts,
     /// and the single extra context.
     #[inline(always)]
-    pub unsafe fn update_alt2_small_high6(
+    pub unsafe fn update_alt2_small_high6<const DECODE: bool>(
         ct0: *mut u16,
         i0: usize,
         ct4: *mut u16,
@@ -1202,12 +1270,16 @@ impl Compact16 {
             v = vld1q_lane_u16::<4>(p4.add(j4), v);
             v = vld1q_lane_u16::<5>(p5.add(j5), v);
             let out = Self::update_alt2_vec(v, target, sched);
-            st1_lane_u16!(0, p0.add(j0), out);
-            st1_lane_u16!(1, p1.add(j1), out);
-            st1_lane_u16!(2, p2.add(j2), out);
-            st1_lane_u16!(3, p3.add(j3), out);
-            st1_lane_u16!(4, p4.add(j4), out);
-            st1_lane_u16!(5, p5.add(j5), out);
+            if DECODE {
+                st1_lanes6(out, p0.add(j0), p1.add(j1), p2.add(j2), p3.add(j3), p4.add(j4), p5.add(j5));
+            } else {
+                st1_lane_u16!(0, p0.add(j0), out);
+                st1_lane_u16!(1, p1.add(j1), out);
+                st1_lane_u16!(2, p2.add(j2), out);
+                st1_lane_u16!(3, p3.add(j3), out);
+                st1_lane_u16!(4, p4.add(j4), out);
+                st1_lane_u16!(5, p5.add(j5), out);
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1227,7 +1299,7 @@ impl Compact16 {
     }
 
     #[inline(always)]
-    pub unsafe fn update_alt2_small_high5(
+    pub unsafe fn update_alt2_small_high5<const DECODE: bool>(
         ct0: *mut u16,
         i0: usize,
         ct4: *mut u16,
@@ -1257,11 +1329,15 @@ impl Compact16 {
             v = vld1q_lane_u16::<3>(p3.add(j3), v);
             v = vld1q_lane_u16::<4>(p4.add(j4), v);
             let out = Self::update_alt2_vec(v, target, sched);
-            st1_lane_u16!(0, p0.add(j0), out);
-            st1_lane_u16!(1, p1.add(j1), out);
-            st1_lane_u16!(2, p2.add(j2), out);
-            st1_lane_u16!(3, p3.add(j3), out);
-            st1_lane_u16!(4, p4.add(j4), out);
+            if DECODE {
+                st1_lanes5(out, p0.add(j0), p1.add(j1), p2.add(j2), p3.add(j3), p4.add(j4));
+            } else {
+                st1_lane_u16!(0, p0.add(j0), out);
+                st1_lane_u16!(1, p1.add(j1), out);
+                st1_lane_u16!(2, p2.add(j2), out);
+                st1_lane_u16!(3, p3.add(j3), out);
+                st1_lane_u16!(4, p4.add(j4), out);
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1280,7 +1356,7 @@ impl Compact16 {
     }
 
     #[inline(always)]
-    pub unsafe fn update_alt2_small_low3(
+    pub unsafe fn update_alt2_small_low3<const DECODE: bool>(
         ct0: *mut u16,
         i0: usize,
         ct4: *mut u16,
@@ -1304,9 +1380,13 @@ impl Compact16 {
             v = vld1q_lane_u16::<1>(p1.add(j1), v);
             v = vld1q_lane_u16::<2>(p2.add(j2), v);
             let out = Self::update_alt2_vec(v, target, sched);
-            st1_lane_u16!(0, p0.add(j0), out);
-            st1_lane_u16!(1, p1.add(j1), out);
-            st1_lane_u16!(2, p2.add(j2), out);
+            if DECODE {
+                st1_lanes3(out, p0.add(j0), p1.add(j1), p2.add(j2));
+            } else {
+                st1_lane_u16!(0, p0.add(j0), out);
+                st1_lane_u16!(1, p1.add(j1), out);
+                st1_lane_u16!(2, p2.add(j2), out);
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1319,7 +1399,7 @@ impl Compact16 {
     }
 
     #[inline(always)]
-    pub unsafe fn update_alt2_small_low2(
+    pub unsafe fn update_alt2_small_low2<const DECODE: bool>(
         ct0: *mut u16,
         i0: usize,
         ct4: *mut u16,
@@ -1338,8 +1418,12 @@ impl Compact16 {
             v = vld1q_lane_u16::<0>(p0.add(j0), v);
             v = vld1q_lane_u16::<1>(p1.add(j1), v);
             let out = Self::update_alt2_vec(v, target, sched);
-            st1_lane_u16!(0, p0.add(j0), out);
-            st1_lane_u16!(1, p1.add(j1), out);
+            if DECODE {
+                st1_lanes2(out, p0.add(j0), p1.add(j1));
+            } else {
+                st1_lane_u16!(0, p0.add(j0), out);
+                st1_lane_u16!(1, p1.add(j1), out);
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
