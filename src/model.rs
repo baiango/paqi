@@ -3147,11 +3147,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             raw_cur: Vec::new(),
             pred_bytes: [0; 5],
             stretch_tbl: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_PADDED),
-            stretch_slot: if small28 {
-                std::ptr::null()
-            } else {
-                std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_SLOT).as_ptr()
-            },
+            stretch_slot: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_SLOT).as_ptr(),
             flat_squash_center: unsafe { flat_squash.as_ptr().add(2048) },
             flat_gate_logit_center: unsafe {
                 std::sync::LazyLock::force(&crate::tables::FLAT_GATE_LOGIT)
@@ -6196,7 +6192,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p0 = *ptrs.ct.get_unchecked(0);
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let raw0 = *p0.add(idx0);
-                let slot0 = if SMALL { (raw0 & 0x0fff) as usize } else { raw0 as usize };
+                let slot0 = if SMALL { if CACHED { raw0 as usize } else { (raw0 & 0x0fff) as usize } } else { raw0 as usize };
                 let in0 = *tblp.add(slot0) as i32;
                 if SMALL {
                     let idx = *state.idx.get_unchecked(4) as usize;
@@ -8175,7 +8171,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
         let mut prefix = 1u32;
-        let tblp: *const i16 = if SMALL { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
+        let tblp: *const i16 = self.stretch_slot;
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;

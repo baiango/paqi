@@ -99,10 +99,10 @@ pub static FLAT_STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_flat
 fn build_flat_stretch_slot() -> [i16; 65536] {
     let stretch = LazyLock::force(&FLAT_STRETCH);
     let mut t = [0i16; 65536];
-    let mut i = 0usize;
-    while i < 65536 {
-        t[i] = stretch[i & 0x0fff];
-        i += 1;
+    let mut off = 0usize;
+    while off < 65536 {
+        t[off..off + 4096].copy_from_slice(&stretch[..]);
+        off += 4096;
     }
     t
 }
