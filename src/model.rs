@@ -7365,7 +7365,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }};
                     }
-                    let idx0 = if CACHED {
+                    let idx0 = if CACHED && cfg!(target_arch = "aarch64") {
                         (((pb as u32) << 8) & mask0) as usize
                     } else {
                         ((raw as u32) & mask0) as usize
