@@ -7365,7 +7365,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                         }};
                     }
-                    let idx0 = ((raw as u32) & mask0) as usize;
+                    let idx0 = if CACHED {
+                        (((pb as u32) << 8) & mask0) as usize
+                    } else {
+                        ((raw as u32) & mask0) as usize
+                    };
                     next_state.idx[0] = idx0 as u32;
                     let i4 = (ptrs.dense_h13 ^ ps) as usize;
                     next_state.idx[4] = i4 as u32;
@@ -8190,10 +8194,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             ptrs.ct[0] = unsafe { ptrs.ct[0].add(ptrs.direct_base as usize) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if SMALL {
+            let direct_masked = (ptrs.direct_base & ptrs.mask0) as usize;
+            ptrs.ct[0] = unsafe { ptrs.ct[0].add(direct_masked) };
+        }
         let mut state = self.flat_bit_state();
         #[cfg(target_arch = "aarch64")]
         if !SMALL {
             state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if SMALL {
+            let direct_masked = ptrs.direct_base & ptrs.mask0;
+            state.idx[0] = state.idx[0].wrapping_sub(direct_masked);
         }
         let mut mix_cache = if SMALL {
             self.load_flat_small_fused_mixer_cache()
