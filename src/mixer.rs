@@ -723,7 +723,6 @@ impl Mixer {
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
-                dec.renorm();
                 bit
             } else {
                 let mut xout0 = vdupq_n_s32(0);
@@ -745,7 +744,6 @@ impl Mixer {
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
-                dec.renorm();
                 bit
             };
             let target = bit as i32 * 4096;
@@ -771,6 +769,7 @@ impl Mixer {
             upd_step!(8, 2, wa2, wb2);
             upd_step!(12, 3, wa3, wb3);
             upd_step!(16, 4, wa4, wb4);
+            dec.renorm();
             bit
         }
         #[cfg(not(target_arch = "aarch64"))]

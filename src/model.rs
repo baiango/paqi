@@ -2450,6 +2450,25 @@ unsafe fn select_vec_u32(
     d
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn select_vec_u16(
+    mask: std::arch::aarch64::uint16x8_t,
+    a: std::arch::aarch64::uint16x8_t,
+    b: std::arch::aarch64::uint16x8_t,
+) -> std::arch::aarch64::uint16x8_t {
+    use std::arch::aarch64::*;
+    let mut d: uint16x8_t = b;
+    core::arch::asm!(
+        "bit {d:v}.16b, {a:v}.16b, {m:v}.16b",
+        d = inout(vreg) d,
+        a = in(vreg) a,
+        m = in(vreg) mask,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    d
+}
+
 /// Apply both the bit-dependent RM mass update and the interval advance with
 /// one shared bit mask. In the decode kernel these two steps run back-to-back,
 /// and sharing the mask plus an in-place BIT select avoids duplicate mask
@@ -2500,7 +2519,7 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let (p7, p8) = load_row_pair!(rows, "56");
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
-    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    let r_new = select_vec_u16(mask, cache.r, cache.l);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
@@ -2514,7 +2533,7 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
     x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
-    let r_new = vbslq_u16(mask, cache.r_hi, cache.l_hi);
+    let r_new = select_vec_u16(mask, cache.r_hi, cache.l_hi);
     cache.s_hi = s_new;
     cache.l_hi = x;
     cache.r_hi = r_new;
@@ -2640,7 +2659,7 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let (p7, p8) = load_row_pair!(rows, "56");
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
-    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    let r_new = select_vec_u16(mask, cache.r, cache.l);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
@@ -2654,7 +2673,7 @@ pub(crate) unsafe fn flat_rm_large_advance(
     x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
     x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
-    let r_new = vbslq_u16(mask, cache.r_hi, cache.l_hi);
+    let r_new = select_vec_u16(mask, cache.r_hi, cache.l_hi);
     cache.s_hi = s_new;
     cache.l_hi = x;
     cache.r_hi = r_new;
