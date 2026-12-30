@@ -90,19 +90,6 @@ unsafe fn squash_centered(tbl: *const i16, x: i32) -> i32 {
     *tbl.offset(xc as isize) as i32
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn gate_probs_logit(
-    squash: *const i16,
-    gate: *const i16,
-    x: i32,
-) -> (i32, i32) {
-    let xc = x.clamp(-2047, 2047);
-    let p = *squash.offset(xc as isize) as i32;
-    let l = *gate.offset(xc as isize) as i32;
-    (p, l)
-}
-
 #[inline(always)]
 fn dot_i64(ws: &[i32], xs: &[i32]) -> i64 {
     let n = ws.len().min(xs.len());
@@ -600,10 +587,20 @@ impl Mixer {
             va1 = vmlal_high_s32(va1, wa1, x1);
             vb0 = vmlal_s32(vb0, vget_low_s32(wb1), x1lo);
             vb1 = vmlal_high_s32(vb1, wb1, x1);
-            let dota = vaddvq_s64(vaddq_s64(va0, va1));
-            let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
-            let (pra, l0) = gate_probs_logit(squash_ctr, gate_ctr, (dota >> 16) as i32);
-            let (prb, l1) = gate_probs_logit(squash_ctr, gate_ctr, (dotb >> 16) as i32);
+            // Pair both 64-bit gate dots, narrow and clamp both lanes with
+            // vector max/min before the centered probability/logit loads.
+            let sums = vpaddq_s64(vaddq_s64(va0, va1), vaddq_s64(vb0, vb1));
+            let shifted = vshrn_n_s64::<16>(sums);
+            let clamped = vmin_s32(
+                vmax_s32(shifted, vdup_n_s32(-2047)),
+                vdup_n_s32(2047),
+            );
+            let xa = vget_lane_s32::<0>(clamped);
+            let xb = vget_lane_s32::<1>(clamped);
+            let pra = *squash_ctr.offset(xa as isize) as i32;
+            let l0 = *gate_ctr.offset(xa as isize) as i32;
+            let prb = *squash_ctr.offset(xb as isize) as i32;
+            let l1 = *gate_ctr.offset(xb as isize) as i32;
             let (p, bit, err) = if BP >= 4 {
                 let mut xout = vdupq_n_s32(0);
                 xout = vsetq_lane_s32::<0>(l0, xout);
@@ -795,15 +792,30 @@ impl Mixer {
             dot_step!(x2, wa2, wb2, wc2);
             dot_step!(x3, wa3, wb3, wc3);
             dot_step!(x4, wa4, wb4, wc4);
-            let da = vaddq_s64(alo, ahi);
-            let db = vaddq_s64(blo, bhi);
-            let dc = vaddq_s64(clo, chi);
-            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
-            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
-            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
-            let (pra, l0) = gate_probs_logit(squash_ctr, gate_ctr, (dota >> 16) as i32);
-            let (prb, l1) = gate_probs_logit(squash_ctr, gate_ctr, (dotb >> 16) as i32);
-            let (prc, l2) = gate_probs_logit(squash_ctr, gate_ctr, (dotc >> 16) as i32);
+            // Pack all three 64-bit gate dots and clamp the three narrowed
+            // indices with one vector min/max pair.
+            let sums_ab = vpaddq_s64(vaddq_s64(alo, ahi), vaddq_s64(blo, bhi));
+            let sums_c = vaddq_s64(clo, chi);
+            let sums_cc = vpaddq_s64(sums_c, sums_c);
+            let clamped = vminq_s32(
+                vmaxq_s32(
+                    vcombine_s32(
+                        vshrn_n_s64::<16>(sums_ab),
+                        vshrn_n_s64::<16>(sums_cc),
+                    ),
+                    vdupq_n_s32(-2047),
+                ),
+                vdupq_n_s32(2047),
+            );
+            let xa = vgetq_lane_s32::<0>(clamped);
+            let xb = vgetq_lane_s32::<1>(clamped);
+            let xc = vgetq_lane_s32::<2>(clamped);
+            let pra = *squash_ctr.offset(xa as isize) as i32;
+            let l0 = *gate_ctr.offset(xa as isize) as i32;
+            let prb = *squash_ctr.offset(xb as isize) as i32;
+            let l1 = *gate_ctr.offset(xb as isize) as i32;
+            let prc = *squash_ctr.offset(xc as isize) as i32;
+            let l2 = *gate_ctr.offset(xc as isize) as i32;
             let bit = if BP >= 4 {
                 let mut xout0 = vdupq_n_s32(0);
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
