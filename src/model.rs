@@ -4895,11 +4895,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         let c = if C < 3 { C } else { c };
-        self.flat_bin_table = if c & 1 == 0 {
-            &FLAT_RES_BIN_CHROMA
-        } else {
-            &FLAT_RES_BIN_GREEN
-        };
+        if !SMALL {
+            self.flat_bin_table = if c & 1 == 0 {
+                &FLAT_RES_BIN_CHROMA
+            } else {
+                &FLAT_RES_BIN_GREEN
+            };
+        }
         if !RGB3 {
             self.cur_x = x as u32;
             self.cur_c = c as u8;
@@ -5042,8 +5044,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let act: usize = (activity > 3) as usize
             + (activity > 11) as usize
             + (activity > 31) as usize;
-        let act_plus = act + (act < 3) as usize;
-        let transfer_act: usize = act_plus * ((activity != 0) as usize);
         let dgrad = dv - dh;
         let orient: u8 = (dgrad <= 32) as u8
             + (dgrad <= 0) as u8
@@ -5054,8 +5054,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let plateau: u8 = e0 + (e0 & e1) + (e0 & e1 & e2);
         if !SMALL {
             self.flat_med_ref = med as u8;
+            let act_plus = act + (act < 3) as usize;
+            let transfer_act: usize = act_plus * ((activity != 0) as usize);
+            self.flat_res_base = (c * 32 + transfer_act as usize) << 5;
         }
-        self.flat_res_base = (c * 32 + transfer_act as usize) << 5;
 
         let v7_blue_interior = c == 2 && (INT || x > 0) && (INT || y > 0);
         let (b7_er, b7_eg, b7_med) = if v7_blue_interior {
@@ -6451,11 +6453,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.dense_hashes[4] = h8;
             self.dense_hashes[5] = h13;
         }
-        self.flat_res_pbyte = if EXT {
-            right_pred_val as u8
-        } else {
-            self.flat_tile_pred
-        };
+        if !SMALL {
+            self.flat_res_pbyte = if EXT {
+                right_pred_val as u8
+            } else {
+                self.flat_tile_pred
+            };
+        }
         if !RGB3 {
             self.prefix = 1;
             self.bitpos = 0;
