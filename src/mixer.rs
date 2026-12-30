@@ -503,6 +503,25 @@ type Row24Cache = [std::arch::aarch64::int32x4_t; 5];
 #[cfg(not(target_arch = "aarch64"))]
 type Row24Cache = [i32; 1];
 
+/// Load two adjacent 4-lane i32 input vectors with one AArch64 LDP.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_pair_s32(
+    p: *const i32,
+) -> (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t) {
+    use std::arch::aarch64::*;
+    let a: int32x4_t;
+    let b: int32x4_t;
+    core::arch::asm!(
+        "ldp {a:q}, {b:q}, [{p}]",
+        a = out(vreg) a,
+        b = out(vreg) b,
+        p = in(reg) p,
+        options(nostack, preserves_flags, readonly)
+    );
+    (a, b)
+}
+
 impl Mixer {
     #[inline(always)]
     pub fn uses_raw_ptr(&self) -> *mut u16 {
@@ -541,8 +560,9 @@ impl Mixer {
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let x0 = vld1q_s32(xp);
-            let x1 = vld1q_s32(xp.add(4));
+            let x01 = load_pair_s32(xp);
+            let x0 = x01.0;
+            let x1 = x01.1;
             let wa0 = vld1q_s32(pa);
             let wb0 = vld1q_s32(pb);
             let wa1 = vld1q_s32(pa.add(4));
@@ -706,9 +726,13 @@ impl Mixer {
             use std::arch::aarch64::*;
             let _ = pa;
             let xp = inputs.as_ptr();
-            let x0 = vld1q_s32(xp.add(0));
-            let x1 = vld1q_s32(xp.add(4));
-            let x2 = vld1q_s32(xp.add(8));
+            let x01 = load_pair_s32(xp);
+            let x0 = x01.0;
+            let x1 = x01.1;
+            let x23 = load_pair_s32(xp.add(8));
+            let x2 = x23.0;
+            let x3 = x23.1;
+            let x4 = vld1q_s32(xp.add(16));
             let wa0 = pa_cache[0];
             let wb0 = vld1q_s32(pb);
             let wc0 = vld1q_s32(pc);
@@ -742,11 +766,6 @@ impl Mixer {
                     chi = vmlal_high_s32(chi, $wc, x);
                 }};
             }
-            macro_rules! load_x {
-                ($i:expr) => {{ vld1q_s32(xp.add($i)) }};
-            }
-            let x3 = load_x!(12);
-            let x4 = load_x!(16);
             dot_step!(x0, wa0, wb0, wc0);
             dot_step!(x1, wa1, wb1, wc1);
             dot_step!(x2, wa2, wb2, wc2);
@@ -817,13 +836,14 @@ impl Mixer {
             let vsh_b = vdupq_n_s32(-(s2 as i32));
             macro_rules! upd_pair {
                 ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
-                    let x0 = vld1q_s32(xp.add($i0));
+                    let xs = load_pair_s32(xp.add($i0));
+                    let x0 = xs.0;
+                    let x1 = xs.1;
                     pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
                     let db0 = vrshlq_s32(vmulq_s32(vb, x0), vsh_b);
                     let pb0 = vaddq_s32($wb0, db0);
                     let wc0 = vld1q_s32(pc.add($i0));
                     let new0 = vrsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
-                    let x1 = vld1q_s32(xp.add($i1));
                     pa_cache[$j1] = vsraq_n_s32::<11>($wa1, vmulq_s32(va, x1));
                     let db1 = vrshlq_s32(vmulq_s32(vb, x1), vsh_b);
                     let pb1 = vaddq_s32($wb1, db1);
