@@ -360,8 +360,13 @@ impl Compact16 {
         let diff = vsubq_s16(ti, pi);
         let delta = vrshlq_s16(diff, shift_i);
         let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
-        let nn = vminq_u16(vaddq_u16(n, one), vdupq_n_u16(15));
-        vorrq_u16(np, vshlq_n_u16::<12>(nn))
+        // Saturating +0x1000 advances the 4-bit count without touching p;
+        // masking to 0xf000 recovers min(n + 1, 15) << 12 exactly.
+        let hi = vandq_u16(
+            vqaddq_u16(s, vdupq_n_u16(0x1000)),
+            vdupq_n_u16(0xf000),
+        );
+        vorrq_u16(np, hi)
     }
 
     /// Vectorised update of five compact contexts.
