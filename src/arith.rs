@@ -89,18 +89,21 @@ pub struct Decoder<'a> {
     x1: u32,
     x2: u32,
     x: u32,
-    data: &'a [u8],
-    pos: usize,
+    cur: usize,
+    end: usize,
+    _marker: core::marker::PhantomData<&'a [u8]>,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
+        let start = data.as_ptr() as usize;
         let mut d = Self {
             x1: 0,
             x2: 0xffff_ffff,
             x: 0,
-            data,
-            pos: 0,
+            cur: start,
+            end: start + data.len(),
+            _marker: core::marker::PhantomData,
         };
         for _ in 0..4 {
             d.x = (d.x << 8) | d.next_byte() as u32;
@@ -110,12 +113,12 @@ impl<'a> Decoder<'a> {
 
     #[inline(always)]
     fn next_byte(&mut self) -> u8 {
-        if self.pos < self.data.len() {
-            let b = self.data[self.pos];
-            self.pos += 1;
+        if self.cur < self.end {
+            let b = unsafe { *(self.cur as *const u8) };
+            self.cur += 1;
             b
         } else {
-            self.pos += 1;
+            self.cur += 1;
             0
         }
     }
