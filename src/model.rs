@@ -5407,7 +5407,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h13 &= self.flat_masks[5] as u32;
         }
         let pb = 1u32;
-        let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
+        // build_prefix_salts always maps prefix 1 to 0.
+        let ps = 0u32;
         let raw = self.direct_base | (pb << 8);
         let masks = self.flat_masks.as_ptr();
         unsafe {
