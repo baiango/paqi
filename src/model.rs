@@ -3020,7 +3020,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut mixer = Mixer::with_lr_scaled(mixer_n, mixer_init, mix1_sets, lr1);
         let pred_init = if small28 { 14 } else { 16 };
         let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, 20480, lr1);
-        let m3_sets = if small28 { 640 } else { 16384 };
+        let m3_sets = if small28 { 640 } else { 3 * 256 * 32 };
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
         let mut mixer_out = if small28 {
@@ -3030,7 +3030,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             m
         } else {
-            let mut m = Mixer::with_lr_scaled(4, out_init, 16384, 13);
+            let mut m = Mixer::with_lr_scaled(4, out_init, 3 * 256 * 128, 13);
             m.set_lane_val(3, 0);
             m
         };
@@ -6985,9 +6985,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     out_sel = mout.backoff_sel_small(fine, coarse);
                 }
             } else {
-                let shifted = ch_shift | ((prefix as usize) << 4);
-                sel3 = shifted | left_hi;
-                out_sel = shifted | tile_q;
+                sel3 = (ch_shift >> 2) | ((prefix as usize) << 5) | left_hi;
+                out_sel = ch_shift | ((prefix as usize) << 7) | tile_q;
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
@@ -7176,7 +7175,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p
             };
             let p3 = if FUSED || CACHED {
-                unsafe { mix_cache.m3_base.add((prefix as usize) * 320) }
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 640) }
             } else {
                 unsafe {
                     self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 20)
@@ -7193,7 +7192,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m3_row = p3;
             }
             let mout_row = if FUSED || CACHED {
-                unsafe { mix_cache.mout_base.add((prefix as usize) * 64) }
+                unsafe { mix_cache.mout_base.add((prefix as usize) * 512) }
             } else {
                 unsafe {
                     self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 4)
@@ -7861,9 +7860,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe {
             use std::arch::aarch64::*;
             let p = self.mixer.row_ptr(self.mix_gate, 20);
-            let ch_shift = self.ch << 12;
-            let left_hi = (self.left_byte as usize) >> 4;
-            let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+            let ch_shift_m3 = self.ch << 13;
+            let ch_shift_out = self.ch << 15;
+            let left_hi = (self.left_byte as usize) >> 3;
+            let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
             FlatMixerCache {
                 pa: [
                     vld1q_s32(p),
@@ -7879,13 +7879,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 20),
+                    .add((ch_shift_m3 | left_hi) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 4),
+                    .add((ch_shift_out | tile_q) * 4),
                 uses2: std::ptr::null_mut(),
                 small_out_base: 0,
                 large_s2: 0,
@@ -7893,9 +7893,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         #[cfg(not(target_arch = "aarch64"))]
         unsafe {
-            let ch_shift = self.ch << 12;
-            let left_hi = (self.left_byte as usize) >> 4;
-            let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+            let ch_shift_m3 = self.ch << 13;
+            let ch_shift_out = self.ch << 15;
+            let left_hi = (self.left_byte as usize) >> 3;
+            let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
             FlatMixerCache {
                 pa: [0; 1],
                 m1_base: std::ptr::null_mut(),
@@ -7905,13 +7906,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 20),
+                    .add((ch_shift_m3 | left_hi) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 4),
+                    .add((ch_shift_out | tile_q) * 4),
                 uses2: std::ptr::null_mut(),
                 small_out_base: 0,
                 large_s2: 0,
@@ -7958,21 +7959,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vld1q_s32(p.add(16)),
                     ];
                 }
-                let ch_shift = self.ch << 12;
-                let left_hi = (self.left_byte as usize) >> 4;
-                let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+                let ch_shift_m3 = self.ch << 13;
+                let ch_shift_out = self.ch << 15;
+                let left_hi = (self.left_byte as usize) >> 3;
+                let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
                 cache.m3_base = self
                     .mixer3
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | left_hi) * 20);
+                    .add((ch_shift_m3 | left_hi) * 20);
                 cache.mout_base = self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift | tile_q) * 4);
+                    .add((ch_shift_out | tile_q) * 4);
                 cache.large_s2 = self
                     .mixer_pred
                     .as_mut()
@@ -8212,9 +8214,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_slots = unsafe { self.res_slots_ptr.add(res_base) };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 12;
-        let left_hi = (self.left_byte as usize) >> 4;
-        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let ch_shift = self.ch << 15;
+        let left_hi = (self.left_byte as usize) >> 3;
+        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
         let sel2_base = self.sel2_base;
         #[allow(unused_mut)]
         let mut ptrs = self.flat_table_ptrs::<SMALL>();
@@ -8302,9 +8304,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 12;
-        let left_hi = (self.left_byte as usize) >> 4;
-        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let ch_shift = self.ch << 15;
+        let left_hi = (self.left_byte as usize) >> 3;
+        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -8366,9 +8368,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 12;
-        let left_hi = (self.left_byte as usize) >> 4;
-        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let ch_shift = self.ch << 15;
+        let left_hi = (self.left_byte as usize) >> 3;
+        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -8639,9 +8641,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 12;
-        let left_hi = (self.left_byte as usize) >> 4;
-        let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
+        let ch_shift = self.ch << 15;
+        let left_hi = (self.left_byte as usize) >> 3;
+        let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
         let sel2_base = self.sel2_base;
         let ptrs = if self.small28 {
             self.flat_table_ptrs::<true>()
