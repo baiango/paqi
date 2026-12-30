@@ -4151,36 +4151,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             (l as i32 - u as i32).unsigned_abs() + (u as i32 - ul as i32).unsigned_abs()
         };
-        let act = match activity {
-            0..=3 => 0,
-            4..=11 => 1,
-            12..=31 => 2,
-            _ => 3,
-        };
-        let transfer_act = if activity == 0 {
-            0
-        } else {
-            (act + 1).min(3)
-        };
+        let act: usize = (activity > 3) as usize
+            + (activity > 11) as usize
+            + (activity > 31) as usize;
+        let act_plus = act + (act < 3) as usize;
+        let transfer_act: usize = act_plus * ((activity != 0) as usize);
         let dgrad = dv - dh;
-        let orient = if dgrad > 32 {
-            0u8
-        } else if dgrad > 0 {
-            1
-        } else if dgrad > -32 {
-            2
-        } else {
-            3
-        };
-        let plateau = if l != ll {
-            0u8
-        } else if ll != lll {
-            1
-        } else if lll != llll {
-            2
-        } else {
-            3
-        };
+        let orient: u8 = (dgrad <= 32) as u8
+            + (dgrad <= 0) as u8
+            + (dgrad <= -32) as u8;
+        let e0 = (l == ll) as u8;
+        let e1 = (ll == lll) as u8;
+        let e2 = (lll == llll) as u8;
+        let plateau: u8 = e0 + (e0 & e1) + (e0 & e1 & e2);
         if !SMALL {
             self.flat_med_ref = med as u8;
         }
