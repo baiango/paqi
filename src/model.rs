@@ -4449,7 +4449,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(not(target_arch = "aarch64"))]
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
-                        let bin3 = ((self.flat_tile_pred as u32 >> 4) & 15) as usize;
+                        let tile_b = (self.flat_tile_pred as usize) & 255;
+                        let bin3 = LEFT_RED_BIN[tile_b] as usize;
                         #[cfg(target_arch = "aarch64")]
                         let q7 = q >> 1;
                         #[cfg(not(target_arch = "aarch64"))]
