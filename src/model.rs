@@ -5632,7 +5632,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn prefetch_flat_group<const SMALL: bool, const EXTRA: bool, const EXT: bool>(
+    fn prefetch_flat_group<const SMALL: bool, const EXTRA: bool, const EXT: bool, const DECODE: bool>(
         &self,
         ps: u32,
         ptrs: &FlatTablePtrs,
@@ -5656,9 +5656,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pfg!(*ct.add(4), *self.dense_hashes.get_unchecked(4));
                 pfg!(*ct.add(5), *self.dense_hashes.get_unchecked(5));
             }
-            pfg!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
-            pfg!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
-            pfg!(*ptrs.ext.get_unchecked(2), *self.flat_ext_hashes.get_unchecked(2));
+            if SMALL || !DECODE {
+                pfg!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
+                pfg!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
+                pfg!(*ptrs.ext.get_unchecked(2), *self.flat_ext_hashes.get_unchecked(2));
+            }
             if EXTRA {
                 if SMALL {
                     pfg!(*ptrs.extra.get_unchecked(0), ptrs.extra_hash1);
@@ -5675,22 +5677,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         &self,
         bitpos: u32,
         parent_pb: u8,
-        pb0: u8,
-        pb1: u8,
+        p0: u32,
         ptrs: &FlatTablePtrs,
     ) {
         unsafe {
             // Direct ct0 has a distinct 512-byte row for every prefix, so
-            // its next two candidate lines always need prefetching.
+            // its next two candidate lines always need prefetching. The two
+            // children are adjacent prefixes: the even child's index has bit
+            // 8 clear, so the odd child is exactly +512 bytes away.
             let base0 = *ptrs.ct.as_ptr().add(0) as *const u16;
             let m0 = ptrs.mask0;
             let b0 = ptrs.direct_base;
-            crate::tables::prefetch_l1_ptr_nomem(
-                base0.add(((b0 | ((pb0 as u32) << 8)) & m0) as usize) as *const u32,
-            );
-            crate::tables::prefetch_l1_ptr_nomem(
-                base0.add(((b0 | ((pb1 as u32) << 8)) & m0) as usize) as *const u32,
-            );
+            let pb0 = (p0 & 255) as u32;
+            let idx0 = ((b0 | (pb0 << 8)) & m0) as usize;
+            let p0_ptr = base0.add(idx0) as *const u32;
+            crate::tables::prefetch_l1_ptr_nomem(p0_ptr);
+            crate::tables::prefetch_l1_ptr_nomem(p0_ptr.wrapping_add(128));
             // Top-tree labels (prefixes 1..31) all share the depth-0 group
             // already prefetched at byte start. The depth-5 group is loaded
             // early at bit 3; only the spare subtrees (r >= 28) can cross
@@ -5707,6 +5709,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if !sparse {
                 return;
             }
+            let pb1 = (pb0 | 1) as u8;
             let ps0 = *self.salts.get_unchecked(pb0 as usize);
             let ps1 = *self.salts.get_unchecked(pb1 as usize);
             let ct = ptrs.ct.as_ptr();
@@ -5731,9 +5734,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pfp!(*ct.add(4), *self.dense_hashes.get_unchecked(4));
                 pfp!(*ct.add(5), *self.dense_hashes.get_unchecked(5));
             }
-            pfp!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
-            pfp!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
-            pfp!(*ptrs.ext.get_unchecked(2), *self.flat_ext_hashes.get_unchecked(2));
+            if SMALL {
+                pfp!(*ptrs.ext.get_unchecked(0), *self.flat_ext_hashes.get_unchecked(0));
+                pfp!(*ptrs.ext.get_unchecked(1), *self.flat_ext_hashes.get_unchecked(1));
+                pfp!(*ptrs.ext.get_unchecked(2), *self.flat_ext_hashes.get_unchecked(2));
+            }
             if EXTRA {
                 if SMALL {
                     pfp!(*ptrs.extra.get_unchecked(0), ptrs.extra_hash1);
@@ -5771,7 +5776,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             let group = 1 + (r >> 2);
-            self.prefetch_flat_group::<SMALL, EXTRA, EXT>(group << 5, ptrs);
+            self.prefetch_flat_group::<SMALL, EXTRA, EXT, false>(group << 5, ptrs);
         } else {
             self.prefetch_flat_byte_all::<SMALL, EXTRA, EXT>(byte, ptrs);
         }
@@ -5836,15 +5841,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if CACHED {
             if bitpos == 3 && prefix >= 8 && prefix < 15 {
                 let group = 1 + (prefix - 8);
-                self.prefetch_flat_group::<SMALL, EXTRA, EXT>(group << 5, ptrs);
+                self.prefetch_flat_group::<SMALL, EXTRA, EXT, true>(group << 5, ptrs);
             }
             if bitpos < 7 {
                 let p0 = prefix << 1;
                 self.prefetch_flat_pair::<SMALL, EXTRA, EXT>(
                     bitpos + 1,
                     (prefix & 255) as u8,
-                    (p0 & 255) as u8,
-                    ((p0 | 1) & 255) as u8,
+                    p0,
                     ptrs,
                 );
             }
