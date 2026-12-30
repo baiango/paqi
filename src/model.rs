@@ -5267,9 +5267,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             mix_salt_first!(10, 0x1000_0067, key)
         }) & bm;
-            self.flat_ext_hashes[0] &= self.flat_ext_masks[0];
-            self.flat_ext_hashes[1] &= self.flat_ext_masks[1];
-            self.flat_ext_hashes[2] &= self.flat_ext_masks[2];
+            // big_mask is the minimum of all small-profile extension masks,
+            // so the & bm above already keeps each hash within its table.
         }
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
