@@ -2074,6 +2074,18 @@ const fn build_rm_tail_masks() -> [[u16; 8]; 9] {
 }
 static RM_TAIL_MASKS: [[u16; 8]; 9] = build_rm_tail_masks();
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn rm_ones_u16() -> std::arch::aarch64::uint16x8_t {
+    let v: std::arch::aarch64::uint16x8_t;
+    core::arch::asm!(
+        "movi {v:v}.8h, #1",
+        v = out(vreg) v,
+        options(nomem, nostack, preserves_flags)
+    );
+    v
+}
+
 #[inline(always)]
 fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
     #[cfg(target_arch = "aarch64")]
@@ -2094,7 +2106,11 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
             macro_rules! add_prefix {
                 ($count:expr, $sign:expr) => {{
                     let mut left = $count;
-                    let sign = vdupq_n_u16($sign);
+                    let sign = if SMALL {
+                        vdupq_n_u16($sign)
+                    } else {
+                        rm_ones_u16()
+                    };
                     let mut p = ptr;
                     while left >= 32 {
                         let v0: uint16x8_t;
@@ -2141,9 +2157,8 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
                     if left > 0 {
                         let mask =
                             vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(left * 8));
-                        let delta = vmulq_u16(mask, sign);
                         let v = vld1q_u16(p);
-                        vst1q_u16(p, vaddq_u16(v, delta));
+                        vst1q_u16(p, vaddq_u16(v, mask));
                     }
                 }};
             }
@@ -2155,7 +2170,21 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
                 let mut left = 256 - len;
                 let mut p = ptr.add(len);
                 if left > 8 {
-                    let sign = vdupq_n_u16(u16::MAX);
+                    let sign = if SMALL {
+                        vdupq_n_u16(u16::MAX)
+                    } else {
+                        rm_ones_u16()
+                    };
+                    macro_rules! rem_sign {
+                        ($v:expr) => {{
+                            let v = $v;
+                            if SMALL {
+                                vaddq_u16(v, sign)
+                            } else {
+                                vsubq_u16(v, sign)
+                            }
+                        }};
+                    }
                     while left >= 32 {
                         let v0: uint16x8_t;
                         let v1: uint16x8_t;
@@ -2173,10 +2202,10 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
                         vst1q_u16_x4(
                             p as *mut u16,
                             uint16x8x4_t(
-                                vaddq_u16(v0, sign),
-                                vaddq_u16(v1, sign),
-                                vaddq_u16(v2, sign),
-                                vaddq_u16(v3, sign),
+                                rem_sign!(v0),
+                                rem_sign!(v1),
+                                rem_sign!(v2),
+                                rem_sign!(v3),
                             ),
                         );
                         p = p.add(32);
@@ -2187,14 +2216,14 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
                         let p1 = p.add(8);
                         let v0 = vld1q_u16(p0);
                         let v1 = vld1q_u16(p1);
-                        vst1q_u16(p0, vaddq_u16(v0, sign));
-                        vst1q_u16(p1, vaddq_u16(v1, sign));
+                        vst1q_u16(p0, rem_sign!(v0));
+                        vst1q_u16(p1, rem_sign!(v1));
                         p = p.add(16);
                         left -= 16;
                     }
                     if left >= 8 {
                         let v = vld1q_u16(p);
-                        vst1q_u16(p, vaddq_u16(v, sign));
+                        vst1q_u16(p, rem_sign!(v));
                         p = p.add(8);
                         left -= 8;
                     }
