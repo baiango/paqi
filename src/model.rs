@@ -3774,7 +3774,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            if y < 20 || y == 24 {
+            if y < 20 || y == 24 || y == 32 {
                 let mut tx = 0usize;
                 while tx < cols {
                     let slot = tx * 3;
@@ -3801,7 +3801,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 4;
                 }
             }
-            if y < 20 || y == 25 || y == 27 || y == 35 {
+            if y < 20 || y == 23 || y == 25 || y == 27 || y == 35 {
                 let mut tx = 0usize;
                 while tx < cols {
                     let slot = tx * 3;
