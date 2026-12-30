@@ -3770,6 +3770,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn configure_layout(&mut self, width: usize, channels: usize, _channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
+        // RM rows keep u16 counts and are halved globally every flat_rm_half
+        // bytes. A row's channel residue (cq) is fixed, so it can receive at
+        // most ceil(H / channels) updates per cycle. After a halve its mass is
+        // at most 32767, so cap H at 32768 * channels to keep mass <= 65535.
+        self.flat_rm_half = self
+            .flat_rm_half
+            .min(32768u32.saturating_mul(channels.max(1) as u32));
         self.use_ext = !self.small28 && channels == 3;
         let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
         let slots = cols * 3;
