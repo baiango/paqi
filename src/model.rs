@@ -2489,6 +2489,34 @@ struct FlatTablePtrs {
     dense_h13: u32,
 }
 
+/// Load the first four cached mixer weight vectors into v4..v7 with one LD1.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_mixer_quad_v4(
+    p: *const i32,
+) -> (
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+) {
+    use std::arch::aarch64::*;
+    let a: int32x4_t;
+    let b: int32x4_t;
+    let c: int32x4_t;
+    let d: int32x4_t;
+    core::arch::asm!(
+        "ld1 {{v4.4s, v5.4s, v6.4s, v7.4s}}, [{p}]",
+        out("v4") a,
+        out("v5") b,
+        out("v6") c,
+        out("v7") d,
+        p = in(reg) p,
+        options(nostack, preserves_flags, readonly)
+    );
+    (a, b, c, d)
+}
+
 /// Cached large-path first mixer weight row across the eight fused bits.
 #[cfg(target_arch = "aarch64")]
 type FlatMixerRow24 = [std::arch::aarch64::int32x4_t; 5];
@@ -8133,18 +8161,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe {
             use std::arch::aarch64::*;
             let p = self.mixer.row_ptr(self.mix_gate, 20);
+            let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
             let ch_shift_m3 = self.ch << 13;
             let ch_shift_out = self.ch << 15;
             let left_hi = (self.left_byte as usize) >> 3;
             let tile_q = ((self.flat_tile_pred as usize) >> 1) & 127;
             FlatMixerCache {
-                pa: [
-                    vld1q_s32(p),
-                    vld1q_s32(p.add(4)),
-                    vld1q_s32(p.add(8)),
-                    vld1q_s32(p.add(12)),
-                    vld1q_s32(p.add(16)),
-                ],
+                pa: [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))],
                 m1_base: std::ptr::null_mut(),
                 m2_row: std::ptr::null_mut(),
                 m3_base: self
@@ -8224,13 +8247,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 {
                     use std::arch::aarch64::*;
                     let p = self.mixer.row_ptr(self.mix_gate, 20);
-                    cache.pa = [
-                        vld1q_s32(p),
-                        vld1q_s32(p.add(4)),
-                        vld1q_s32(p.add(8)),
-                        vld1q_s32(p.add(12)),
-                        vld1q_s32(p.add(16)),
-                    ];
+                    let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
+                    cache.pa = [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))];
                 }
                 let ch_shift_m3 = self.ch << 13;
                 let ch_shift_out = self.ch << 15;
@@ -8444,10 +8462,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe {
             use std::arch::aarch64::*;
             let p = self.mixer.row_ptr_mut(self.mix_gate, 20);
-            vst1q_s32(p, cache.pa[0]);
-            vst1q_s32(p.add(4), cache.pa[1]);
-            vst1q_s32(p.add(8), cache.pa[2]);
-            vst1q_s32(p.add(12), cache.pa[3]);
+            vst1q_s32_x4(
+                p,
+                int32x4x4_t(cache.pa[0], cache.pa[1], cache.pa[2], cache.pa[3]),
+            );
             vst1q_s32(p.add(16), cache.pa[4]);
         }
         #[cfg(not(target_arch = "aarch64"))]
