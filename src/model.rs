@@ -2043,20 +2043,25 @@ fn tile14_chol_solve<const NF: usize>(
             i -= 1;
             let mut sum = (*yp.add(i) as i128) << TILE14_CHOL_SHIFT;
             let mut k = i + 1;
+            let mut idx = (k * (k + 1)) / 2 + i;
             while k + 4 <= NF {
-                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
-                    * (*wvp.add(k) as i128);
-                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 1) + i) as i128)
-                    * (*wvp.add(k + 1) as i128);
-                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 2) + i) as i128)
-                    * (*wvp.add(k + 2) as i128);
-                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k + 3) + i) as i128)
-                    * (*wvp.add(k + 3) as i128);
+                let a0 = *cp.add(idx);
+                let idx1 = idx + k + 1;
+                let a1 = *cp.add(idx1);
+                let idx2 = idx1 + k + 2;
+                let a2 = *cp.add(idx2);
+                let idx3 = idx2 + k + 3;
+                let a3 = *cp.add(idx3);
+                idx = idx3 + k + 4;
+                sum -= (a0 as i128) * (*wvp.add(k) as i128);
+                sum -= (a1 as i128) * (*wvp.add(k + 1) as i128);
+                sum -= (a2 as i128) * (*wvp.add(k + 2) as i128);
+                sum -= (a3 as i128) * (*wvp.add(k + 3) as i128);
                 k += 4;
             }
             while k < NF {
-                sum -= (*cp.add(*TILE14_CHOL_OFF.get_unchecked(k) + i) as i128)
-                    * (*wvp.add(k) as i128);
+                sum -= (*cp.add(idx) as i128) * (*wvp.add(k) as i128);
+                idx += k + 1;
                 k += 1;
             }
             *wvp.add(i) = tile14_div_round(sum, *invp.add(i));
