@@ -3029,10 +3029,10 @@ pub struct Model<
     flat_plateau: u8,
     flat_dep: u8,
     flat_tile_pred: u8,
-    flat_right_pred: i32,
-    flat_right2_pred: i32,
-    flat_left2_pred: i32,
-    flat_raw_up: i32,
+    flat_right2_pred: u8,
+    flat_left2_pred: u8,
+    flat_raw_up: u8,
+    _flat_pred_pad: [u8; 15],
     pd_ctx_a: u32,
     ctx_pred_a: Compact16,
     pd_idx_a: usize,
@@ -3300,10 +3300,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_plateau: 0,
             flat_dep: 0,
             flat_tile_pred: 0,
-            flat_right_pred: 0,
             flat_right2_pred: 0,
             flat_left2_pred: 0,
             flat_raw_up: 0,
+            _flat_pred_pad: [0; 15],
             pd_ctx_a: 0,
             ctx_pred_a,
             pd_idx_a: 0,
@@ -4541,9 +4541,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let mass = (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF));
                     let pbyte = if a >= 8 {
                         match a {
-                            8 => self.flat_right2_pred,
-                            9 => self.flat_left2_pred,
-                            _ => self.flat_raw_up,
+                            8 => self.flat_right2_pred as i32,
+                            9 => self.flat_left2_pred as i32,
+                            _ => self.flat_raw_up as i32,
                         }
                     } else if a == 6 || a == 7 {
                         self.flat_tile_pred as i32
@@ -5924,8 +5924,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let right2 = pred(d[3]);
                     self.flat_tile_pred = own as u8;
                     right_pred_val = right;
-                    self.flat_right2_pred = right2;
-                    self.flat_left2_pred = left2;
+                    self.flat_right2_pred = right2 as u8;
+                    self.flat_left2_pred = left2 as u8;
                 } else {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
@@ -5973,8 +5973,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         left
                     };
                     right_pred_val = right as i32;
-                    self.flat_right2_pred = right2 as i32;
-                    self.flat_left2_pred = left2 as i32;
+                    self.flat_right2_pred = right2 as u8;
+                    self.flat_left2_pred = left2 as u8;
                 }
                 }
                 self.tile14_cur_t = l32;
@@ -5983,8 +5983,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 self.flat_tile_pred = l32 as u8;
                 right_pred_val = l32;
-                self.flat_right2_pred = l32;
-                self.flat_left2_pred = l32;
+                self.flat_right2_pred = l32 as u8;
+                self.flat_left2_pred = l32 as u8;
                 self.tile14_cur_nf = 0;
             }
         }
@@ -6027,17 +6027,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             };
             if c == 0 {
-                self.flat_raw_up = u as i32;
+                self.flat_raw_up = u as u8;
                 self.pd_ctx_a = rd(3, -1, 0) as u32 & 255;
             } else if c == 1 {
                 let c0 = pc_cur as i32;
                 let ru = (sc.u & 255) as i32;
-                self.flat_raw_up = flat_b(ru - c0);
+                self.flat_raw_up = flat_b(ru - c0) as u8;
                 self.pd_ctx_a = flat_b(rd(3, -1, 1) - c0) as u32 & 255;
             } else {
                 let c0 = pc_cur as i32;
                 let bu = ((sc.u >> 16) & 255) as i32;
-                self.flat_raw_up = flat_b(bu - c0);
+                self.flat_raw_up = flat_b(bu - c0) as u8;
                 self.pd_ctx_a = flat_b(rd(3, -1, 2) - c0) as u32 & 255;
             }
         }
@@ -6247,7 +6247,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
             let tile = self.flat_tile_pred as usize;
-            let raw_hi = (((self.flat_raw_up as usize) & 255) >= 192) as usize;
+            let raw_hi = ((self.flat_raw_up as usize) >= 192) as usize;
             let tile_bin = LEFT_RED_BIN[tile] as usize;
             self.mix_gate =
                 ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);
