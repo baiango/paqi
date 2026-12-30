@@ -2176,7 +2176,24 @@ const fn build_flat_rm_q_pair() -> [u8; 512] {
     }
     t
 }
-static FLAT_RM_Q_PAIR: [u8; 512] = build_flat_rm_q_pair();
+const fn build_flat_rm_q7() -> [u16; 256] {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (FLAT_RM_Q[i] as u16) << 6;
+        i += 1;
+    }
+    t
+}
+#[repr(C)]
+struct FlatRmQTables {
+    pair: [u8; 512],
+    q7: [u16; 256],
+}
+static FLAT_RM_Q_TABLES: FlatRmQTables = FlatRmQTables {
+    pair: build_flat_rm_q_pair(),
+    q7: build_flat_rm_q7(),
+};
 
 const fn build_rm_tail_masks() -> [[u16; 8]; 9] {
     let mut out = [[0u16; 8]; 9];
@@ -3548,7 +3565,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             solve_mask,
             left_red_bin_ptr: LEFT_RED_BIN.as_ptr(),
             flat_rm_q_ptr: FLAT_RM_Q.as_ptr(),
-            flat_rm_q_pair_ptr: FLAT_RM_Q_PAIR.as_ptr(),
+            flat_rm_q_pair_ptr: FLAT_RM_Q_TABLES.pair.as_ptr(),
             flat_salt_premul: FLAT_SALT_PREMUL,
         }
     }
@@ -4601,9 +4618,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     .min(255) as u8;
             }
             #[cfg(target_arch = "aarch64")]
-            let qbase = unsafe {
+            let (qbase, q7base) = unsafe {
                 let extra_off = ((self.flat_res_pbyte as usize) & 0x80) << 1;
-                self.flat_rm_q_pair_ptr.add(extra_off)
+                let p = self.flat_rm_q_pair_ptr;
+                (p.add(extra_off), p.add(512) as *const u16)
             };
             let left_bin_ptr = self.left_red_bin_ptr;
             let cq = c & 3;
@@ -4626,25 +4644,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
                     #[cfg(target_arch = "aarch64")]
-                    let q = *qbase.add(eavg) as usize;
-                    #[cfg(not(target_arch = "aarch64"))]
-                    let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
                         let tile_b = self.flat_tile_pred as usize;
                         let bin3 = *left_bin_ptr.add(tile_b) as usize;
-                        #[cfg(target_arch = "aarch64")]
-                        let q7 = q >> 1;
-                        #[cfg(not(target_arch = "aarch64"))]
-                        let q7 = q;
-                        (q7 << 6) | (bin3 << 2)
+                        (*q7base.add(eavg) as usize) | (bin3 << 2)
                     } else {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            let sb = *sbs.get_unchecked(a) as usize;
-                            (q << 4) | sb
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
+                        let q = *qbase.add(eavg) as usize;
+                        let sb = *sbs.get_unchecked(a) as usize;
+                        (q << 4) | sb
+                    };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let h = {
+                        let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
+                        if a == 7 {
+                            let tile_b = self.flat_tile_pred as usize;
+                            let bin3 = *left_bin_ptr.add(tile_b) as usize;
+                            (q << 6) | (bin3 << 2)
+                        } else {
                             let p = (*prev_ch.add(a) as i8).unsigned_abs() as usize;
                             let mut bin = (p * 2 > eavg) as usize
                                 + (p > eavg) as usize
