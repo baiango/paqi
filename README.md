@@ -186,27 +186,41 @@ images (constant, row-run, ramp or integer-plane payloads) use compact kinds
   for small images, six dense slots plus extended and extra tables for large
   images.
 * **Per-tile linear predictor:** causal 32-column tiles fitted from
-  already-decoded rows with a sliding weighted Gram window and Cholesky solve
-  (14 rows for the small profile, 9 for large). Feature widths are 18/21/26
-  for red/green/blue, with chroma neighbour-tile pooling and wrapping integer
-  feature arithmetic.
+  already-decoded rows with a sliding weighted Gram window (14 rows for the
+  small profile, 9 for large). Feature widths are 18/21/26 for
+  red/green/blue, with chroma neighbour-tile pooling and wrapping integer
+  feature arithmetic. Small-profile solves run on amortized 4-row
+  red/green and 8-row blue cadences; large-profile solves stagger red/green
+  columns by row parity and blue every fourth row. The Gram matrix and RHS
+  use exact wrapping integer accumulation (ridge 40 small / 8 large), then a
+  deterministic fixed-point Cholesky solve:
+  - Cholesky factors `L` are stored in Q49 `i64`; products use the high 64
+    bits of signed 128-bit multiplication (Q34) accumulated in `i64`.
+  - Pivots use a rounded integer square root (`u128::isqrt` plus one Newton
+    refinement) with an explicit Q49 minimum-pivot fallback; each diagonal
+    reciprocal is computed once with exact integer Newton refinement and
+    reused for fixed-point multiply/shift division.
+  - Forward/back substitution uses Q40 in `i128` with a cold wide fallback
+    for rare `i64` overflow; weights are scaled, rounded half-away-from-zero,
+    and clamped to ±8192 as `i32`. Default weights use exact integer shifts.
+    No f64/f32 arithmetic remains in the tile predictor, so its output is
+    platform-independent.
 * **Residual/CDF banks:** 8 residual maps in the small profile and 11 on large
   RGB streams, grouped around the predictors and tile/nearest references.
   Each map uses adaptive CDF rows with mass/upper summaries, wrapped-prefix
   tail rows, logical row-zero/row-base state, and routed update schedules
   (half-rate and phase-shifted 3/8-rate subsets).
 * **Mixers:** three logistic mixers plus an output mixer. The small profile
-  uses width-16 mixers and a width-5 output mixer; the large profile uses
-  width-24 mixers and a width-8 output mixer. Gates depend on channel, bit
+  uses width-8 mixers and a width-5 output mixer; the large profile uses
+  width-24 mixers and a width-4 output mixer. Gates depend on channel, bit
   position, local activity, tile prediction, residual state and route state,
   with per-gate adaptive learning-rate schedules.
 * **Counters and implementation:** compact 16-bit counters with adaptive
   schedules and NEON-vectorized updates/gathers, branchless mixer and
   arithmetic-coder paths, deferred byte-probability encoding, fused per-byte
   encode/decode paths, cached per-byte table/mixer/RM state, and low-clobber
-  prefetch hints. Coding arithmetic is integer; the tile solve uses
-  deterministic integer fixed-point Cholesky before rounding to integer
-  weights.
+  prefetch hints. All coding and predictor arithmetic is integer, including
+  the fixed-point tile Cholesky solve described above.
 
 ### JPEG coefficient transcoder
 
