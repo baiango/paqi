@@ -138,13 +138,16 @@ BG88 919,274 B. The VN4 target budget is 5,040,492 B (3,374 B margin); Kodak24
 remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
 
 All timings below were measured single-threaded, one core per image on an
-Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings were
-measured at commit `366938d`; paq8px timings are representative single-image
-measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`) from the same
-host, while its total archive sizes are from the recorded full-suite reference
-run. JXL, EMMA, WebP and PNG timings are recorded reference runs. PNG uses
-Pillow `compress_level=6`; WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL
-uses `cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
+Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings in the
+Kodak24/VN4 tables were measured at commit `366938d`; the screenshot table was
+measured fresh at commit `9df9462`. paq8px timings are representative
+single-image measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`,
+and the screenshot for its `-8S` row); its full-suite archive sizes for
+Kodak24/VN4 are from the recorded reference run. EMMA, JXL, WebP and PNG
+timings in the Kodak24/VN4 tables are recorded reference runs; the screenshot
+rows were measured fresh on the same host. PNG uses Pillow `compress_level=6`;
+WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
+`cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
 
 Corpus and comparison references:
 - The VN4 corpus consists of four 1600×900 RGBA visual-novel backgrounds
@@ -180,6 +183,24 @@ Corpus and comparison references:
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
 | PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
+
+### Screenshot — 2560×1440 (Minecraft)
+
+Measured at commit `9df9462` on `Screenshot 2026-12-23 at 23.20.50.png`
+(2560×1440 opaque RGBA; original file 2,117,839 B). Because its alpha channel
+is constant 255, all codecs were compared on the same decoded RGB pixels
+(alpha removed), consistent with the other tables; the PNG row is Pillow
+`compress_level=6` of those RGB pixels. PAQI on the original RGBA input
+produces 526,075 B (4.77 s encode / 5.17 s decode), both pixel-exact.
+
+| codec | total bytes | encode / image | decode / image |
+| --- | ---: | ---: | ---: |
+| paq8px v218 `-8S` | 331,885 | ~445 s | ~443 s |
+| **PAQI** | **449,848** | **3.11 s** | **3.57 s** |
+| EMMA | 530,075 | 29.2 s | 25.6 s |
+| JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
+| WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
+| PNG | 1,465,224 | 0.093 s | 0.023 s |
 
 Encoding and decoding are single-threaded, one core per image. The image
 format is fixed to the flat-top5 profile: there is no level or profile switch.
