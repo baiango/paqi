@@ -1772,11 +1772,10 @@ fn tile14_make_recip(den: i64) -> (u64, u32) {
         q1 -= 1;
         p95 -= nd;
     }
+    let rem95 = target95 - p95;
     let r0 = q1 << 32;
-    let p = (r0 as u128) * nd;
-    let err = (1u128 << 127) - p;
-    let e_hi = (err >> 64) as u64;
-    let e_lo = err as u64;
+    let e_hi = (rem95 >> 32) as u64;
+    let e_lo = (rem95 as u64) << 32;
     let p_lo = (r0 as u128) * (e_lo as u128);
     let q = (r0 as u128) * (e_hi as u128);
     let mut r = r0 + (((q + (p_lo >> 64)) >> 63) as u64);
@@ -1821,18 +1820,24 @@ fn tile14_div_round(num: i128, rec: (u64, u32)) -> i64 {
     let lowp = (n as u64 as u128) * r;
     let p = ((n >> 64) as u64 as u128) * r + (lowp >> 64);
     let s = rec.1;
-    let q = ((p + ((1u128) << (s - 1))) >> s) as u64 as i64;
+    let lo = p as u64;
+    let hi = (p >> 64) as u64;
+    let half = 1u64 << (s - 1);
+    let (l2, carry) = lo.overflowing_add(half);
+    let hi = hi.wrapping_add(carry as u64);
+    let q = ((l2 >> s) | (hi << (64 - s))) as i64;
     if neg { -q } else { q }
 }
 
 #[inline(always)]
 fn tile14_isqrt_u64(s: u64) -> u64 {
+    debug_assert!(s <= i64::MAX as u64);
     let mut x = (s as f64).sqrt() as u64;
-    if (x as u128) * (x as u128) > s as u128 {
+    if x.wrapping_mul(x) > s {
         x -= 1;
     } else {
         let n = x + 1;
-        if (n as u128) * (n as u128) <= s as u128 {
+        if n.wrapping_mul(n) <= s {
             x = n;
         }
     }
