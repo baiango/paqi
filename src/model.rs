@@ -5716,7 +5716,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ext = EXT;
         let tblp = tblp;
         let tbl = tbl;
-        if CACHED {
+        if CACHED && !SMALL {
             if bitpos == 3 && prefix >= 8 && prefix < 15 {
                 let group = 1 + (prefix - 8);
                 self.prefetch_flat_group::<SMALL, EXTRA, EXT>(group << 5, ptrs);
