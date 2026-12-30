@@ -781,6 +781,7 @@ impl Mixer {
         squash: &'static [i16; 4096],
         squash_ctr: *const i16,
         gate_ctr: *const i16,
+        l3_clamp: *const i16,
         s2: u32,
         pa_cache: &mut Row24Cache,
         dec: &mut crate::arith::Decoder<'_>,
@@ -862,7 +863,8 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
-                xout0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-448, 448), xout0);
+                let l3 = *l3_clamp.offset(((3 * l0 + l1 - l2) / 2) as isize) as i32;
+                xout0 = vsetq_lane_s32::<3>(l3, xout0);
                 let wout0 = vld1q_s32(pout);
                 let acc = dot4_n32_wide(wout0, xout0);
                 let sums = pair_sum_dup_s64(acc);
@@ -885,7 +887,8 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
-                xout0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-640, 640), xout0);
+                let l3 = *l3_clamp.offset(((3 * l0 + l1 - l2) / 2) as isize) as i32;
+                xout0 = vsetq_lane_s32::<3>(l3, xout0);
                 let wout0 = vld1q_s32(pout);
                 let acc = dot4_n32_wide(wout0, xout0);
                 let sums = pair_sum_dup_s64(acc);
@@ -946,7 +949,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = (pa_cache, squash_ctr, gate_ctr);
+            let _ = (pa_cache, squash_ctr, gate_ctr, l3_clamp);
             let mut dota = 0i64;
             let mut dotb = 0i64;
             let mut dotc = 0i64;

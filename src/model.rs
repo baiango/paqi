@@ -2896,6 +2896,8 @@ pub struct Model<
     stretch_padded: &'static [i16; 4097],
     flat_squash_center: *const i16,
     flat_gate_logit_center: *const i16,
+    flat_l3_448_center: *const i16,
+    flat_l3_640_center: *const i16,
     layout_channels: u8,
     layout_width: usize,
     cur_x: u32,
@@ -3157,6 +3159,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 std::sync::LazyLock::force(&crate::tables::FLAT_GATE_LOGIT)
                     .as_ptr()
                     .add(2048)
+            },
+            flat_l3_448_center: unsafe {
+                crate::tables::FLAT_L3_CLAMP
+                    .as_ptr()
+                    .add((-crate::tables::FLAT_L3_MIN) as usize)
+            },
+            flat_l3_640_center: unsafe {
+                crate::tables::FLAT_L3_CLAMP
+                    .as_ptr()
+                    .add(crate::tables::FLAT_L3_LEN + (-crate::tables::FLAT_L3_MIN) as usize)
             },
             layout_channels: 0,
             layout_width: 0,
@@ -7178,6 +7190,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..20usize) };
             if CACHED {
                 let s2 = mix_cache.large_s2;
+                let l3_clamp = if BP >= 4 {
+                    self.flat_l3_448_center
+                } else {
+                    self.flat_l3_640_center
+                };
                 let bit = Mixer::decode_update_three_n24_n8::<BP, EXT>(
                     p1,
                     p2,
@@ -7188,6 +7205,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     squash,
                     self.flat_squash_center,
                     self.flat_gate_logit_center,
+                    l3_clamp,
                     s2,
                     &mut mix_cache.pa,
                     unsafe { dec.unwrap_unchecked() },
