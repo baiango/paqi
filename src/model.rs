@@ -6172,10 +6172,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let gidx = LEFT_RED_BIN[raw_l] as usize;
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
-            let tile = self.flat_tile_pred as usize;
-            let band = (((res >> 4) & 15) << 3) | ((tile >> 5) & 7);
-            let pred_hi = ((self.flat_raw_up as usize) & 0x80) << 5;
-            self.mix_gate = ((grp << 7) | band) | pred_hi;
+            let tile = (self.flat_tile_pred as usize) & 255;
+            let raw_hi = ((self.flat_raw_up as usize) >> 7) & 1;
+            let tile_bin = LEFT_RED_BIN[tile] as usize;
+            self.mix_gate =
+                ((((grp * 16 + ((res >> 4) & 15)) * 9 + tile_bin) << 1) | raw_hi);
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
