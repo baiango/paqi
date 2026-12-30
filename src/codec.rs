@@ -1798,11 +1798,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<0, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            let byte = if SMALL {
-                model.decode_flat_full_byte::<SMALL, EXT, false>(dec)
-            } else {
-                model.decode_flat_full_byte_outlined::<SMALL, EXT, false>(dec)
-            };
+            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, false>(dec);
             model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
             unsafe {
                 *samples.add(px) = byte as u16;
@@ -1810,11 +1806,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            let byte = if SMALL {
-                model.decode_flat_full_byte::<SMALL, EXT, true>(dec)
-            } else {
-                model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec)
-            };
+            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec);
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             unsafe {
                 *samples.add(px + 1) = byte as u16;
@@ -1822,11 +1814,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            let byte = if SMALL {
-                model.decode_flat_full_byte::<SMALL, EXT, true>(dec)
-            } else {
-                model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec)
-            };
+            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec);
             model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
             unsafe {
                 *samples.add(px + 2) = byte as u16;
