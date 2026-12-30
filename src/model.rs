@@ -5222,7 +5222,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
                 };
-                h8 = mix_salt_first!(1, 0xDDDD_EEEE, (q << 8) | raw_l);
+                let key8 = if c == 1 {
+                    ((q << 8) | raw_l) | ((pc_left >> 5) << 12)
+                } else {
+                    (q << 8) | raw_l
+                };
+                h8 = mix_salt_first!(1, 0xDDDD_EEEE, key8);
             } else {
                 // Quantised source-domain colour neighbourhood of the
                 // up-right sample, giving red a cross-channel neighbour
@@ -5304,7 +5309,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1);
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
-                h4 = mix_salt_first!(0, 0, (pc_cur << 8) | l);
+                h4 = mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l);
             }
         }
         let has_prev2 = c > 1;
