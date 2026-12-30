@@ -863,7 +863,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
-                let l3 = *l3_clamp.offset(((3 * l0 + l1 - l2) / 2) as isize) as i32;
+                let l3 = *l3_clamp.offset((3 * l0 + l1 - l2) as isize) as i32;
                 xout0 = vsetq_lane_s32::<3>(l3, xout0);
                 let wout0 = vld1q_s32(pout);
                 let acc = dot4_n32_wide(wout0, xout0);
@@ -887,7 +887,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
                 xout0 = vsetq_lane_s32::<1>(l1, xout0);
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
-                let l3 = *l3_clamp.offset(((3 * l0 + l1 - l2) / 2) as isize) as i32;
+                let l3 = *l3_clamp.offset((3 * l0 + l1 - l2) as isize) as i32;
                 xout0 = vsetq_lane_s32::<3>(l3, xout0);
                 let wout0 = vld1q_s32(pout);
                 let acc = dot4_n32_wide(wout0, xout0);

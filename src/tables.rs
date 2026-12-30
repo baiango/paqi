@@ -97,13 +97,13 @@ pub static FLAT_STRETCH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_stretc
 pub static FLAT_STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_flat_stretch_padded);
 pub static FLAT_GATE_LOGIT: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_gate_logit);
 
-pub(crate) const FLAT_L3_MIN: i32 = -5117;
-pub(crate) const FLAT_L3_LEN: usize = 10235;
+pub(crate) const FLAT_L3_MIN: i32 = -10235;
+pub(crate) const FLAT_L3_LEN: usize = 20471;
 const fn build_flat_l3_clamp() -> [i16; 2 * FLAT_L3_LEN] {
     let mut t = [0i16; 2 * FLAT_L3_LEN];
     let mut i = 0usize;
     while i < FLAT_L3_LEN {
-        let x = FLAT_L3_MIN + i as i32;
+        let x = (FLAT_L3_MIN + i as i32) / 2;
         let c448 = if x < -448 {
             -448
         } else if x > 448 {
