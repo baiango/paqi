@@ -4481,7 +4481,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let map_base = cdf_cq.add($rowoff * FLAT_RM_ROW);
                     let row = map_base.add(h * FLAT_RM_ROW);
-                    let mass = (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32;
+                    let mass = (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF));
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred,
@@ -4498,34 +4498,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (row as usize, mass, pbyte as u8)
                 }};
             }
+            // Masses fit in 16 bits and every writer keeps the upper half
+            // of each u32 entry zero, so store only the low half with STRH
+            // instead of masking each sum to 16 bits and storing full words.
             #[cfg(target_arch = "aarch64")]
             macro_rules! rm_pair {
-                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $woff:expr, $hoff:expr) => {{
+                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $wi0:expr, $hoff:expr) => {{
                     let (r0, m0, p0) = rm_calc!($a0, $o0);
                     let (r1, m1, p1) = rm_calc!($a1, $o1);
                     store_pair_x!(bases_p, $xoff, r0, r1);
-                    store_pair_w!(masses_p, $woff, m0, m1);
+                    let mp = masses_p as *mut u16;
+                    *mp.add($wi0 * 2) = m0;
+                    *mp.add(($wi0 + 1) * 2) = m1;
                     store_pair_h!(preds_p, $hoff, p0, p1);
                 }};
             }
             #[cfg(target_arch = "aarch64")]
             macro_rules! rm_pair_tail {
-                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $woff:expr) => {{
+                ($n0:expr, $a0:expr, $o0:expr, $n1:expr, $a1:expr, $o1:expr, $xoff:expr, $wi0:expr) => {{
                     let (r0, m0, p0) = rm_calc!($a0, $o0);
                     let (r1, m1, p1) = rm_calc!($a1, $o1);
                     store_pair_x!(bases_p, $xoff, r0, r1);
-                    store_pair_w!(masses_p, $woff, m0, m1);
+                    let mp = masses_p as *mut u16;
+                    *mp.add($wi0 * 2) = m0;
+                    *mp.add(($wi0 + 1) * 2) = m1;
                     *preds_p.add($n0) = p0;
                     *preds_p.add($n1) = p1;
                 }};
             }
             #[cfg(target_arch = "aarch64")]
             {
-                rm_pair!(0, 0, 0, 1, 1, 2048, "256", "0", "0");
-                rm_pair!(2, 2, 4096, 3, 3, 6144, "272", "8", "2");
-                rm_pair!(4, 4, 8192, 5, 5, 10240, "288", "16", "4");
-                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "312", "28");
-                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "328", "36");
+                rm_pair!(0, 0, 0, 1, 1, 2048, "256", 0, "0");
+                rm_pair!(2, 2, 4096, 3, 3, 6144, "272", 2, "2");
+                rm_pair!(4, 4, 8192, 5, 5, 10240, "288", 4, "4");
+                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "312", 7);
+                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "328", 9);
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -4533,7 +4540,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ($new:expr, $a:expr, $rowoff:expr) => {{
                         let (r, m, p) = rm_calc!($a, $rowoff);
                         *bases_p.add(32 + $new) = r;
-                        *masses_p.add($new) = m;
+                        *masses_p.add($new) = m as u32;
                         *preds_p.add($new) = p;
                     }};
                 }
