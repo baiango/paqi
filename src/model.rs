@@ -4365,36 +4365,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     store_pair_x!(bases_p, $xoff, r0, r1);
                     store_pair_w!(masses_p, $woff, m0, m1);
                     store_pair_w!(preds_p, $woff, p0 as u32, p1 as u32);
-                    *preds8_p.add($a0) = p0 as u8;
-                    *preds8_p.add($a1) = p1 as u8;
+                    if $a0 >= 4 {
+                        *preds8_p.add($a0) = p0 as u8;
+                        *preds8_p.add($a1) = p1 as u8;
+                    }
                 }};
             }
             #[cfg(target_arch = "aarch64")]
             macro_rules! rm_setup_a {
-                ($new:expr, $a:expr) => {{
+                ($new:expr, $a:expr, $store8:literal) => {{
                     let (r, m, p) = rm_calc!($new, $a);
                     *bases_p.add(32 + $new) = r;
                     *masses_p.add($new) = m;
                     *preds_p.add($new) = p;
-                    if SMALL {
+                    if SMALL && $store8 {
                         *preds8_p.add($a) = p as u8;
                     }
                 }};
             }
             #[cfg(target_arch = "aarch64")]
             if SMALL {
+                let packed_head = std::ptr::read_unaligned(
+                    std::ptr::addr_of!(self.pred_bytes) as *const u32,
+                );
+                std::ptr::write_unaligned(preds8_p as *mut u32, packed_head);
                 rm_pair_small!(0, 0, 1, 1, "256", "0");
-                rm_setup_a!(2, 2);
+                rm_setup_a!(2, 2, false);
                 rm_pair_small!(4, 4, 5, 6, "288", "16");
             } else {
-                rm_setup_a!(0, 0);
-                rm_setup_a!(1, 1);
-                rm_setup_a!(2, 2);
-                rm_setup_a!(3, 3);
-                rm_setup_a!(4, 4);
-                rm_setup_a!(5, 5);
-                rm_setup_a!(6, 6);
-                rm_setup_a!(7, 7);
+                rm_setup_a!(0, 0, true);
+                rm_setup_a!(1, 1, true);
+                rm_setup_a!(2, 2, true);
+                rm_setup_a!(3, 3, true);
+                rm_setup_a!(4, 4, true);
+                rm_setup_a!(5, 5, true);
+                rm_setup_a!(6, 6, true);
+                rm_setup_a!(7, 7, true);
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
