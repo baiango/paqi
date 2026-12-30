@@ -2934,8 +2934,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             table_bits
                 .iter()
+                .enumerate()
                 .take(6)
-                .map(|&b| Compact16::new_sched((b.min(cap) + 1).min(24), sched))
+                .map(|(i, &b)| {
+                    let bits = (b.min(cap) + 1).min(24);
+                    let bits = if i == 5 { bits + 1 } else { bits };
+                    Compact16::new_sched(bits.min(25), sched)
+                })
                 .collect()
         };
         let mut flat_masks = [0u32; N_MODELS_V11];

@@ -173,7 +173,7 @@ impl Compact16 {
     }
 
     pub fn new_sched(bits: u32, sched: &'static [u8; 16]) -> Self {
-        let bits = bits.clamp(8, 24);
+        let bits = bits.clamp(8, 25);
         let size = 1usize << bits;
         let mut slots: Vec<u16> = Vec::with_capacity(size);
         unsafe {
