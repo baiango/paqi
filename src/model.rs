@@ -2257,22 +2257,16 @@ struct FlatTablePtrs {
     ct: [*mut u16; 6],
     ext: [*mut u16; 3],
     extra: [*mut u16; 3],
-    c5: *mut u16,
     ctxa: *mut u16,
     direct_base: u32,
     mask0: u32,
-    ctx5_hash: u32,
     extra_hash1: u32,
-    #[cfg(target_arch = "aarch64")]
-    dense_small: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     flat_ext_hashes_v: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     dense_large_v: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
     dense_h13: u32,
-    #[cfg(target_arch = "aarch64")]
-    preds8_v: std::arch::aarch64::uint8x16_t,
 }
 
 /// Cached large-path first mixer weight row across the eight fused bits.
@@ -2516,10 +2510,9 @@ pub(crate) unsafe fn flat_rm_large_advance(
 /// Per-byte context indices carried in locals across the fused bit steps.
 #[derive(Clone, Copy)]
 struct FlatBitState {
-    idx: [u32; 8],
+    idx: [u32; 6],
     ext_idx: [u32; 4],
-    extra_idx: [u32; 4],
-    ctx5_idx: usize,
+    extra_idx: [u32; 3],
 }
 
 pub struct Model<
@@ -2560,7 +2553,6 @@ pub struct Model<
     tile14_row_cnt: Vec<u8>,
     flat_ct: Option<Vec<Compact16>>,
     flat_ext16: Option<Vec<Compact16>>,
-    flat_c5_16: Option<Compact16>,
     flat_masks: [u32; N_MODELS_V11],
     flat_ext_masks: [u32; 4],
     flat_bin_table: &'static [u8; 512],
@@ -2582,8 +2574,6 @@ pub struct Model<
     m2_row: *mut i32,
     m3_row: *mut i32,
     mout_row: *mut i32,
-    c5_slots_ptr: *const u16,
-    c5_slots_mut: *mut u16,
     ctx_a_slots_ptr: *const u16,
     ctx_a_slots_mut: *mut u16,
     res_slots_ptr: *mut u32,
@@ -2592,8 +2582,6 @@ pub struct Model<
     flat_res_idx: usize,
     flat_res_base: usize,
     flat_res: Option<CounterTable>,
-    flat_ctx5_hash: u32,
-    flat_ctx5_idx: usize,
     flat_rm_half: u32,
     flat_rm_cdf: Vec<u16>,
     flat_rm_base: [usize; 16],
@@ -2612,7 +2600,7 @@ pub struct Model<
     extra_ct: Vec<Compact16>,
     extra_masks: [u32; 4],
     extra_hashes: [u32; 4],
-    extra_idx: [u32; 4],
+    extra_idx: [u32; 3],
     active_ctx: [u8; NM],
     n_active_ctx: usize,
     dense_hashes: [u32; NM],
@@ -2621,7 +2609,7 @@ pub struct Model<
     mixer3: Option<Mixer>,
     mixer_out: Option<Mixer>,
     salts: [u32; 256],
-    idx: [u32; 8],
+    idx: [u32; 6],
     inputs: [i32; NI],
     left_byte: u8,
     prefix: u32,
@@ -2698,12 +2686,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (e, c) in flat_ext16.iter().enumerate() {
             flat_ext_masks[e] = c.mask() as u32;
         }
-        let mut flat_c5_16: Option<Compact16> = None;
-        let (c5_slots_ptr, c5_slots_mut) = if let Some(c5) = flat_c5_16.as_mut() {
-            (c5.slots_ptr(), c5.slots_ptr_mut())
-        } else {
-            (std::ptr::null(), std::ptr::null_mut())
-        };
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
                 let b = if small28 { cap.min(19) } else { cap.min(22) };
@@ -2827,7 +2809,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_row_cnt: Vec::new(),
             flat_ct: Some(compact_tables),
             flat_ext16: Some(flat_ext16),
-            flat_c5_16,
             flat_masks,
             flat_ext_masks,
             flat_bin_table: &FLAT_RES_BIN_GREEN,
@@ -2849,8 +2830,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             m2_row: std::ptr::null_mut(),
             m3_row: std::ptr::null_mut(),
             mout_row: std::ptr::null_mut(),
-            c5_slots_ptr,
-            c5_slots_mut,
             ctx_a_slots_ptr,
             ctx_a_slots_mut,
             res_slots_ptr,
@@ -2859,8 +2838,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_res_idx: 0,
             flat_res_base: 0,
             flat_res: Some(flat_res),
-            flat_ctx5_hash: 0,
-            flat_ctx5_idx: 0,
             flat_rm_half: if small28 { 98304 } else { 126976 },
             flat_rm_cdf: Vec::new(),
             flat_rm_base: [0; 16],
@@ -2879,7 +2856,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             extra_ct,
             extra_masks,
             extra_hashes: [0; 4],
-            extra_idx: [0; 4],
+            extra_idx: [0; 3],
             active_ctx,
             n_active_ctx,
             dense_hashes: [0; NM],
@@ -2888,7 +2865,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             mixer3,
             mixer_out: Some(mixer_out),
             salts,
-            idx: [0; 8],
+            idx: [0; 6],
             inputs,
             left_byte: 0,
             prefix: 1,
@@ -4434,7 +4411,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // V21 fifth context in the match input lane: previous channel's
         // raw-source 5-bit 2x2 neighbourhood (green is the previous raw
         // channel for red and blue, red for green).
-        self.flat_ctx5_hash = 0;
         if c == 1 || c == 2 {
             let pch = c - 1;
             let pc_up = if interior {
@@ -5308,9 +5284,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_raw_up = flat_b(bu - c0);
                 self.pd_ctx_a = flat_b(rd(3, -1, 2) - c0) as u32 & 255;
             }
-        } else {
-            self.flat_raw_up = 0;
-            self.pd_ctx_a = 0;
         }
         self.left_byte = l as u8;
         let (gs, pst) = if SMALL {
@@ -6107,10 +6080,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
-                        let starts = vsubq_u8(
-                            vdupq_n_u8(mid as u8),
-                            ptrs.preds8_v,
-                        );
+                        let pv = vld1q_u8(self.flat_rm_preds8.as_ptr());
+                        let starts = vsubq_u8(vdupq_n_u8(mid as u8), pv);
                         rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
@@ -6140,10 +6111,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         use std::arch::aarch64::*;
-                        let starts = vsubq_u8(
-                            vdupq_n_u8(mid as u8),
-                            ptrs.preds8_v,
-                        );
+                        let pv = vld1q_u8(self.flat_rm_preds8.as_ptr());
+                        let starts = vsubq_u8(vdupq_n_u8(mid as u8), pv);
                         rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
@@ -6920,7 +6889,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
         {
             let idx = state.idx.as_ptr();
-            let idx5 = state.ctx5_idx;
             let target12 = (bit * 4095) as u16;
             if SMALL {
                 let sched = &crate::compact::SCHED_SMALL;
@@ -7199,16 +7167,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ct: self.ct_mut_ptrs,
             ext: self.ext_mut_ptrs,
             extra: self.extra_mut_ptrs,
-            c5: self.c5_slots_mut,
             ctxa: self.ctx_a_slots_mut,
             direct_base: self.direct_base,
             mask0: self.flat_masks[0],
-            ctx5_hash: self.flat_ctx5_hash,
             extra_hash1: self.extra_hashes[1],
-            #[cfg(target_arch = "aarch64")]
-            dense_small: unsafe {
-                std::arch::aarch64::vld1q_u32(self.dense_hashes.as_ptr().add(1))
-            },
             #[cfg(target_arch = "aarch64")]
             flat_ext_hashes_v: unsafe {
                 std::arch::aarch64::vld1q_u32(self.flat_ext_hashes.as_ptr())
@@ -7219,10 +7181,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             },
             #[cfg(target_arch = "aarch64")]
             dense_h13: self.dense_hashes[5],
-            #[cfg(target_arch = "aarch64")]
-            preds8_v: unsafe {
-                std::arch::aarch64::vld1q_u8(self.flat_rm_preds8.as_ptr())
-            },
         }
     }
 
@@ -7550,7 +7508,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             idx: self.idx,
             ext_idx: self.flat_ext_idx,
             extra_idx: self.extra_idx,
-            ctx5_idx: self.flat_ctx5_idx,
         }
     }
 
@@ -7559,7 +7516,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.idx = state.idx;
         self.flat_ext_idx = state.ext_idx;
         self.extra_idx = state.extra_idx;
-        self.flat_ctx5_idx = state.ctx5_idx;
     }
 
     #[inline(always)]
