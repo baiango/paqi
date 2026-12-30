@@ -520,7 +520,7 @@ impl Mixer {
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_small_advance(
+                    crate::model::flat_rm_small_update(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
@@ -539,7 +539,7 @@ impl Mixer {
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_small_advance(
+                    crate::model::flat_rm_small_update(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
@@ -584,7 +584,7 @@ impl Mixer {
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_small_advance(
+                    crate::model::flat_rm_small_update(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
@@ -600,7 +600,7 @@ impl Mixer {
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_small_advance(
+                    crate::model::flat_rm_small_update(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }

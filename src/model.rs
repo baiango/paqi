@@ -2520,6 +2520,55 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     cache.r_hi = r_new;
 }
 
+/// Fused small-profile RM update: advance the interval state first with the
+/// load/scatter work front-loaded, then apply the bit-dependent mass update
+/// with the same broadcast mask. This replaces the post-kernel mass update
+/// macro and shares its mask with the advance.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn flat_rm_small_update(
+    cache: &mut FlatRmCache,
+    rows: *const usize,
+    bit: u32,
+    h_next: u16,
+) {
+    use std::arch::aarch64::*;
+    let mask_u32 = vdupq_n_u32(0u32.wrapping_sub(bit));
+    let upper = vsubq_u16(cache.l, cache.r);
+    let mask = vreinterpretq_u16_u32(mask_u32);
+    let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
+    let s_new = vaddq_s16(cache.s, vdupq_n_s16(d));
+    let idxv = vandq_u16(
+        vreinterpretq_u16_s16(s_new),
+        vdupq_n_u16(255),
+    );
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    let (p0, p1) = load_row_pair!(rows, "0");
+    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
+    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    x = vld1q_lane_u16::<0>(p0.add(idx0), x);
+    x = vld1q_lane_u16::<1>(p1.add(idx1), x);
+    let p2 = *rows.add(2) as *const u16;
+    x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u16::<2>(idxv) as usize), x);
+    let (p4, p5) = load_row_pair!(rows, "32");
+    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
+    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    x = vld1q_lane_u16::<4>(p4.add(idx4), x);
+    x = vld1q_lane_u16::<5>(p5.add(idx5), x);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
+    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    let u0 = vmovl_u16(vget_low_u16(upper));
+    let u1 = vmovl_u16(vget_high_u16(upper));
+    let m0 = cache.mass[0];
+    let m1 = cache.mass[1];
+    cache.mass[0] = select_vec_u32(mask_u32, u0, vsubq_u32(m0, u0));
+    cache.mass[1] = select_vec_u32(mask_u32, u1, vsubq_u32(m1, u1));
+    cache.s = s_new;
+    cache.l = x;
+    cache.r = r_new;
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) unsafe fn flat_rm_small_advance(
@@ -6543,28 +6592,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 out_sel = shifted | tile_q;
             }
         }
-        #[cfg(target_arch = "aarch64")]
-        macro_rules! update_cached_rm_mass {
-            ($bit:expr) => {{
-                if BP < 7 {
-                    unsafe {
-                        use std::arch::aarch64::*;
-                        let mask = vdupq_n_u32(0u32.wrapping_sub($bit));
-                        let u0 = vmovl_u16(vget_low_u16(upper_lo));
-                        let u1 = vmovl_u16(vget_high_u16(upper_lo));
-                        let m0 = rm_cache.mass[0];
-                        let m1 = rm_cache.mass[1];
-                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
-                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
-                        if ext {
-                            let u2 = vmovl_u16(vget_low_u16(upper_hi));
-                            let m2 = rm_cache.mass[2];
-                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
-                        }
-                    }
-                }
-            }};
-        }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL {
             if !FUSED && !CACHED {
@@ -6640,8 +6667,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                     self.flat_rm_base.as_ptr(),
                 );
-                #[cfg(target_arch = "aarch64")]
-                update_cached_rm_mass!(bit);
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
                     bit,
