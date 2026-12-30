@@ -2888,6 +2888,8 @@ pub struct Model<
     pred_bytes: [u8; 5],
     stretch_tbl: &'static [i16; 4096],
     stretch_padded: &'static [i16; 4097],
+    flat_squash_center: *const i16,
+    flat_gate_logit_center: *const i16,
     layout_channels: u8,
     layout_width: usize,
     cur_x: u32,
@@ -3144,6 +3146,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pred_bytes: [0; 5],
             stretch_tbl: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH),
             stretch_padded: std::sync::LazyLock::force(&crate::tables::FLAT_STRETCH_PADDED),
+            flat_squash_center: unsafe { flat_squash.as_ptr().add(2048) },
+            flat_gate_logit_center: unsafe {
+                std::sync::LazyLock::force(&crate::tables::FLAT_GATE_LOGIT)
+                    .as_ptr()
+                    .add(2048)
+            },
             layout_channels: 0,
             layout_width: 0,
             cur_x: 0,
@@ -6989,6 +6997,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     &ext_logits,
                     tbl,
                     squash,
+                    self.flat_squash_center,
+                    self.flat_gate_logit_center,
                     unsafe { dec.unwrap_unchecked() },
                     rm_cache,
                     self.flat_rm_base.as_ptr(),
@@ -7154,6 +7164,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     view,
                     tbl,
                     squash,
+                    self.flat_squash_center,
+                    self.flat_gate_logit_center,
                     s2,
                     &mut mix_cache.pa,
                     unsafe { dec.unwrap_unchecked() },

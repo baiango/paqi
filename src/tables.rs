@@ -75,9 +75,23 @@ fn build_flat_stretch_padded() -> [i16; 4097] {
     t
 }
 
+fn build_flat_gate_logit() -> [i16; 4096] {
+    let squash = LazyLock::force(&FLAT_SQUASH);
+    let stretch = LazyLock::force(&FLAT_STRETCH);
+    let mut t = [0i16; 4096];
+    let mut i = 0usize;
+    while i < 4096 {
+        let p = (squash[i] as u16 as usize).min(4095);
+        t[i] = stretch[p];
+        i += 1;
+    }
+    t
+}
+
 pub static FLAT_SQUASH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_squash);
 pub static FLAT_STRETCH: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_stretch);
 pub static FLAT_STRETCH_PADDED: LazyLock<[i16; 4097]> = LazyLock::new(build_flat_stretch_padded);
+pub static FLAT_GATE_LOGIT: LazyLock<[i16; 4096]> = LazyLock::new(build_flat_gate_logit);
 
 /// Map a logit (scaled by 256) to a 12 bit probability.
 #[inline]

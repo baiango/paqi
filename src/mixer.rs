@@ -83,6 +83,26 @@ fn squash_at(tbl: &'static [i16; 4096], x: i32) -> i32 {
     unsafe { *tbl.get_unchecked(idx) as i32 }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn squash_centered(tbl: *const i16, x: i32) -> i32 {
+    let xc = x.clamp(-2047, 2047);
+    *tbl.offset(xc as isize) as i32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gate_probs_logit(
+    squash: *const i16,
+    gate: *const i16,
+    x: i32,
+) -> (i32, i32) {
+    let xc = x.clamp(-2047, 2047);
+    let p = *squash.offset(xc as isize) as i32;
+    let l = *gate.offset(xc as isize) as i32;
+    (p, l)
+}
+
 #[inline(always)]
 fn dot_i64(ws: &[i32], xs: &[i32]) -> i64 {
     let n = ws.len().min(xs.len());
@@ -551,6 +571,8 @@ impl Mixer {
         ext_logits: &[i32; 3],
         stretch: &'static [i16; 4096],
         squash: &'static [i16; 4096],
+        squash_ctr: *const i16,
+        gate_ctr: *const i16,
         dec: &mut crate::arith::Decoder<'_>,
         rm_cache: &mut crate::model::FlatRmCache,
         rm_rows: *const usize,
@@ -559,6 +581,7 @@ impl Mixer {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
+            let _ = (stretch, squash);
             let xp = inputs.as_ptr();
             let x01 = load_pair_s32(xp);
             let x0 = x01.0;
@@ -579,10 +602,8 @@ impl Mixer {
             vb1 = vmlal_high_s32(vb1, wb1, x1);
             let dota = vaddvq_s64(vaddq_s64(va0, va1));
             let dotb = vaddvq_s64(vaddq_s64(vb0, vb1));
-            let pra = squash_at(squash, (dota >> 16) as i32);
-            let prb = squash_at(squash, (dotb >> 16) as i32);
-            let l0 = *stretch.get_unchecked(pra as usize) as i32;
-            let l1 = *stretch.get_unchecked(prb as usize) as i32;
+            let (pra, l0) = gate_probs_logit(squash_ctr, gate_ctr, (dota >> 16) as i32);
+            let (prb, l1) = gate_probs_logit(squash_ctr, gate_ctr, (dotb >> 16) as i32);
             let (p, bit, err) = if BP >= 4 {
                 let mut xout = vdupq_n_s32(0);
                 xout = vsetq_lane_s32::<0>(l0, xout);
@@ -594,7 +615,7 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout, xout);
                 let dot = vaddvq_s64(acc)
                     + (*pout.add(4) as i64) * (ext_logits[2] as i64);
-                let p = squash_at(squash, (dot >> 16) as i32);
+                let p = squash_centered(squash_ctr, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
@@ -613,7 +634,7 @@ impl Mixer {
             } else {
                 let dot = (*pout as i64) * (l0 as i64)
                     + (*pout.add(1) as i64) * (l1 as i64);
-                let p = squash_at(squash, (dot >> 16) as i32);
+                let p = squash_centered(squash_ctr, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
@@ -643,6 +664,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let _ = (squash_ctr, gate_ctr);
             dec.renorm();
             let mut dota = 0i64;
             let mut dotb = 0i64;
@@ -714,6 +736,8 @@ impl Mixer {
         inputs: &[i32],
         stretch: &'static [i16; 4096],
         squash: &'static [i16; 4096],
+        squash_ctr: *const i16,
+        gate_ctr: *const i16,
         s2: u32,
         pa_cache: &mut Row24Cache,
         dec: &mut crate::arith::Decoder<'_>,
@@ -724,7 +748,7 @@ impl Mixer {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let _ = pa;
+            let _ = (pa, stretch, squash);
             let xp = inputs.as_ptr();
             let x01 = load_pair_s32(xp);
             let x0 = x01.0;
@@ -777,12 +801,9 @@ impl Mixer {
             let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
             let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
             let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
-            let pra = squash_at(squash, (dota >> 16) as i32);
-            let prb = squash_at(squash, (dotb >> 16) as i32);
-            let prc = squash_at(squash, (dotc >> 16) as i32);
-            let l0 = *stretch.get_unchecked(pra as usize) as i32;
-            let l1 = *stretch.get_unchecked(prb as usize) as i32;
-            let l2 = *stretch.get_unchecked(prc as usize) as i32;
+            let (pra, l0) = gate_probs_logit(squash_ctr, gate_ctr, (dota >> 16) as i32);
+            let (prb, l1) = gate_probs_logit(squash_ctr, gate_ctr, (dotb >> 16) as i32);
+            let (prc, l2) = gate_probs_logit(squash_ctr, gate_ctr, (dotc >> 16) as i32);
             let bit = if BP >= 4 {
                 let mut xout0 = vdupq_n_s32(0);
                 xout0 = vsetq_lane_s32::<0>(l0, xout0);
@@ -792,7 +813,7 @@ impl Mixer {
                 let wout0 = vld1q_s32(pout);
                 let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
                 acc = vmlal_high_s32(acc, wout0, xout0);
-                let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
+                let p = squash_centered(squash_ctr, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
@@ -813,7 +834,7 @@ impl Mixer {
                 let wout0 = vld1q_s32(pout);
                 let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
                 acc = vmlal_high_s32(acc, wout0, xout0);
-                let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
+                let p = squash_centered(squash_ctr, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
@@ -868,7 +889,7 @@ impl Mixer {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = pa_cache;
+            let _ = (pa_cache, squash_ctr, gate_ctr);
             let mut dota = 0i64;
             let mut dotb = 0i64;
             let mut dotc = 0i64;
