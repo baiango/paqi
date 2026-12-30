@@ -635,6 +635,7 @@ impl Mixer {
         pa_cache: &mut Row24Cache,
         dec: &mut crate::arith::Decoder<'_>,
         rm_cache: &mut crate::model::FlatRmCache,
+        rm_rows: *const usize,
     ) -> u32 {
         debug_assert!(inputs.len() >= 20);
         #[cfg(target_arch = "aarch64")]
@@ -711,13 +712,16 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode(p as u32);
-                #[cfg(target_arch = "aarch64")]
-                if BP < 7 {
-                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
-                }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
+                    crate::model::flat_rm_large_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 bit
             } else {
                 let mut xout0 = vdupq_n_s32(0);
@@ -730,13 +734,16 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode(p as u32);
-                #[cfg(target_arch = "aarch64")]
-                if BP < 7 {
-                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
-                }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
+                    crate::model::flat_rm_large_advance(
+                        rm_cache, rm_rows, bit, 64u16 >> BP,
+                    );
+                }
                 bit
             };
             let target = bit as i32 * 4096;
