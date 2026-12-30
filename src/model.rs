@@ -2598,16 +2598,16 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p0, p1) = load_row_pair!(rows, "0");
+    let (p0, p1) = load_row_pair!(rows, "256");
     x = vld1q_lane_u16::<0>(p0.add(vgetq_lane_u8::<0>(sb) as usize), x);
     x = vld1q_lane_u16::<1>(p1.add(vgetq_lane_u8::<2>(sb) as usize), x);
-    let (p2, p3) = load_row_pair!(rows, "16");
+    let (p2, p3) = load_row_pair!(rows, "272");
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
     x = vld1q_lane_u16::<3>(p3.add(vgetq_lane_u8::<6>(sb) as usize), x);
-    let (p4, p5) = load_row_pair!(rows, "32");
+    let (p4, p5) = load_row_pair!(rows, "288");
     x = vld1q_lane_u16::<4>(p4.add(vgetq_lane_u8::<8>(sb) as usize), x);
     x = vld1q_lane_u16::<5>(p5.add(vgetq_lane_u8::<10>(sb) as usize), x);
-    let (p7, p8) = load_row_pair!(rows, "56");
+    let (p7, p8) = load_row_pair!(rows, "312");
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u8::<14>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = vbslq_u16(mask, cache.r, cache.l);
@@ -2619,7 +2619,7 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p9, p10) = load_row_pair!(rows, "72");
+    let (p9, p10) = load_row_pair!(rows, "328");
     x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u8::<0>(sb) as usize), x);
     x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u8::<2>(sb) as usize), x);
     x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u8::<4>(sb) as usize), x);
@@ -2651,12 +2651,12 @@ pub(crate) unsafe fn flat_rm_small_update(
     let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p0, p1) = load_row_pair!(rows, "0");
+    let (p0, p1) = load_row_pair!(rows, "256");
     x = vld1q_lane_u16::<0>(p0.add(vgetq_lane_u8::<0>(sb) as usize), x);
     x = vld1q_lane_u16::<1>(p1.add(vgetq_lane_u8::<2>(sb) as usize), x);
-    let p2 = *rows.add(2) as *const u16;
+    let p2 = *rows.add(34) as *const u16;
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
-    let (p4, p5) = load_row_pair!(rows, "32");
+    let (p4, p5) = load_row_pair!(rows, "288");
     x = vld1q_lane_u16::<4>(p4.add(vgetq_lane_u8::<8>(sb) as usize), x);
     x = vld1q_lane_u16::<5>(p5.add(vgetq_lane_u8::<10>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
@@ -2689,14 +2689,14 @@ pub(crate) unsafe fn flat_rm_small_advance(
     );
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p0, p1) = load_row_pair!(rows, "0");
+    let (p0, p1) = load_row_pair!(rows, "256");
     let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
     let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
     x = vld1q_lane_u16::<0>(p0.add(idx0), x);
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
-    let p2 = *rows.add(2) as *const u16;
+    let p2 = *rows.add(34) as *const u16;
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u16::<2>(idxv) as usize), x);
-    let (p4, p5) = load_row_pair!(rows, "32");
+    let (p4, p5) = load_row_pair!(rows, "288");
     let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
     let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
     x = vld1q_lane_u16::<4>(p4.add(idx4), x);
@@ -2725,22 +2725,22 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p0, p1) = load_row_pair!(rows, "0");
+    let (p0, p1) = load_row_pair!(rows, "256");
     let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
     let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
     x = vld1q_lane_u16::<0>(p0.add(idx0), x);
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
-    let (p2, p3) = load_row_pair!(rows, "16");
+    let (p2, p3) = load_row_pair!(rows, "272");
     let idx2 = vgetq_lane_u16::<2>(idxv) as usize;
     let idx3 = vgetq_lane_u16::<3>(idxv) as usize;
     x = vld1q_lane_u16::<2>(p2.add(idx2), x);
     x = vld1q_lane_u16::<3>(p3.add(idx3), x);
-    let (p4, p5) = load_row_pair!(rows, "32");
+    let (p4, p5) = load_row_pair!(rows, "288");
     let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
     let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
     x = vld1q_lane_u16::<4>(p4.add(idx4), x);
     x = vld1q_lane_u16::<5>(p5.add(idx5), x);
-    let (p7, p8) = load_row_pair!(rows, "56");
+    let (p7, p8) = load_row_pair!(rows, "312");
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = select_vec_u16(mask, cache.r, cache.l);
@@ -2752,7 +2752,7 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
-    let (p9, p10) = load_row_pair!(rows, "72");
+    let (p9, p10) = load_row_pair!(rows, "328");
     x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u16::<0>(idxv) as usize), x);
     x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
     x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
@@ -2777,6 +2777,7 @@ pub struct Model<
     const NP: usize = N_PRED_EXPERTS_V14,
     const NI: usize = N_INPUTS_V14,
 > {
+    salts: [u8; 256],
     flat_rm_base: [usize; 16],
     flat_act: u8,
     flat_med_ref: u8,
@@ -2865,7 +2866,6 @@ pub struct Model<
     mixer_pred: Option<Mixer>,
     mixer3: Option<Mixer>,
     mixer_out: Option<Mixer>,
-    salts: [u32; 256],
     idx: [u32; 6],
     _inputs_pad: u64,
     inputs: [i32; NI],
@@ -2991,9 +2991,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             m = m.min(extra_masks[2]);
             m as usize
         };
-        let mut salts = build_prefix_salts();
-        for s in salts.iter_mut() {
-            *s &= big_mask as u32;
+        let raw_salts = build_prefix_salts();
+        let mut salts = [0u8; 256];
+        for i in 0..256usize {
+            salts[i] = (raw_salts[i] & big_mask as u32) as u8;
         }
         let mut ctx_pred_a = Compact16::new(18);
         let ctx_a_slots_ptr = ctx_pred_a.slots_ptr();
@@ -3879,7 +3880,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if INT || y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 { cur.add(idx - K) } else { zero };
-            let bases_p = self.flat_rm_base.as_mut_ptr();
+            let bases_p = self as *mut Self as *mut usize;
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
             let mut eavgs = [0u8; 8];
@@ -3996,16 +3997,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             macro_rules! rm_setup_a {
                 ($new:expr, $a:expr) => {{
                     let (r, m, p) = rm_calc!($new, $a);
-                    *bases_p.add($new) = r;
+                    *bases_p.add(32 + $new) = r;
                     *masses_p.add($new) = m;
                     *preds_p.add($new) = p;
                 }};
             }
             #[cfg(target_arch = "aarch64")]
             if SMALL {
-                rm_pair_small!(0, 0, 1, 1, "0", "0");
+                rm_pair_small!(0, 0, 1, 1, "256", "0");
                 rm_setup_a!(2, 2);
-                rm_pair_small!(4, 4, 5, 6, "32", "16");
+                rm_pair_small!(4, 4, 5, 6, "288", "16");
             } else {
                 rm_setup_a!(0, 0);
                 rm_setup_a!(1, 1);
@@ -4021,7 +4022,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 macro_rules! rm_setup {
                     ($new:expr, $a:expr) => {{
                         let (r, m, p) = rm_calc!($new, $a);
-                        *bases_p.add($new) = r;
+                        *bases_p.add(32 + $new) = r;
                         *masses_p.add($new) = m;
                         *preds_p.add($new) = p;
                     }};
@@ -4101,7 +4102,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let up2 = if INT || y > 1 { prev2.add(idx) } else { zero };
             let prev_ch = if c > 0 { cur.add(idx - MAPS) } else { zero };
-            let bases_p = self.flat_rm_base.as_mut_ptr();
+            let bases_p = self as *mut Self as *mut usize;
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds8.as_mut_ptr();
             let mut eavgs = [0u8; 16];
@@ -4260,18 +4261,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                rm_pair!(0, 0, 0, 1, 1, 2048, "0", "0", "0");
-                rm_pair!(2, 2, 4096, 3, 3, 6144, "16", "8", "2");
-                rm_pair!(4, 4, 8192, 5, 5, 10240, "32", "16", "4");
-                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "56", "28");
-                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "72", "36");
+                rm_pair!(0, 0, 0, 1, 1, 2048, "256", "0", "0");
+                rm_pair!(2, 2, 4096, 3, 3, 6144, "272", "8", "2");
+                rm_pair!(4, 4, 8192, 5, 5, 10240, "288", "16", "4");
+                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "312", "28");
+                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "328", "36");
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
                 macro_rules! rm_setup {
                     ($new:expr, $a:expr, $rowoff:expr) => {{
                         let (r, m, p) = rm_calc!($a, $rowoff);
-                        *bases_p.add($new) = r;
+                        *bases_p.add(32 + $new) = r;
                         *masses_p.add($new) = m;
                         *preds_p.add($new) = p;
                     }};
@@ -4907,7 +4908,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h13 &= self.flat_masks[5] as u32;
         }
         let pb = 1u32;
-        let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+        let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
         let raw = self.direct_base | (pb << 8);
         let masks = self.flat_masks.as_ptr();
         unsafe {
@@ -5981,7 +5982,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         ptrs: &FlatTablePtrs,
     ) {
         let pb = pb as u32;
-        let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+        let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
         unsafe {
             let ct = ptrs.ct.as_ptr();
             if SMALL {
@@ -6312,7 +6313,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 8usize
             };
             unsafe {
-                let rm_base_l = self.flat_rm_base.as_ptr();
+                let rm_base_l = self as *const Self as *const usize;
                 let preds_p = self.flat_rm_preds.as_ptr();
                 let preds8_p = self.flat_rm_preds8.as_ptr();
                 #[cfg(not(target_arch = "aarch64"))]
@@ -6349,7 +6350,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *preds8_p.add($a) as i32
                         };
                         let start = ((mid - pbyte) as usize) & 255;
-                        let row = *rm_base_l.add($a) as *const u16;
+                        let row = *rm_base_l.add(32 + $a) as *const u16;
                         let end = start + half;
                         let s = *row.add(start) as u32;
                         let upper = if end < 256 {
@@ -6367,7 +6368,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 macro_rules! rm_upper_from_start {
                     ($a:expr, $start:expr) => {{
                         let start = $start;
-                        let row = *rm_base_l.add($a) as *const u16;
+                        let row = *rm_base_l.add(32 + $a) as *const u16;
                         let end = start + half;
                         let s = *row.add(start);
                         let e = *row.add(end & 255);
@@ -6445,9 +6446,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     r0a[$a] = r0;
                                 }};
                             }
-                            let (rp0, rp1) = load_row_pair!(rm_base_l, "0");
-                            let rp2 = *rm_base_l.add(2) as *const u16;
-                            let (rp4, rp5) = load_row_pair!(rm_base_l, "32");
+                            let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
+                            let rp2 = *rm_base_l.add(34) as *const u16;
+                            let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
                             init_map!(0, rp0);
                             init_map!(1, rp1);
                             init_map!(2, rp2);
@@ -6546,11 +6547,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             // Reuse macro with tuple refs via local mutable bindings
                             let mut lo = (&mut sa, &mut la, &mut ra, &mut r0a);
                             let mut hi = (&mut sa2, &mut la2, &mut ra2, &mut r0a2);
-                            let (rp0, rp1) = load_row_pair!(rm_base_l, "0");
-                            let (rp2, rp3) = load_row_pair!(rm_base_l, "16");
-                            let (rp4, rp5) = load_row_pair!(rm_base_l, "32");
-                            let (rp7, rp8) = load_row_pair!(rm_base_l, "56");
-                            let (rp9, rp10) = load_row_pair!(rm_base_l, "72");
+                            let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
+                            let (rp2, rp3) = load_row_pair!(rm_base_l, "272");
+                            let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
+                            let (rp7, rp8) = load_row_pair!(rm_base_l, "312");
+                            let (rp9, rp10) = load_row_pair!(rm_base_l, "328");
                             init_map!(lo, 0, 0, rp0);
                             init_map!(lo, 1, 1, rp1);
                             init_map!(lo, 2, 2, rp2);
@@ -7043,7 +7044,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_gate_logit_center,
                     unsafe { dec.unwrap_unchecked() },
                     rm_cache,
-                    self.flat_rm_base.as_ptr(),
+                    self as *const Self as *const usize,
                 );
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
@@ -7218,7 +7219,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     &mut mix_cache.pa,
                     unsafe { dec.unwrap_unchecked() },
                     rm_cache,
-                    self.flat_rm_base.as_ptr(),
+                    self as *const Self as *const usize,
                 );
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
@@ -7350,7 +7351,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !CACHED || SMALL {
         if bitpos < 7 {
             let pb = next_prefix & 255;
-            let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+            let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
             let raw = ptrs.direct_base | (pb << 8);
             let next_bit = bitpos + 1;
             if SMALL {
@@ -7643,7 +7644,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if CACHED && !SMALL {
             if bitpos < 7 {
                 let pb = next_prefix & 255;
-                let ps = unsafe { *self.salts.get_unchecked(pb as usize) };
+                let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
                 #[cfg(not(target_arch = "aarch64"))]
                 let raw = ptrs.direct_base | (pb << 8);
 
@@ -8389,7 +8390,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let c = if C < 3 { C } else { self.cur_c as usize };
             let preds = self.flat_rm_preds.as_ptr();
             let preds8 = self.flat_rm_preds8.as_ptr();
-            let bases = self.flat_rm_base.as_ptr();
+            let bases = self as *const Self as *const usize;
             let byte_i = byte as i32;
             let do_update = if SMALL {
                 (self.flat_rm_bytes & 4) == 0
@@ -8421,9 +8422,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let abs16 = vabsq_s16(vmovl_s8(ds));
                     vst1_u8(dst, vmovn_u16(vreinterpretq_u16_s16(abs16)));
                     if do_update {
-                        let (b0, b1) = load_row_pair!(bases, "0");
-                        let b2 = *bases.add(2) as *const u16;
-                        let (b4, b5) = load_row_pair!(bases, "32");
+                        let (b0, b1) = load_row_pair!(bases, "256");
+                        let b2 = *bases.add(34) as *const u16;
+                        let (b4, b5) = load_row_pair!(bases, "288");
                         macro_rules! rm_upd_small_row {
                             ($row:expr, $r:expr) => {{
                                 let row = std::slice::from_raw_parts_mut(
@@ -8447,7 +8448,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 let pred = (*preds.add($a) & 255) as usize;
                                 if $update {
                                     let r = (byte as usize + 256 - pred) & 255;
-                                    let row_ptr = *bases.add($a) as *mut u16;
+                                    let row_ptr = *bases.add(32 + $a) as *mut u16;
                                     let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
                                     flat_rm_cdf_add(row, r + 1);
                                 }
@@ -8495,11 +8496,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                let (b0, b1) = load_row_pair!(bases, "0");
-                let (b2, b3) = load_row_pair!(bases, "16");
-                let (b4, b5) = load_row_pair!(bases, "32");
-                let (b7, b8) = load_row_pair!(bases, "56");
-                let (b9, b10) = load_row_pair!(bases, "72");
+                let (b0, b1) = load_row_pair!(bases, "256");
+                let (b2, b3) = load_row_pair!(bases, "272");
+                let (b4, b5) = load_row_pair!(bases, "288");
+                let (b7, b8) = load_row_pair!(bases, "312");
+                let (b9, b10) = load_row_pair!(bases, "328");
                 macro_rules! rm_upd_ext_row {
                     ($row:expr, $a:expr) => {{
                         unsafe {
@@ -8527,7 +8528,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let pred = *preds8.add(a) as usize;
                         let r = (byte as usize + 256 - pred) & 255;
                         if do_update {
-                            let row_ptr = *bases.add(a) as *mut u16;
+                            let row_ptr = *bases.add(32 + a) as *mut u16;
                             let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
                             flat_rm_cdf_add(row, r + 1);
                         }
