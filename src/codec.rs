@@ -1200,6 +1200,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         score_cur += ent(&hist_cur[c]) * scale;
         score_alt += ent(&hist_alt[c]) * scale;
     }
+    if score_alt >= score_cur {
+        return ColorMode::Diff;
+    }
     if score_alt < score_cur - 0.8 {
         return ColorMode::DiffAlt;
     }
