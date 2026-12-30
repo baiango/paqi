@@ -3058,7 +3058,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_update_row = flat_res.update_row_ptr();
         let mixer_n = if small28 { 8usize } else { 20usize };
         let lr1 = 12u32;
-        let mix1_sets = if small28 { 640 } else { 144 };
+        let mix1_sets = if small28 { 640 } else { 1152 };
         let mixer_init = if small28 { 5 } else { 10 };
         let m3_init = if small28 { 5 } else { 10 };
         let out_init = if small28 { 2 } else { 3 };
@@ -5966,8 +5966,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             let raw_l = self.src_cache.l & 255;
             let gidx = if raw_l == 0 { 0 } else if raw_l >= 128 { 1 } else { 2 };
-            let grp = (c.min(2) * 3 + gidx) * 8;
-            self.mix_gate = (grp << 1) | ((self.flat_res_pbyte as usize >> 4) & 15);
+            let grp = c.min(2) * 3 + gidx;
+            let res = self.flat_res_pbyte as usize;
+            let tile = self.flat_tile_pred as usize;
+            let band = (((res >> 4) & 15) << 3) | ((tile >> 5) & 7);
+            self.mix_gate = (grp << 7) | band;
         }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
