@@ -6198,7 +6198,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.idx.get_unchecked(4) as usize;
                     let p = *ptrs.ct.get_unchecked(4);
                     let raw = *p.add(idx);
-                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
                     let in1 = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(self.inputs.as_ptr(), "0", in0 as u32, in1 as u32);
@@ -6249,7 +6249,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let idx = *state.ext_idx.get_unchecked($e) as usize;
                         let p = *ptrs.ext.get_unchecked($e);
                         let raw = *p.add(idx);
-                        let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                        let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
                         ext_logits[$e] = *tblp.add(slot) as i32;
                     }};
                 }
@@ -6893,7 +6893,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
                     let raw = *p.add(idx);
-                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
                     let val = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(
