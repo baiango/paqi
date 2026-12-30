@@ -608,9 +608,9 @@ impl Mixer {
         unsafe {
             let p = uses.add(sel);
             let old = *p as u32;
-            let c = if old > 8192 { old } else { old + 1 };
+            let c = if old > 12288 { old } else { old + 1 };
             *p = c as u16;
-            if c <= 1280 { 10 } else if c <= 8192 { 12 } else { 13 }
+            if c <= 1280 { 10 } else if c <= 12288 { 12 } else { 13 }
         }
     }
 
@@ -1317,10 +1317,10 @@ impl Mixer {
     pub fn bump_use_count_lr_large_block(&mut self, base: usize) -> u32 {
         debug_assert!(base + 8 <= self.uses.len());
         let c = unsafe { *self.uses.get_unchecked(base) };
-        let nc = if c < 8193 { c + 1 } else { c };
+        let nc = if c < 12289 { c + 1 } else { c };
         let sh = if nc <= 1280 {
             10
-        } else if nc <= 8192 {
+        } else if nc <= 12288 {
             12
         } else {
             13
@@ -4596,7 +4596,7 @@ mod tests {
         for sel in 0..4usize {
             fused.sel = sel;
             legacy.sel = sel;
-            for start in [0u16, 1, 1279, 1280, 1281, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65535] {
+            for start in [0u16, 1, 1279, 1280, 1281, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 12287, 12288, 12289, 65535] {
                 fused.uses[sel] = start;
                 legacy.uses[sel] = start;
                 legacy.bump_use();
@@ -4620,13 +4620,10 @@ mod tests {
                 assert_eq!(fused.uses[sel], legacy.uses[sel]);
                 assert_eq!(fused.uses[sel], expect);
                 fused.uses[sel] = start;
-                legacy.uses[sel] = start;
-                legacy.bump_use();
-                let expect = legacy.use_count_sel();
-                let expect_shift = if expect <= 1280 { 10 } else if expect <= 8192 { 12 } else { 13 };
+                let expect_large = if start > 12288 { start } else { start + 1 };
+                let expect_shift = if expect_large <= 1280 { 10 } else if expect_large <= 12288 { 12 } else { 13 };
                 assert_eq!(fused.bump_use_count_lr_large(), expect_shift, "large sel={sel} start={start}");
-                assert_eq!(fused.uses[sel], legacy.uses[sel]);
-                assert_eq!(fused.uses[sel], expect);
+                assert_eq!(fused.uses[sel], expect_large);
             }
         }
         // Repeated increments stay exact through the saturation ceiling.
