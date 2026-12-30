@@ -3008,7 +3008,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_update_row = flat_res.update_row_ptr();
         let mixer_n = if small28 { 8usize } else { 20usize };
         let lr1 = 12u32;
-        let mix1_sets = if small28 { 640 } else { 1 };
+        let mix1_sets = if small28 { 640 } else { 40 };
         let mixer_init = if small28 { 5 } else { 10 };
         let m3_init = if small28 { 5 } else { 10 };
         let out_init = if small28 { 2 } else { 3 };
@@ -5909,6 +5909,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.sel2_base += 8192;
             }
         }
+        if !SMALL {
+            let x = self.sel2_base >> 8;
+            self.mix_gate = ((x & 0x70) >> 1) | (x & 7);
+        }
         self.flat_rm_begin_byte::<C, SMALL, EXT, RGB3, INT>(x, y, c);
         if SMALL {
             self.dense_hashes[4] = h13;
@@ -6963,7 +6967,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let sel3;
         let out_sel;
         {
-            sel = if SMALL { self.mix_gate + bit } else { 0 };
+            sel = if SMALL { self.mix_gate + bit } else { self.mix_gate };
             sel2 = sel2_base + bit;
             if SMALL {
                 sel3 = self.sel3_base + bit;
@@ -7851,7 +7855,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let p = self.mixer.row_ptr(0, 20);
+            let p = self.mixer.row_ptr(self.mix_gate, 20);
             let ch_shift = self.ch << 12;
             let left_hi = (self.left_byte as usize) >> 4;
             let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
@@ -7940,7 +7944,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(target_arch = "aarch64")]
                 {
                     use std::arch::aarch64::*;
-                    let p = self.mixer.row_ptr(0, 20);
+                    let p = self.mixer.row_ptr(self.mix_gate, 20);
                     cache.pa = [
                         vld1q_s32(p),
                         vld1q_s32(p.add(4)),
@@ -8159,7 +8163,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
-            let p = self.mixer.row_ptr_mut(0, 20);
+            let p = self.mixer.row_ptr_mut(self.mix_gate, 20);
             vst1q_s32(p, cache.pa[0]);
             vst1q_s32(p.add(4), cache.pa[1]);
             vst1q_s32(p.add(8), cache.pa[2]);
