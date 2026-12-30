@@ -56,6 +56,51 @@ const fn mix2(a: u32, b: u32) -> u32 {
 /// other aux/channel combinations.
 const FLAT_BYTE_SALTS: [u32; 3] = [0x9B07_4E84, 0xA8A9_C259, 0x1001_4C61];
 
+const fn mix2_const_first_bytes(a: u32) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = mix2(a, i as u32);
+        i += 1;
+    }
+    t
+}
+
+const fn mix2_signed_or_const_second(or_mask: u32, b: u32) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = mix2(((i as u8 as i8 as i32) as u32) | or_mask, b);
+        i += 1;
+    }
+    t
+}
+
+const fn mix2_signed_first_const_second(b: u32) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = mix2((i as u8 as i8 as i32) as u32, b);
+        i += 1;
+    }
+    t
+}
+
+static T_A1_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1] ^ 0x1111_0001);
+static T_A1_C2: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[2] ^ 0x1111_0001);
+static T_A2_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1] ^ 0x1111_0002);
+static T_A2_C2: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[2] ^ 0x1111_0002);
+static T_A5_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1] ^ 0x1111_0005);
+static T_A5_C2: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[2] ^ 0x1111_0005);
+static T_SALT_L_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1]);
+static T_PDH_OR: [u32; 256] = mix2_signed_or_const_second(0x10000, 0x30000);
+static T_PDUL_CONST: [u32; 256] = mix2_signed_first_const_second(0x3456 | 0x10000);
+
+#[inline(always)]
+fn mix_lut(table: &[u32; 256], x: u32) -> u32 {
+    unsafe { *table.get_unchecked((x & 0xff) as usize) }
+}
+
 /// Exact precomputed `mix2(hi4, lo4)` for the two inner 4-bit pairs of the
 /// slot-8 2x2 quantised context hash (`(hi4 << 4) | lo4`, each nibble 0..15).
 const fn q4_pair_mix_lut() -> [u32; 256] {
@@ -4511,6 +4556,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 0x5EED_1234,
             )
         };
+        macro_rules! mix_salt_byte_small {
+            ($x:expr, $label:expr, $t1:expr, $t2:expr) => {{
+                if (AUX0 || aux == 0) && c == 1 {
+                    mix_lut(&$t1, $x)
+                } else if (AUX0 || aux == 0) && c == 2 {
+                    mix_lut(&$t2, $x)
+                } else {
+                    mix2(salt ^ $label, $x)
+                }
+            }};
+        }
         if !SMALL {
             if c > 0 {
                 let rsh = c.min(3) as u32 * 8;
@@ -4626,38 +4682,37 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bm = self.big_mask as u32;
         if SMALL {
         self.flat_ext_hashes[0] = (if has_prev {
+            let side = if has_prev2 {
+                mix2(pdh | 0x10000, p2dh | 0x20000)
+            } else {
+                mix_lut(&T_PDH_OR, pdh)
+            };
             mix2(
-                mix2(salt ^ 0x1111_0001, l),
-                mix2(
-                    pdh | 0x10000,
-                    if has_prev2 {
-                        p2dh | 0x20000
-                    } else {
-                        0x30000
-                    },
-                ),
+                mix_salt_byte_small!(l, 0x1111_0001, T_A1_C1, T_A1_C2),
+                side,
             )
         } else {
             mix2(salt ^ 0x2222_0001, (cur_dh << 8) | l)
         }) & bm;
         self.flat_ext_hashes[1] = (if has_prev {
+            let side = if has_prev2 {
+                mix2(pdv | 0x10000, p2dv | 0x20000)
+            } else {
+                mix_lut(&T_PDH_OR, pdv)
+            };
             mix2(
-                mix2(salt ^ 0x1111_0002, u),
-                mix2(
-                    pdv | 0x10000,
-                    if has_prev2 {
-                        p2dv | 0x20000
-                    } else {
-                        0x30000
-                    },
-                ),
+                mix_salt_byte_small!(u, 0x1111_0002, T_A2_C1, T_A2_C2),
+                side,
             )
         } else {
             mix2(salt ^ 0x2222_0002, (cur_dv << 8) | u)
         }) & bm;
         self.flat_ext_hashes[2] = (if SMALL {
             if has_prev {
-                mix2(mix2(salt ^ 0x1111_0005, ul), mix2(pdul, 0x3456 | 0x10000))
+                mix2(
+                    mix_salt_byte_small!(ul, 0x1111_0005, T_A5_C1, T_A5_C2),
+                    mix_lut(&T_PDUL_CONST, pdul),
+                )
             } else {
                 mix2(
                     salt ^ 0x2222_0005,
@@ -4709,7 +4764,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 h13 = mix2(salt ^ 0x6D2B_79F5, key);
             } else {
                 let qd = grad8(green_dd);
-                h13 = mix2(mix2(salt, l), mix2(u, qd));
+                let in13 = if SMALL && (AUX0 || aux == 0) {
+                    mix_lut(&T_SALT_L_C1, l)
+                } else {
+                    mix2(salt, l)
+                };
+                h13 = mix2(in13, mix2(u, qd));
             }
         } else {
             let r0 = getw(0, 0, 0);
