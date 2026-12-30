@@ -7492,7 +7492,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let ctxa = ptrs.ctxa;
                 if extra_on {
                     unsafe {
-                        Compact16::update_alt2_eight_ptrs(
+                        Compact16::update_alt2_eight_ptrs::<CACHED>(
                             ct,
                             ctxa,
                             *ptrs.extra.get_unchecked(2),
@@ -7505,7 +7505,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else {
                     unsafe {
-                        Compact16::update_alt2_seven_ptrs(
+                        Compact16::update_alt2_seven_ptrs::<CACHED>(
                             ct,
                             ctxa,
                             idx,
@@ -7517,7 +7517,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else {
                 unsafe {
-                    Compact16::update_alt2_six_ptrs(
+                    Compact16::update_alt2_six_ptrs::<CACHED>(
                         ptrs.ct.as_ptr(),
                         ptrs.ct.as_ptr().add(3),
                         idx,

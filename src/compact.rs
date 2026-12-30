@@ -149,6 +149,24 @@ unsafe fn st1_lanes6(
     );
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn bit_select_u16(
+    mask: std::arch::aarch64::uint16x8_t,
+    a: std::arch::aarch64::uint16x8_t,
+    b: std::arch::aarch64::uint16x8_t,
+) -> std::arch::aarch64::uint16x8_t {
+    let mut d = b;
+    core::arch::asm!(
+        "bit {d:v}.16b, {a:v}.16b, {m:v}.16b",
+        d = inout(vreg) d,
+        a = in(vreg) a,
+        m = in(vreg) mask,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    d
+}
+
 impl Compact16 {
     pub fn new(bits: u32) -> Self {
         Self::new_sched(bits, &SCHED_LARGE)
@@ -367,6 +385,33 @@ impl Compact16 {
             vdupq_n_u16(0xf000),
         );
         vorrq_u16(np, hi)
+    }
+
+    /// Decode-side compact update using a single in-place BIT select for the
+    /// saturated count nibble.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn update_alt2_vec_dec(
+        s: std::arch::aarch64::uint16x8_t,
+        target: u16,
+        sched: &[u8; 16],
+    ) -> std::arch::aarch64::uint16x8_t {
+        use std::arch::aarch64::*;
+        let p = vandq_u16(s, vdupq_n_u16(0x0fff));
+        let n = vshrq_n_u16::<12>(s);
+        let tbl = vld1q_u8(sched.as_ptr());
+        let idx = vreinterpretq_u8_u16(n);
+        let sh8 = vqtbl1q_u8(tbl, idx);
+        let shift_i = vreinterpretq_s16_u8(sh8);
+        let ti = vreinterpretq_s16_u16(vdupq_n_u16(target));
+        let pi = vreinterpretq_s16_u16(p);
+        let diff = vsubq_s16(ti, pi);
+        let delta = vrshlq_s16(diff, shift_i);
+        let np = vreinterpretq_u16_s16(vaddq_s16(pi, delta));
+        // Saturating +0x1000 advances the 4-bit count without touching p;
+        // masking to 0xf000 recovers min(n + 1, 15) << 12 exactly.
+        let hi = vqaddq_u16(s, vdupq_n_u16(0x1000));
+        bit_select_u16(vdupq_n_u16(0xf000), hi, np)
     }
 
     /// Vectorised update of five compact contexts.
@@ -1043,7 +1088,7 @@ impl Compact16 {
 
     /// Pointer-based update of six first-level contexts, ctx5, and one extra table.
     #[inline(always)]
-    pub unsafe fn update_alt2_eight_ptrs(
+    pub unsafe fn update_alt2_eight_ptrs<const DECODE: bool>(
         ct: *const *mut u16,
         c5: *mut u16,
         extra: *mut u16,
@@ -1078,7 +1123,11 @@ impl Compact16 {
             hi = vld1_lane_u16::<2>(c5.add(idx5), hi);
             hi = vld1_lane_u16::<3>(extra.add(idxe), hi);
             let s = vcombine_u16(lo, hi);
-            let out = Self::update_alt2_vec(s, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(s, target, sched)
+            } else {
+                Self::update_alt2_vec(s, target, sched)
+            };
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);
@@ -1105,7 +1154,7 @@ impl Compact16 {
 
     /// Pointer-based update of six first-level contexts and one extra table.
     #[inline(always)]
-    pub unsafe fn update_alt2_seven_ptrs(
+    pub unsafe fn update_alt2_seven_ptrs<const DECODE: bool>(
         ct: *const *mut u16,
         extra: *mut u16,
         idx: *const u32,
@@ -1137,7 +1186,11 @@ impl Compact16 {
             hi = vld1_lane_u16::<1>(p5.add(i5), hi);
             hi = vld1_lane_u16::<2>(extra.add(idxe), hi);
             let s = vcombine_u16(lo, hi);
-            let out = Self::update_alt2_vec(s, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(s, target, sched)
+            } else {
+                Self::update_alt2_vec(s, target, sched)
+            };
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);
@@ -1161,7 +1214,7 @@ impl Compact16 {
 
     /// Pointer-based update of two groups of three compact contexts.
     #[inline(always)]
-    pub unsafe fn update_alt2_six_ptrs(
+    pub unsafe fn update_alt2_six_ptrs<const DECODE: bool>(
         a: *const *mut u16,
         b: *const *mut u16,
         ia: *const u32,
@@ -1192,7 +1245,11 @@ impl Compact16 {
             let mut hi = vld1_lane_u16::<0>(p4.add(i4), z4);
             hi = vld1_lane_u16::<1>(p5.add(i5), hi);
             let s = vcombine_u16(lo, hi);
-            let out = Self::update_alt2_vec(s, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(s, target, sched)
+            } else {
+                Self::update_alt2_vec(s, target, sched)
+            };
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);
@@ -1274,7 +1331,11 @@ impl Compact16 {
             v = vld1q_lane_u16::<3>(p3.add(j3), v);
             v = vld1q_lane_u16::<4>(p4.add(j4), v);
             v = vld1q_lane_u16::<5>(p5.add(j5), v);
-            let out = Self::update_alt2_vec(v, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(v, target, sched)
+            } else {
+                Self::update_alt2_vec(v, target, sched)
+            };
             if DECODE {
                 st1_lanes6(out, p0.add(j0), p1.add(j1), p2.add(j2), p3.add(j3), p4.add(j4), p5.add(j5));
             } else {
@@ -1333,7 +1394,11 @@ impl Compact16 {
             v = vld1q_lane_u16::<2>(p2.add(j2), v);
             v = vld1q_lane_u16::<3>(p3.add(j3), v);
             v = vld1q_lane_u16::<4>(p4.add(j4), v);
-            let out = Self::update_alt2_vec(v, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(v, target, sched)
+            } else {
+                Self::update_alt2_vec(v, target, sched)
+            };
             if DECODE {
                 st1_lanes5(out, p0.add(j0), p1.add(j1), p2.add(j2), p3.add(j3), p4.add(j4));
             } else {
@@ -1384,7 +1449,11 @@ impl Compact16 {
             v = vld1q_lane_u16::<0>(p0.add(j0), v);
             v = vld1q_lane_u16::<1>(p1.add(j1), v);
             v = vld1q_lane_u16::<2>(p2.add(j2), v);
-            let out = Self::update_alt2_vec(v, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(v, target, sched)
+            } else {
+                Self::update_alt2_vec(v, target, sched)
+            };
             if DECODE {
                 st1_lanes3(out, p0.add(j0), p1.add(j1), p2.add(j2));
             } else {
@@ -1422,7 +1491,11 @@ impl Compact16 {
             let mut v = vdupq_n_u16(0);
             v = vld1q_lane_u16::<0>(p0.add(j0), v);
             v = vld1q_lane_u16::<1>(p1.add(j1), v);
-            let out = Self::update_alt2_vec(v, target, sched);
+            let out = if DECODE {
+                Self::update_alt2_vec_dec(v, target, sched)
+            } else {
+                Self::update_alt2_vec(v, target, sched)
+            };
             if DECODE {
                 st1_lanes2(out, p0.add(j0), p1.add(j1));
             } else {
