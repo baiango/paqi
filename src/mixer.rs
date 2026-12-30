@@ -623,7 +623,7 @@ impl Mixer {
     /// Decode-fused large mixer chain: three width-24 gates and the width-8
     /// output gate.
     #[inline(always)]
-    pub fn decode_update_three_n24_n8<const BP: usize>(
+    pub fn decode_update_three_n24_n8<const BP: usize, const EXT: bool>(
         pa: *mut i32,
         pb: *mut i32,
         pc: *mut i32,
@@ -634,6 +634,7 @@ impl Mixer {
         s2: u32,
         pa_cache: &mut Row24Cache,
         dec: &mut crate::arith::Decoder<'_>,
+        rm_cache: &mut crate::model::FlatRmCache,
     ) -> u32 {
         debug_assert!(inputs.len() >= 20);
         #[cfg(target_arch = "aarch64")]
@@ -710,6 +711,10 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
+                }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
@@ -725,6 +730,10 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode(p as u32);
+                #[cfg(target_arch = "aarch64")]
+                if BP < 7 {
+                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
+                }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));

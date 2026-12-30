@@ -2399,6 +2399,27 @@ impl FlatRmCache {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+pub(crate) unsafe fn flat_rm_large_mass_update<const EXT: bool>(
+    cache: &mut FlatRmCache,
+    bit: u32,
+) {
+    use std::arch::aarch64::*;
+    let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
+    let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
+    let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
+    let m0 = cache.mass[0];
+    let m1 = cache.mass[1];
+    cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
+    cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
+    if EXT {
+        let u2 = vmovl_u16(vget_low_u16(cache.upper_hi));
+        let m2 = cache.mass[2];
+        cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 pub(crate) unsafe fn flat_rm_small_advance(
     cache: &mut FlatRmCache,
     rows: *const usize,
@@ -6737,7 +6758,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..20usize) };
             if CACHED {
                 let s2 = mix_cache.large_s2;
-                let bit = Mixer::decode_update_three_n24_n8::<BP>(
+                let bit = Mixer::decode_update_three_n24_n8::<BP, EXT>(
                     p1,
                     p2,
                     p3,
@@ -6748,23 +6769,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     s2,
                     &mut mix_cache.pa,
                     unsafe { dec.unwrap_unchecked() },
+                    rm_cache,
                 );
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     unsafe {
-                        use std::arch::aarch64::*;
-                        let u0 = vmovl_u16(vget_low_u16(rm_cache.upper_lo));
-                        let u1 = vmovl_u16(vget_high_u16(rm_cache.upper_lo));
-                        let m0 = rm_cache.mass[0];
-                        let m1 = rm_cache.mass[1];
-                        let mask = vdupq_n_u32(0u32.wrapping_sub(bit));
-                        rm_cache.mass[0] = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
-                        rm_cache.mass[1] = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
-                        if EXT {
-                            let u2 = vmovl_u16(vget_low_u16(rm_cache.upper_hi));
-                            let m2 = rm_cache.mass[2];
-                            rm_cache.mass[2] = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
-                        }
                         flat_rm_large_advance(
                             rm_cache,
                             self.flat_rm_base.as_ptr(),
