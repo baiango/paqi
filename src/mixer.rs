@@ -4,10 +4,69 @@
 ///
 /// Several weight sets ("gates") are kept; the caller selects the one best
 /// matching the local context. Weights are 16.16 fixed point.
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct Align16([i32; 4]);
+
+/// 16-byte aligned mixer weight storage so paired 128-bit loads/stores on
+/// AArch64 row starts stay naturally aligned for every row width that uses
+/// them.
+struct AlignedWeights {
+    blocks: Vec<Align16>,
+    len: usize,
+}
+
+impl AlignedWeights {
+    #[inline]
+    fn filled(len: usize, val: i32) -> Self {
+        Self {
+            blocks: vec![Align16([val; 4]); (len + 3) / 4],
+            len,
+        }
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *const i32 {
+        self.blocks.as_ptr() as *const i32
+    }
+
+    #[inline(always)]
+    fn as_mut_ptr(&mut self) -> *mut i32 {
+        self.blocks.as_mut_ptr() as *mut i32
+    }
+}
+
+impl std::ops::Deref for AlignedWeights {
+    type Target = [i32];
+    #[inline(always)]
+    fn deref(&self) -> &[i32] {
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedWeights {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [i32] {
+        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
+    }
+}
+
+impl PartialEq for AlignedWeights {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for AlignedWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
 pub struct Mixer {
     pub n: usize,
     pub n_sets: usize,
-    w: Vec<i32>,
+    w: AlignedWeights,
     use_count: Vec<u16>,
     uses: Vec<u16>,
     inputs: Vec<i32>,
@@ -754,21 +813,34 @@ impl Mixer {
             let vb = vdupq_n_s32(eb);
             let vc = vdupq_n_s32(ec);
             let vsh_b = vdupq_n_s32(-(s2 as i32));
-            macro_rules! upd_step {
-                ($i:expr, $j:expr, $wa:expr, $wb:expr) => {{
-                    let x = vld1q_s32(xp.add($i));
-                    pa_cache[$j] = vsraq_n_s32::<11>($wa, vmulq_s32(va, x));
-                    let db = vrshlq_s32(vmulq_s32(vb, x), vsh_b);
-                    vst1q_s32(pb.add($i), vaddq_s32($wb, db));
-                    let wc = vld1q_s32(pc.add($i));
-                    vst1q_s32(pc.add($i), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
+            macro_rules! upd_pair {
+                ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
+                    let x0 = vld1q_s32(xp.add($i0));
+                    pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
+                    let db0 = vrshlq_s32(vmulq_s32(vb, x0), vsh_b);
+                    let pb0 = vaddq_s32($wb0, db0);
+                    let wc0 = vld1q_s32(pc.add($i0));
+                    let new0 = vrsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
+                    let x1 = vld1q_s32(xp.add($i1));
+                    pa_cache[$j1] = vsraq_n_s32::<11>($wa1, vmulq_s32(va, x1));
+                    let db1 = vrshlq_s32(vmulq_s32(vb, x1), vsh_b);
+                    let pb1 = vaddq_s32($wb1, db1);
+                    let wc1 = vld1q_s32(pc.add($i1));
+                    let new1 = vrsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
+                    std::ptr::write(pb.add($off) as *mut [int32x4_t; 2], [pb0, pb1]);
+                    std::ptr::write(pc.add($off) as *mut [int32x4_t; 2], [new0, new1]);
                 }};
             }
-            upd_step!(0, 0, wa0, wb0);
-            upd_step!(4, 1, wa1, wb1);
-            upd_step!(8, 2, wa2, wb2);
-            upd_step!(12, 3, wa3, wb3);
-            upd_step!(16, 4, wa4, wb4);
+            upd_pair!(0, 0, wa0, wb0, 4, 1, wa1, wb1, 0);
+            upd_pair!(8, 2, wa2, wb2, 12, 3, wa3, wb3, 8);
+            {
+                let x = vld1q_s32(xp.add(16));
+                pa_cache[4] = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x));
+                let db = vrshlq_s32(vmulq_s32(vb, x), vsh_b);
+                vst1q_s32(pb.add(16), vaddq_s32(wb4, db));
+                let wc = vld1q_s32(pc.add(16));
+                vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
+            }
             dec.renorm();
             bit
         }
@@ -867,7 +939,10 @@ impl Mixer {
         Self {
             n,
             n_sets,
-            w: vec![(65536 / init_div.max(1) as i32).max(1); n * n_sets],
+            w: AlignedWeights::filled(
+                n * n_sets,
+                (65536 / init_div.max(1) as i32).max(1),
+            ),
             use_count: vec![0; n_sets],
             uses: vec![0; n_sets],
             inputs: vec![0; n],
