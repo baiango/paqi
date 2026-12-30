@@ -3519,7 +3519,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            if (y & 4) == 0 {
+            if (y & 12) == 4 || (y < 16 && (y & 4) == 0) {
                 let mut tx = (3usize.wrapping_add(y)) & 3;
                 while tx < cols {
                     let slot = tx * 3;
