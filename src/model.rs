@@ -3521,7 +3521,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     tx += 2;
                 }
             }
-            let y10 = y % 10;
+            let y10 = y % 12;
             if (1..=4).contains(&y10) {
                 let mut tx = y10 - 1;
                 while tx < cols {
