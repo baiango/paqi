@@ -714,15 +714,15 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
-                let err = bit as i32 * 4096 - p;
-                let verr = vdupq_n_s32(err);
-                vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_large_update::<EXT>(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
+                let err = bit as i32 * 4096 - p;
+                let verr = vdupq_n_s32(err);
+                vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 bit
             } else {
                 let mut xout0 = vdupq_n_s32(0);
@@ -735,15 +735,15 @@ impl Mixer {
                 acc = vmlal_high_s32(acc, wout0, xout0);
                 let p = squash_at(squash, (vaddvq_s64(acc) >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
-                let err = bit as i32 * 4096 - p;
-                let verr = vdupq_n_s32(err);
-                vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
                     crate::model::flat_rm_large_update::<EXT>(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
+                let err = bit as i32 * 4096 - p;
+                let verr = vdupq_n_s32(err);
+                vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 bit
             };
             let target = bit as i32 * 4096;
