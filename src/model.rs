@@ -2312,6 +2312,7 @@ struct FlatTablePtrs {
     direct_base: u32,
     mask0: u32,
     extra_hash1: u32,
+    extra_hash2: u32,
     #[cfg(target_arch = "aarch64")]
     flat_ext_hashes_v: std::arch::aarch64::uint32x4_t,
     #[cfg(target_arch = "aarch64")]
@@ -6042,7 +6043,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             as *const u32,
                     );
                 } else {
-                    let idx = (self.extra_hashes[2] ^ ps) as usize;
+                    let idx = (ptrs.extra_hash2 ^ ps) as usize;
                     crate::tables::prefetch_l1_ptr_nomem(
                         (*ptrs.extra.get_unchecked(2) as *const u16).add(idx)
                             as *const u32,
@@ -6086,7 +6087,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if SMALL {
                     pfg!(*ptrs.extra.get_unchecked(0), ptrs.extra_hash1);
                 } else {
-                    pfg!(*ptrs.extra.get_unchecked(2), self.extra_hashes[2]);
+                    pfg!(*ptrs.extra.get_unchecked(2), ptrs.extra_hash2);
                 }
             }
         }
@@ -7368,7 +7369,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let idx0 = ((raw as u32) & mask0) as usize;
                     next_state.idx[0] = idx0 as u32;
-                    let i4 = ((*self.dense_hashes.get_unchecked(4) ^ ps) & 0xffff_ffff) as usize;
+                    let i4 = (ptrs.dense_h13 ^ ps) as usize;
                     next_state.idx[4] = i4 as u32;
                     pf_ptr!(*ptrs.ct.get_unchecked(4), i4);
                     if next_bit >= 4 {
@@ -7458,7 +7459,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                     if EXTRA {
-                        let idx = (self.extra_hashes[2] ^ ps) as usize;
+                        let idx = (ptrs.extra_hash2 ^ ps) as usize;
                         next_state.extra_idx[2] = idx as u32;
                         pf_slot!(*ptrs.extra.get_unchecked(2), idx);
                     }
@@ -7658,7 +7659,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         if !FUSED {
             let next_prefix = (self.prefix << 1) | bit;
-            let ptrs = self.flat_table_ptrs();
+            let ptrs = self.flat_table_ptrs::<SMALL>();
             let mut state = self.flat_bit_state();
             let mut rm_cache = FlatRmCache::zero();
             self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false>(
@@ -7742,7 +7743,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn flat_table_ptrs(&self) -> FlatTablePtrs {
+    fn flat_table_ptrs<const SMALL: bool>(&self) -> FlatTablePtrs {
         FlatTablePtrs {
             ct: self.ct_mut_ptrs,
             ext: self.ext_mut_ptrs,
@@ -7751,6 +7752,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             direct_base: self.direct_base,
             mask0: self.flat_masks[0],
             extra_hash1: self.extra_hashes[1],
+            extra_hash2: self.extra_hashes[2],
             #[cfg(target_arch = "aarch64")]
             flat_ext_hashes_v: unsafe {
                 std::arch::aarch64::vld1q_u32(self.flat_ext_hashes.as_ptr())
@@ -7760,7 +7762,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 std::arch::aarch64::vld1q_u32(self.dense_hashes.as_ptr().add(1))
             },
             #[cfg(target_arch = "aarch64")]
-            dense_h13: self.dense_hashes[5],
+            dense_h13: if SMALL {
+                self.dense_hashes[4]
+            } else {
+                self.dense_hashes[5]
+            },
         }
     }
 
@@ -8118,7 +8124,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let ptrs = self.flat_table_ptrs();
+        let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
         let mut mix_cache = if SMALL {
             self.load_flat_small_fused_mixer_cache()
@@ -8189,7 +8195,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let ptrs = self.flat_table_ptrs();
+        let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
         let mut mix_cache = if SMALL {
             self.load_flat_small_fused_mixer_cache()
@@ -8253,7 +8259,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let ptrs = self.flat_table_ptrs();
+        let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
         let mut mix_cache = if SMALL {
             self.load_flat_small_fused_mixer_cache()
@@ -8537,7 +8543,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let left_hi = (self.left_byte as usize) >> 4;
         let tile_q = ((self.flat_tile_pred as usize) >> 4) & 15;
         let sel2_base = self.sel2_base;
-        let ptrs = self.flat_table_ptrs();
+        let ptrs = if self.small28 {
+            self.flat_table_ptrs::<true>()
+        } else {
+            self.flat_table_ptrs::<false>()
+        };
         let mut state = self.flat_bit_state();
         let mut mix_cache = if self.small28 {
             FlatMixerCache::zero()
