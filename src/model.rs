@@ -3879,6 +3879,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bases_p = self as *mut Self as *mut usize;
             let masses_p = self.flat_rm_mass.as_mut_ptr();
             let preds_p = self.flat_rm_preds.as_mut_ptr();
+            let preds8_p = self.flat_rm_preds8.as_mut_ptr();
             let mut eavgs = [0u8; 8];
             let mut bins = [0u16; 8];
             #[cfg(target_arch = "aarch64")]
@@ -3987,6 +3988,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     store_pair_x!(bases_p, $xoff, r0, r1);
                     store_pair_w!(masses_p, $woff, m0, m1);
                     store_pair_w!(preds_p, $woff, p0 as u32, p1 as u32);
+                    *preds8_p.add($a0) = p0 as u8;
+                    *preds8_p.add($a1) = p1 as u8;
                 }};
             }
             #[cfg(target_arch = "aarch64")]
@@ -3996,6 +3999,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *bases_p.add(32 + $new) = r;
                     *masses_p.add($new) = m;
                     *preds_p.add($new) = p;
+                    if SMALL {
+                        *preds8_p.add($a) = p as u8;
+                    }
                 }};
             }
             #[cfg(target_arch = "aarch64")]
@@ -8416,21 +8422,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
                     use std::arch::aarch64::*;
-                    let bv = vdupq_n_u32(byte as u32);
-                    let mask = vdupq_n_u32(255);
-                    let pp = preds as *const u32;
-                    let p0 = vandq_u32(vld1q_u32(pp), mask);
-                    let p1 = vandq_u32(vld1q_u32(pp.add(4)), mask);
-                    let r0 = vandq_u32(vsubq_u32(bv, p0), mask);
-                    let r1 = vandq_u32(vsubq_u32(bv, p1), mask);
-                    let z = vdupq_n_u32(0);
-                    let hi = vsetq_lane_u32::<0>(vgetq_lane_u32::<0>(r1), z);
-                    let hi = vsetq_lane_u32::<2>(vgetq_lane_u32::<1>(r1), hi);
-                    let d0 = vmovn_s32(vreinterpretq_s32_u32(r0));
-                    let d1 = vmovn_s32(vreinterpretq_s32_u32(hi));
-                    let ds = vmovn_s16(vcombine_s16(d0, d1));
-                    let abs16 = vabsq_s16(vmovl_s8(ds));
-                    vst1_u8(dst, vmovn_u16(vreinterpretq_u16_s16(abs16)));
+                    let bv = vdupq_n_u8(byte);
+                    let pv = vld1q_u8(preds8);
+                    let errv = vsubq_u8(bv, pv);
+                    let abs8 = vabsq_s8(vreinterpretq_s8_u8(errv));
+                    let mut outv = vget_low_u8(vreinterpretq_u8_s8(abs8));
+                    outv = vset_lane_u8::<5>(0, outv);
+                    outv = vset_lane_u8::<7>(0, outv);
+                    vst1_u8(dst, outv);
                     if do_update {
                         let (b0, b1) = load_row_pair!(bases, "256");
                         let b2 = *bases.add(34) as *const u16;
@@ -8443,11 +8442,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 flat_rm_cdf_add(row, $r as usize + 1);
                             }};
                         }
-                        rm_upd_small_row!(b0, vgetq_lane_u32::<0>(r0));
-                        rm_upd_small_row!(b1, vgetq_lane_u32::<1>(r0));
-                        rm_upd_small_row!(b2, vgetq_lane_u32::<2>(r0));
-                        rm_upd_small_row!(b4, vgetq_lane_u32::<0>(r1));
-                        rm_upd_small_row!(b5, vgetq_lane_u32::<1>(r1));
+                        rm_upd_small_row!(b0, vgetq_lane_u8::<0>(errv) as u32);
+                        rm_upd_small_row!(b1, vgetq_lane_u8::<1>(errv) as u32);
+                        rm_upd_small_row!(b2, vgetq_lane_u8::<2>(errv) as u32);
+                        rm_upd_small_row!(b4, vgetq_lane_u8::<4>(errv) as u32);
+                        rm_upd_small_row!(b5, vgetq_lane_u8::<6>(errv) as u32);
                     }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
