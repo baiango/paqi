@@ -4199,7 +4199,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let vzero = vdupq_n_s16(0);
                 let vone = vdupq_n_u16(1);
                 let sb_mask = vdupq_n_u16(if c != 0 { 0x7ffc } else { 0x400 });
-                let vextra = vdupq_n_u16(((self.flat_tile_pred as u16) >> 3) & 16);
+                let vextra = vdupq_n_u16(((self.flat_res_pbyte as u16) >> 3) & 16);
                 macro_rules! abs_avg {
                     ($off:expr, $dst:expr) => {{
                         let ls = vmovl_s8(vld1_s8(left.add($off) as *const i8));
@@ -4311,7 +4311,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let ulv = *up_left.add(a) as i8 as i32;
                             let urv = *up_right.add(a) as i8 as i32;
                             let sgn = ((2 * (lv + uv) + ulv + urv) >= 0) as usize;
-                            (sgn << 10) | (bin << 2) | (((self.flat_tile_pred as usize) >> 3) & 16)
+                            (sgn << 10) | (bin << 2) | (((self.flat_res_pbyte as usize) >> 3) & 16)
                         };
                         (q << 5) | sb
                     };
