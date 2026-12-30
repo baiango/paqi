@@ -96,6 +96,12 @@ static T_SALT_L_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1]);
 static T_PDH_OR: [u32; 256] = mix2_signed_or_const_second(0x10000, 0x30000);
 static T_PDUL_CONST: [u32; 256] = mix2_signed_first_const_second(0x3456 | 0x10000);
 
+static T_H4_L_C2: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[2] ^ 0x1111_0003);
+static T_H7_UR_C1: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[1] ^ 0x1111_0006);
+static T_H7_UR_C2: [u32; 256] = mix2_const_first_bytes(FLAT_BYTE_SALTS[2] ^ 0x1111_0006);
+static T_PDH_1234: [u32; 256] = mix2_signed_first_const_second(0x1234 | 0x10000);
+static T_PDUR_4567: [u32; 256] = mix2_signed_first_const_second(0x4567 | 0x10000);
+
 #[inline(always)]
 fn mix_lut(table: &[u32; 256], x: u32) -> u32 {
     unsafe { *table.get_unchecked((x & 0xff) as usize) }
@@ -4659,16 +4665,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let cur_dv = flat_s(u as i32 - uu as i32) as u32;
         if !SMALL {
             if c >= 2 {
-                h4 = mix2(
-                    mix2(salt ^ 0x1111_0003, l),
-                    mix2(pdh, 0x1234 | 0x10000),
-                );
+                let h4_l = if (AUX0 || aux == 0) && c == 2 {
+                    mix_lut(&T_H4_L_C2, l)
+                } else {
+                    mix2(salt ^ 0x1111_0003, l)
+                };
+                h4 = mix2(h4_l, mix_lut(&T_PDH_1234, pdh));
             }
             if c > 0 {
-                h7 = mix2(
-                    mix2(salt ^ 0x1111_0006, ur),
-                    mix2(pdur, 0x4567 | 0x10000),
-                );
+                let h7_ur = if (AUX0 || aux == 0) && c == 1 {
+                    mix_lut(&T_H7_UR_C1, ur)
+                } else if (AUX0 || aux == 0) && c == 2 {
+                    mix_lut(&T_H7_UR_C2, ur)
+                } else {
+                    mix2(salt ^ 0x1111_0006, ur)
+                };
+                h7 = mix2(h7_ur, mix_lut(&T_PDUR_4567, pdur));
             }
             h5 = mix2(
                 salt ^ 0x1000_005F,
@@ -4798,7 +4810,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 h13 = mix2(salt ^ 0x6D2B_79F5, key);
             } else {
                 let qd = grad8(green_dd);
-                let in13 = if SMALL && (AUX0 || aux == 0) {
+                let in13 = if AUX0 || aux == 0 {
                     mix_lut(&T_SALT_L_C1, l)
                 } else {
                     mix2(salt, l)
