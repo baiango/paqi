@@ -536,6 +536,34 @@ unsafe fn load_pair_s32(
     (a, b)
 }
 
+/// Load four consecutive int32x4 input vectors with one LD1 structure load.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_quad_s32(
+    p: *const i32,
+) -> (
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+) {
+    use std::arch::aarch64::*;
+    let a: int32x4_t;
+    let b: int32x4_t;
+    let c: int32x4_t;
+    let d: int32x4_t;
+    core::arch::asm!(
+        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{p}]",
+        out("v0") a,
+        out("v1") b,
+        out("v2") c,
+        out("v3") d,
+        p = in(reg) p,
+        options(nostack, preserves_flags, readonly)
+    );
+    (a, b, c, d)
+}
+
 /// Load inputs starting at lane 8 (32-byte displacement) with one LDP.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -813,12 +841,7 @@ impl Mixer {
             use std::arch::aarch64::*;
             let _ = (pa, stretch, squash);
             let xp = inputs.as_ptr();
-            let x01 = load_pair_s32(xp);
-            let x0 = x01.0;
-            let x1 = x01.1;
-            let x23 = load_pair_s32_32(xp);
-            let x2 = x23.0;
-            let x3 = x23.1;
+            let (x0, x1, x2, x3) = load_quad_s32(xp);
             let x4 = vld1q_s32(xp.add(16));
             let wa0 = pa_cache[0];
             let wb0 = vld1q_s32(pb);
