@@ -2388,6 +2388,7 @@ impl FlatMixerCache {
 #[cfg(target_arch = "aarch64")]
 pub(crate) struct FlatRmCache {
     mass: [std::arch::aarch64::uint32x4_t; 3],
+    mass_lo: std::arch::aarch64::uint16x8_t,
     preds: [std::arch::aarch64::uint32x4_t; 3],
     r0v_lo: std::arch::aarch64::uint16x8_t,
     r0v_hi: std::arch::aarch64::uint16x8_t,
@@ -2418,6 +2419,7 @@ impl FlatRmCache {
             use std::arch::aarch64::*;
             FlatRmCache {
                 mass: [vdupq_n_u32(0); 3],
+                mass_lo: vdupq_n_u16(0),
                 preds: [vdupq_n_u32(0); 3],
                 r0v_lo: vdupq_n_u16(0),
                 r0v_hi: vdupq_n_u16(0),
@@ -2643,9 +2645,8 @@ pub(crate) unsafe fn flat_rm_small_update(
     h_next: u16,
 ) {
     use std::arch::aarch64::*;
-    let mask_u32 = vdupq_n_u32(0u32.wrapping_sub(bit));
+    let mask = vdupq_n_u16(0u16.wrapping_sub(bit as u16));
     let upper = vsubq_u16(cache.l, cache.r);
-    let mask = vreinterpretq_u16_u32(mask_u32);
     let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
     let s_new = vaddq_s16(cache.s, vdupq_n_s16(d));
     let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
@@ -2661,12 +2662,8 @@ pub(crate) unsafe fn flat_rm_small_update(
     x = vld1q_lane_u16::<5>(p5.add(vgetq_lane_u8::<10>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = vbslq_u16(mask, cache.r, cache.l);
-    let u0 = vmovl_u16(vget_low_u16(upper));
-    let u1 = vmovl_u16(vget_high_u16(upper));
-    let m0 = cache.mass[0];
-    let m1 = cache.mass[1];
-    cache.mass[0] = vbslq_u32(mask_u32, u0, vsubq_u32(m0, u0));
-    cache.mass[1] = vbslq_u32(mask_u32, u1, vsubq_u32(m1, u1));
+    let diff = vsubq_u16(cache.mass_lo, upper);
+    cache.mass_lo = vbslq_u16(mask, upper, diff);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
@@ -6684,7 +6681,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache.upper_hi = upper_hi;
                 }
                 #[cfg(target_arch = "aarch64")]
-                let (m0, m1) = if CACHED || (FUSED && SMALL) {
+                let (m0, m1) = if CACHED && SMALL {
+                    (
+                        vmovl_u16(vget_low_u16(rm_cache.mass_lo)),
+                        vmovl_u16(vget_high_u16(rm_cache.mass_lo)),
+                    )
+                } else if CACHED || (FUSED && SMALL) {
                     (rm_cache.mass[0], rm_cache.mass[1])
                 } else {
                     (
@@ -8014,6 +8016,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(8));
             FlatRmCache {
                 mass: [m0, m1, m2],
+                mass_lo: vdupq_n_u16(0),
                 preds: [
                     vld1q_u32(self.flat_rm_preds.as_ptr() as *const u32),
                     vld1q_u32(self.flat_rm_preds.as_ptr().add(4) as *const u32),
@@ -8058,6 +8061,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(8));
             FlatRmCache {
                 mass: [z; 3],
+                mass_lo: vdupq_n_u16(0),
                 preds: [z; 3],
                 r0v_lo: vcombine_u16(vmovn_u32(m0), vmovn_u32(m1)),
                 r0v_hi: vcombine_u16(vmovn_u32(m2), vmovn_u32(z)),
@@ -8098,6 +8102,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             FlatRmCache {
                 mass: [m0, m1, m2],
+                mass_lo: if SMALL {
+                    vcombine_u16(vmovn_u32(m0), vmovn_u32(m1))
+                } else {
+                    vdupq_n_u16(0)
+                },
                 preds: if SMALL {
                     [
                         vld1q_u32(self.flat_rm_preds.as_ptr() as *const u32),
