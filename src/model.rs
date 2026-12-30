@@ -2056,58 +2056,103 @@ fn flat_rm_cdf_add(row: &mut [u16], len: usize) {
             vst1q_u16(ptr, vaddq_u16(v, mask));
             return;
         }
-        macro_rules! add_range {
-            ($start:expr, $count:expr, $sign:expr) => {{
-                let mut left = $count;
-                let sign = vdupq_n_u16($sign);
-                let mut p = ptr.add($start);
-                while left >= 32 {
-                    let p0 = p;
-                    let p1 = p.add(8);
-                    let p2 = p.add(16);
-                    let p3 = p.add(24);
-                    let v0 = vld1q_u16(p0);
-                    let v1 = vld1q_u16(p1);
-                    let v2 = vld1q_u16(p2);
-                    let v3 = vld1q_u16(p3);
-                    vst1q_u16(p0, vaddq_u16(v0, sign));
-                    vst1q_u16(p1, vaddq_u16(v1, sign));
-                    vst1q_u16(p2, vaddq_u16(v2, sign));
-                    vst1q_u16(p3, vaddq_u16(v3, sign));
-                    p = p.add(32);
-                    left -= 32;
-                }
-                if left >= 16 {
-                    let p0 = p;
-                    let p1 = p.add(8);
-                    let v0 = vld1q_u16(p0);
-                    let v1 = vld1q_u16(p1);
-                    vst1q_u16(p0, vaddq_u16(v0, sign));
-                    vst1q_u16(p1, vaddq_u16(v1, sign));
-                    p = p.add(16);
-                    left -= 16;
-                }
-                if left >= 8 {
-                    let v = vld1q_u16(p);
-                    vst1q_u16(p, vaddq_u16(v, sign));
-                    p = p.add(8);
-                    left -= 8;
-                }
-                if left > 0 {
-                    let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(left * 8));
-                    let delta = vmulq_u16(mask, sign);
-                    let v = vld1q_u16(p);
-                    vst1q_u16(p, vaddq_u16(v, delta));
-                }
-            }};
-        }
         if len <= 128 {
-            add_range!(0, len, 1u16);
+            macro_rules! add_prefix {
+                ($count:expr, $sign:expr) => {{
+                    let mut left = $count;
+                    let sign = vdupq_n_u16($sign);
+                    let mut p = ptr;
+                    while left >= 32 {
+                        let p0 = p;
+                        let p1 = p.add(8);
+                        let p2 = p.add(16);
+                        let p3 = p.add(24);
+                        let v0 = vld1q_u16(p0);
+                        let v1 = vld1q_u16(p1);
+                        let v2 = vld1q_u16(p2);
+                        let v3 = vld1q_u16(p3);
+                        vst1q_u16(p0, vaddq_u16(v0, sign));
+                        vst1q_u16(p1, vaddq_u16(v1, sign));
+                        vst1q_u16(p2, vaddq_u16(v2, sign));
+                        vst1q_u16(p3, vaddq_u16(v3, sign));
+                        p = p.add(32);
+                        left -= 32;
+                    }
+                    if left >= 16 {
+                        let p0 = p;
+                        let p1 = p.add(8);
+                        let v0 = vld1q_u16(p0);
+                        let v1 = vld1q_u16(p1);
+                        vst1q_u16(p0, vaddq_u16(v0, sign));
+                        vst1q_u16(p1, vaddq_u16(v1, sign));
+                        p = p.add(16);
+                        left -= 16;
+                    }
+                    if left >= 8 {
+                        let v = vld1q_u16(p);
+                        vst1q_u16(p, vaddq_u16(v, sign));
+                        p = p.add(8);
+                        left -= 8;
+                    }
+                    if left > 0 {
+                        let mask =
+                            vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(left * 8));
+                        let delta = vmulq_u16(mask, sign);
+                        let v = vld1q_u16(p);
+                        vst1q_u16(p, vaddq_u16(v, delta));
+                    }
+                }};
+            }
+            add_prefix!(len, 1u16);
         } else {
             let base = ptr.add(FLAT_RM_BASE_OFF);
             *base = (*base).wrapping_add(1);
             if len < 256 {
-                add_range!(len, 256 - len, u16::MAX);
+                let mut left = 256 - len;
+                let mut p = ptr.add(len);
+                if left > 8 {
+                    let sign = vdupq_n_u16(u16::MAX);
+                    while left >= 32 {
+                        let p0 = p;
+                        let p1 = p.add(8);
+                        let p2 = p.add(16);
+                        let p3 = p.add(24);
+                        let v0 = vld1q_u16(p0);
+                        let v1 = vld1q_u16(p1);
+                        let v2 = vld1q_u16(p2);
+                        let v3 = vld1q_u16(p3);
+                        vst1q_u16(p0, vaddq_u16(v0, sign));
+                        vst1q_u16(p1, vaddq_u16(v1, sign));
+                        vst1q_u16(p2, vaddq_u16(v2, sign));
+                        vst1q_u16(p3, vaddq_u16(v3, sign));
+                        p = p.add(32);
+                        left -= 32;
+                    }
+                    if left >= 16 {
+                        let p0 = p;
+                        let p1 = p.add(8);
+                        let v0 = vld1q_u16(p0);
+                        let v1 = vld1q_u16(p1);
+                        vst1q_u16(p0, vaddq_u16(v0, sign));
+                        vst1q_u16(p1, vaddq_u16(v1, sign));
+                        p = p.add(16);
+                        left -= 16;
+                    }
+                    if left >= 8 {
+                        let v = vld1q_u16(p);
+                        vst1q_u16(p, vaddq_u16(v, sign));
+                        p = p.add(8);
+                        left -= 8;
+                    }
+                }
+                if left > 0 {
+                    let mask =
+                        vld1q_u16(FLAT_RM_SUFFIX_MASK.as_ptr().add(left * 8));
+                    let pend = ptr.add(248);
+                    let v = vld1q_u16(pend);
+                    vst1q_u16(pend, vsubq_u16(v, mask));
+                }
+                let _ = p;
             }
         }
     }
