@@ -551,6 +551,33 @@ unsafe fn pair_sum_dup_s64(v: std::arch::aarch64::int64x2_t) -> std::arch::aarch
     out
 }
 
+/// Four-lane i32 dot product widened to two i64 lanes. Keeps the input
+/// vector intact so the same vector can be reused for the output weight
+/// update without rebuilding its 64-bit halves.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot4_n32_wide(
+    w: std::arch::aarch64::int32x4_t,
+    x: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int64x2_t {
+    let mut acc: std::arch::aarch64::int64x2_t;
+    core::arch::asm!(
+        "smull {acc:v}.2d, {w:v}.2s, {x:v}.2s",
+        acc = out(vreg) acc,
+        w = in(vreg) w,
+        x = in(vreg) x,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    core::arch::asm!(
+        "smlal2 {acc:v}.2d, {w:v}.4s, {x:v}.4s",
+        acc = inout(vreg) acc,
+        w = in(vreg) w,
+        x = in(vreg) x,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    acc
+}
+
 impl Mixer {
     #[inline(always)]
     pub fn uses_raw_ptr(&self) -> *mut u16 {
@@ -628,8 +655,7 @@ impl Mixer {
                 xout = vsetq_lane_s32::<2>(ext_logits[0], xout);
                 xout = vsetq_lane_s32::<3>(ext_logits[1], xout);
                 let wout = vld1q_s32(pout);
-                let mut acc = vmull_s32(vget_low_s32(wout), vget_low_s32(xout));
-                acc = vmlal_high_s32(acc, wout, xout);
+                let acc = dot4_n32_wide(wout, xout);
                 let dot = vaddvq_s64(acc)
                     + (*pout.add(4) as i64) * (ext_logits[2] as i64);
                 let p = squash_centered(squash_ctr, (dot >> 16) as i32);
@@ -838,8 +864,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
                 xout0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-448, 448), xout0);
                 let wout0 = vld1q_s32(pout);
-                let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
-                acc = vmlal_high_s32(acc, wout0, xout0);
+                let acc = dot4_n32_wide(wout0, xout0);
                 let sums = pair_sum_dup_s64(acc);
                 let narrowed = vshrn_n_s64::<16>(sums);
                 let idxv = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
@@ -862,8 +887,7 @@ impl Mixer {
                 xout0 = vsetq_lane_s32::<2>(l2, xout0);
                 xout0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-640, 640), xout0);
                 let wout0 = vld1q_s32(pout);
-                let mut acc = vmull_s32(vget_low_s32(wout0), vget_low_s32(xout0));
-                acc = vmlal_high_s32(acc, wout0, xout0);
+                let acc = dot4_n32_wide(wout0, xout0);
                 let sums = pair_sum_dup_s64(acc);
                 let narrowed = vshrn_n_s64::<16>(sums);
                 let idxv = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
