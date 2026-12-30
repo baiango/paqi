@@ -719,8 +719,7 @@ impl Mixer {
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
-                    crate::model::flat_rm_large_advance(
+                    crate::model::flat_rm_large_update::<EXT>(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }
@@ -742,8 +741,7 @@ impl Mixer {
                 vst1q_s32(pout, vrsraq_n_s32::<14>(wout0, vmulq_s32(verr, xout0)));
                 #[cfg(target_arch = "aarch64")]
                 if BP < 7 {
-                    crate::model::flat_rm_large_mass_update::<EXT>(rm_cache, bit);
-                    crate::model::flat_rm_large_advance(
+                    crate::model::flat_rm_large_update::<EXT>(
                         rm_cache, rm_rows, bit, 64u16 >> BP,
                     );
                 }

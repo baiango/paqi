@@ -2433,6 +2433,95 @@ macro_rules! load_row_pair {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn select_vec_u32(
+    mask: std::arch::aarch64::uint32x4_t,
+    a: std::arch::aarch64::uint32x4_t,
+    b: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    let mut d: uint32x4_t = b;
+    core::arch::asm!(
+        "bit {d:v}.16b, {a:v}.16b, {m:v}.16b",
+        d = inout(vreg) d,
+        a = in(vreg) a,
+        m = in(vreg) mask,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    d
+}
+
+/// Apply both the bit-dependent RM mass update and the interval advance with
+/// one shared bit mask. In the decode kernel these two steps run back-to-back,
+/// and sharing the mask plus an in-place BIT select avoids duplicate mask
+/// broadcasts and BSL register copies.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
+    cache: &mut FlatRmCache,
+    rows: *const usize,
+    bit: u32,
+    h_next: u16,
+) {
+    use std::arch::aarch64::*;
+    let mask_u32 = vdupq_n_u32(0u32.wrapping_sub(bit));
+    let u0 = vmovl_u16(vget_low_u16(cache.upper_lo));
+    let u1 = vmovl_u16(vget_high_u16(cache.upper_lo));
+    let m0 = cache.mass[0];
+    let m1 = cache.mass[1];
+    cache.mass[0] = select_vec_u32(mask_u32, u0, vsubq_u32(m0, u0));
+    cache.mass[1] = select_vec_u32(mask_u32, u1, vsubq_u32(m1, u1));
+    if EXT {
+        let u2 = vmovl_u16(vget_low_u16(cache.upper_hi));
+        let m2 = cache.mass[2];
+        cache.mass[2] = select_vec_u32(mask_u32, u2, vsubq_u32(m2, u2));
+    }
+    let mask = vreinterpretq_u16_u32(mask_u32);
+    let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
+    let vd = vdupq_n_s16(d);
+    let s_new = vaddq_s16(cache.s, vd);
+    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    let (p0, p1) = load_row_pair!(rows, "0");
+    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
+    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    x = vld1q_lane_u16::<0>(p0.add(idx0), x);
+    x = vld1q_lane_u16::<1>(p1.add(idx1), x);
+    let (p2, p3) = load_row_pair!(rows, "16");
+    let idx2 = vgetq_lane_u16::<2>(idxv) as usize;
+    let idx3 = vgetq_lane_u16::<3>(idxv) as usize;
+    x = vld1q_lane_u16::<2>(p2.add(idx2), x);
+    x = vld1q_lane_u16::<3>(p3.add(idx3), x);
+    let (p4, p5) = load_row_pair!(rows, "32");
+    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
+    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    x = vld1q_lane_u16::<4>(p4.add(idx4), x);
+    x = vld1q_lane_u16::<5>(p5.add(idx5), x);
+    let (p7, p8) = load_row_pair!(rows, "56");
+    x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
+    let r_new = vbslq_u16(mask, cache.r, cache.l);
+    cache.s = s_new;
+    cache.l = x;
+    cache.r = r_new;
+
+    let s_new = vaddq_s16(cache.s_hi, vd);
+    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let negmask = vcltzq_s16(s_new);
+    let mut x = vdupq_n_u16(0);
+    let (p9, p10) = load_row_pair!(rows, "72");
+    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u16::<0>(idxv) as usize), x);
+    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
+    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
+    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
+    let r_new = vbslq_u16(mask, cache.r_hi, cache.l_hi);
+    cache.s_hi = s_new;
+    cache.l_hi = x;
+    cache.r_hi = r_new;
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 pub(crate) unsafe fn flat_rm_small_advance(
     cache: &mut FlatRmCache,
     rows: *const usize,
