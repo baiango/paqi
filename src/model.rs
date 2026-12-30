@@ -6154,7 +6154,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const FUSED: bool,
         const CACHED: bool,
-        const S2IMM: u8,
     >(
         &mut self,
         enc_bit: u32,
@@ -7217,7 +7216,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     self.flat_l3_640_center
                 };
-                let bit = Mixer::decode_update_three_n24_n8::<BP, EXT, S2IMM>(
+                let bit = Mixer::decode_update_three_n24_n8::<BP, EXT>(
                     p1,
                     p2,
                     p3,
@@ -8235,41 +8234,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.load_flat_decode_mixer_cache::<false>()
         };
         let mut rm_cache = self.load_flat_rm_cache_decode::<SMALL>();
-        macro_rules! run_bits {
-            ($s2imm:literal) => {{
-                macro_rules! bit_step {
-                    ($k:expr) => {{
-                        let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, $s2imm>(
-                            0, prefix, 0, tblp, tbl, squash_tbl,
-                            res_pbyte, res_bin, res_base, res_slots, res_upd,
-                            pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                            &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
-                            Some(&mut *dec),
-                        ) as u32;
-                        prefix = (prefix << 1) | bit;
-                    }};
-                }
-                bit_step!(0);
-                bit_step!(1);
-                bit_step!(2);
-                bit_step!(3);
-                bit_step!(4);
-                bit_step!(5);
-                bit_step!(6);
-                bit_step!(7);
+        macro_rules! bit_step {
+            ($k:expr) => {{
+                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true>(
+                    0, prefix, 0, tblp, tbl, squash_tbl,
+                    res_pbyte, res_bin, res_base, res_slots, res_upd,
+                    pd_base, ch_shift, left_hi, tile_q, sel2_base,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
+                    Some(&mut *dec),
+                ) as u32;
+                prefix = (prefix << 1) | bit;
             }};
         }
-        // The large gate learning-rate shift is fixed across all eight bits
-        // of a byte, so dispatch once per byte instead of per bit.
-        if SMALL {
-            run_bits!(0);
-        } else if mix_cache.large_s2 == 13 {
-            run_bits!(13);
-        } else if mix_cache.large_s2 == 12 {
-            run_bits!(12);
-        } else {
-            run_bits!(0);
-        }
+        bit_step!(0);
+        bit_step!(1);
+        bit_step!(2);
+        bit_step!(3);
+        bit_step!(4);
+        bit_step!(5);
+        bit_step!(6);
+        bit_step!(7);
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
         }
@@ -8331,7 +8315,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 probs[$k] = self
-                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, 0>(
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -8394,7 +8378,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, 0>(
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -8664,14 +8648,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut rm_cache = self.load_flat_rm_r0_only();
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false, false, false, 0>(
+                self.predict_flat_top5::<true, true, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             } else {
-                self.predict_flat_top5::<true, false, 8, false, false, false, 0>(
+                self.predict_flat_top5::<true, false, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -8680,14 +8664,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true, false, false, 0>(
+                self.predict_flat_top5::<false, true, 8, true, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
                 )
             } else {
-                self.predict_flat_top5::<false, false, 8, true, false, false, 0>(
+                self.predict_flat_top5::<false, false, 8, true, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -8695,14 +8679,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false, false, false, 0>(
+            self.predict_flat_top5::<false, true, 8, false, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
             )
         } else {
-            self.predict_flat_top5::<false, false, 8, false, false, false, 0>(
+            self.predict_flat_top5::<false, false, 8, false, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,

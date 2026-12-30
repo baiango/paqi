@@ -790,7 +790,7 @@ impl Mixer {
     /// Decode-fused large mixer chain: three width-24 gates and the width-8
     /// output gate.
     #[inline(always)]
-    pub fn decode_update_three_n24_n8<const BP: usize, const EXT: bool, const S2IMM: u8>(
+    pub fn decode_update_three_n24_n8<const BP: usize, const EXT: bool>(
         pa: *mut i32,
         pb: *mut i32,
         pc: *mut i32,
@@ -931,10 +931,14 @@ impl Mixer {
             let eb = target - prb;
             let ec = target - prc;
             let va = vdupq_n_s32(ea);
-            let vb = vdupq_n_s32(eb);
+            // Scaling eb by 2^(13-s2) turns the variable rounding shift into a
+            // fixed 13-bit rounding shift-add. The product is bounded by
+            // 4095 * 8 * 2047 ~ 67M, so no 32-bit overflow or precision is lost.
+            let eb_scaled = eb.wrapping_shl(13 - s2);
+            let vb = vdupq_n_s32(eb_scaled);
             let vc = vdupq_n_s32(ec);
-            macro_rules! upd_pair_imm {
-                ($sh:literal, $i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
+            macro_rules! upd_pair {
+                ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
                     let xs = if $i0 == 0 {
                         load_pair_s32(xp)
                     } else {
@@ -943,69 +947,25 @@ impl Mixer {
                     let x0 = xs.0;
                     let x1 = xs.1;
                     pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
-                    let pb0 = vrsraq_n_s32::<$sh>($wb0, vmulq_s32(vb, x0));
+                    let pb0 = vrsraq_n_s32::<13>($wb0, vmulq_s32(vb, x0));
                     let wc0 = vld1q_s32(pc.add($i0));
                     let new0 = vrsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
                     pa_cache[$j1] = vsraq_n_s32::<11>($wa1, vmulq_s32(va, x1));
-                    let pb1 = vrsraq_n_s32::<$sh>($wb1, vmulq_s32(vb, x1));
+                    let pb1 = vrsraq_n_s32::<13>($wb1, vmulq_s32(vb, x1));
                     let wc1 = vld1q_s32(pc.add($i1));
                     let new1 = vrsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
                     std::ptr::write(pb.add($off) as *mut [int32x4_t; 2], [pb0, pb1]);
                     std::ptr::write(pc.add($off) as *mut [int32x4_t; 2], [new0, new1]);
                 }};
             }
-            macro_rules! upd_imm {
-                ($sh:literal) => {{
-                    upd_pair_imm!($sh, 0, 0, wa0, wb0, 4, 1, wa1, wb1, 0);
-                    upd_pair_imm!($sh, 8, 2, wa2, wb2, 12, 3, wa3, wb3, 8);
-                    let x = vld1q_s32(xp.add(16));
-                    pa_cache[4] = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x));
-                    vst1q_s32(pb.add(16), vrsraq_n_s32::<$sh>(wb4, vmulq_s32(vb, x)));
-                    let wc = vld1q_s32(pc.add(16));
-                    vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
-                }};
-            }
-            // Large decode specializes the two common saturated learning-rate
-            // shifts so the pb update uses one fused shift-add per vector.
-            if S2IMM == 13 {
-                upd_imm!(13);
-            } else if S2IMM == 12 {
-                upd_imm!(12);
-            } else {
-                let vsh_b = vdupq_n_s32(-(s2 as i32));
-                macro_rules! upd_pair_dyn {
-                    ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
-                        let xs = if $i0 == 0 {
-                            load_pair_s32(xp)
-                        } else {
-                            load_pair_s32_32(xp)
-                        };
-                        let x0 = xs.0;
-                        let x1 = xs.1;
-                        pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
-                        let db0 = vrshlq_s32(vmulq_s32(vb, x0), vsh_b);
-                        let pb0 = vaddq_s32($wb0, db0);
-                        let wc0 = vld1q_s32(pc.add($i0));
-                        let new0 = vrsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
-                        pa_cache[$j1] = vsraq_n_s32::<11>($wa1, vmulq_s32(va, x1));
-                        let db1 = vrshlq_s32(vmulq_s32(vb, x1), vsh_b);
-                        let pb1 = vaddq_s32($wb1, db1);
-                        let wc1 = vld1q_s32(pc.add($i1));
-                        let new1 = vrsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
-                        std::ptr::write(pb.add($off) as *mut [int32x4_t; 2], [pb0, pb1]);
-                        std::ptr::write(pc.add($off) as *mut [int32x4_t; 2], [new0, new1]);
-                    }};
-                }
-                upd_pair_dyn!(0, 0, wa0, wb0, 4, 1, wa1, wb1, 0);
-                upd_pair_dyn!(8, 2, wa2, wb2, 12, 3, wa3, wb3, 8);
-                {
-                    let x = vld1q_s32(xp.add(16));
-                    pa_cache[4] = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x));
-                    let db = vrshlq_s32(vmulq_s32(vb, x), vsh_b);
-                    vst1q_s32(pb.add(16), vaddq_s32(wb4, db));
-                    let wc = vld1q_s32(pc.add(16));
-                    vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
-                }
+            upd_pair!(0, 0, wa0, wb0, 4, 1, wa1, wb1, 0);
+            upd_pair!(8, 2, wa2, wb2, 12, 3, wa3, wb3, 8);
+            {
+                let x = vld1q_s32(xp.add(16));
+                pa_cache[4] = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x));
+                vst1q_s32(pb.add(16), vrsraq_n_s32::<13>(wb4, vmulq_s32(vb, x)));
+                let wc = vld1q_s32(pc.add(16));
+                vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
             }
             dec.renorm();
             bit
