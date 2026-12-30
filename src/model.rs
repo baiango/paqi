@@ -2271,21 +2271,24 @@ unsafe fn flat_rm_halve_large(cdf: *mut u16) {
             *row.add(FLAT_RM_BASE_OFF) = 0;
         }};
     }
-    let mut normalize = |start: usize, count: usize| {
-        let mut row = cdf.add(start * FLAT_RM_ROW);
-        for _ in 0..count {
-            norm_row!(row);
-            row = row.add(FLAT_RM_ROW);
-        }
-    };
     const REG_OFF: [usize; 9] = [
         0, 2048, 4096, 6144, 8192, 10240, 15360, 17408, 19456,
     ];
     for &off in REG_OFF.iter() {
-        normalize(off, 512);
-        normalize(off + 1024, 512);
+        let base = cdf.add(off * FLAT_RM_ROW);
+        for k in 0..128usize {
+            for cq in 0..3usize {
+                norm_row!(base.add((4 * k + cq) * FLAT_RM_ROW));
+                norm_row!(base.add((1024 + 4 * k + cq) * FLAT_RM_ROW));
+            }
+        }
     }
-    normalize(14336, 1024);
+    let base = cdf.add(14336 * FLAT_RM_ROW);
+    for k in 0..256usize {
+        for cq in 0..3usize {
+            norm_row!(base.add((4 * k + cq) * FLAT_RM_ROW));
+        }
+    }
 }
 
 #[inline]
