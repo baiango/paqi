@@ -8426,10 +8426,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let pv = vld1q_u8(preds8);
                     let errv = vsubq_u8(bv, pv);
                     let abs8 = vabsq_s8(vreinterpretq_s8_u8(errv));
-                    let mut outv = vget_low_u8(vreinterpretq_u8_s8(abs8));
-                    outv = vset_lane_u8::<5>(0, outv);
-                    outv = vset_lane_u8::<7>(0, outv);
-                    vst1_u8(dst, outv);
+                    vst1_u8(dst, vget_low_u8(vreinterpretq_u8_s8(abs8)));
                     if do_update {
                         let (b0, b1) = load_row_pair!(bases, "256");
                         let b2 = *bases.add(34) as *const u16;
