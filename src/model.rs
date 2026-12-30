@@ -3135,6 +3135,9 @@ pub struct Model<
     match_pos: usize,
     pred_base: usize,
     solve_mask: [u32; 3],
+    left_red_bin_ptr: *const u8,
+    flat_rm_q_ptr: *const u8,
+    flat_rm_q_pair_ptr: *const u8,
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -3417,6 +3420,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             match_pos,
             pred_base,
             solve_mask,
+            left_red_bin_ptr: LEFT_RED_BIN.as_ptr(),
+            flat_rm_q_ptr: FLAT_RM_Q.as_ptr(),
+            flat_rm_q_pair_ptr: FLAT_RM_Q_PAIR.as_ptr(),
         }
     }
 
@@ -4166,6 +4172,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             const RM_ROW_OFF: [usize; 8] = [0, 256, 512, 768, 1024, 1280, 1536, 1792];
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             let cdf_cq = cdf_ptr.wrapping_add((cq & 3) * FLAT_RM_ROW);
+            let q_ptr = self.flat_rm_q_ptr;
             // Keep the channel-offset base opaque so each map folds the
             // quantised index into one umaddl plus its fixed map offset.
             #[cfg(target_arch = "aarch64")]
@@ -4182,7 +4189,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ($new:expr, $a:expr) => {{
                     let a = $a;
                     let eavg = *eavgs.get_unchecked(a) as usize;
-                    let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
+                    let q = *q_ptr.add(eavg) as usize;
                     let bin = {
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -4466,8 +4473,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             let qbase = unsafe {
                 let extra_off = ((self.flat_res_pbyte as usize) & 0x80) << 1;
-                FLAT_RM_Q_PAIR.as_ptr().add(extra_off)
+                self.flat_rm_q_pair_ptr.add(extra_off)
             };
+            let left_bin_ptr = self.left_red_bin_ptr;
             let cq = c & 3;
             let cdf_ptr = self.flat_rm_cdf.as_ptr();
             let cdf_cq = cdf_ptr.wrapping_add((cq & 3) * FLAT_RM_ROW);
@@ -4493,7 +4501,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let q = *FLAT_RM_Q.get_unchecked(eavg) as usize;
                     let h = if a == 7 {
                         let tile_b = self.flat_tile_pred as usize;
-                        let bin3 = LEFT_RED_BIN[tile_b] as usize;
+                        let bin3 = *left_bin_ptr.add(tile_b) as usize;
                         #[cfg(target_arch = "aarch64")]
                         let q7 = q >> 1;
                         #[cfg(not(target_arch = "aarch64"))]
