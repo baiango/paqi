@@ -5,19 +5,20 @@ from scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
 neighbourhood, mixes the predictions with a logistic network, and codes the
 result with a binary arithmetic coder.
 
-* Strong ratios: typically **35–50 % smaller than PNG** on photographs, and
+* Strong ratios: typically **35–55 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
 * **Flat-top5 default profile:** 21 context models and five byte predictors
   feed width-specialized logistic mixers, with compact 16-bit counters,
   adaptive residual/CDF banks, and a causal per-tile linear predictor. Two
-  automatic size profiles are supported: small (<2 MB raw, width-16 mixers)
-  and large (width-24 mixers). Pixels stay raw (no residual coding) and no
+  automatic size profiles are supported: small (<2 MB raw, width-8 mixers)
+  and large (width-20 mixers). Pixels stay raw (no residual coding) and no
   side map is stored.
 * Lossless and verifiable: pixel containers carry a CRC32 of the image data;
   JPEG transcodes reconstruct the original file byte-for-byte.
-* Encodes 8-bit RGB/RGBA images through the current flat-top5 format;
-  verified structural shortcuts also cover flat/ramp 8-bit gray/RGB images.
-  The current decoder accepts only this format, not legacy containers.
+* Encodes 8-bit RGB/RGBA images through the current flat-top5 format and an
+  automatically selected reversible colour transform; verified structural
+  shortcuts also cover flat/ramp 8-bit gray/RGB images. The current decoder
+  accepts only this format, not legacy containers.
 * **Baseline JPEG inputs are transcoded in the DCT-coefficient domain**:
   the quantised coefficients and 4:2:0/4:2:2/4:4:4 chroma are entropy-coded
   and the exact original `.jpg` is rebuilt on decompression.
@@ -27,10 +28,11 @@ result with a binary arithmetic coder.
   It is aimed at high-ratio, encode-time-insensitive use cases where compact
   size matters more than encoder throughput, while decode remains practical.
 * Self-describing pixel/JPEG containers: decompression needs no options.
-* Probabilities, counters and arithmetic coding use integer arithmetic; the
-  per-tile Cholesky solve uses deterministic integer fixed-point arithmetic
-  before rounding to integer weights, and probability tables are generated
-  with pure-Rust `libm`.
+* Probabilities, counters and arithmetic coding are integer-based (the
+  residual/CDF prior uses a bounded-range `f32` quotient); the per-tile
+  Cholesky solve uses deterministic integer fixed-point arithmetic before
+  rounding to integer weights, and probability tables are generated with
+  pure-Rust `libm`.
 
 ## Build and use
 
@@ -99,17 +101,18 @@ Options:
 | `--dav2d-libdir <path>` | directory containing `libdav2d` (AV2 profile) |
 | `--paqi-lib <path>` | shared `libpaqi` path (AV2 profile; defaults next to `paqi`) |
 
-The image path uses 8-bit `G / R-G / B-G` and the **flat-top5** profile by
-default: 21 context models, five byte predictors, width-specialized logistic
-mixers, adaptive residual/CDF banks, and a causal per-tile linear predictor,
-with exact verified structural shortcuts and layout-gated RGBA alpha routes.
-Small and large images are dispatched automatically to separate mixer/counter
-profiles. The codec uses fused per-byte encode/decode paths, cached
-pointer/state/mixer/RM state, vectorized counter updates/gathers, and deferred
-byte-probability arithmetic coding on encode. `.paq` headers are
-self-describing, so decompression needs no profile option. The `default` and
-`flat` image profiles and all legacy container/version compatibility have
-been removed; old `.paq` files are rejected.
+The image path uses an automatically selected reversible colour transform on
+8-bit RGB/RGBA and the **flat-top5** profile by default: 21 context models,
+five byte predictors, width-specialized logistic mixers, adaptive residual/CDF
+banks, and a causal per-tile linear predictor, with exact verified structural
+shortcuts and layout-gated RGBA alpha routes. Small and large images are
+dispatched automatically to separate mixer/counter profiles. The codec uses
+fused per-byte encode/decode paths, cached pointer/state/mixer/RM state,
+vectorized counter updates/gathers, paired AArch64 loads/stores and fused
+lookup tables, and deferred byte-probability arithmetic coding on encode.
+`.paq` headers are self-describing, so decompression needs no profile option.
+The `default` and `flat` image profiles and all legacy container/version
+compatibility have been removed; old `.paq` files are rejected.
 
 The compressor is also a library:
 
@@ -122,31 +125,35 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
-Measured at commit `539065777cff8684f6aae47eff2d8cd9d3340988` (`5390657`).
+Measured at commit `a121d488e622394c80ed57a5adfc92917d5f490c` (`a121d48`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |
 | --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,039,967 B** | EMMA 5,143,359 B |
-| Kodak (24 × 768×512) | **7,476,998 B** | EMMA 9,214,201 B |
+| VN low-contrast (4 × 1600×900) | **5,039,339 B** | EMMA 5,143,359 B |
+| Kodak (24 × 768×512) | **7,323,109 B** | EMMA 9,214,201 B |
 
-VN4 per-image sizes: BG1 1,532,239 B; BG10 1,401,244 B; BG265 1,187,513 B;
-BG88 918,971 B. The VN4 target budget is 5,040,492 B (525 B margin); Kodak24
-remains at its zero-regression budget of 7,476,998 B.
+VN4 per-image sizes: BG1 1,533,151 B; BG10 1,397,803 B; BG265 1,188,457 B;
+BG88 919,928 B. The VN4 target budget is 5,040,492 B (1,153 B margin); Kodak24
+remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
 
-PAQI, JXL, EMMA, WebP and PNG timings below were measured on a quiet Apple M4
-host, single-threaded, one core per image (EMMA via Wine); paq8px is a recorded
-reference run. PNG uses Pillow `compress_level=6`; WebP uses
-`cwebp -lossless -z 9` and `dwebp`; JXL uses `cjxl -d 0 -e 9 --num_threads=0`
-and `djxl --num_threads=0`; timings vary with host load.
+All timings below were measured single-threaded, one core per image on an
+Apple M4 host (EMMA via Wine; timings vary with host load). PAQI and paq8px
+encode/decode timings were re-measured at commit `a121d48` with the host
+otherwise idle. paq8px timings are representative single-image measurements
+(`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`); its total archive sizes
+are from the recorded full-suite reference run. JXL, EMMA, WebP and PNG
+timings are recorded reference runs. PNG uses Pillow `compress_level=6`; WebP
+uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
+`cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
 
 ### Kodak24 — 24 × 768×512
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
-| paq8px v218 `-8L` | 6,593,713 | ~247.58 s | same |
-| paq8px v218 `-8` | 6,646,252 | ~84.47 s | same |
-| **PAQI** | **7,476,998** | **0.382 s** (9.18 s total) | **0.570 s** (13.68 s total) |
+| paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
+| paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
+| **PAQI** | **7,323,109** | **0.195 s** (4.67 s total) | **0.267 s** (6.41 s total) |
 | EMMA | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
 | JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
@@ -156,8 +163,8 @@ and `djxl --num_threads=0`; timings vary with host load.
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
-| paq8px v218 `-8S` | 4,911,075 | ~4.6–5.7 min | same |
-| **PAQI** | **5,039,967** | **2.057 s** (8.23 s total) | **3.059 s** (12.24 s total) |
+| paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
+| **PAQI** | **5,039,339** | **1.324 s** (5.29 s total) | **1.706 s** (6.83 s total) |
 | EMMA | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
@@ -171,10 +178,14 @@ format is fixed to the flat-top5 profile: there is no level or profile switch.
 ### Coding
 
 Every sample is coded **MSB-first, bit by bit**. For 8-bit RGB/RGBA the encoder
-applies the reversible **G / R−G / B−G** transform first. Probabilities are
-12-bit and fed to a carryless binary arithmetic coder. Verified structural
-images (constant, row-run, ramp or integer-plane payloads) use compact kinds
-1–5; everything else uses the flat-top5 entropy stream (kind 8).
+first applies a reversible colour transform chosen from sampled
+spatial-residual entropy: G / R−G / B−G, R−B / G−B / B (default for 8-bit RGB
+under 2M samples), or alternatives centred on red, green, blue, or raw channel
+orders; RGBA uses G / R−G / B−G. Probabilities are 12-bit and fed to a
+carryless binary arithmetic coder. Verified structural images (constant,
+row-run, ramp or integer-plane payloads) use compact kinds 1–5; everything
+else uses the flat-top5 entropy stream (kind 8, flat mode 29), with optional
+RGBA alpha routes in the feature mask.
 
 ### Flat-top5 model
 
@@ -182,18 +193,18 @@ images (constant, row-run, ramp or integer-plane payloads) use compact kinds
   Context families include 2D neighbour/gradient states, directional
   cross-channel deltas, quantized 2×2 raw/previous-channel contexts, and
   saturation/departure/plateau/route states. Compact counter banks are
-  size-specialized: five active dense slots plus extra/fifth-context tables
-  for small images, six dense slots plus extended and extra tables for large
-  images.
+  size-specialized: five dense slots plus three extended and one extra table
+  for small images; six dense slots plus one extra table for large images.
 * **Per-tile linear predictor:** causal 32-column tiles fitted from
   already-decoded rows with a sliding weighted Gram window (14 rows for the
-  small profile, 9 for large). Feature widths are 18/21/26 for
+  small profile, 12 for large). Feature widths are 18/21/26 for
   red/green/blue, with chroma neighbour-tile pooling and wrapping integer
   feature arithmetic. Small-profile solves run on amortized 4-row
   red/green and 8-row blue cadences; large-profile solves stagger red/green
-  columns by row parity and blue every fourth row. The Gram matrix and RHS
-  use exact wrapping integer accumulation (ridge 40 small / 8 large), then a
-  deterministic fixed-point Cholesky solve:
+  columns by row parity and solve blue on a 15-row cadence, with row-startup
+  full-column seeds. The Gram matrix and RHS
+  use exact wrapping integer accumulation (ridge 40 small / 15·21·17 large),
+  then a deterministic fixed-point Cholesky solve:
   - Cholesky factors `L` are stored in Q49 `i64`; products use the high 64
     bits of signed 128-bit multiplication (Q34) accumulated in `i64`.
   - Pivots use a rounded integer square root (`u128::isqrt` plus one Newton
@@ -205,22 +216,27 @@ images (constant, row-run, ramp or integer-plane payloads) use compact kinds
     and clamped to ±8192 as `i32`. Default weights use exact integer shifts.
     No f64/f32 arithmetic remains in the tile predictor, so its output is
     platform-independent.
-* **Residual/CDF banks:** 8 residual maps in the small profile and 11 on large
-  RGB streams, grouped around the predictors and tile/nearest references.
-  Each map uses adaptive CDF rows with mass/upper summaries, wrapped-prefix
-  tail rows, logical row-zero/row-base state, and routed update schedules
-  (half-rate and phase-shifted 3/8-rate subsets).
-* **Mixers:** three logistic mixers plus an output mixer. The small profile
-  uses width-8 mixers and a width-5 output mixer; the large profile uses
-  width-24 mixers and a width-4 output mixer. Gates depend on channel, bit
-  position, local activity, tile prediction, residual state and route state,
-  with per-gate adaptive learning-rate schedules.
+* **Residual/CDF banks:** six residual maps in the small profile and eight or
+  eleven on large streams (extended mode), grouped around the predictors and
+  tile/nearest references. Each map uses adaptive CDF rows (normalized at
+  98,304 mass small / 106,000 large) with mass/upper summaries, wrapped-prefix
+  tail rows, and logical row-zero/row-base state; the small profile updates
+  its five active CDF maps every fourth byte while large profiles update each
+  map every byte.
+* **Mixers:** the small profile uses two width-8 logistic gates plus a width-5
+  output mixer; the large profile uses three width-20 gates plus a width-4
+  output mixer. Gates depend on channel, bit position, local activity, tile
+  prediction, residual state and route state, with per-gate adaptive
+  learning-rate schedules.
 * **Counters and implementation:** compact 16-bit counters with adaptive
   schedules and NEON-vectorized updates/gathers, branchless mixer and
-  arithmetic-coder paths, deferred byte-probability encoding, fused per-byte
-  encode/decode paths, cached per-byte table/mixer/RM state, and low-clobber
-  prefetch hints. All coding and predictor arithmetic is integer, including
-  the fixed-point tile Cholesky solve described above.
+  arithmetic-coder paths, paired AArch64 loads/stores for mixer/RM state and
+  fused probability-logit tables, deferred byte-probability encoding, fused
+  per-byte encode/decode paths, cached per-byte table/mixer/RM state, and
+  low-clobber prefetch hints. Counter, mixer-weight and tile-predictor
+  arithmetic is integer, including the fixed-point tile Cholesky solve
+  described above; the residual/CDF prior quotient is computed in `f32` from
+  exactly representable 16-bit quantities.
 
 ### JPEG coefficient transcoder
 
@@ -316,7 +332,7 @@ The pixel container has a fixed 47-byte header followed by the payload:
 offset  size  field
 0       5     magic "PAQ2D"
 5       1     format version (19; only this version is accepted)
-6       1     colour transform (0 none for structural kinds, 2 G/R-G/B-G)
+6       1     colour transform code (1 none for structural; 2–9 reversible flat-top5 transforms)
 7       1     channels (3 or 4 for flat-top5; 1 or 3 for structural kinds)
 8       1     bits per sample (8)
 9       4     width, little endian u32
@@ -324,7 +340,7 @@ offset  size  field
 17      4     CRC32 of the pixel samples
 21      9     fixed flat-top5 model parameters
 30      1     kind (1..5 structural payloads, 8 flat-top5 entropy stream)
-31      4     flat-top5 feature mask, little endian u32 (zero for structural)
+31      4     flat-top5 feature mask, little endian u32 (base mask | alpha route bits; zero for structural)
 35      1     flat-top5 model mode (29; zero for structural)
 36      10    reserved zero bytes
 46      1     suggested extension code
