@@ -3512,7 +3512,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let cols = slots / 3;
             let ym = y % 6;
-            if ym == 1 || ym == 2 {
+            if ym == 3 || ym == 4 {
                 let mut tx = (y & 1) ^ 1;
                 while tx < cols {
                     let slot = tx * 3;
