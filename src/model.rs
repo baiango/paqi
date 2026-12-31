@@ -175,8 +175,11 @@ const MIX_TBL_A5_C2: usize = 11;
 const MIX_TBL_GRAD_SIGNED: usize = 12;
 const MIX_TBL_RES_GREEN: usize = 13;
 const MIX_TBL_RES_CHROMA: usize = 14;
+const MIX_TBL_A1_C2: usize = 15;
+const MIX_TBL_A2_C2: usize = 16;
+const MIX_TBL_TILE_SAMPLE: usize = 17;
 
-const MIX_TABLE_PTRS: [*const u32; 15] = [
+const MIX_TABLE_PTRS: [*const u32; 18] = [
     T_PDH_1234.as_ptr(),
     T_PDUR_4567.as_ptr(),
     T_H4_L_C2.as_ptr(),
@@ -192,6 +195,9 @@ const MIX_TABLE_PTRS: [*const u32; 15] = [
     crate::tables::GRAD_SIGNED.as_ptr() as *const u32,
     FLAT_RES_BIN_GREEN.as_ptr() as *const u32,
     FLAT_RES_BIN_CHROMA.as_ptr() as *const u32,
+    T_A1_C2.as_ptr(),
+    T_A2_C2.as_ptr(),
+    TILE14_SAMPLE_TBL.as_ptr() as *const u32,
 ];
 
 
@@ -490,7 +496,6 @@ const TILE14_CHOL_OFF: [usize; 35] = [
 ];
 
 /// Sample-index table for selecting one lane of a deinterleaved feature block.
-#[cfg(target_arch = "aarch64")]
 static TILE14_SAMPLE_TBL: [u8; 64] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
@@ -501,10 +506,14 @@ static TILE14_SAMPLE_TBL: [u8; 64] = [
 /// Gather 16 int8 features for one sample from a 4-sample interleaved block.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn tile14_feat16(feat: *const i8, smp: usize) -> std::arch::aarch64::int8x16_t {
+unsafe fn tile14_feat16(
+    feat: *const i8,
+    smp: usize,
+    sample_tbl: *const u8,
+) -> std::arch::aarch64::int8x16_t {
     use std::arch::aarch64::*;
     let f = vld4q_s8(feat);
-    let idx = vld1q_u8(TILE14_SAMPLE_TBL.as_ptr().add(smp * 16));
+    let idx = vld1q_u8(sample_tbl.add(smp * 16));
     let u = uint8x16x4_t(
         vreinterpretq_u8_s8(f.0),
         vreinterpretq_u8_s8(f.1),
@@ -683,6 +692,7 @@ fn tile14_dot4<const NF: usize>(
     w0: *const i16,
     feat: *const i8,
     smp: usize,
+    sample_tbl: *const u8,
 ) -> [i32; 4] {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -695,7 +705,7 @@ fn tile14_dot4<const NF: usize>(
         let rem = NF % 16;
         let (mut acc0, mut acc1, mut acc2, mut acc3);
         if full > 0 {
-            let f = tile14_feat16(feat, smp);
+            let f = tile14_feat16(feat, smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc0 = tile14_mul16(w0, fl, fh);
             acc1 = tile14_mul16(w1, fl, fh);
@@ -703,7 +713,7 @@ fn tile14_dot4<const NF: usize>(
             acc3 = tile14_mul16(w3, fl, fh);
             for c in 1..full {
                 let off = c * 16;
-                let f = tile14_feat16(feat.add(off * 4), smp);
+                let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
                 let (fl, fh) = tile14_widen16(f);
                 acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
                 acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
@@ -718,28 +728,28 @@ fn tile14_dot4<const NF: usize>(
         }
         let off = full * 16;
         if rem > 12 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
             acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
             acc2 = tile14_acc16_w(acc2, w2.add(off), fl, fh);
             acc3 = tile14_acc16_w(acc3, w3.add(off), fl, fh);
         } else if rem > 8 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc0 = tile14_acc10_w(acc0, w0.add(off), fl, fh);
             acc1 = tile14_acc10_w(acc1, w1.add(off), fl, fh);
             acc2 = tile14_acc10_w(acc2, w2.add(off), fl, fh);
             acc3 = tile14_acc10_w(acc3, w3.add(off), fl, fh);
         } else if rem > 4 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
             acc0 = tile14_acc8_w(acc0, w0.add(off), fl);
             acc1 = tile14_acc8_w(acc1, w1.add(off), fl);
             acc2 = tile14_acc8_w(acc2, w2.add(off), fl);
             acc3 = tile14_acc8_w(acc3, w3.add(off), fl);
         } else if rem > 0 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
             acc0 = tile14_acc4_w(acc0, w0.add(off), fl);
             acc1 = tile14_acc4_w(acc1, w1.add(off), fl);
@@ -755,6 +765,7 @@ fn tile14_dot4<const NF: usize>(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _ = sample_tbl;
         unsafe {
             let step = 3 * TILE14_B_LEN;
             let rows = [0usize, 2, 3, 4];
@@ -823,7 +834,12 @@ unsafe fn tile14_acc4_legacy(
 
 /// Vector integer dot product for the small profile path.
 #[inline(always)]
-fn tile14_dot_legacy<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
+fn tile14_dot_legacy<const NF: usize>(
+    w: *const i16,
+    feat: *const i8,
+    smp: usize,
+    sample_tbl: *const u8,
+) -> i32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -831,13 +847,13 @@ fn tile14_dot_legacy<const NF: usize>(w: *const i16, feat: *const i8, smp: usize
         let full = NF / 16;
         for c in 0..full {
             let off = c * 16;
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             acc = tile14_acc16_legacy(acc, w.add(off), f);
         }
         let off = full * 16;
         let rem = NF % 16;
         if rem > 0 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             if rem > 8 {
                 acc = tile14_acc16_legacy(acc, w.add(off), f);
             } else if rem > 4 {
@@ -850,6 +866,7 @@ fn tile14_dot_legacy<const NF: usize>(w: *const i16, feat: *const i8, smp: usize
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _ = sample_tbl;
         let mut d = 0i32;
         unsafe {
             for k in 0..NF {
@@ -862,7 +879,12 @@ fn tile14_dot_legacy<const NF: usize>(w: *const i16, feat: *const i8, smp: usize
 
 /// Vector integer dot product for a padded tile weight row.
 #[inline(always)]
-fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
+fn tile14_dot<const NF: usize>(
+    w: *const i16,
+    feat: *const i8,
+    smp: usize,
+    sample_tbl: *const u8,
+) -> i32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -870,12 +892,12 @@ fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i3
         let rem = NF % 16;
         let mut acc: int32x4_t;
         if full > 0 {
-            let f = tile14_feat16(feat, smp);
+            let f = tile14_feat16(feat, smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc = tile14_mul16(w, fl, fh);
             for c in 1..full {
                 let off = c * 16;
-                let f = tile14_feat16(feat.add(off * 4), smp);
+                let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
                 let (fl, fh) = tile14_widen16(f);
                 acc = tile14_acc16_w(acc, w.add(off), fl, fh);
             }
@@ -884,19 +906,19 @@ fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i3
         }
         let off = full * 16;
         if rem > 12 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc = tile14_acc16_w(acc, w.add(off), fl, fh);
         } else if rem > 8 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
             acc = tile14_acc10_w(acc, w.add(off), fl, fh);
         } else if rem > 4 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
             acc = tile14_acc8_w(acc, w.add(off), fl);
         } else if rem > 0 {
-            let f = tile14_feat16(feat.add(off * 4), smp);
+            let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
             acc = tile14_acc4_w(acc, w.add(off), fl);
         }
@@ -904,6 +926,7 @@ fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i3
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _ = sample_tbl;
         let mut d = 0i32;
         unsafe {
             for k in 0..NF {
@@ -3710,7 +3733,7 @@ pub struct Model<
     flat_rm_q_ptr: *const u8,
     flat_rm_q_pair_ptr: *const u8,
     flat_salt_premul: [u32; 3 * FLAT_SALT_LABEL_COUNT],
-    mix_table_ptrs: [*const u32; 15],
+    mix_table_ptrs: [*const u32; 18],
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -5549,7 +5572,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if (AUX0 || aux == 0) && c == 1 {
                     mix_lut_ptr($t1, $x)
                 } else if (AUX0 || aux == 0) && c == 2 {
-                    mix_lut(&$t2, $x)
+                    mix_lut_ptr($t2, $x)
                 } else {
                     mix2(salt ^ $label, $x)
                 }
@@ -5710,7 +5733,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     l,
                     0x1111_0001,
                     self.mix_table_ptrs[MIX_TBL_A1_C1],
-                    T_A1_C2
+                    self.mix_table_ptrs[MIX_TBL_A1_C2]
                 ),
                 side,
             )
@@ -5728,7 +5751,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     u,
                     0x1111_0002,
                     self.mix_table_ptrs[MIX_TBL_A2_C1],
-                    T_A2_C2
+                    self.mix_table_ptrs[MIX_TBL_A2_C2]
                 ),
                 side,
             )
@@ -6576,13 +6599,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let sh = self.t17_shift[ch_t];
                 let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
                 if EXT && !SMALL && tx >= 2 && tx + 2 < ncols {
+                    let tile_sample_tbl = TILE14_SAMPLE_TBL.as_ptr();
                     let base = unsafe {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
                     let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, feat_base, smp),
-                        1 => tile14_dot4::<26>(base, feat_base, smp),
-                        _ => tile14_dot4::<35>(base, feat_base, smp),
+                        0 => tile14_dot4::<24>(base, feat_base, smp, tile_sample_tbl),
+                        1 => tile14_dot4::<26>(base, feat_base, smp, tile_sample_tbl),
+                        _ => tile14_dot4::<35>(base, feat_base, smp, tile_sample_tbl),
                     };
                     let bias = 1 << (sh - 1);
                     let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
@@ -6595,18 +6619,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_right2_pred = right2 as u8;
                     self.flat_left2_pred = left2 as u8;
                 } else {
+                // Load the cached sample table only for the small profile;
+                // keep the static address in the large dot paths.
+                let tile_sample_tbl = if SMALL {
+                    self.mix_table_ptrs[MIX_TBL_TILE_SAMPLE] as *const u8
+                } else {
+                    TILE14_SAMPLE_TBL.as_ptr()
+                };
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, feat_base, smp),
-                        1 => tile14_dot::<26>(wp, feat_base, smp),
-                        _ => tile14_dot::<35>(wp, feat_base, smp),
+                        0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl),
+                        1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl),
+                        _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl),
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot_legacy::<24>(wp, feat_base, smp),
-                        1 => tile14_dot_legacy::<24>(wp, feat_base, smp),
-                        _ => tile14_dot_legacy::<32>(wp, feat_base, smp),
+                        0 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl),
+                        1 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl),
+                        _ => tile14_dot_legacy::<32>(wp, feat_base, smp, tile_sample_tbl),
                     }
                 };
                 self.flat_tile_pred =
@@ -6618,9 +6649,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, feat_base, smp),
-                            1 => tile14_dot::<26>(wp, feat_base, smp),
-                            _ => tile14_dot::<35>(wp, feat_base, smp),
+                            0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl),
+                            1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl),
+                            _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl),
                         };
                         out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
                     };
