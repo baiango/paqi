@@ -125,23 +125,22 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
-Measured at commit `366938d133788d95cbce114477b163aa26c70af7` (`366938d`).
+Measured at commit `c0ff958a3e3c1e8bb91637b1ea8f863ce19f90c3` (`c0ff958`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | reference |
 | --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,037,118 B** | EMMA GDCC'20 5,143,359 B |
+| VN low-contrast (4 × 1600×900) | **5,021,541 B** | EMMA GDCC'20 5,143,359 B |
 | Kodak (24 × 768×512) | **7,323,109 B** | EMMA GDCC'20 9,214,201 B |
 
-VN4 per-image sizes: BG1 1,532,273 B; BG10 1,397,433 B; BG265 1,188,138 B;
-BG88 919,274 B. The VN4 target budget is 5,040,492 B (3,374 B margin); Kodak24
+VN4 per-image sizes: BG1 1,527,999 B; BG10 1,393,120 B; BG265 1,185,255 B;
+BG88 915,167 B. The VN4 target budget is 5,040,492 B (18,951 B margin); Kodak24
 remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
 
 All timings below were measured single-threaded, one core per image on an
 Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings in the
-Kodak24/VN4 tables were measured at commit `366938d`; the screenshot table was
-measured fresh at commit `9df9462`; the CLIC2021/DIV2K HR table was measured at
-commit `b22bb99`. paq8px timings are representative
+Kodak24/VN4 and screenshot tables were measured at commit `c0ff958`; the
+CLIC2021/DIV2K HR table was measured at commit `b22bb99`. paq8px timings are representative
 single-image measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`,
 and the screenshot for its `-8S` row); its full-suite archive sizes for
 Kodak24/VN4 are from the recorded reference run. EMMA is the GDCC'20
@@ -181,7 +180,7 @@ Corpus and comparison references:
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
 | paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
-| **PAQI** | **7,323,109** | **0.192 s** (4.61 s total) | **0.265 s** (6.37 s total) |
+| **PAQI** | **7,323,109** | **0.189 s** (4.53 s total) | **0.268 s** (6.43 s total) |
 | EMMA GDCC'20 | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
 | JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
@@ -192,7 +191,7 @@ Corpus and comparison references:
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
-| **PAQI** | **5,037,118** | **1.400 s** (5.60 s total) | **1.783 s** (7.13 s total) |
+| **PAQI** | **5,021,541** | **1.348 s** (5.39 s total) | **1.678 s** (6.71 s total) |
 | EMMA GDCC'20 | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
@@ -200,17 +199,17 @@ Corpus and comparison references:
 
 ### Screenshot — 2560×1440 (Minecraft)
 
-Measured at commit `9df9462` on `Screenshot 2026-12-23 at 23.20.50.png`
+Measured at commit `c0ff958` on `Screenshot 2026-12-23 at 23.20.50.png`
 (2560×1440 opaque RGBA; original file 2,117,839 B). Because its alpha channel
 is constant 255, all codecs were compared on the same decoded RGB pixels
 (alpha removed), consistent with the other tables; the PNG row is Pillow
 `compress_level=6` of those RGB pixels. PAQI on the original RGBA input
-produces 526,075 B (4.77 s encode / 5.17 s decode), both pixel-exact.
+produces 503,683 B (4.80 s encode / 5.19 s decode), both pixel-exact.
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 331,885 | ~445 s | ~443 s |
-| **PAQI** | **449,848** | **3.11 s** | **3.57 s** |
+| **PAQI** | **442,278** | **2.92 s** | **3.44 s** |
 | EMMA GDCC'20 | 530,075 | 29.2 s | 25.6 s |
 | JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
 | WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
