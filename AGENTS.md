@@ -24,13 +24,15 @@ Backward compatibility is **not required**.
   fixture coverage unless explicitly requested.
 - Use the single-threaded, one-thread-per-image encoder/decoder. Do not add
   background threads, worker pools, or parallel per-image trials.
-- **Prefer architectural changes over micro-optimizations.** Focus optimization
-  work on macro-level architecture changes that yield meaningful speed and/or
-  compression-ratio gains. Do not spend iterations on marginal instruction
-  shaving, tiny constant tuning, or local micro-tweaks unless they are needed
-  to unblock a broader architectural change. Evaluate architectural candidates
-  on full VN/Kodak plus representative larger/general inputs and report both
-  speed and ratio tradeoffs.
+- **Higher compression ratio with minimal speed loss; some work should optimize
+  speed.** Focus on macro-level architecture changes that yield meaningful ratio
+  gains at low speed cost, while maintaining separate regression-free
+  speed-optimization tracks when useful. Do not spend iterations on marginal
+  instruction shaving, tiny constant tuning, or local micro-tweaks unless they
+  unblock a broader architectural change or are part of a clearly measured
+  speed-optimization increment. Evaluate candidates on full VN/Kodak plus
+  representative larger/general inputs and report both speed and ratio
+  tradeoffs.
 - Do not read, copy, adapt, or port paq8px, EMMA, or other external codec code;
   implementations must be original.
 - **No Claude- or GPT-written code.** This restriction applies only to Claude
@@ -49,6 +51,32 @@ Backward compatibility is **not required**.
   record the source commit alongside commit-specific benchmark numbers.
 - Public commit messages and docs must not include absolute `/Users/` or
   `/private/var/` paths or temporary harness paths.
+
+## Subagent exploration tracks
+
+When running parallel architecture exploration, use eight distinct,
+non-overlapping tracks in separate worktrees:
+
+1. **Predictor/solver architecture** — tile feature selection,
+   normal-equation weighting/decay, pooling, and solver cadence.
+2. **AVX2/performance architecture** — ratio-neutral x86-64 kernel, fused
+   RM/update, and memory-layout speedups with cross-platform stream parity.
+3. **Adaptive configuration** — self-describing header/menu selection of
+   existing predictor/solver/table options with minimal decode cost.
+4. **Adaptive predictors** — lightweight causal online predictors and
+   error-feedback structures with low overhead.
+5. **Context/mixer architecture** — mixer topology, intermediate/output
+   partitioning and gating, and probability-model architecture.
+6. **Color/channel architecture** — reversible color decorrelation and
+   channel order/traversal policies.
+7. **Structural/region modes** — coarse region/tile/row fallback modes with
+   safe fallback for natural images.
+8. **Counter/context state architecture** — adaptive counter update/state
+   machines and causal local-error context estimators.
+
+Each track must be timeboxed, screen candidates quickly, preserve deterministic
+cross-platform lossless behavior and strict feature builds, and commit only
+verified increments (or report a clear negative result with measurements).
 
 ## Current targets
 
