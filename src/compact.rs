@@ -1123,11 +1123,8 @@ impl Compact16 {
             hi = vld1_lane_u16::<2>(c5.add(idx5), hi);
             hi = vld1_lane_u16::<3>(extra.add(idxe), hi);
             let s = vcombine_u16(lo, hi);
-            let out = if DECODE {
-                Self::update_alt2_vec_dec(s, target, sched)
-            } else {
-                Self::update_alt2_vec(s, target, sched)
-            };
+            let _ = DECODE;
+            let out = Self::update_alt2_vec_dec(s, target, sched);
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);
@@ -1186,11 +1183,8 @@ impl Compact16 {
             hi = vld1_lane_u16::<1>(p5.add(i5), hi);
             hi = vld1_lane_u16::<2>(extra.add(idxe), hi);
             let s = vcombine_u16(lo, hi);
-            let out = if DECODE {
-                Self::update_alt2_vec_dec(s, target, sched)
-            } else {
-                Self::update_alt2_vec(s, target, sched)
-            };
+            let _ = DECODE;
+            let out = Self::update_alt2_vec_dec(s, target, sched);
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);
@@ -1245,11 +1239,8 @@ impl Compact16 {
             let mut hi = vld1_lane_u16::<0>(p4.add(i4), z4);
             hi = vld1_lane_u16::<1>(p5.add(i5), hi);
             let s = vcombine_u16(lo, hi);
-            let out = if DECODE {
-                Self::update_alt2_vec_dec(s, target, sched)
-            } else {
-                Self::update_alt2_vec(s, target, sched)
-            };
+            let _ = DECODE;
+            let out = Self::update_alt2_vec_dec(s, target, sched);
             st1_lane_u16!(0, p0.add(i0), out);
             st1_lane_u16!(1, p1.add(i1), out);
             st1_lane_u16!(2, p2.add(i2), out);

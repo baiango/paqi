@@ -677,18 +677,27 @@ unsafe fn tile14_acc4_w(
 }
 
 /// Vector dot product against four neighboring tile weight rows
-/// (left2, own, right, right2), sharing each feature load.
+/// (left2, own, right, right2), sharing each feature load and reducing all
+/// four predictions together.
 #[inline(always)]
-fn tile14_dot4<const NF: usize>(
+fn tile14_dot4<const NF: usize, const CHROMA: bool>(
     w0: *const i16,
     feat: *const i8,
     smp: usize,
     sample_tbl: *const u8,
     avx2: bool,
+    l32: i32,
+    sh: i32,
 ) -> [i32; 4] {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
-        return unsafe { crate::x86simd::tile14_dot4::<NF>(w0, feat, smp) };
+        let mut out = unsafe { crate::x86simd::tile14_dot4::<NF>(w0, feat, smp) };
+        let bias = 1 << (sh - 1);
+        for v in out.iter_mut() {
+            let p = l32 + ((*v + bias) >> sh);
+            *v = if CHROMA { p } else { p.clamp(0, 255) };
+        }
+        return out;
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -752,11 +761,23 @@ fn tile14_dot4<const NF: usize>(
             acc2 = tile14_acc4_w(acc2, w2.add(off), fl);
             acc3 = tile14_acc4_w(acc3, w3.add(off), fl);
         }
+        let sums = vpaddq_s32(vpaddq_s32(acc0, acc1), vpaddq_s32(acc2, acc3));
+        let bias = 1 << (sh - 1);
+        let shifted = vshlq_s32(
+            vaddq_s32(sums, vdupq_n_s32(bias)),
+            vdupq_n_s32(-sh),
+        );
+        let pred = vaddq_s32(vdupq_n_s32(l32), shifted);
+        let clamped = if CHROMA {
+            pred
+        } else {
+            vminq_s32(vmaxq_s32(pred, vdupq_n_s32(0)), vdupq_n_s32(255))
+        };
         [
-            vaddvq_s32(acc0),
-            vaddvq_s32(acc1),
-            vaddvq_s32(acc2),
-            vaddvq_s32(acc3),
+            vgetq_lane_s32::<0>(clamped),
+            vgetq_lane_s32::<1>(clamped),
+            vgetq_lane_s32::<2>(clamped),
+            vgetq_lane_s32::<3>(clamped),
         ]
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -766,13 +787,15 @@ fn tile14_dot4<const NF: usize>(
             let step = 3 * TILE14_B_LEN;
             let rows = [0usize, 2, 3, 4];
             let mut out = [0i32; 4];
+            let bias = 1 << (sh - 1);
             for (j, &mul) in rows.iter().enumerate() {
                 let w = w0.add(mul * step);
                 let mut d = 0i32;
                 for k in 0..NF {
                     d += *w.add(k) as i32 * *feat.add(k * 4 + smp) as i32;
                 }
-                out[j] = d;
+                let v = l32 + ((d + bias) >> sh);
+                out[j] = if CHROMA { v } else { v.clamp(0, 255) };
             }
             out
         }
@@ -3532,22 +3555,19 @@ pub(crate) unsafe fn flat_rm_small_advance(
     use std::arch::aarch64::*;
     let d = ((bit as i32 * 2 - 1) * (h_next as i32)) as i16;
     let s_new = vaddq_s16(cache.s, vdupq_n_s16(d));
-    let idxv = vandq_u16(
-        vreinterpretq_u16_s16(s_new),
-        vdupq_n_u16(255),
-    );
+    let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
     let (p0, p1) = load_row_pair!(rows, "256");
-    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
-    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    let idx0 = vgetq_lane_u8::<0>(sb) as usize;
+    let idx1 = vgetq_lane_u8::<2>(sb) as usize;
     x = vld1q_lane_u16::<0>(p0.add(idx0), x);
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
     let p2 = *rows.add(34) as *const u16;
-    x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u16::<2>(idxv) as usize), x);
+    x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
     let (p4, p5) = load_row_pair!(rows, "288");
-    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
-    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    let idx4 = vgetq_lane_u8::<8>(sb) as usize;
+    let idx5 = vgetq_lane_u8::<10>(sb) as usize;
     x = vld1q_lane_u16::<4>(p4.add(idx4), x);
     x = vld1q_lane_u16::<5>(p5.add(idx5), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
@@ -3571,26 +3591,26 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let vd = vdupq_n_s16(d);
     let mask = vdupq_n_u16(0u16.wrapping_sub(bit as u16));
     let s_new = vaddq_s16(cache.s, vd);
-    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
     let (p0, p1) = load_row_pair!(rows, "256");
-    let idx0 = vgetq_lane_u16::<0>(idxv) as usize;
-    let idx1 = vgetq_lane_u16::<1>(idxv) as usize;
+    let idx0 = vgetq_lane_u8::<0>(sb) as usize;
+    let idx1 = vgetq_lane_u8::<2>(sb) as usize;
     x = vld1q_lane_u16::<0>(p0.add(idx0), x);
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
     let (p2, p3) = load_row_pair!(rows, "272");
-    let idx2 = vgetq_lane_u16::<2>(idxv) as usize;
-    let idx3 = vgetq_lane_u16::<3>(idxv) as usize;
+    let idx2 = vgetq_lane_u8::<4>(sb) as usize;
+    let idx3 = vgetq_lane_u8::<6>(sb) as usize;
     x = vld1q_lane_u16::<2>(p2.add(idx2), x);
     x = vld1q_lane_u16::<3>(p3.add(idx3), x);
     let (p4, p5) = load_row_pair!(rows, "288");
-    let idx4 = vgetq_lane_u16::<4>(idxv) as usize;
-    let idx5 = vgetq_lane_u16::<5>(idxv) as usize;
+    let idx4 = vgetq_lane_u8::<8>(sb) as usize;
+    let idx5 = vgetq_lane_u8::<10>(sb) as usize;
     x = vld1q_lane_u16::<4>(p4.add(idx4), x);
     x = vld1q_lane_u16::<5>(p5.add(idx5), x);
     let (p7, p8) = load_row_pair!(rows, "312");
-    x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u16::<7>(idxv) as usize), x);
+    x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u8::<14>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = select_vec_u16(mask, cache.r, cache.l);
     cache.s = s_new;
@@ -3598,13 +3618,13 @@ pub(crate) unsafe fn flat_rm_large_advance(
     cache.r = r_new;
 
     let s_new = vaddq_s16(cache.s_hi, vd);
-    let idxv = vandq_u16(vreinterpretq_u16_s16(s_new), vdupq_n_u16(255));
+    let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
     let negmask = vcltzq_s16(s_new);
     let mut x = vdupq_n_u16(0);
     let (p9, p10) = load_row_pair!(rows, "328");
-    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u16::<0>(idxv) as usize), x);
-    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u16::<1>(idxv) as usize), x);
-    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u16::<2>(idxv) as usize), x);
+    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u8::<0>(sb) as usize), x);
+    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u8::<2>(sb) as usize), x);
+    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u8::<4>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
     let r_new = select_vec_u16(mask, cache.r_hi, cache.l_hi);
     cache.s_hi = s_new;
@@ -6829,7 +6849,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
             }
-                let sh = self.t17_shift[ch_t];
+                let sh = match ch_t {
+                    0 => 10,
+                    1 => if SMALL { 10 } else { 11 },
+                    _ => if SMALL { 12 } else { 11 },
+                };
                 let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
                 if EXT && !SMALL && tx >= 2 && tx + 2 < ncols {
                     // Use the cached sample-table pointer for small, blue,
@@ -6843,17 +6867,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let base = unsafe {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
-                    let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, feat_base, smp, tile_sample_tbl, self.avx2),
-                        1 => tile14_dot4::<26>(base, feat_base, smp, tile_sample_tbl, self.avx2),
-                        _ => tile14_dot4::<35>(base, feat_base, smp, tile_sample_tbl, self.avx2),
+                    let d = if C == 0 || C == 2 {
+                        match ch_t {
+                            0 => tile14_dot4::<24, true>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                            1 => tile14_dot4::<26, true>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                            _ => tile14_dot4::<35, true>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                        }
+                    } else {
+                        match ch_t {
+                            0 => tile14_dot4::<24, false>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                            1 => tile14_dot4::<26, false>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                            _ => tile14_dot4::<35, false>(
+                                base, feat_base, smp, tile_sample_tbl, self.avx2, l32, sh,
+                            ),
+                        }
                     };
-                    let bias = 1 << (sh - 1);
-                    let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
-                    let left2 = pred(d[0]);
-                    let own = pred(d[1]);
-                    let right = pred(d[2]);
-                    let right2 = pred(d[3]);
+                    let left2 = d[0];
+                    let own = d[1];
+                    let right = d[2];
+                    let right2 = d[3];
                     self.flat_tile_pred = own as u8;
                     right_pred_val = right;
                     self.flat_right2_pred = right2 as u8;
@@ -7710,14 +7752,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 vcombine_u16(vmovn_u32(preds_v0), vmovn_u32(preds_v1));
                             let v128 = vdupq_n_u16(128);
                             let vzero = vdupq_n_u16(0);
-                            let vmask = vdupq_n_u16(255);
                             let s_lo = vsubq_u16(v128, preds_lo);
-                            let idx_lo = vandq_u16(s_lo, vmask);
+                            let idx_lo = vreinterpretq_u8_u16(s_lo);
                             let mut la = vdupq_n_u16(0);
                             let mut ra = vdupq_n_u16(0);
                             macro_rules! load_map {
-                                ($lane:literal, $a:literal, $row:expr) => {{
-                                    let idx = vgetq_lane_u16::<$a>(idx_lo) as usize;
+                                ($lane:literal, $b_lane:literal, $row:expr) => {{
+                                    let idx = vgetq_lane_u8::<$b_lane>(idx_lo) as usize;
                                     let row = $row;
                                     la = vld1q_lane_u16::<$lane>(row.add(idx), la);
                                     ra = vld1q_lane_u16::<$lane>(
@@ -7730,10 +7771,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let rp2 = *rm_base_l.add(34) as *const u16;
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
                             load_map!(0, 0, rp0);
-                            load_map!(1, 1, rp1);
-                            load_map!(2, 2, rp2);
-                            load_map!(4, 4, rp4);
-                            load_map!(5, 5, rp5);
+                            load_map!(1, 2, rp1);
+                            load_map!(2, 4, rp2);
+                            load_map!(4, 8, rp4);
+                            load_map!(5, 10, rp5);
                             let r0_lo = rm_cache.r0v_lo;
                             let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
                             let zero_lo = vceqq_u16(preds_lo, vzero);
@@ -7798,21 +7839,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let preds_v = vld1q_u8(preds8_p);
                             let v128 = vdupq_n_u16(128);
                             let vzero = vdupq_n_u16(0);
-                            let vmask = vdupq_n_u16(255);
                             let preds_lo = vmovl_u8(vget_low_u8(preds_v));
                             let preds_hi = vmovl_high_u8(preds_v);
                             let s_lo = vsubq_u16(v128, preds_lo);
                             let s_hi = vsubq_u16(v128, preds_hi);
-                            let idx_lo = vandq_u16(s_lo, vmask);
-                            let idx_hi = vandq_u16(s_hi, vmask);
+                            let idx_lo = vreinterpretq_u8_u16(s_lo);
+                            let idx_hi = vreinterpretq_u8_u16(s_hi);
                             let mut la = vdupq_n_u16(0);
                             let mut ra = vdupq_n_u16(0);
                             let mut la2 = vdupq_n_u16(0);
                             let mut ra2 = vdupq_n_u16(0);
                             macro_rules! load_map {
-                                ($la_v:ident, $ra_v:ident, $idx_v:ident, $lane:literal, $p_lane:literal, $row:expr) => {{
+                                ($la_v:ident, $ra_v:ident, $idx_v:ident, $lane:literal, $b_lane:literal, $row:expr) => {{
                                     let idx =
-                                        vgetq_lane_u16::<$p_lane>($idx_v) as usize;
+                                        vgetq_lane_u8::<$b_lane>($idx_v) as usize;
                                     let row = $row;
                                     $la_v = vld1q_lane_u16::<$lane>(row.add(idx), $la_v);
                                     $ra_v = vld1q_lane_u16::<$lane>(row.add(idx ^ 128), $ra_v);
@@ -7824,15 +7864,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let (rp7, rp8) = load_row_pair!(rm_base_l, "312");
                             let (rp9, rp10) = load_row_pair!(rm_base_l, "328");
                             load_map!(la, ra, idx_lo, 0, 0, rp0);
-                            load_map!(la, ra, idx_lo, 1, 1, rp1);
-                            load_map!(la, ra, idx_lo, 2, 2, rp2);
-                            load_map!(la, ra, idx_lo, 3, 3, rp3);
-                            load_map!(la, ra, idx_lo, 4, 4, rp4);
-                            load_map!(la, ra, idx_lo, 5, 5, rp5);
-                            load_map!(la, ra, idx_lo, 7, 7, rp7);
+                            load_map!(la, ra, idx_lo, 1, 2, rp1);
+                            load_map!(la, ra, idx_lo, 2, 4, rp2);
+                            load_map!(la, ra, idx_lo, 3, 6, rp3);
+                            load_map!(la, ra, idx_lo, 4, 8, rp4);
+                            load_map!(la, ra, idx_lo, 5, 10, rp5);
+                            load_map!(la, ra, idx_lo, 7, 14, rp7);
                             load_map!(la2, ra2, idx_hi, 0, 0, rp8);
-                            load_map!(la2, ra2, idx_hi, 1, 1, rp9);
-                            load_map!(la2, ra2, idx_hi, 2, 2, rp10);
+                            load_map!(la2, ra2, idx_hi, 1, 2, rp9);
+                            load_map!(la2, ra2, idx_hi, 2, 4, rp10);
                             let r0_lo = rm_cache.r0v_lo;
                             let r0_hi = rm_cache.r0v_hi;
                             let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
