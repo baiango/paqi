@@ -5833,7 +5833,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     mix_salt_first!(0, 0, l)
                 };
-                h13 = mix2(in13, mix2(u, qd));
+                // The large profile drops the current-channel up byte from
+                // this context; keeping only the left-byte hash and input
+                // gradient avoids over-conditioning the green context.
+                h13 = if SMALL {
+                    mix2(in13, mix2(u, qd))
+                } else {
+                    mix2(in13, mix2(0, qd))
+                };
             }
         } else {
             let r0 = getw(0, 0, 0);
