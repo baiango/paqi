@@ -4126,7 +4126,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pred_init = if small28 { 14 } else { 16 };
         let mp_sets = if small28 { 20480 } else { 5 * 6 * 256 };
         let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, mp_sets, lr1);
-        let m3_sets = if small28 { 640 } else { 3 * 256 * 9 };
+        let m3_sets = if small28 { 80 * 256 } else { 3 * 256 * 9 };
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
         let mut mixer_out = if small28 {
@@ -8705,7 +8705,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             sel = if SMALL { self.mix_gate + bit } else { self.mix_gate };
             sel2 = sel2_base + bit;
             if SMALL {
-                sel3 = self.sel3_base + bit;
+                // Small-profile mixer3 gates on the full byte prefix tree
+                // inside each of the 80 channel/left-nibble/route states
+                // (the prefix encodes both bit depth and path), matching the
+                // large profile's prefix-conditioned third mixer.
+                sel3 = (self.sel3_base >> 3) * 256 + prefix as usize;
                 if cached_small {
                     out_sel = unsafe { mix_cache.small_out_base } + bit;
                 } else {
@@ -8739,7 +8743,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mixer.row_ptr_mut(sel, 8)
             };
             let p3 = if cached_ptrs {
-                unsafe { mix_cache.m3_base.add(BP * 8) }
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 8) }
             } else {
                 unsafe {
                     self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 8)
@@ -8748,12 +8752,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if !FUSED && !CACHED {
                 self.m1_row = p1;
                 self.m3_row = p3;
-            }
-            if bitpos < 7 && !CACHED {
-                unsafe {
-                    crate::tables::prefetch_l1_ptr(p3.add(8) as *const u32);
-                    crate::tables::prefetch_l1_ptr(p3.add(15) as *const u32);
-                }
             }
             let mout_row = if cached_ptrs {
                 unsafe { mix_cache.mout_base.add(out_sel * 5) }
@@ -10152,7 +10150,7 @@ fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
                 .as_ref()
                 .unwrap_unchecked()
                 .row_base_ptr()
-                .add(self.sel3_base * 8);
+                .add((self.sel3_base >> 3) * (256 * 8));
             cache.mout_base = self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr();
         }
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
