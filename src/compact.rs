@@ -12,7 +12,53 @@ pub const SCHED_SMALL: [u8; 16] = [
     255, 255, 255, 254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 251,
 ];
 
+#[cfg(target_os = "linux")]
+struct SlotStorage {
+    ptr: *mut u16,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SlotStorage {
+    fn new_uninit(len: usize) -> Self {
+        const ALIGN: usize = 2 * 1024 * 1024;
+        let layout = std::alloc::Layout::from_size_align(len * 2, ALIGN).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) } as *mut u16;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Self { ptr, len }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SlotStorage {
+    fn drop(&mut self) {
+        const ALIGN: usize = 2 * 1024 * 1024;
+        let layout = std::alloc::Layout::from_size_align(self.len * 2, ALIGN).unwrap();
+        unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::Deref for SlotStorage {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::DerefMut for SlotStorage {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 pub struct Compact16 {
+    #[cfg(target_os = "linux")]
+    slots: SlotStorage,
+    #[cfg(not(target_os = "linux"))]
     slots: Vec<u16>,
     mask: usize,
     pub(crate) sched: &'static [u8; 16],
@@ -175,8 +221,18 @@ impl Compact16 {
     pub fn new_sched(bits: u32, sched: &'static [u8; 16]) -> Self {
         let bits = bits.clamp(8, 25);
         let size = 1usize << bits;
+        #[cfg(target_os = "linux")]
+        let slots = SlotStorage::new_uninit(size);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            crate::hint_huge_pages(slots.ptr as *mut u8, size * 2);
+        }
+        #[cfg(not(target_os = "linux"))]
         let mut slots: Vec<u16> = Vec::with_capacity(size);
         unsafe {
+            #[cfg(target_os = "linux")]
+            let ptr = slots.ptr;
+            #[cfg(not(target_os = "linux"))]
             let ptr = slots.as_mut_ptr();
             #[cfg(target_arch = "aarch64")]
             {
@@ -212,6 +268,7 @@ impl Compact16 {
                     i += 1;
                 }
             }
+            #[cfg(not(target_os = "linux"))]
             slots.set_len(size);
         }
         Self { slots, mask: size - 1, sched }

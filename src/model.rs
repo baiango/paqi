@@ -4190,8 +4190,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tile14_w = vec![0i16; slots * TILE14_B_LEN];
         self.tile14_tot_a = vec![[0i32; TILE14_GA_LEN]; slots];
         self.tile14_tot_b = vec![[0i32; TILE14_B_LEN]; slots];
-        self.tile14_ring_a = vec![0i32; self.fit_rows * slots * TILE14_GA_LEN];
-        self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_B_LEN];
+        self.tile14_ring_a =
+            crate::huge_zeroed_vec(self.fit_rows * slots * TILE14_GA_LEN);
+        self.tile14_ring_b =
+            crate::huge_zeroed_vec(self.fit_rows * slots * TILE14_B_LEN);
         // Keep 64 bytes of tail padding for the final 16-byte feature chunk load.
         self.tile14_feat_buf = vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN + 64];
         self.tile14_t_buf = vec![0i8; slots * TILE14_STRIDE];
@@ -4204,8 +4206,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             7 * 256 + 512
         };
-        self.flat_rm_cdf.clear();
-        self.flat_rm_cdf.resize(rm_total_rows * FLAT_RM_ROW, 0);
+        self.flat_rm_cdf = crate::huge_zeroed_vec(rm_total_rows * FLAT_RM_ROW);
         let cap = width.saturating_mul(channels).saturating_mul(maps) + 16;
         self.flat_rm_err_cur.clear();
         self.flat_rm_err_cur.resize(cap, 0);
