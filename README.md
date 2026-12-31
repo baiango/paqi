@@ -128,10 +128,10 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 Measured at commit `c0ff958a3e3c1e8bb91637b1ea8f863ce19f90c3` (`c0ff958`).
 Current flat-top5 totals (all streams exact):
 
-| benchmark | current | reference |
-| --- | ---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,021,541 B** | EMMA GDCC'20 5,143,359 B |
-| Kodak (24 × 768×512) | **7,323,109 B** | EMMA GDCC'20 9,214,201 B |
+| benchmark | current | source commit | reference |
+| --- | ---: | :---: | ---: |
+| VN low-contrast (4 × 1600×900) | **5,021,541 B** | `c0ff958` | EMMA GDCC'20 5,143,359 B |
+| Kodak (24 × 768×512) | **7,323,109 B** | `c0ff958` | EMMA GDCC'20 9,214,201 B |
 
 VN4 per-image sizes: BG1 1,527,999 B; BG10 1,393,120 B; BG265 1,185,255 B;
 BG88 915,167 B. The VN4 target budget is 5,040,492 B (18,951 B margin); Kodak24
@@ -174,7 +174,7 @@ Corpus and comparison references:
   7,541,773,920 B. Other image-codec benchmark comparisons follow the
   WangXuan95 README.
 
-### Kodak24 — 24 × 768×512
+### Kodak24 — 24 × 768×512 (PAQI at `c0ff958`)
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
@@ -186,7 +186,7 @@ Corpus and comparison references:
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
 | PNG | 15,876,041 | 0.0165 s (0.396 s total) | 0.0054 s (0.129 s total) |
 
-### VN4 — 4 × 1600×900
+### VN4 — 4 × 1600×900 (PAQI at `c0ff958`)
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
@@ -197,7 +197,7 @@ Corpus and comparison references:
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
 | PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
 
-### Screenshot — 2560×1440 (Minecraft)
+### Screenshot — 2560×1440 (Minecraft, PAQI at `c0ff958`)
 
 Measured at commit `c0ff958` on `Screenshot 2026-12-23 at 23.20.50.png`
 (2560×1440 opaque RGBA; original file 2,117,839 B). Because its alpha channel
@@ -215,7 +215,7 @@ produces 503,683 B (4.80 s encode / 5.19 s decode), both pixel-exact.
 | WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
 | PNG | 1,465,224 | 0.093 s | 0.023 s |
 
-### CLIC2021 and DIV2K HR
+### CLIC2021 and DIV2K HR (PAQI at `b22bb99`)
 
 Measured at commit `b22bb99e29162db5d2d85b791a7ccb56e61c68c0` (`b22bb99`) on
 the original 8-bit RGB PNG inputs. All 1,485 images encoded, decoded, and
