@@ -5442,7 +5442,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
         let chroma = c == 0 || c == 2;
         let all_eq = l == u && l == ul && l == ur;
-        let med = if all_eq {
+        let med = if SMALL {
+            0
+        } else if all_eq {
             l
         } else if chroma {
             let lw = l as i32;
@@ -6066,8 +6068,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             };
             let mut e = er;
-            blue_eg = eg;
-            blue_red_only = eg == 0 && er != 0 && activity != 0;
+            if !SMALL {
+                blue_eg = eg;
+                blue_red_only = eg == 0 && er != 0 && activity != 0;
+            }
             if v13_blue_flat3 && activity != 0 {
                 e = 0;
             }
@@ -6756,15 +6760,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             (0, 0)
         };
         {
-            let act_u = act as usize;
-            let dep0 = (activity == 0) as usize;
-            let mut code = act_u * 2 + dep0;
-            if c == 2 {
-                if SMALL {
-                    let take_red = code == 0 && blue_red_only;
-                    let take_eg = code == 1 && blue_eg != 0;
-                    code = if take_red { 3 } else if take_eg { 7 } else { code };
-                } else {
+            if SMALL {
+                let act_u = act as usize;
+                self.sel3_base =
+                    (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
+                let plat_sel = plateau as usize;
+                self.out_fine_base = ((((self.ch * 4 + gs) * 4 + act_u) * 4
+                    + plat_sel)
+                    * 4
+                    + pst)
+                    * 8;
+                self.out_coarse_base = (self.ch * 4 + 1) * 512;
+            } else {
+                let act_u = act as usize;
+                let dep0 = (activity == 0) as usize;
+                let mut code = act_u * 2 + dep0;
+                if c == 2 {
                     if code == 0 && blue_red_only {
                         code = 3;
                     }
@@ -6772,85 +6783,49 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         code = 7;
                     }
                 }
-            }
-            if c == 1 && sat_r {
-                // V5 green saturation mixer2 routing: 0->5, 2/3->7.
-                if code == 0 {
-                    code = 5;
-                } else if code == 2 || code == 3 {
-                    code = 7;
+                if c == 1 && sat_r {
+                    // V5 green saturation mixer2 routing: 0->5, 2/3->7.
+                    if code == 0 {
+                        code = 5;
+                    } else if code == 2 || code == 3 {
+                        code = 7;
+                    }
                 }
-            }
-            let act_sel = code >> 1;
-            let dep_sel = code & 1;
-            let mut orient_sel = orient as usize;
-            if c == 1 && code == 0 && self.flat_blue_route != 0 {
-                orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
-            }
-            if c == 1
-                && (INT || x > 0)
-                && (INT || y > 0)
-                && ((code == 0 && self.flat_blue_route == 0) || code == 3)
-            {
-                let sc = &self.src_cache;
-                let flat3 = ((sc.l ^ sc.u) | (sc.l ^ sc.ul)) & 255 == 0;
-                let flat4 = flat3 && (INT || x + 1 < img.width as usize) && (sc.l ^ sc.ur) & 255 == 0;
-                orient_sel = if flat4 { 0 } else if flat3 { 3 } else { 1 + (dgrad <= 0) as usize };
-            }
-            if c == 1
-                && (INT || x > 0)
-                && (INT || y > 0)
-                && (INT || x + 1 < img.width as usize)
-                && code == 1
-                && !sat_r
-            {
-                let du = ur as i32 - l as i32;
-                orient_sel = if green_dd == 0 {
-                    0
-                } else if du == 0 {
-                    1
-                } else if (du ^ green_dd) < 0 {
-                    2
-                } else {
-                    3
-                };
-            }
-            if v7_blue_interior {
-                if SMALL {
-                    let d_orient = 1 + (dgrad <= 0) as usize;
-                    let ori0 = if best_cost_out == 0 {
-                        if left_exact { 0 } else { 3 }
-                    } else {
-                        orient_sel
-                    };
-                    let ori1 = if b7_eg == 0 && b7_er != 0 { 3 } else { orient_sel };
-                    let ori7 = if b7_er == 0 {
+                let act_sel = code >> 1;
+                let dep_sel = code & 1;
+                let mut orient_sel = orient as usize;
+                if c == 1 && code == 0 && self.flat_blue_route != 0 {
+                    orient_sel = if self.flat_blue_route == 1 { 0 } else { 3 };
+                }
+                if c == 1
+                    && (INT || x > 0)
+                    && (INT || y > 0)
+                    && ((code == 0 && self.flat_blue_route == 0) || code == 3)
+                {
+                    let sc = &self.src_cache;
+                    let flat3 = ((sc.l ^ sc.u) | (sc.l ^ sc.ul)) & 255 == 0;
+                    let flat4 = flat3 && (INT || x + 1 < img.width as usize) && (sc.l ^ sc.ur) & 255 == 0;
+                    orient_sel = if flat4 { 0 } else if flat3 { 3 } else { 1 + (dgrad <= 0) as usize };
+                }
+                if c == 1
+                    && (INT || x > 0)
+                    && (INT || y > 0)
+                    && (INT || x + 1 < img.width as usize)
+                    && code == 1
+                    && !sat_r
+                {
+                    let du = ur as i32 - l as i32;
+                    orient_sel = if green_dd == 0 {
                         0
-                    } else if b7_er == b7_eg {
-                        3
+                    } else if du == 0 {
+                        1
+                    } else if (du ^ green_dd) < 0 {
+                        2
                     } else {
-                        orient_sel
-                    };
-                    let ori2 = if best_cost_out == 0 {
-                        0
-                    } else if best_cost_out == 1 {
                         3
-                    } else {
-                        d_orient
                     };
-                    let ori3 = if v13_blue_flat4 {
-                        0
-                    } else if v13_blue_flat3 {
-                        3
-                    } else {
-                        d_orient
-                    };
-                    let o0 = if code == 0 { ori0 } else { orient_sel };
-                    let o1 = if code == 1 { ori1 } else { o0 };
-                    let o2 = if code == 2 { ori2 } else { o1 };
-                    let o3 = if code == 3 { ori3 } else { o2 };
-                    orient_sel = if code == 7 { ori7 } else { o3 };
-                } else {
+                }
+                if v7_blue_interior {
                     if code == 0 && best_cost_out == 0 {
                         orient_sel = if left_exact { 0 } else { 3 };
                     }
@@ -6883,24 +6858,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         };
                     }
                 }
-            }
-            let tp = self.flat_tile_pred as usize;
-            let sel2_q = if SMALL {
-                (med >> 4) as usize & 15
-            } else {
+                let tp = self.flat_tile_pred as usize;
                 let b = LEFT_RED_BIN[tp] as usize;
                 let tile_q = (b + 2) / 4;
                 let res_hi = (self.flat_res_pbyte as usize) >> 7;
-                tile_q * 2 + res_hi
-            };
-            if SMALL {
-                self.sel2_base =
-                    ((((self.ch * 16 + sel2_q) * 4 + act_sel) * 4
-                        + orient_sel)
-                        * 2
-                        + dep_sel)
-                        * 8;
-            } else {
+                let sel2_q = tile_q * 2 + res_hi;
                 let raw_l = (self.src_cache.l & 255) as usize;
                 let gidx = if raw_l == 0 { 0 } else if raw_l >= 128 { 1 } else { 2 };
                 let group = if c == 0 { gidx } else { 2 + c.min(2) };
@@ -6910,18 +6872,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         * 2
                         + dep_sel)
                         * 8;
-            }
-            if SMALL {
-                self.sel3_base =
-                    (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
-                let plat_sel = plateau as usize;
-                let out_act = act_u;
-                self.out_fine_base = ((((self.ch * 4 + gs) * 4 + out_act) * 4
-                    + plat_sel)
-                    * 4
-                    + pst)
-                    * 8;
-                self.out_coarse_base = (self.ch * 4 + 1) * 512;
             }
         }
         if RGB3 || self.layout_channels == 3 {
@@ -6940,7 +6890,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     (256, 8192, 256, 4096, 4096)
                 };
                 self.mix_gate += om;
-                self.sel2_base += o2;
+                if !SMALL {
+                    self.sel2_base += o2;
+                }
                 self.sel3_base += o3;
                 self.out_fine_base += oo;
                 self.out_coarse_base += oc;
