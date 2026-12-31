@@ -4227,6 +4227,12 @@ pub struct Model<
     flat_rm_q_pair_ptr: *const u8,
     flat_salt_premul: [u32; 3 * FLAT_SALT_LABEL_COUNT],
     mix_table_ptrs: [*const u32; 18],
+    // Region-copy streams can leave tile slots empty for whole rows. Track
+    // whether each ring row/slot carried data so empty flushes and solves can
+    // be skipped lazily, without touching non-region images' hot path.
+    tile14_ring_nz: Vec<u8>,
+    tile14_nz_rows: Vec<u8>,
+    tile14_track_nz: bool,
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -4465,6 +4471,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_tot_b: Vec::new(),
             tile14_ring_a: Vec::new(),
             tile14_ring_b: Vec::new(),
+            tile14_ring_nz: Vec::new(),
+            tile14_nz_rows: Vec::new(),
+            tile14_track_nz: false,
             tile14_cur_t: 0,
             tile14_cur_slot: 0,
             tile14_cur_nf: 0,
@@ -4713,6 +4722,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             crate::huge_zeroed_vec(self.fit_rows * slots * TILE14_GA_LEN);
         self.tile14_ring_b =
             crate::huge_zeroed_vec(self.fit_rows * slots * TILE14_B_LEN);
+        self.tile14_ring_nz = vec![0u8; self.fit_rows * slots];
+        self.tile14_nz_rows = vec![0u8; slots];
+        self.tile14_track_nz = false;
         // Keep 64 bytes of tail padding for the final 16-byte feature chunk load.
         self.tile14_feat_buf = vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN + 64];
         self.tile14_t_buf = vec![0i8; slots * TILE14_STRIDE];
@@ -4772,6 +4784,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let pool_nb = true;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
+        if self.tile14_track_nz {
+            let mut data_nz = self.tile14_nz_rows[slot] != 0;
+            if let Some(ns) = left {
+                data_nz |= self.tile14_nz_rows[ns] != 0;
+            }
+            if let Some(ns) = right {
+                data_nz |= self.tile14_nz_rows[ns] != 0;
+            }
+            // Ridge-only normal equations with a zero right-hand side have
+            // the exact quantized solver result zero.
+            if !data_nz {
+                let base = slot * TILE14_B_LEN;
+                let mut k = 0usize;
+                while k < NF {
+                    self.tile14_w[base + k] = 0;
+                    k += 1;
+                }
+                return;
+            }
+        }
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
         let ridge = 4 * if SMALL {
@@ -5216,6 +5248,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             self.tile14_ring_a.fill(0);
             self.tile14_ring_b.fill(0);
+            self.tile14_ring_nz.fill(0);
+            self.tile14_nz_rows.fill(0);
+            self.tile14_track_nz = false;
             for slot in 0..slots {
                 let ci = slot % 3;
                 let (nf, list) = Self::tile14_nf(ci);
@@ -5232,6 +5267,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let large_flush = !SMALL;
+        let mut track_nz = self.tile14_track_nz;
         let (ring_base_a, ring_base_b) = unsafe {
             let ring_idx = (y - 1) % self.fit_rows;
             let slots_a = slots * TILE14_GA_LEN;
@@ -5240,50 +5276,114 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ring_base_b = ring_idx * slots_b;
             let ring_a_ptr = self.tile14_ring_a.as_mut_ptr();
             let ring_b_ptr = self.tile14_ring_b.as_mut_ptr();
+            let ring_nz_ptr = self.tile14_ring_nz.as_mut_ptr();
+            let nz_rows_ptr = self.tile14_nz_rows.as_mut_ptr();
             let tot_a_base = self.tile14_tot_a.as_mut_ptr() as *mut i32;
             let tot_b_base = self.tile14_tot_b.as_mut_ptr() as *mut i32;
             let feat_base = self.tile14_feat_buf.as_ptr();
             let t_base = self.tile14_t_buf.as_ptr();
             let row_cnt_ptr = self.tile14_row_cnt.as_mut_ptr();
-            for slot in 0..slots {
-                let cnt = *row_cnt_ptr.add(slot) as usize;
-                let feats = feat_base.add(slot * TILE14_STRIDE * TILE14_B_LEN);
-                let ts = t_base.add(slot * TILE14_STRIDE);
-                let sa = slot * TILE14_GA_LEN;
-                let sb = slot * TILE14_B_LEN;
-                let row_a = ring_a_ptr.add(ring_base_a + sa);
-                let row_b = ring_b_ptr.add(ring_base_b + sb);
-                let tot_a = tot_a_base.add(sa);
-                let tot_b = tot_b_base.add(sb);
-                let ci = slot % 3;
-                let vw = tile14_activity_weight(ts, cnt, SMALL, ci);
-                match ci {
-                    0 => flat_tile14_flush::<24>(
-                        row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
-                    ),
-                    1 => if large_flush {
-                        flat_tile14_flush::<26>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
-                        )
-                    } else {
-                        flat_tile14_flush::<24>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
-                        )
-                    },
-                    _ => if large_flush {
-                        flat_tile14_flush::<35>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
-                        )
-                    } else {
-                        flat_tile14_flush::<32>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
-                        )
-                    },
+            let ring_nz_ptr = self.tile14_ring_nz.as_mut_ptr();
+            let nz_rows_ptr = self.tile14_nz_rows.as_mut_ptr();
+            // Fast path for normal images: no empty slot rows, so keep the
+            // original branch-minimal flush loop. Region-copy streams activate
+            // the empty-row tracking below once a zero-count slot appears.
+            let mut has_empty = false;
+            let mut sc = 0usize;
+            while sc < slots {
+                if *row_cnt_ptr.add(sc) == 0 {
+                    has_empty = true;
+                    break;
                 }
-                *row_cnt_ptr.add(slot) = 0;
+                sc += 1;
+            }
+            macro_rules! flush_slot {
+                ($slot:expr, $ci:expr, $cnt:expr, $row_a:expr, $row_b:expr, $feats:expr, $ts:expr, $tot_a:expr, $tot_b:expr, $vw:expr) => {{
+                    match $ci {
+                        0 => flat_tile14_flush::<24>(
+                            $row_a, $row_b, $tot_a, $tot_b, $feats, $ts, $cnt, $vw,
+                        ),
+                        1 => if large_flush {
+                            flat_tile14_flush::<26>(
+                                $row_a, $row_b, $tot_a, $tot_b, $feats, $ts, $cnt, $vw,
+                            )
+                        } else {
+                            flat_tile14_flush::<24>(
+                                $row_a, $row_b, $tot_a, $tot_b, $feats, $ts, $cnt, $vw,
+                            )
+                        },
+                        _ => if large_flush {
+                            flat_tile14_flush::<35>(
+                                $row_a, $row_b, $tot_a, $tot_b, $feats, $ts, $cnt, $vw,
+                            )
+                        } else {
+                            flat_tile14_flush::<32>(
+                                $row_a, $row_b, $tot_a, $tot_b, $feats, $ts, $cnt, $vw,
+                            )
+                        },
+                    }
+                }};
+            }
+            if !track_nz && !has_empty {
+                for slot in 0..slots {
+                    let cnt = *row_cnt_ptr.add(slot) as usize;
+                    let feats = feat_base.add(slot * TILE14_STRIDE * TILE14_B_LEN);
+                    let ts = t_base.add(slot * TILE14_STRIDE);
+                    let sa = slot * TILE14_GA_LEN;
+                    let sb = slot * TILE14_B_LEN;
+                    let row_a = ring_a_ptr.add(ring_base_a + sa);
+                    let row_b = ring_b_ptr.add(ring_base_b + sb);
+                    let tot_a = tot_a_base.add(sa);
+                    let tot_b = tot_b_base.add(sb);
+                    let ci = slot % 3;
+                    let vw = tile14_activity_weight(ts, cnt, SMALL, ci);
+                    flush_slot!(slot, ci, cnt, row_a, row_b, feats, ts, tot_a, tot_b, vw);
+                    *row_cnt_ptr.add(slot) = 0;
+                }
+            } else {
+                if !track_nz {
+                    std::slice::from_raw_parts_mut(ring_nz_ptr, self.fit_rows * slots).fill(1);
+                    std::slice::from_raw_parts_mut(nz_rows_ptr, slots).fill(self.fit_rows as u8);
+                    track_nz = true;
+                }
+                for slot in 0..slots {
+                    let cnt = *row_cnt_ptr.add(slot) as usize;
+                    let feats = feat_base.add(slot * TILE14_STRIDE * TILE14_B_LEN);
+                    let ts = t_base.add(slot * TILE14_STRIDE);
+                    let sa = slot * TILE14_GA_LEN;
+                    let sb = slot * TILE14_B_LEN;
+                    let row_a = ring_a_ptr.add(ring_base_a + sa);
+                    let row_b = ring_b_ptr.add(ring_base_b + sb);
+                    let tot_a = tot_a_base.add(sa);
+                    let tot_b = tot_b_base.add(sb);
+                    let ci = slot % 3;
+                    let nz_idx = ring_idx * slots + slot;
+                    let old_nz = *ring_nz_ptr.add(nz_idx) != 0;
+                    let mut do_flush = true;
+                    let mut vw = 4;
+                    if cnt == 0 {
+                        if old_nz {
+                            *ring_nz_ptr.add(nz_idx) = 0;
+                            *nz_rows_ptr.add(slot) -= 1;
+                        } else {
+                            do_flush = false;
+                        }
+                    } else {
+                        if !old_nz {
+                            *ring_nz_ptr.add(nz_idx) = 1;
+                            *nz_rows_ptr.add(slot) += 1;
+                        }
+                        vw = tile14_activity_weight(ts, cnt, SMALL, ci);
+                    }
+                    if do_flush {
+                        flush_slot!(slot, ci, cnt, row_a, row_b, feats, ts, tot_a, tot_b, vw);
+                    }
+                    *row_cnt_ptr.add(slot) = 0;
+                }
             }
             (ring_base_a, ring_base_b)
         };
+        self.tile14_track_nz = track_nz;
         if SMALL {
             for slot in 0..slots {
                 let ci = slot % 3;
