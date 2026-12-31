@@ -36,12 +36,24 @@ result with a binary arithmetic coder.
 
 ## Build and use
 
+Rust stable and Cargo are required. `cargo build --release` builds all three
+executables: the combined `paqi` CLI and the standalone `paqi-encode` and
+`paqi-decode` binaries.
+
 ```sh
 cargo build --release
 
-# images: compress (the .paq file is self-describing)
+# build only one standalone executable if needed
+cargo build --release --bin paqi-encode
+cargo build --release --bin paqi-decode
+
+# combined CLI: compress (the .paq file is self-describing)
 ./target/release/paqi compress photo.png -o photo.paq --compare-png --verify
 ./target/release/paqi decompress photo.paq -o photo.out.png
+
+# standalone separate encoder and decoder
+./target/release/paqi-encode photo.png -o photo.paq
+./target/release/paqi-decode photo.paq -o photo.out.png
 
 # JPEG: lossless DCT-coefficient transcode by default
 ./target/release/paqi compress photo.jpg -o photo.paq
@@ -69,6 +81,27 @@ cargo build --release
   --dav2d-libdir /path/to/dav2d/build/src \
   --paqi-lib $PWD/target/release/libpaqi.dylib \
   -o stream.y4m
+```
+
+`paqi-encode` cannot decode or verify its own output; `paqi-decode` cannot
+encode. The combined `paqi` binary remains available for `info`, `--verify`,
+and single-command workflows.
+
+Cross-compiling from macOS or Linux (with Rust targets installed via
+`rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-gnu`):
+
+```sh
+# Windows x86-64 (requires x86_64-w64-mingw32-gcc, e.g. Homebrew mingw-w64)
+cargo build --release --target x86_64-pc-windows-gnu --bins
+
+# Linux x86-64 compatible with glibc 2.17+ (requires Zig)
+cat > zigcc-linux217 <<'EOF'
+#!/bin/sh
+exec zig cc -target x86_64-linux-gnu.2.17 "$@"
+EOF
+chmod +x zigcc-linux217
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/zigcc-linux217" \
+  cargo build --release --target x86_64-unknown-linux-gnu --bins
 ```
 
 The AV2 profile requires a patched `dav2d` built from
