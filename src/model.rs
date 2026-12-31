@@ -4484,7 +4484,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL { 40i32 } else { match ci { 0 => 14, 1 => 21, _ => 20 } };
+        let ridge = if SMALL {
+            if ci == 1 { 3i32 } else { 40i32 }
+        } else {
+            match ci { 0 => 14, 1 => 21, _ => 20 }
+        };
         unsafe {
             let tot_a = self.tile14_tot_a.as_ptr();
             let tot_b = self.tile14_tot_b.as_ptr();
@@ -6806,7 +6810,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     { let v = (flat_s(ul as i32 - l32)); *fp.add(1 * 4) = v as i8; }
                     { let v = (flat_s(ur as i32 - l32)); *fp.add(2 * 4) = v as i8; }
                     { let v = (flat_s(ll as i32 - l32)); *fp.add(3 * 4) = v as i8; }
-                    { let v = (flat_s(uu as i32 - l32)); *fp.add(4 * 4) = v as i8; }
+                    if !(C == 0) {
+                        let v = flat_s(uu as i32 - l32);
+                        *fp.add(4 * 4) = v as i8;
+                    }
                     { let v = (flat_s(uuu as i32 - l32)); *fp.add(5 * 4) = v as i8; }
                     { let v = (flat_s(lll as i32 - l32)); *fp.add(6 * 4) = v as i8; }
                     { let v = (flat_s(nne as i32 - l32)); *fp.add(7 * 4) = v as i8; }
@@ -6814,6 +6821,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     { let v = (flat_s(lul as i32 - l32)); *fp.add(9 * 4) = v as i8; }
                     match ch_t {
                         0 => {
+                            *fp.add(4 * 4) = flat_s(-l32) as i8;
                             let sc = self.src_cache;
                             let raw_gu = ((sc.u >> 8) & 255) as i32;
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
@@ -6835,10 +6843,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(c2ll - c2l)); *fp.add(17 * 4) = v as i8; }
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
-                            let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
                             { let v = (flat_s(raw_gll - raw_gl)); *fp.add(18 * 4) = v as i8; }
                             { let v = (flat_s(raw_glul - raw_gl)); *fp.add(19 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guul - raw_gl)); *fp.add(20 * 4) = v as i8; }
+                            { let v = (flat_s(med_predict(ur, u, ul) as i32 - l32)); *fp.add(20 * 4) = v as i8; }
                             let c2_lx = if (INT || x > 0) { getw(-1, 0, 2) as i32 } else { 0 };
                             let c2_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 2) as i32 } else { 0 };
                             { let v = (flat_s(raw_gl - l32)); *fp.add(21 * 4) = v as i8; }
@@ -6850,7 +6857,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let sc = self.src_cache;
                             let pc_up = up_prev(0);
                             { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
+                            { let v = (flat_s(med_predict(ur, u, ul) as i32 - l32)); *fp.add(11 * 4) = v as i8; }
                             { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
                             let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
@@ -6860,13 +6867,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(pc_left as i32 - pc_ll)); *fp.add(15 * 4) = v as i8; }
                             { let v = (flat_s(pc_up - pc_uu)); *fp.add(16 * 4) = v as i8; }
                             let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
-                            let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
-                            let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
-                            let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
-                            { let v = (flat_s(c2l - c2u)); *fp.add(17 * 4) = v as i8; }
-                            { let v = (flat_s(c2ul - c2l)); *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(c2ur - c2l)); *fp.add(19 * 4) = v as i8; }
+                            { let v = (flat_s((pc_cur as i32 - pc_left as i32) - (l32 - ul32))); *fp.add(17 * 4) = v as i8; }
+                            { let v = (flat_s(l32 - 2 * ll32 + lll as i32)); *fp.add(18 * 4) = v as i8; }
+                            { let v = (flat_s(u32 - 2 * (uu as i32) + uuu as i32)); *fp.add(19 * 4) = v as i8; }
                             { let v = (flat_s(c2ll - c2l)); *fp.add(20 * 4) = v as i8; }
                             { let v = (flat_s(uul as i32 - l32)); *fp.add(21 * 4) = v as i8; }
                             let pc_ur = if INT {
