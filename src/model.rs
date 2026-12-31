@@ -4012,7 +4012,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         l_stored: u32,
     ) {
         let w = f.w as usize;
-        if self.raw_prev.len() != w {
+        if !INT && self.raw_prev.len() != w {
             self.raw_prev.resize(w, 0);
             self.raw_cur.resize(w, 0);
         }
@@ -4119,6 +4119,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             .flat_rm_half
             .min(32768u32.saturating_mul(channels.max(1) as u32));
         self.use_ext = !self.small28 && channels == 3;
+        if self.raw_prev.len() != width {
+            self.raw_prev.resize(width, 0);
+            self.raw_cur.resize(width, 0);
+        }
         let cols = (width + TILE14_STRIDE - 1) / TILE14_STRIDE;
         let slots = cols * 3;
         self.tile14_w = vec![0i16; slots * TILE14_B_LEN];
