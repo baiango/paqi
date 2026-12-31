@@ -2744,6 +2744,8 @@ fn tile14_pcg_solve<const NF: usize>(
     let mut apv = [0f32; S];
     let mut invd = [0f32; S];
     unsafe {
+        let mut prod_buf = std::mem::MaybeUninit::<[f32; S]>::uninit();
+        let prodp = prod_buf.as_mut_ptr() as *mut f32;
         let augp = aug;
         let rhsp = rhs;
         let ap = am.as_mut_ptr() as *mut f32;
@@ -2785,6 +2787,15 @@ fn tile14_pcg_solve<const NF: usize>(
             let mut sum = 0.0f32;
             for k in 0..n {
                 sum += *row.add(k) * *x.add(k);
+            }
+            sum
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[inline(always)]
+        unsafe fn rowsum(row: *const f32, n: usize) -> f32 {
+            let mut sum = 0.0f32;
+            for k in 0..n {
+                sum += *row.add(k);
             }
             sum
         }
@@ -2883,7 +2894,7 @@ fn tile14_pcg_solve<const NF: usize>(
         let matvec = |x: *const f32, out: *mut f32| unsafe {
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                crate::x86simd::tile14_pcg_matvec(ap, x, out, NF, np);
+                crate::x86simd::tile14_pcg_matvec::<NF>(ap, x, out, prodp);
                 return;
             }
             let mut i = 0usize;
@@ -2947,14 +2958,27 @@ fn tile14_pcg_solve<const NF: usize>(
         if rz > 0.0 {
         for _ in 0..iters {
             matvec(pp, app);
-            let pap = rowdot(pp, app, np);
+            let pap = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if use_avx2 {
+                        rowsum(prodp, np)
+                    } else {
+                        rowdot(pp, app, np)
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    rowdot(pp, app, np)
+                }
+            };
             if !pap.is_finite() { return false; }
             if pap <= 0.0 { break; }
             let alpha = rz / pap;
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                crate::x86simd::tile14_pcg_update(
-                    xp, rp, zp, pp as *const f32, app, dp, alpha, np,
+                crate::x86simd::tile14_pcg_update::<NF>(
+                    xp, rp, zp, pp as *const f32, app, dp, alpha, prodp,
                 );
             } else {
                 for i in 0..np {
@@ -2969,13 +2993,26 @@ fn tile14_pcg_solve<const NF: usize>(
                 *rp.add(i) -= alpha * *app.add(i);
                 *zp.add(i) = *rp.add(i) * *dp.add(i);
             }
-            let rz_new = rowdot(rp, zp, np);
+            let rz_new = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if use_avx2 {
+                        rowsum(prodp, np)
+                    } else {
+                        rowdot(rp, zp, np)
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    rowdot(rp, zp, np)
+                }
+            };
             if !rz_new.is_finite() { return false; }
             if rz_new <= 0.0 { break; }
             let beta = rz_new / rz;
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                crate::x86simd::tile14_pcg_update_p(pp, zp, beta, np);
+                crate::x86simd::tile14_pcg_update_p::<NF>(pp, zp, beta);
             } else {
                 for i in 0..np {
                     *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
@@ -2989,8 +3026,22 @@ fn tile14_pcg_solve<const NF: usize>(
         }
         }
         let wp = w_out.as_mut_ptr();
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            crate::x86simd::tile14_round_weights::<NF>(xp, wp, scale);
+        } else {
+            for i in 0..NF {
+                let v = (*xp.add(i) * scale)
+                    .round()
+                    .clamp(-(TILE14_CLAMP as f32), TILE14_CLAMP as f32);
+                *wp.add(i) = v as i16;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for i in 0..NF {
-            let v = (*xp.add(i) * scale).round().clamp(-(TILE14_CLAMP as f32), TILE14_CLAMP as f32);
+            let v = (*xp.add(i) * scale)
+                .round()
+                .clamp(-(TILE14_CLAMP as f32), TILE14_CLAMP as f32);
             *wp.add(i) = v as i16;
         }
     }

@@ -623,8 +623,7 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
+#[inline(always)]
 #[cfg(feature = "decoder")]
 pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
     pa: *mut i32,
@@ -686,8 +685,7 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
+#[inline(always)]
 pub(crate) unsafe fn mixer_large_fused<const HI: bool>(
     pa: *mut i32,
     pb: *mut i32,
@@ -3211,79 +3209,143 @@ pub(crate) unsafe fn rm_mass_advance_large_ext(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn tile14_pcg_matvec(
+pub(crate) unsafe fn tile14_pcg_matvec<const NF: usize>(
     ap: *const f32,
     x: *const f32,
     out: *mut f32,
-    nf: usize,
-    np: usize,
+    prod: *mut f32,
 ) {
     const S: usize = 36;
-    // 16-column batches share the xk broadcast while keeping each lane's
-    // sequential k accumulation order identical to the scalar path.
-    let mut i = 0usize;
-    while i + 16 <= nf {
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut k = 0usize;
-        while k < nf {
-            let xk = _mm256_set1_ps(*x.add(k));
-            let col0 = _mm256_loadu_ps(ap.add(k * S + i));
-            let col1 = _mm256_loadu_ps(ap.add(k * S + i + 8));
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(col0, xk));
-            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(col1, xk));
-            k += 1;
-        }
-        _mm256_storeu_ps(out.add(i), acc0);
-        _mm256_storeu_ps(out.add(i + 8), acc1);
-        i += 16;
+    let n8 = NF & !7;
+    let r = NF & 7;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut t0 = _mm_setzero_ps();
+    let mut t1 = _mm_setzero_ps();
+    macro_rules! mv_step {
+        ($kk:expr) => {{
+            let kk = $kk;
+            let xk = _mm256_set1_ps(*x.add(kk));
+            let xk4 = _mm256_castps256_ps128(xk);
+            let row = ap.add(kk * S);
+            if NF >= 8 {
+                a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(row), xk));
+            }
+            if NF >= 16 {
+                a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(row.add(8)), xk));
+            }
+            if NF >= 24 {
+                a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_loadu_ps(row.add(16)), xk));
+            }
+            if NF >= 32 {
+                a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_loadu_ps(row.add(24)), xk));
+            }
+            if r > 0 {
+                t0 = _mm_add_ps(t0, _mm_mul_ps(_mm_loadu_ps(row.add(n8)), xk4));
+            }
+            if r > 4 {
+                t1 = _mm_add_ps(t1, _mm_mul_ps(_mm_loadu_ps(row.add(n8 + 4)), xk4));
+            }
+        }};
     }
-    while i + 8 <= nf {
-        let mut acc = _mm256_setzero_ps();
-        let mut k = 0usize;
-        while k < nf {
-            let col = _mm256_loadu_ps(ap.add(k * S + i));
-            let xk = _mm256_set1_ps(*x.add(k));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(col, xk));
-            k += 1;
-        }
-        _mm256_storeu_ps(out.add(i), acc);
+    let mut k = 0usize;
+    while k + 4 <= NF {
+        mv_step!(k);
+        mv_step!(k + 1);
+        mv_step!(k + 2);
+        mv_step!(k + 3);
+        k += 4;
+    }
+    while k < NF {
+        mv_step!(k);
+        k += 1;
+    }
+    if NF >= 8 {
+        _mm256_storeu_ps(out, a0);
+        _mm256_storeu_ps(prod, _mm256_mul_ps(_mm256_loadu_ps(x), a0));
+    }
+    if NF >= 16 {
+        _mm256_storeu_ps(out.add(8), a1);
+        _mm256_storeu_ps(prod.add(8), _mm256_mul_ps(_mm256_loadu_ps(x.add(8)), a1));
+    }
+    if NF >= 24 {
+        _mm256_storeu_ps(out.add(16), a2);
+        _mm256_storeu_ps(prod.add(16), _mm256_mul_ps(_mm256_loadu_ps(x.add(16)), a2));
+    }
+    if NF >= 32 {
+        _mm256_storeu_ps(out.add(24), a3);
+        _mm256_storeu_ps(prod.add(24), _mm256_mul_ps(_mm256_loadu_ps(x.add(24)), a3));
+    }
+    if r > 0 {
+        _mm_storeu_ps(out.add(n8), t0);
+        _mm_storeu_ps(prod.add(n8), _mm_mul_ps(_mm_loadu_ps(x.add(n8)), t0));
+    }
+    if r > 4 {
+        _mm_storeu_ps(out.add(n8 + 4), t1);
+        _mm_storeu_ps(prod.add(n8 + 4), _mm_mul_ps(_mm_loadu_ps(x.add(n8 + 4)), t1));
+    }
+}
+
+/// AVX2 exact round-half-away-from-zero, clamp to +/-8192 and pack to i16
+/// for the PCG tile weights. Special values follow the scalar `f32::round`,
+/// `clamp` and saturating cast semantics.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_round_weights<const NF: usize>(
+    xp: *const f32,
+    wp: *mut i16,
+    scale: f32,
+) {
+    let vscale = _mm256_set1_ps(scale);
+    let vhi = _mm256_set1_ps(8192.0);
+    let vlo = _mm256_set1_ps(-8192.0);
+    let vhalf = _mm256_set1_ps(0.5);
+    let ione = _mm256_set1_epi32(1);
+    let ihi = _mm256_set1_epi32(8192);
+    let ilo = _mm256_set1_epi32(-8192);
+    let mut i = 0usize;
+    while i + 8 <= NF {
+        let v = _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vscale);
+        let ge_hi = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(v, vhi));
+        let le_lo = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(v, vlo));
+        let is_nan = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+        let sign = _mm256_srai_epi32::<31>(_mm256_castps_si256(v));
+        let absv = _mm256_castsi256_ps(_mm256_and_si256(
+            _mm256_castps_si256(v),
+            _mm256_set1_epi32(0x7fff_ffff),
+        ));
+        let ti = _mm256_cvttps_epi32(absv);
+        let tf = _mm256_cvtepi32_ps(ti);
+        let frac = _mm256_sub_ps(absv, tf);
+        let ge_half = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(frac, vhalf));
+        let mag = _mm256_add_epi32(ti, _mm256_and_si256(ge_half, ione));
+        let mut ri = _mm256_sub_epi32(_mm256_xor_si256(mag, sign), sign);
+        ri = _mm256_blendv_epi8(ri, ihi, ge_hi);
+        ri = _mm256_blendv_epi8(ri, ilo, le_lo);
+        ri = _mm256_andnot_si256(is_nan, ri);
+        let p = _mm256_packs_epi32(ri, ri);
+        let lo = _mm256_castsi256_si128(p);
+        let hi = _mm256_extracti128_si256::<1>(p);
+        let out = _mm_unpacklo_epi64(lo, hi);
+        _mm_storeu_si128(wp.add(i) as *mut __m128i, out);
         i += 8;
     }
-    if i + 4 <= nf {
-        let mut acc = _mm_setzero_ps();
-        let mut k = 0usize;
-        while k < nf {
-            let col = _mm_loadu_ps(ap.add(k * S + i));
-            let xk = _mm_set1_ps(*x.add(k));
-            acc = _mm_add_ps(acc, _mm_mul_ps(col, xk));
-            k += 1;
-        }
-        _mm_storeu_ps(out.add(i), acc);
-        i += 4;
-    }
-    while i < nf {
-        let row = ap.add(i * S);
-        let mut sum = 0.0f32;
-        let mut k = 0usize;
-        while k < np {
-            sum += *row.add(k) * *x.add(k);
-            k += 1;
-        }
-        *out.add(i) = sum;
+    while i < NF {
+        let v = (*xp.add(i) * scale)
+            .round()
+            .clamp(-(8192.0f32), 8192.0f32);
+        *wp.add(i) = v as i16;
         i += 1;
-    }
-    let mut zc = nf;
-    while zc < np {
-        *out.add(zc) = 0.0;
-        zc += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn tile14_pcg_update(
+pub(crate) unsafe fn tile14_pcg_update<const NF: usize>(
     xp: *mut f32,
     rp: *mut f32,
     zp: *mut f32,
@@ -3291,8 +3353,9 @@ pub(crate) unsafe fn tile14_pcg_update(
     app: *const f32,
     dp: *const f32,
     alpha: f32,
-    np: usize,
+    prod: *mut f32,
 ) {
+    let np: usize = (NF + 3) & !3;
     let va = _mm256_set1_ps(alpha);
     let mut i = 0usize;
     while i + 8 <= np {
@@ -3307,6 +3370,7 @@ pub(crate) unsafe fn tile14_pcg_update(
         _mm256_storeu_ps(xp.add(i), nxp);
         _mm256_storeu_ps(rp.add(i), nr);
         _mm256_storeu_ps(zp.add(i), nz);
+        _mm256_storeu_ps(prod.add(i), _mm256_mul_ps(nr, nz));
         i += 8;
     }
     if i + 4 <= np {
@@ -3322,12 +3386,14 @@ pub(crate) unsafe fn tile14_pcg_update(
         _mm_storeu_ps(xp.add(i), nxp);
         _mm_storeu_ps(rp.add(i), nr);
         _mm_storeu_ps(zp.add(i), nz);
+        _mm_storeu_ps(prod.add(i), _mm_mul_ps(nr, nz));
         i += 4;
     }
     while i < np {
         *xp.add(i) = *xp.add(i) + alpha * *pp.add(i);
         *rp.add(i) = *rp.add(i) - alpha * *app.add(i);
         *zp.add(i) = *rp.add(i) * *dp.add(i);
+        *prod.add(i) = *rp.add(i) * *zp.add(i);
         i += 1;
     }
 }
@@ -3335,12 +3401,12 @@ pub(crate) unsafe fn tile14_pcg_update(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn tile14_pcg_update_p(
+pub(crate) unsafe fn tile14_pcg_update_p<const NF: usize>(
     pp: *mut f32,
     zp: *const f32,
     beta: f32,
-    np: usize,
 ) {
+    let np: usize = (NF + 3) & !3;
     let vb = _mm256_set1_ps(beta);
     let mut i = 0usize;
     while i + 8 <= np {
@@ -3630,4 +3696,185 @@ pub(crate) unsafe fn tile14_solve_build<const NF: usize, const SMALL: bool>(
         }
     }
     let _ = vz;
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tile_pcg_tests {
+    use super::*;
+
+    unsafe fn check_round<const NF: usize>(scale: f32, seed: &mut u32) {
+        let mut vals = [0.0f32; NF];
+        for _ in 0..1000 {
+            for v in vals.iter_mut() {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let kind = *seed & 7;
+                *v = match kind {
+                    0 => (*seed as f32) * 1.0e-7 - 32.0,
+                    1 => ((*seed >> 8) as i32 as f32) * 0.5,
+                    2 => ((*seed >> 8) as i32 as f32) * 0.25,
+                    3 => f32::from_bits(*seed),
+                    4 => 8192.0 + ((*seed >> 16) as f32) * 0.001,
+                    5 => -8192.0 - ((*seed >> 16) as f32) * 0.001,
+                    6 => (8192.0 - ((*seed >> 16) as f32) * 0.0001),
+                    _ => (-8192.0 + ((*seed >> 16) as f32) * 0.0001),
+                };
+            }
+            let mut got = [0i16; NF];
+            unsafe {
+                tile14_round_weights::<NF>(vals.as_ptr(), got.as_mut_ptr(), scale);
+            }
+            for i in 0..NF {
+                let expected = (vals[i] * scale)
+                    .round()
+                    .clamp(-8192.0, 8192.0) as i16;
+                assert_eq!(got[i], expected, "NF={NF} scale={scale} i={i} v={}", vals[i]);
+            }
+        }
+    }
+
+    unsafe fn check_pcg_kernels<const NF: usize>(seed: &mut u32) {
+        const S: usize = 36;
+        let np = (NF + 3) & !3;
+        let mut mat = [0f32; S * S];
+        for i in 0..NF {
+            for j in i..NF {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.01;
+                mat[i * S + j] = v;
+                mat[j * S + i] = v;
+            }
+        }
+        let mut x = [0f32; S];
+        for i in 0..np {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            x[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+        }
+        let mut out = [0f32; S];
+        let mut prod = [0f32; S];
+        tile14_pcg_matvec::<NF>(
+            mat.as_ptr(),
+            x.as_ptr(),
+            out.as_mut_ptr(),
+            prod.as_mut_ptr(),
+        );
+        for i in 0..NF {
+            let mut sum = 0.0f32;
+            for k in 0..NF {
+                sum += mat[i * S + k] * x[k];
+            }
+            assert_eq!(out[i].to_bits(), sum.to_bits(), "matvec NF={NF} i={i}");
+        }
+        for i in 0..np {
+            assert_eq!(
+                prod[i].to_bits(),
+                (x[i] * out[i]).to_bits(),
+                "prod NF={NF} i={i}"
+            );
+        }
+
+        let mut xp = [0f32; S];
+        let mut rp = [0f32; S];
+        let mut zp = [0f32; S];
+        let mut pp = [0f32; S];
+        let mut app = [0f32; S];
+        let mut dp = [0f32; S];
+        for i in 0..S {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+            xp[i] = a;
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            rp[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            zp[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            pp[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            app[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            dp[i] = (((*seed >> 16) as i32 % 2001) - 1000) as f32 * 0.001;
+        }
+        let alpha = 0.0001234f32;
+        let mut sx = xp;
+        let mut sr = rp;
+        let mut sz = zp;
+        let mut sp = pp;
+        for i in 0..np {
+            sx[i] += alpha * pp[i];
+            sr[i] -= alpha * app[i];
+            sz[i] = sr[i] * dp[i];
+            sp[i] = sr[i] * sz[i];
+        }
+        let mut prod2 = [0f32; S];
+        tile14_pcg_update::<NF>(
+            xp.as_mut_ptr(),
+            rp.as_mut_ptr(),
+            zp.as_mut_ptr(),
+            pp.as_ptr(),
+            app.as_ptr(),
+            dp.as_ptr(),
+            alpha,
+            prod2.as_mut_ptr(),
+        );
+        for i in 0..np {
+            assert_eq!(xp[i].to_bits(), sx[i].to_bits(), "update x NF={NF} i={i}");
+            assert_eq!(rp[i].to_bits(), sr[i].to_bits(), "update r NF={NF} i={i}");
+            assert_eq!(zp[i].to_bits(), sz[i].to_bits(), "update z NF={NF} i={i}");
+            assert_eq!(prod2[i].to_bits(), sp[i].to_bits(), "update p NF={NF} i={i}");
+        }
+        let beta = 0.0005678f32;
+        let mut sq = pp;
+        for i in 0..np {
+            sq[i] = zp[i] + beta * pp[i];
+        }
+        tile14_pcg_update_p::<NF>(pp.as_mut_ptr(), zp.as_ptr(), beta);
+        for i in 0..np {
+            assert_eq!(pp[i].to_bits(), sq[i].to_bits(), "update_p NF={NF} i={i}");
+        }
+    }
+
+    #[test]
+    fn pcg_kernels_match_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut seed = 0x8765_4321u32;
+        for _ in 0..50 {
+            unsafe {
+                check_pcg_kernels::<24>(&mut seed);
+                check_pcg_kernels::<26>(&mut seed);
+                check_pcg_kernels::<32>(&mut seed);
+                check_pcg_kernels::<35>(&mut seed);
+            }
+        }
+    }
+
+    #[test]
+    fn round_weights_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let specials = [
+            0.0f32, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999997,
+            -0.49999997, 8191.5, -8191.5, 8191.499, -8191.499, 8192.0,
+            -8192.0, 8192.5, -8192.5, f32::INFINITY, f32::NEG_INFINITY,
+            f32::NAN, -f32::NAN, 1.0e30, -1.0e30,
+        ];
+        let mut seed = 0x1234_5678u32;
+        for scale in [1.0f32, 1024.0] {
+            unsafe {
+                check_round::<24>(scale, &mut seed);
+                check_round::<26>(scale, &mut seed);
+                check_round::<32>(scale, &mut seed);
+                check_round::<35>(scale, &mut seed);
+            }
+        }
+        let mut got = [0i16; 24];
+        unsafe {
+            tile14_round_weights::<24>(specials.as_ptr(), got.as_mut_ptr(), 1.0);
+        }
+        for i in 0..24 {
+            let expected = specials[i].round().clamp(-8192.0, 8192.0) as i16;
+            assert_eq!(got[i], expected, "special i={i} v={}", specials[i]);
+        }
+    }
 }
