@@ -514,53 +514,166 @@ unsafe fn tile14_feat16(feat: *const i8, smp: usize) -> std::arch::aarch64::int8
     vreinterpretq_s8_u8(vqtbl4q_u8(u, idx))
 }
 
+// Keep feature widening and smlal explicit on the large-profile dot path:
+// LLVM otherwise lowers half-vector widen results through zip/shift
+// sequences and inserts an extra ext per 16-feature pair. The small profile
+// keeps its intrinsic dot path, whose codegen is already clean and avoids
+// perturbing register allocation in the small hot starts.
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn tile14_acc16(
-    acc: std::arch::aarch64::int32x4_t,
-    w: *const i16,
+unsafe fn tile14_widen16(
     f: std::arch::aarch64::int8x16_t,
+) -> (
+    std::arch::aarch64::int16x8_t,
+    std::arch::aarch64::int16x8_t,
+) {
+    use std::arch::aarch64::*;
+    let fl: int16x8_t;
+    let fh: int16x8_t;
+    core::arch::asm!(
+        "sshll {fl:v}.8h, {f:v}.8b, #0",
+        "sshll2 {fh:v}.8h, {f:v}.16b, #0",
+        fl = out(vreg) fl,
+        fh = out(vreg) fh,
+        f = in(vreg) f,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    (fl, fh)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_sshll(f: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int16x8_t {
+    use std::arch::aarch64::*;
+    let out: int16x8_t;
+    core::arch::asm!(
+        "sshll {out:v}.8h, {f:v}.8b, #0",
+        out = out(vreg) out,
+        f = in(vreg) f,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_mul16(
+    w: *const i16,
+    fl: std::arch::aarch64::int16x8_t,
+    fh: std::arch::aarch64::int16x8_t,
 ) -> std::arch::aarch64::int32x4_t {
     use std::arch::aarch64::*;
-    let fl = vmovl_s8(vget_low_s8(f));
-    let fh = vmovl_s8(vget_high_s8(f));
     let wl = vld1q_s16(w);
     let wh = vld1q_s16(w.add(8));
-    let mut a = acc;
-    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
-    a = vmlal_high_s16(a, wl, fl);
-    a = vmlal_s16(a, vget_low_s16(wh), vget_low_s16(fh));
-    a = vmlal_high_s16(a, wh, fh);
-    a
+    let out: int32x4_t;
+    core::arch::asm!(
+        "smull {out:v}.4s, {wl:v}.4h, {fl:v}.4h",
+        "smlal2 {out:v}.4s, {wl:v}.8h, {fl:v}.8h",
+        "smlal {out:v}.4s, {wh:v}.4h, {fh:v}.4h",
+        "smlal2 {out:v}.4s, {wh:v}.8h, {fh:v}.8h",
+        out = out(vreg) out,
+        wl = in(vreg) wl,
+        wh = in(vreg) wh,
+        fl = in(vreg) fl,
+        fh = in(vreg) fh,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn tile14_acc8(
+unsafe fn tile14_acc16_w(
     acc: std::arch::aarch64::int32x4_t,
     w: *const i16,
-    f: std::arch::aarch64::int8x16_t,
+    fl: std::arch::aarch64::int16x8_t,
+    fh: std::arch::aarch64::int16x8_t,
 ) -> std::arch::aarch64::int32x4_t {
     use std::arch::aarch64::*;
-    let fl = vmovl_s8(vget_low_s8(f));
     let wl = vld1q_s16(w);
-    let mut a = acc;
-    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
-    a = vmlal_high_s16(a, wl, fl);
-    a
+    let wh = vld1q_s16(w.add(8));
+    let mut out = acc;
+    core::arch::asm!(
+        "smlal {acc:v}.4s, {wl:v}.4h, {fl:v}.4h",
+        "smlal2 {acc:v}.4s, {wl:v}.8h, {fl:v}.8h",
+        "smlal {acc:v}.4s, {wh:v}.4h, {fh:v}.4h",
+        "smlal2 {acc:v}.4s, {wh:v}.8h, {fh:v}.8h",
+        acc = inout(vreg) out,
+        wl = in(vreg) wl,
+        wh = in(vreg) wh,
+        fl = in(vreg) fl,
+        fh = in(vreg) fh,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn tile14_acc4(
+unsafe fn tile14_acc10_w(
     acc: std::arch::aarch64::int32x4_t,
     w: *const i16,
-    f: std::arch::aarch64::int8x16_t,
+    fl: std::arch::aarch64::int16x8_t,
+    fh: std::arch::aarch64::int16x8_t,
 ) -> std::arch::aarch64::int32x4_t {
     use std::arch::aarch64::*;
-    let fl = vmovl_s8(vget_low_s8(f));
+    let wl = vld1q_s16(w);
+    let wh = vld1q_s16(w.add(8));
+    let mut out = acc;
+    core::arch::asm!(
+        "smlal {acc:v}.4s, {wl:v}.4h, {fl:v}.4h",
+        "smlal2 {acc:v}.4s, {wl:v}.8h, {fl:v}.8h",
+        "smlal {acc:v}.4s, {wh:v}.4h, {fh:v}.4h",
+        acc = inout(vreg) out,
+        wl = in(vreg) wl,
+        wh = in(vreg) wh,
+        fl = in(vreg) fl,
+        fh = in(vreg) fh,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc8_w(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    fl: std::arch::aarch64::int16x8_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let wl = vld1q_s16(w);
+    let mut out = acc;
+    core::arch::asm!(
+        "smlal {acc:v}.4s, {wl:v}.4h, {fl:v}.4h",
+        "smlal2 {acc:v}.4s, {wl:v}.8h, {fl:v}.8h",
+        acc = inout(vreg) out,
+        wl = in(vreg) wl,
+        fl = in(vreg) fl,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc4_w(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    fl: std::arch::aarch64::int16x8_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
     let wl = vld1_s16(w);
-    vaddq_s32(acc, vmull_s16(wl, vget_low_s16(fl)))
+    let mut out = acc;
+    core::arch::asm!(
+        "smlal {acc:v}.4s, {w:v}.4h, {fl:v}.4h",
+        acc = inout(vreg) out,
+        w = in(vreg) wl,
+        fl = in(vreg) fl,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
 }
 
 /// Vector dot product against four neighboring tile weight rows
@@ -578,39 +691,60 @@ fn tile14_dot4<const NF: usize>(
         let w1 = w0.add(2 * step);
         let w2 = w1.add(step);
         let w3 = w2.add(step);
-        let mut acc0 = vdupq_n_s32(0);
-        let mut acc1 = vdupq_n_s32(0);
-        let mut acc2 = vdupq_n_s32(0);
-        let mut acc3 = vdupq_n_s32(0);
         let full = NF / 16;
-        for c in 0..full {
-            let off = c * 16;
-            let f = tile14_feat16(feat.add(off * 4), smp);
-            acc0 = tile14_acc16(acc0, w0.add(off), f);
-            acc1 = tile14_acc16(acc1, w1.add(off), f);
-            acc2 = tile14_acc16(acc2, w2.add(off), f);
-            acc3 = tile14_acc16(acc3, w3.add(off), f);
+        let rem = NF % 16;
+        let (mut acc0, mut acc1, mut acc2, mut acc3);
+        if full > 0 {
+            let f = tile14_feat16(feat, smp);
+            let (fl, fh) = tile14_widen16(f);
+            acc0 = tile14_mul16(w0, fl, fh);
+            acc1 = tile14_mul16(w1, fl, fh);
+            acc2 = tile14_mul16(w2, fl, fh);
+            acc3 = tile14_mul16(w3, fl, fh);
+            for c in 1..full {
+                let off = c * 16;
+                let f = tile14_feat16(feat.add(off * 4), smp);
+                let (fl, fh) = tile14_widen16(f);
+                acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
+                acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
+                acc2 = tile14_acc16_w(acc2, w2.add(off), fl, fh);
+                acc3 = tile14_acc16_w(acc3, w3.add(off), fl, fh);
+            }
+        } else {
+            acc0 = vdupq_n_s32(0);
+            acc1 = vdupq_n_s32(0);
+            acc2 = vdupq_n_s32(0);
+            acc3 = vdupq_n_s32(0);
         }
         let off = full * 16;
-        let rem = NF % 16;
-        if rem > 8 {
+        if rem > 12 {
             let f = tile14_feat16(feat.add(off * 4), smp);
-            acc0 = tile14_acc16(acc0, w0.add(off), f);
-            acc1 = tile14_acc16(acc1, w1.add(off), f);
-            acc2 = tile14_acc16(acc2, w2.add(off), f);
-            acc3 = tile14_acc16(acc3, w3.add(off), f);
+            let (fl, fh) = tile14_widen16(f);
+            acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
+            acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
+            acc2 = tile14_acc16_w(acc2, w2.add(off), fl, fh);
+            acc3 = tile14_acc16_w(acc3, w3.add(off), fl, fh);
+        } else if rem > 8 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            let (fl, fh) = tile14_widen16(f);
+            acc0 = tile14_acc10_w(acc0, w0.add(off), fl, fh);
+            acc1 = tile14_acc10_w(acc1, w1.add(off), fl, fh);
+            acc2 = tile14_acc10_w(acc2, w2.add(off), fl, fh);
+            acc3 = tile14_acc10_w(acc3, w3.add(off), fl, fh);
         } else if rem > 4 {
             let f = tile14_feat16(feat.add(off * 4), smp);
-            acc0 = tile14_acc8(acc0, w0.add(off), f);
-            acc1 = tile14_acc8(acc1, w1.add(off), f);
-            acc2 = tile14_acc8(acc2, w2.add(off), f);
-            acc3 = tile14_acc8(acc3, w3.add(off), f);
+            let fl = tile14_sshll(f);
+            acc0 = tile14_acc8_w(acc0, w0.add(off), fl);
+            acc1 = tile14_acc8_w(acc1, w1.add(off), fl);
+            acc2 = tile14_acc8_w(acc2, w2.add(off), fl);
+            acc3 = tile14_acc8_w(acc3, w3.add(off), fl);
         } else if rem > 0 {
             let f = tile14_feat16(feat.add(off * 4), smp);
-            acc0 = tile14_acc4(acc0, w0.add(off), f);
-            acc1 = tile14_acc4(acc1, w1.add(off), f);
-            acc2 = tile14_acc4(acc2, w2.add(off), f);
-            acc3 = tile14_acc4(acc3, w3.add(off), f);
+            let fl = tile14_sshll(f);
+            acc0 = tile14_acc4_w(acc0, w0.add(off), fl);
+            acc1 = tile14_acc4_w(acc1, w1.add(off), fl);
+            acc2 = tile14_acc4_w(acc2, w2.add(off), fl);
+            acc3 = tile14_acc4_w(acc3, w3.add(off), fl);
         }
         [
             vaddvq_s32(acc0),
@@ -638,9 +772,58 @@ fn tile14_dot4<const NF: usize>(
     }
 }
 
-/// Vector integer dot product for a padded tile weight row.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
+unsafe fn tile14_acc16_legacy(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let fh = vmovl_s8(vget_high_s8(f));
+    let wl = vld1q_s16(w);
+    let wh = vld1q_s16(w.add(8));
+    let mut a = acc;
+    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
+    a = vmlal_high_s16(a, wl, fl);
+    a = vmlal_s16(a, vget_low_s16(wh), vget_low_s16(fh));
+    a = vmlal_high_s16(a, wh, fh);
+    a
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc8_legacy(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let wl = vld1q_s16(w);
+    let mut a = acc;
+    a = vmlal_s16(a, vget_low_s16(wl), vget_low_s16(fl));
+    a = vmlal_high_s16(a, wl, fl);
+    a
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_acc4_legacy(
+    acc: std::arch::aarch64::int32x4_t,
+    w: *const i16,
+    f: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let fl = vmovl_s8(vget_low_s8(f));
+    let wl = vld1_s16(w);
+    vaddq_s32(acc, vmull_s16(wl, vget_low_s16(fl)))
+}
+
+/// Vector integer dot product for the small profile path.
+#[inline(always)]
+fn tile14_dot_legacy<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -649,19 +832,73 @@ fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i3
         for c in 0..full {
             let off = c * 16;
             let f = tile14_feat16(feat.add(off * 4), smp);
-            acc = tile14_acc16(acc, w.add(off), f);
+            acc = tile14_acc16_legacy(acc, w.add(off), f);
         }
         let off = full * 16;
         let rem = NF % 16;
         if rem > 0 {
             let f = tile14_feat16(feat.add(off * 4), smp);
             if rem > 8 {
-                acc = tile14_acc16(acc, w.add(off), f);
+                acc = tile14_acc16_legacy(acc, w.add(off), f);
             } else if rem > 4 {
-                acc = tile14_acc8(acc, w.add(off), f);
+                acc = tile14_acc8_legacy(acc, w.add(off), f);
             } else {
-                acc = tile14_acc4(acc, w.add(off), f);
+                acc = tile14_acc4_legacy(acc, w.add(off), f);
             }
+        }
+        vaddvq_s32(acc)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut d = 0i32;
+        unsafe {
+            for k in 0..NF {
+                d += *w.add(k) as i32 * *feat.add(k * 4 + smp) as i32;
+            }
+        }
+        d
+    }
+}
+
+/// Vector integer dot product for a padded tile weight row.
+#[inline(always)]
+fn tile14_dot<const NF: usize>(w: *const i16, feat: *const i8, smp: usize) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let full = NF / 16;
+        let rem = NF % 16;
+        let mut acc: int32x4_t;
+        if full > 0 {
+            let f = tile14_feat16(feat, smp);
+            let (fl, fh) = tile14_widen16(f);
+            acc = tile14_mul16(w, fl, fh);
+            for c in 1..full {
+                let off = c * 16;
+                let f = tile14_feat16(feat.add(off * 4), smp);
+                let (fl, fh) = tile14_widen16(f);
+                acc = tile14_acc16_w(acc, w.add(off), fl, fh);
+            }
+        } else {
+            acc = vdupq_n_s32(0);
+        }
+        let off = full * 16;
+        if rem > 12 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            let (fl, fh) = tile14_widen16(f);
+            acc = tile14_acc16_w(acc, w.add(off), fl, fh);
+        } else if rem > 8 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            let (fl, fh) = tile14_widen16(f);
+            acc = tile14_acc10_w(acc, w.add(off), fl, fh);
+        } else if rem > 4 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            let fl = tile14_sshll(f);
+            acc = tile14_acc8_w(acc, w.add(off), fl);
+        } else if rem > 0 {
+            let f = tile14_feat16(feat.add(off * 4), smp);
+            let fl = tile14_sshll(f);
+            acc = tile14_acc4_w(acc, w.add(off), fl);
         }
         vaddvq_s32(acc)
     }
@@ -6363,9 +6600,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, feat_base, smp),
-                        1 => tile14_dot::<24>(wp, feat_base, smp),
-                        _ => tile14_dot::<32>(wp, feat_base, smp),
+                        0 => tile14_dot_legacy::<24>(wp, feat_base, smp),
+                        1 => tile14_dot_legacy::<24>(wp, feat_base, smp),
+                        _ => tile14_dot_legacy::<32>(wp, feat_base, smp),
                     }
                 };
                 self.flat_tile_pred =
