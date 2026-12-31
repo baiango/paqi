@@ -5864,17 +5864,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if !SMALL {
             if c > 0 {
-                let q = if c == 2 {
-                    (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4) as u32
+                // Large chroma slot-8 context: current up byte paired with
+                // the vertical previous-channel delta.
+                let pch8 = c - 1;
+                let pc_up8 = if INT {
+                    let uu0 = self.src_cache.u;
+                    if c == 1 { src_ch0(uu0) } else { src_ch1(uu0) }
                 } else {
-                    (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
+                    getw(0, -1, pch8) & 0xff
                 };
-                let key8 = if c == 1 {
-                    let raw_l = ((self.src_cache.l >> 8) & 0xff) & !1;
-                    ((q << 8) | raw_l) | ((pc_left >> 5) << 12)
-                } else {
-                    q
-                };
+                let pdv8 = (flat_s(pc_cur as i32 - pc_up8 as i32) as u32) & 255;
+                let key8 = (u << 8) | pdv8;
                 h8 = mix_salt_first!(1, 0xDDDD_EEEE, key8);
             } else {
                 // Quantised source-domain colour neighbourhood of the
