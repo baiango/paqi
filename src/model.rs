@@ -6535,9 +6535,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
 
 
-        self.ch = c.min(3);
+        let ch = c.min(3);
+        // Small-profile mixer bases are computed from `ch` here; only the
+        // large predictor reads `self.ch` after the start.
+        if !SMALL {
+            self.ch = ch;
+        }
         if !RGB3 {
-            self.extra_on = self.ch == 1 || self.ch == 2;
+            self.extra_on = ch == 1 || ch == 2;
         }
         let gate_state = if SMALL {
             if AUX0 || aux == 0 {
@@ -7029,7 +7034,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let (gs, pst) = if SMALL {
             let gate_ps = (self.flat_tile_pred >> 6) as usize;
-            let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
+            let sel_base = (ch * 4 + gate_state) * 4 + gate_ps;
             self.mix_gate = sel_base * 8;
             ((sel_base >> 2) & 3, sel_base & 3)
         } else {
@@ -7039,14 +7044,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if SMALL {
                 let act_u = act as usize;
                 self.sel3_base =
-                    (self.ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
+                    (ch * 16 + ((self.left_byte as usize) >> 4)) * 8;
                 let plat_sel = plateau as usize;
-                self.out_fine_base = ((((self.ch * 4 + gs) * 4 + act_u) * 4
+                self.out_fine_base = ((((ch * 4 + gs) * 4 + act_u) * 4
                     + plat_sel)
                     * 4
                     + pst)
                     * 8;
-                self.out_coarse_base = (self.ch * 4 + 1) * 512;
+                self.out_coarse_base = (ch * 4 + 1) * 512;
             } else {
                 let act_u = act as usize;
                 let dep0 = (activity == 0) as usize;
@@ -7417,7 +7422,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     for k in 0..7usize {
                         let bit = ((byte >> (7 - k)) & 1) as u32;
                         prefix = (prefix << 1) | bit;
-                        let pb = (prefix & 255) as u32;
+                        // The probe prefixes below stay in 1..=255.
+                        let pb = prefix;
                         let idx = ((b0 | (pb << 8)) & m0) as usize;
                         crate::tables::prefetch_l1_ptr_nomem(
                             base0.add(idx) as *const u32,
@@ -7445,7 +7451,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             prefix = (prefix << 1) | bit;
             self.prefetch_flat_next::<SMALL, EXTRA, EXT>(
                 k + 1,
-                (prefix & 255) as u8,
+                prefix as u8,
                 ptrs,
             );
             k += 1;
@@ -8399,7 +8405,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if ext {
             unsafe {
-                let idx_a = pd_base | (((prefix_byte as usize) & 255) << 8);
+                // prefix is already an 8-bit leading-one prefix. The
+                // decode path keeps the masked form for its register
+                // allocation.
+                let idx_a = if FUSED {
+                    pd_base | ((prefix as usize) << 8)
+                } else {
+                    pd_base | (((prefix_byte as usize) & 255) << 8)
+                };
                 pd_idx_cur = idx_a;
                 if !FUSED && !CACHED {
                     self.pd_idx_a = idx_a;
