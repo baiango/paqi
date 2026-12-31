@@ -78,6 +78,27 @@ Each track must be timeboxed, screen candidates quickly, preserve deterministic
 cross-platform lossless behavior and strict feature builds, and commit only
 verified increments (or report a clear negative result with measurements).
 
+## Main-agent follow-up cadence
+
+- Treat subagents as event-driven, one-shot workers: once an agent returns its
+  report, review it, integrate or reject the result, and send its next bounded
+  prompt from the updated main commit immediately—do not wait for a user
+  prompt or a fixed timer.
+- Keep a pre-written backlog of distinct hypotheses per track so idle slots can
+  be restarted without a gap. If no useful non-overlapping hypothesis exists,
+  leave that slot idle rather than assigning filler work.
+- Do not interrupt a running agent inside its timebox unless it is clearly
+  stuck or has produced a clear negative result. When a progress check is
+  needed, check roughly every 30–45 minutes; enforce a 60–120 minute timebox
+  per bounded spike.
+- Every follow-up prompt must state the current main commit, latest VN/Kodak
+  sizes and margins, one concrete architecture hypothesis, all constraints,
+  the fast-screen protocol, verification requirements, and the report format.
+- Serialize integration reviews and heavy remote benchmarks. Never dispatch
+  overlapping hypotheses to two agents.
+- If a subagent ends without a usable report, re-prompt the same session for
+  the missing report before starting a replacement agent.
+
 ## Current targets
 
 - VN4 (4 × 1600×900 PPMs): target at most 2% below EMMA (`<= 5,040,492 B`).
