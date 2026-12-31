@@ -54,6 +54,8 @@ pub struct Header {
 /// explicit flat-image profile using the RGB flat-region predictor (bit 5).
 pub(crate) const KIND_FLAT_V2: u8 = 8;
 pub(crate) const FLAT_JOINT_FEATURE: u32 = 1 << 5;
+/// Self-describing spatial orientation byte in the payload (transpose mode).
+pub(crate) const FLAT_ORIENT_FEATURE: u32 = 1 << 9;
 pub(crate) const FLAT_REV_SHIFT: u32 = 6;
 /// Experimental kind-8 feature bit: keep only the five flat predictor slots
 /// with the largest leave-one-out contribution on the VN low-contrast set.
@@ -228,11 +230,15 @@ fn validate_current_header(
             }
             let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
             let region = feature_mask & REGION_COPY_FEATURE;
-            if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region {
+            let orient = feature_mask & FLAT_ORIENT_FEATURE;
+            if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region | orient {
                 return Err("unsupported flat-top5 feature mask".into());
             }
             if region != 0 && (channels != 3 || alpha != 0) {
                 return Err("region copy map requires RGB input".into());
+            }
+            if orient != 0 && (channels != 3 || alpha != 0) {
+                return Err("orientation layout requires RGB input".into());
             }
             if channels == 3 {
                 if alpha != 0 {
@@ -1194,7 +1200,8 @@ fn encode_flat_top5_profile(
 ) -> Result<Vec<u8>, String> {
     let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
     let region = feature_mask & REGION_COPY_FEATURE;
-    if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region {
+    let orient_bit = feature_mask & FLAT_ORIENT_FEATURE;
+    if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region | orient_bit {
         return Err("invalid flat-top5 feature mask".into());
     }
     if img.channels == 3 && alpha != 0 {
@@ -1203,11 +1210,26 @@ fn encode_flat_top5_profile(
     if img.channels == 4 && alpha == 1 && img.samples.chunks_exact(4).any(|px| px[3] != 255) {
         return Err("implicit opaque alpha requires all-255 alpha".into());
     }
-    let color = choose_color_mode(img);
-    let mut work = img.clone();
+    let orient = if orient_bit == 0 {
+        choose_orientation(img)
+    } else {
+        1
+    };
+    let oriented;
+    let source = if orient != 0 {
+        oriented = transpose_image(img);
+        &oriented
+    } else {
+        img
+    };
+    let color = choose_color_mode(source);
+    let mut work = source.clone();
     color_forward(&mut work, color);
-    let config = choose_flat_config(img, &work);
-    if region == 0 && img.channels == 3 && img.bits == 8 {
+    let config = choose_flat_config(source, &work);
+    if orient != 0 {
+        feature_mask |= FLAT_ORIENT_FEATURE;
+    }
+    if region == 0 && source.channels == 3 && source.bits == 8 {
         let modes = build_region_copy_map(&work);
         let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
         if selected != 0 {
@@ -1234,7 +1256,101 @@ fn encode_flat_top5_profile(
         CURRENT_FLAT_MODE,
         color,
         config,
+        orient,
     )
+}
+
+/// Reversible 90-degree transpose: swaps both dimensions and x/y positions.
+fn transpose_image(img: &ImageData) -> ImageData {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    let mut samples = vec![0u16; w * h * ch];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * ch;
+            let dst = (x * h + y) * ch;
+            samples[dst..dst + ch].copy_from_slice(&img.samples[src..src + ch]);
+        }
+    }
+    ImageData {
+        width: img.height,
+        height: img.width,
+        channels: img.channels,
+        bits: img.bits,
+        samples,
+    }
+}
+
+/// Deterministic sampled directional-structure selector. Counts adjacent
+/// sampled row and column pairs that agree in all channels; strongly
+/// column-repetitive (vertical-strip) graphics benefit from transposing the
+/// scan layout, while natural/VN images and horizontal-strip content tie or
+/// favour the baseline orientation.
+#[cfg(feature = "encoder")]
+fn choose_orientation(img: &ImageData) -> u8 {
+    if img.channels != 3 || img.bits != 8 || img.width < 64 || img.height < 64 {
+        return 0;
+    }
+    const SAMPLES: usize = 64;
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let samples = &img.samples;
+    let mut xs = [0usize; SAMPLES];
+    let mut ys = [0usize; SAMPLES];
+    for i in 0..SAMPLES {
+        xs[i] = (i * w) / SAMPLES;
+        ys[i] = (i * h) / SAMPLES;
+    }
+    let mut row_matches = 0usize;
+    for &y in ys.iter() {
+        if y + 1 >= h {
+            continue;
+        }
+        let a = y * w * 3;
+        let b = (y + 1) * w * 3;
+        let mut eq = true;
+        for &x in xs.iter() {
+            let ia = a + x * 3;
+            let ib = b + x * 3;
+            if samples[ia] != samples[ib]
+                || samples[ia + 1] != samples[ib + 1]
+                || samples[ia + 2] != samples[ib + 2]
+            {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            row_matches += 1;
+        }
+    }
+    let mut col_matches = 0usize;
+    for &x in xs.iter() {
+        if x + 1 >= w {
+            continue;
+        }
+        let mut eq = true;
+        for &y in ys.iter() {
+            let ia = (y * w + x) * 3;
+            let ib = ia + 3;
+            if samples[ia] != samples[ib]
+                || samples[ia + 1] != samples[ib + 1]
+                || samples[ia + 2] != samples[ib + 2]
+            {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            col_matches += 1;
+        }
+    }
+    if col_matches >= 8 && col_matches > row_matches.saturating_mul(2) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Pick a reversible colour layout from sampled spatial residual entropies.
@@ -1725,9 +1841,16 @@ fn encode_current_stream(
     flat_mode: u8,
     color: ColorMode,
     flat_config: FlatConfig,
+    orient: u8,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let payload = encode_payload(work, feature_mask, flat_mode, flat_config)?;
+    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config)?;
+    if orient != 0 {
+        let mut with_orient = Vec::with_capacity(payload.len() + 1);
+        with_orient.push(orient);
+        with_orient.extend_from_slice(&payload);
+        payload = with_orient;
+    }
     let header = Header {
         width: img.width,
         height: img.height,
@@ -2382,6 +2505,23 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     if total_samples > MAX_SAMPLES {
         return Err("image is too large to decode".into());
     }
+    let mut payload = payload;
+    let mut orient = false;
+    let (decode_w, decode_h) = if header.kind == KIND_FLAT_V2
+        && header.feature_mask & FLAT_ORIENT_FEATURE != 0
+    {
+        if payload.is_empty() {
+            return Err("missing orientation code".into());
+        }
+        if payload[0] != 1 {
+            return Err(format!("unsupported orientation code {}", payload[0]));
+        }
+        payload = &payload[1..];
+        orient = true;
+        (header.height, header.width)
+    } else {
+        (header.width, header.height)
+    };
     let samples: Vec<u16> = if header.kind <= 5 {
         decode_structural(
             header.width,
@@ -2393,8 +2533,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         )?
     } else {
         decode_payload(
-            header.width,
-            header.height,
+            decode_w,
+            decode_h,
             header.channels,
             payload,
             header.feature_mask,
@@ -2403,8 +2543,8 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
         )?
     };
     let mut img = ImageData {
-        width: header.width,
-        height: header.height,
+        width: decode_w,
+        height: decode_h,
         channels: header.channels,
         bits: header.bits,
         samples,
@@ -2412,6 +2552,9 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     match header.color {
         ColorMode::None => {}
         color => color_inverse(&mut img, color),
+    }
+    if orient {
+        img = transpose_image(&img);
     }
     let got = crc32_image(&img);
     if got != header.crc {
@@ -2940,6 +3083,46 @@ mod tests {
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
+    }
+
+    #[test]
+    fn orientation_transpose_roundtrips_and_identity_stays_baseline() {
+        let (w, h) = (128u32, 96u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let v = ((x / 2) * 37 + y * 53 + (x / 2) * y * 7) & 0xff;
+                samples.extend_from_slice(&[
+                    v as u16,
+                    ((v * 3 + 17) & 0xff) as u16,
+                    ((v * 5 + y * 11) & 0xff) as u16,
+                ]);
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & FLAT_ORIENT_FEATURE, 0);
+        assert_eq!((header.width, header.height), (w, h));
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, img);
+        assert_eq!(decoded_header.feature_mask, header.feature_mask);
+        assert_eq!(coded[HEADER_LEN], 1);
+        let mut bad = coded.clone();
+        bad[HEADER_LEN] = 2;
+        assert!(decode(&bad).is_err());
+
+        let plain = rgb_image(96, 80);
+        let coded = encode(&plain, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.feature_mask & FLAT_ORIENT_FEATURE, 0);
+        assert_eq!(decode(&coded).unwrap().0, plain);
     }
 
     #[test]
