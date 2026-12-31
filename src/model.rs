@@ -48,6 +48,15 @@ fn small_pred_base_row(mix_gate: usize, med: u32) -> usize {
     ((mix_gate >> 7) << 12) | ((((med as usize) >> 20) & 15) << 8)
 }
 
+#[inline(always)]
+fn small_main_row_base(mix_gate: usize, med: u32) -> usize {
+    let st = mix_gate >> 3;
+    let route = st >> 4;
+    let gs = (st >> 2) & 3;
+    let band = (((med >> 15) & 1) << 1) | ((med >> 23) & 1);
+    (route * 16 + gs * 4 + band as usize) * 8
+}
+
 #[inline]
 const fn mix2(a: u32, b: u32) -> u32 {
     let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
@@ -9375,7 +9384,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let sel3;
         let out_sel;
         {
-            sel = if SMALL { self.mix_gate + bit } else { self.mix_gate };
+            sel = if SMALL { small_main_row_base(self.mix_gate, self.src_cache.med) + bit } else { self.mix_gate };
             sel2 = sel2_base + bit;
             if SMALL {
                 // Small-profile mixer3 gates on the full byte prefix tree
@@ -10802,7 +10811,7 @@ fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache 
                 cache.m1_base = self
                     .mixer
                     .row_base_ptr()
-                    .add(self.mix_gate * 8);
+                    .add(small_main_row_base(self.mix_gate, self.src_cache.med) * 8);
                 cache.m3_base = self
                     .mixer3
                     .as_ref()
@@ -10888,7 +10897,7 @@ fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
     fn load_flat_small_fused_mixer_cache(&mut self) -> FlatMixerCache {
         let mut cache = FlatMixerCache::zero();
         unsafe {
-            cache.m1_base = self.mixer.row_base_ptr().add(self.mix_gate * 8);
+            cache.m1_base = self.mixer.row_base_ptr().add(small_main_row_base(self.mix_gate, self.src_cache.med) * 8);
             cache.m3_base = self
                 .mixer3
                 .as_ref()
