@@ -3849,6 +3849,7 @@ pub struct Model<
     salts: [u8; 256],
     flat_rm_base: [usize; 16],
     flat_act: u8,
+    byte_feat: i16,
     flat_med_ref: u8,
     flat_orient: u8,
     flat_plateau: u8,
@@ -4157,6 +4158,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         inputs[if small28 { 5 } else { 7 }] = -288;
         Self {
             flat_act: 0,
+            byte_feat: 0,
             flat_med_ref: 0,
             flat_orient: 0,
             flat_plateau: 0,
@@ -7194,6 +7196,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
+        if SMALL && RGB3 {
+            let tp = self.flat_tile_pred as i32;
+            let md = med_predict(l, u, ul) as i32;
+            self.byte_feat = ((tp + md + l32 + u32 - 512) * 2).clamp(-512, 512) as i16;
+        }
         if EXT {
             let sc = self.src_cache;
             let fast_raw = (INT || f.shift == 0)
@@ -8632,9 +8639,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         } else if bitpos == 0 {
             if SMALL {
-                self.inputs[7] = 0;
+                self.inputs[7] = if self.layout_channels == 3 {
+                    self.byte_feat as i32
+                } else {
+                    0
+                };
             } else {
-                self.inputs[18] = 0;
+                self.inputs[18] = if self.layout_channels == 3 {
+                    self.byte_feat as i32
+                } else {
+                    0
+                };
             }
         }
         if ext {
@@ -10892,6 +10907,16 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 *self.tile14_t_buf.as_mut_ptr().add(idx) =
                     flat_s(byte as i32 - self.tile14_cur_t) as i8;
                 *self.tile14_row_cnt.as_mut_ptr().add(slot) = (cnt + 1) as u8;
+            }
+            if !SMALL && RGB3 {
+                let err = flat_s(byte as i32 - self.flat_tile_pred as i32);
+                self.byte_feat = if err > 0 {
+                    -128
+                } else if err < 0 {
+                    128
+                } else {
+                    0
+                };
             }
         }
     }
