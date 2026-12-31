@@ -5812,17 +5812,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         if !SMALL {
             if c > 0 {
-                let rsh = c.min(3) as u32 * 8;
-                let raw_l = ((self.src_cache.l >> rsh) & 0xff) & !1;
                 let q = if c == 2 {
                     (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4) as u32
                 } else {
                     (flat_s(pc_cur as i32 - pc_left as i32).clamp(-7, 7) + 8) as u32
                 };
                 let key8 = if c == 1 {
+                    let raw_l = ((self.src_cache.l >> 8) & 0xff) & !1;
                     ((q << 8) | raw_l) | ((pc_left >> 5) << 12)
                 } else {
-                    (q << 8) | raw_l
+                    q
                 };
                 h8 = mix_salt_first!(1, 0xDDDD_EEEE, key8);
             } else {
@@ -6012,10 +6011,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
         if c == 0 {
-            let key13 = ((l as u32) << 24)
-                | ((u as u32) << 16)
-                | ((ul as u32) << 8)
-                | ur as u32;
+            let key13 = if SMALL {
+                ((l as u32) << 24)
+                    | ((u as u32) << 16)
+                    | ((ul as u32) << 8)
+                    | ur as u32
+            } else {
+                ((l as u32) << 24)
+                    | ((u as u32) << 16)
+                    | ur as u32
+            };
             h13 = mix_salt_first!(0, 0, key13);
         } else if c == 2 {
             h13 = mix_salt_first!(0, 0, (pc2_cur << 8) | pc_cur);
