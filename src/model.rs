@@ -6695,35 +6695,41 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             nfe = 24;
                         }
                         _ => {
+                            *fp.add(11 * 4) =
+                                flat_s(l32 - 2 * (ll as i32) + lll as i32) as i8;
+                            *fp.add(14 * 4) =
+                                flat_s(med_predict(l, u, ul) as i32 - l32) as i8;
+                            *fp.add(16 * 4) = flat_s(
+                                (u as i32 - 2 * l32 + ll as i32).clamp(-32, 32),
+                            ) as i8;
+                            *fp.add(19 * 4) = flat_s(
+                                u as i32 - 2 * (uu as i32) + uuu as i32,
+                            ) as i8;
+                            *fp.add(20 * 4) = flat_s(
+                                ul as i32 - 2 * (u as i32) + ur as i32,
+                            ) as i8;
+                            *fp.add(21 * 4) =
+                                flat_s((u as i32 - l32).clamp(-127, 127)) as i8;
                             let pc_up = up_prev(1);
                             { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
                             { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12 * 4) = v as i8; }
-                            let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
                             let pc_ll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let pc_uu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(20 * 4) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_ul)); *fp.add(21 * 4) = v as i8; }
                             { let v = (flat_s(pc_left as i32 - pc_ll)); *fp.add(22 * 4) = v as i8; }
                             { let v = (flat_s(pc_up - pc_uu)); *fp.add(23 * 4) = v as i8; }
                             let pc2_up = up_prev(0);
                             { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *fp.add(13 * 4) = v as i8; }
-                            { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14 * 4) = v as i8; }
                             { let v = (flat_s(pc2_cur as i32 - pc2_up)); *fp.add(15 * 4) = v as i8; }
                             let p2_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
                             let p2_up = pc2_up;
                             { let v = (flat_s(pc2_left as i32 - p2_ul)); *fp.add(24 * 4) = v as i8; }
                             { let v = (flat_s(p2_up - p2_ul)); *fp.add(25 * 4) = v as i8; }
                             let sc = self.src_cache;
-                            let raw_gu = ((sc.u >> 8) & 255) as i32;
                             let raw_gl = ((sc.l >> 8) & 255) as i32;
                             let raw_gul = ((sc.ul >> 8) & 255) as i32;
                             let raw_gur = ((sc.ur >> 8) & 255) as i32;
-                            let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                            { let v = (flat_s(raw_gu - raw_gl)); *fp.add(16 * 4) = v as i8; }
                             { let v = (flat_s(raw_gul - raw_gl)); *fp.add(17 * 4) = v as i8; }
                             { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18 * 4) = v as i8; }
-                            { let v = (flat_s(raw_guu - raw_gl)); *fp.add(19 * 4) = v as i8; }
                             let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
                             let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
                             { let v = (flat_s(pc2_left as i32 - p2_ll)); *fp.add(26 * 4) = v as i8; }
