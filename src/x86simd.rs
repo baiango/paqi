@@ -2336,6 +2336,7 @@ pub(crate) unsafe fn rm_begin_avg_small(
     l2: *const u8,
     u2: *const u8,
     ur2: *const u8,
+    ur3: *const u8,
     prev_ch: *const u8,
     has_prev: bool,
     is_blue: bool,
@@ -2357,13 +2358,16 @@ pub(crate) unsafe fn rm_begin_avg_small(
             _mm_add_epi16(u2v, ur2v),
         ));
         let part_c = _mm_add_epi16(urp, _mm_slli_epi16::<1>(urp));
-        _mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c)
+        let ur3v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur3 as *const __m128i));
+        _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c), ur3v)
     } else {
         let mut acc = _mm_slli_epi16::<1>(_mm_add_epi16(l, u));
         acc = _mm_add_epi16(acc, _mm_add_epi16(ulp, urp));
         acc = _mm_add_epi16(acc, _mm_add_epi16(l2v, u2v));
         acc = _mm_add_epi16(acc, pv);
-        _mm_add_epi16(acc, ur2v)
+        acc = _mm_add_epi16(acc, ur2v);
+        let grad = _mm_sub_epi16(_mm_max_epu16(l, u), _mm_min_epu16(l, u));
+        _mm_add_epi16(acc, grad)
     };
     let eavg = _mm_min_epi16(
         _mm_srli_epi16::<3>(acc),
@@ -2395,6 +2399,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     l2: *const u8,
     u2: *const u8,
     ur2: *const u8,
+    left3: *const u8,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -2413,21 +2418,25 @@ pub(crate) unsafe fn rm_begin_avg_large(
     let l2a = abs16!(l2);
     let u2a = abs16!(u2);
     let ur2a = abs16!(ur2);
+    let left3a = abs16!(left3);
     let pv = _mm256_cvtepu8_epi16(_mm_abs_epi8(_mm_loadu_si128(
         prev_ch as *const __m128i,
     )));
     let acc = _mm256_add_epi16(
         _mm256_add_epi16(
             _mm256_add_epi16(
-                _mm256_slli_epi16::<2>(_mm256_add_epi16(la, ua)),
-                _mm256_slli_epi16::<1>(_mm256_add_epi16(
-                    _mm256_add_epi16(ula, l2a),
-                    _mm256_add_epi16(u2a, ur2a),
-                )),
+                _mm256_add_epi16(
+                    _mm256_slli_epi16::<2>(_mm256_add_epi16(la, ua)),
+                    _mm256_slli_epi16::<1>(_mm256_add_epi16(
+                        _mm256_add_epi16(ula, l2a),
+                        _mm256_add_epi16(u2a, ur2a),
+                    )),
+                ),
+                _mm256_add_epi16(ura, _mm256_slli_epi16::<1>(ura)),
             ),
-            _mm256_add_epi16(ura, _mm256_slli_epi16::<1>(ura)),
+            pv,
         ),
-        pv,
+        left3a,
     );
     let eavg = _mm256_min_epi16(
         _mm256_srli_epi16::<3>(acc),
