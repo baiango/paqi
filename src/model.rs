@@ -5334,6 +5334,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         aux: u32,
     ) {
         let c = if C < 3 { C } else { c };
+        // Use the cached left-red table pointer in the hot large interior
+        // path; keep the static table elsewhere so cold variants keep their
+        // smaller layout.
+        macro_rules! left_red_byte {
+            ($i:expr) => {
+                if !SMALL && INT && FEAT && RGB3 && AUX0 {
+                    unsafe { *self.left_red_bin_ptr.add($i) }
+                } else {
+                    LEFT_RED_BIN[$i]
+                }
+            };
+        }
         if !SMALL {
             self.flat_bin_table = unsafe {
                 &*(if c & 1 == 0 {
@@ -6594,7 +6606,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let sh = self.t17_shift[ch_t];
                 let ncols = (img.width as usize + TILE14_STRIDE - 1) / TILE14_STRIDE;
                 if EXT && !SMALL && tx >= 2 && tx + 2 < ncols {
-                    let tile_sample_tbl = TILE14_SAMPLE_TBL.as_ptr();
+                    // Use the cached sample-table pointer for small, blue,
+                    // and edge variants; keep the static address in the hot
+                    // large red/green interior paths.
+                    let tile_sample_tbl = if SMALL || C == 2 || !INT || !FEAT {
+                        self.mix_table_ptrs[MIX_TBL_TILE_SAMPLE] as *const u8
+                    } else {
+                        TILE14_SAMPLE_TBL.as_ptr()
+                    };
                     let base = unsafe {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
@@ -6614,9 +6633,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.flat_right2_pred = right2 as u8;
                     self.flat_left2_pred = left2 as u8;
                 } else {
-                // Load the cached sample table only for the small profile;
-                // keep the static address in the large dot paths.
-                let tile_sample_tbl = if SMALL {
+                let tile_sample_tbl = if SMALL || C == 2 || !INT || !FEAT {
                     self.mix_table_ptrs[MIX_TBL_TILE_SAMPLE] as *const u8
                 } else {
                     TILE14_SAMPLE_TBL.as_ptr()
@@ -6850,7 +6867,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 }
                 let tp = self.flat_tile_pred as usize;
-                let b = LEFT_RED_BIN[tp] as usize;
+                let b = left_red_byte!(tp) as usize;
                 let tile_q = (b + 2) / 4;
                 let res_hi = (self.flat_res_pbyte as usize) >> 7;
                 let sel2_q = tile_q * 2 + res_hi;
@@ -6897,14 +6914,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let avg_rg = ((b0 + b1) >> 1) as usize;
             let avg_rb = ((b0 + b2) >> 1) as usize;
             let m3_feat = if c == 1 { avg_rb } else { avg_rg };
-            self.sel3_base = LEFT_RED_BIN[m3_feat] as usize;
+            self.sel3_base = left_red_byte!(m3_feat) as usize;
             let raw_l = b0 as usize;
-            let gidx = LEFT_RED_BIN[raw_l] as usize;
+            let gidx = left_red_byte!(raw_l) as usize;
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
             let tile = self.flat_tile_pred as usize;
             let raw_hi = ((self.flat_raw_up as usize) >= 192) as usize;
-            let tile_bin = LEFT_RED_BIN[tile] as usize;
+            let tile_bin = left_red_byte!(tile) as usize;
             self.mix_gate =
                 ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);
         }
