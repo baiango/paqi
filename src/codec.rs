@@ -129,6 +129,8 @@ pub(crate) const FLAT_TOP5_V20_FEATURE: u32 = 1 << 29;
 /// schedules and gates, relative predictor rescue for all experts, and the
 /// previous-channel raw 5-bit 2x2 context replacing the match input lane.
 pub(crate) const FLAT_TOP5_V21_FEATURE: u32 = 1 << 30;
+/// Exact coarse region-copy fallback map for RGB streams.
+pub(crate) const REGION_COPY_FEATURE: u32 = 1 << 31;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 
 pub(crate) const FLAT_TOP5_BASE_MASK: u32 = FLAT_JOINT_FEATURE
@@ -225,8 +227,12 @@ fn validate_current_header(
                 return Err("wide flat tables require the small profile".into());
             }
             let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
-            if feature_mask != FLAT_TOP5_BASE_MASK | alpha {
+            let region = feature_mask & REGION_COPY_FEATURE;
+            if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region {
                 return Err("unsupported flat-top5 feature mask".into());
+            }
+            if region != 0 && (channels != 3 || alpha != 0) {
+                return Err("region copy map requires RGB input".into());
             }
             if channels == 3 {
                 if alpha != 0 {
@@ -1187,10 +1193,11 @@ pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result
 fn encode_flat_top5_profile(
     img: &ImageData,
     suggest_ext: &str,
-    feature_mask: u32,
+    mut feature_mask: u32,
 ) -> Result<Vec<u8>, String> {
     let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
-    if feature_mask != FLAT_TOP5_BASE_MASK | alpha {
+    let region = feature_mask & REGION_COPY_FEATURE;
+    if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region {
         return Err("invalid flat-top5 feature mask".into());
     }
     if img.channels == 3 && alpha != 0 {
@@ -1203,6 +1210,25 @@ fn encode_flat_top5_profile(
     let config = choose_flat_config(img);
     let mut work = img.clone();
     color_forward(&mut work, color);
+    if region == 0 && img.channels == 3 && img.bits == 8 {
+        let modes = build_region_copy_map(&work);
+        let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
+        if selected != 0 {
+            let cols = (work.width as usize + REGION_TILE - 1) / REGION_TILE;
+            let rows = (work.height as usize + REGION_TILE - 1) / REGION_TILE;
+            let map = encode_region_map(&modes, cols, rows);
+            // Conservative lower bound on model bits saved: every coded bit
+            // costs at least -log2(4095/4096) bits, which is > 23/65536
+            // bytes per sample. Require twice the encoded map plus framing.
+            let guaranteed = selected.saturating_mul(
+                (REGION_TILE * REGION_TILE * 3 * 23) as u64,
+            );
+            let overhead = (map.len() as u64 + 5) * 65536 * 2;
+            if guaranteed > overhead {
+                feature_mask |= REGION_COPY_FEATURE;
+            }
+        }
+    }
     encode_current_stream(
         img,
         &work,
@@ -1435,6 +1461,122 @@ fn choose_flat_config(img: &ImageData) -> FlatConfig {
     };
     cfg.schedules = [code; 3];
     cfg
+}
+
+const REGION_TILE: usize = 16;
+
+#[cfg(feature = "encoder")]
+fn build_region_copy_map(img: &ImageData) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let cols = (w + REGION_TILE - 1) / REGION_TILE;
+    let rows = (h + REGION_TILE - 1) / REGION_TILE;
+    let mut modes = vec![0u8; cols * rows];
+    let samples = &img.samples;
+    let tw = REGION_TILE * 3;
+    let row_stride = w * 3;
+    for ty in 0..rows {
+        let y0 = ty * REGION_TILE;
+        if y0 + REGION_TILE > h {
+            continue;
+        }
+        for tx in 0..cols {
+            let x0 = tx * REGION_TILE;
+            if x0 + REGION_TILE > w {
+                continue;
+            }
+            let off = (y0 * w + x0) * 3;
+            let mut mode = 0u8;
+            if ty > 0 {
+                let up = off - REGION_TILE * row_stride;
+                let mut eq = true;
+                for r in 0..REGION_TILE {
+                    let a = off + r * row_stride;
+                    let b = up + r * row_stride;
+                    if samples[a..a + tw] != samples[b..b + tw] {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    mode = 1;
+                }
+            }
+            if mode == 0 && tx > 0 {
+                let mut eq = true;
+                for r in 0..REGION_TILE {
+                    let a = off + r * row_stride;
+                    let b = a - tw;
+                    if samples[a..a + tw] != samples[b..b + tw] {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    mode = 2;
+                }
+            }
+            modes[ty * cols + tx] = mode;
+        }
+    }
+    modes
+}
+
+#[cfg(feature = "encoder")]
+fn encode_region_map(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
+    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+    let mut copy_ctrs = [BinCounter::new(); 4];
+    let mut dir_ctrs = [BinCounter::new(); 4];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let i = ty * cols + tx;
+            let left = if tx > 0 { (modes[i - 1] != 0) as usize } else { 0 };
+            let up = if ty > 0 { (modes[i - cols] != 0) as usize } else { 0 };
+            let ctx = left | (up << 1);
+            let bit = (modes[i] != 0) as u32;
+            let p = copy_ctrs[ctx].p();
+            enc.encode(bit, p);
+            copy_ctrs[ctx].observe(bit);
+            if bit != 0 {
+                let dbit = (modes[i] == 2) as u32;
+                let p = dir_ctrs[ctx].p();
+                enc.encode(dbit, p);
+                dir_ctrs[ctx].observe(dbit);
+            }
+        }
+    }
+    enc.finish()
+}
+
+#[cfg(feature = "decoder")]
+fn decode_region_map(data: &[u8], cols: usize, rows: usize) -> Result<Vec<u8>, String> {
+    let mut dec = Decoder::new(data);
+    let mut copy_ctrs = [BinCounter::new(); 4];
+    let mut dir_ctrs = [BinCounter::new(); 4];
+    let mut modes = vec![0u8; cols * rows];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let i = ty * cols + tx;
+            let left = if tx > 0 { (modes[i - 1] != 0) as usize } else { 0 };
+            let up = if ty > 0 { (modes[i - cols] != 0) as usize } else { 0 };
+            let ctx = left | (up << 1);
+            let bit = dec.decode(copy_ctrs[ctx].p());
+            copy_ctrs[ctx].observe(bit);
+            if bit != 0 {
+                let dbit = dec.decode(dir_ctrs[ctx].p());
+                dir_ctrs[ctx].observe(dbit);
+                let mode = if dbit == 0 { 1 } else { 2 };
+                if mode == 1 && ty == 0 {
+                    return Err("invalid region copy-up on first tile row".into());
+                }
+                if mode == 2 && tx == 0 {
+                    return Err("invalid region copy-left on first tile column".into());
+                }
+                modes[i] = mode;
+            }
+        }
+    }
+    Ok(modes)
 }
 
 #[cfg(feature = "encoder")]
@@ -1876,6 +2018,73 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
 }
 
 #[cfg(feature = "encoder")]
+#[inline(never)]
+fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+    img: &ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    enc: &mut Encoder,
+    w: usize,
+    h: usize,
+    modes: &[u8],
+) -> Result<(), String> {
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if img.samples.len() < need {
+        return Err("image sample buffer is too short".into());
+    }
+    let samples = img.samples.as_ptr();
+    let cols = (w + REGION_TILE - 1) / REGION_TILE;
+    macro_rules! enc_chan {
+        ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr, $c:literal) => {{
+            let x = $x;
+            let y = $y;
+            let px = $px;
+            let byte = unsafe { *samples.add(px) as u8 };
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            if SMALL {
+                model.encode_flat_full_byte_fast::<true, EXT, false, DEFAULT_SCHED>(enc, byte);
+            } else if $c == 0 {
+                model.encode_flat_full_byte_fast::<false, EXT, false, DEFAULT_SCHED>(enc, byte);
+            } else {
+                model.encode_flat_full_byte_fast::<false, EXT, true, DEFAULT_SCHED>(enc, byte);
+            }
+            model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
+        }};
+    }
+    for y in 0..h {
+        let ty = y / REGION_TILE;
+        let mut first_model_x = None;
+        for tx in 0..cols {
+            if modes[ty * cols + tx] == 0 {
+                first_model_x = Some(tx * REGION_TILE);
+                break;
+            }
+        }
+        let Some(first_x) = first_model_x else {
+            continue;
+        };
+        if first_x != 0 {
+            model.begin_region_row(y);
+        }
+        let row_off = y * w * 3;
+        let row_interior = img.bits <= 8 && y >= 4;
+        for x in 0..w {
+            if modes[ty * cols + x / REGION_TILE] != 0 {
+                continue;
+            }
+            let interior = row_interior && x >= 5 && x + 2 < w;
+            let feat = interior && (SMALL || x + 9 < w);
+            let px = row_off + x * 3;
+            enc_chan!(y, x, px, interior, feat, 0);
+            enc_chan!(y, x, px + 1, interior, feat, 1);
+            enc_chan!(y, x, px + 2, interior, feat, 2);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "encoder")]
 fn encode_stream(
     img: &ImageData,
     feature_mask: u32,
@@ -1901,9 +2110,35 @@ fn encode_stream(
     } else {
         None
     };
+    let region = feature_mask & REGION_COPY_FEATURE != 0;
+    let modes = if region {
+        Some(build_region_copy_map(img))
+    } else {
+        None
+    };
     if ch == 3 {
         let def = model.schedule_is_default();
-        if model.is_small28() {
+        if let Some(modes) = modes.as_deref() {
+            if model.is_small28() {
+                if def {
+                    encode_rgb_region_stream::<true, false, true>(
+                        img, &mut model, &mut enc, w, h, modes,
+                    )?;
+                } else {
+                    encode_rgb_region_stream::<true, false, false>(
+                        img, &mut model, &mut enc, w, h, modes,
+                    )?;
+                }
+            } else if def {
+                encode_rgb_region_stream::<false, true, true>(
+                    img, &mut model, &mut enc, w, h, modes,
+                )?;
+            } else {
+                encode_rgb_region_stream::<false, true, false>(
+                    img, &mut model, &mut enc, w, h, modes,
+                )?;
+            }
+        } else if model.is_small28() {
             if def {
                 encode_rgb_flat_stream::<true, false, true>(img, &mut model, &mut enc, w, h)?;
             } else {
@@ -1917,7 +2152,29 @@ fn encode_stream(
     } else {
         encode_non_rgb_stream(img, &mut model, &mut enc, alpha)?;
     }
-    Ok(enc.finish())
+    let coded = enc.finish();
+    if let Some(modes) = modes.as_deref() {
+        let cols = (w + REGION_TILE - 1) / REGION_TILE;
+        let rows = (h + REGION_TILE - 1) / REGION_TILE;
+        let map = encode_region_map(modes, cols, rows);
+        let mut out = Vec::with_capacity(coded.len() + map.len() + 4);
+        let mut v = map.len() as u32;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&map);
+        out.extend_from_slice(&coded);
+        return Ok(out);
+    }
+    Ok(coded)
 }
 
 #[inline(never)]
@@ -2163,6 +2420,93 @@ fn decode_rgb_flat_small_stream<const DEFAULT_SCHED: bool>(
 }
 
 #[cfg(feature = "decoder")]
+#[inline(never)]
+fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+    img: &mut ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    dec: &mut Decoder,
+    w: usize,
+    h: usize,
+    modes: &[u8],
+) -> Result<(), String> {
+    let need = w.saturating_mul(h).saturating_mul(3);
+    if img.samples.len() < need {
+        return Err("image sample buffer is too short".into());
+    }
+    let samples = img.samples.as_mut_ptr();
+    let cols = (w + REGION_TILE - 1) / REGION_TILE;
+    macro_rules! dec_chan {
+        ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr, $c:literal) => {{
+            let x = $x;
+            let y = $y;
+            let px = $px;
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
+                img, x, y, $interior, $feat,
+            );
+            let byte = if SMALL {
+                model.decode_flat_full_byte_outlined::<true, EXT, false, DEFAULT_SCHED>(dec)
+            } else if $c == 0 {
+                model.decode_flat_full_byte_outlined::<false, EXT, false, DEFAULT_SCHED>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED>(dec)
+            };
+            model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
+            unsafe {
+                *samples.add(px) = byte as u16;
+            }
+        }};
+    }
+    for y in 0..h {
+        let ty = y / REGION_TILE;
+        let mut first_model_x = None;
+        for tx in 0..cols {
+            if modes[ty * cols + tx] == 0 {
+                first_model_x = Some(tx * REGION_TILE);
+                break;
+            }
+        }
+        if let Some(first_x) = first_model_x {
+            if first_x != 0 {
+                model.begin_region_row(y);
+            }
+        }
+        let row_off = y * w * 3;
+        let row_interior = img.bits <= 8 && y >= 4;
+        for x in 0..w {
+            let mode = modes[ty * cols + x / REGION_TILE];
+            let px = row_off + x * 3;
+            if mode == 0 {
+                let interior = row_interior && x >= 5 && x + 2 < w;
+                let feat = interior && (SMALL || x + 9 < w);
+                dec_chan!(y, x, px, interior, feat, 0);
+                dec_chan!(y, x, px + 1, interior, feat, 1);
+                dec_chan!(y, x, px + 2, interior, feat, 2);
+            } else {
+                let src = if mode == 1 {
+                    let sy = y
+                        .checked_sub(REGION_TILE)
+                        .ok_or("region copy-up above image")?;
+                    (sy * w + x) * 3
+                } else if mode == 2 {
+                    let sx = x
+                        .checked_sub(REGION_TILE)
+                        .ok_or("region copy-left at image edge")?;
+                    (y * w + sx) * 3
+                } else {
+                    return Err("invalid region mode".into());
+                };
+                unsafe {
+                    *samples.add(px) = *samples.add(src);
+                    *samples.add(px + 1) = *samples.add(src + 1);
+                    *samples.add(px + 2) = *samples.add(src + 2);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "decoder")]
 fn decode_stream(
     img: &mut ImageData,
     payload: &[u8],
@@ -2179,7 +2523,35 @@ fn decode_stream(
         config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
-    let mut dec = Decoder::new(payload);
+    let region = feature_mask & REGION_COPY_FEATURE != 0;
+    let mut modes = None;
+    let mut coded = payload;
+    if region {
+        let mut pos = 0usize;
+        let mut len = 0usize;
+        let mut shift = 0u32;
+        loop {
+            if pos >= payload.len() || shift >= 32 {
+                return Err("truncated region map length".into());
+            }
+            let b = payload[pos];
+            pos += 1;
+            len |= ((b & 0x7f) as usize) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if pos + len > payload.len() {
+            return Err("truncated region map".into());
+        }
+        let cols = (w + REGION_TILE - 1) / REGION_TILE;
+        let rows = (h + REGION_TILE - 1) / REGION_TILE;
+        let map = decode_region_map(&payload[pos..pos + len], cols, rows)?;
+        modes = Some(map);
+        coded = &payload[pos + len..];
+    }
+    let mut dec = Decoder::new(coded);
     let mut alpha = if feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
         Some(AlphaRouteState::new(feature_mask))
     } else {
@@ -2187,7 +2559,27 @@ fn decode_stream(
     };
     if ch == 3 {
         let def = model.schedule_is_default();
-        if model.is_small28() {
+        if let Some(modes) = modes.as_deref() {
+            if model.is_small28() {
+                if def {
+                    decode_rgb_region_stream::<true, false, true>(
+                        img, &mut model, &mut dec, w, h, modes,
+                    )?;
+                } else {
+                    decode_rgb_region_stream::<true, false, false>(
+                        img, &mut model, &mut dec, w, h, modes,
+                    )?;
+                }
+            } else if def {
+                decode_rgb_region_stream::<false, true, true>(
+                    img, &mut model, &mut dec, w, h, modes,
+                )?;
+            } else {
+                decode_rgb_region_stream::<false, true, false>(
+                    img, &mut model, &mut dec, w, h, modes,
+                )?;
+            }
+        } else if model.is_small28() {
             if def {
                 decode_rgb_flat_small_stream::<true>(img, &mut model, &mut dec)?;
             } else {
@@ -2408,6 +2800,43 @@ mod tests {
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
+    }
+
+    #[test]
+    fn region_copy_map_roundtrips_and_small_maps_fall_back() {
+        let (w, h) = (320u32, 320u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let lx = x % 16;
+                let ly = y % 16;
+                let v = ((lx * 37 + ly * 53 + lx * ly * 7) & 0xff) as u16;
+                samples.extend_from_slice(&[
+                    v,
+                    ((v * 3 + 17) & 0xff) as u16,
+                    ((v * 5 + ly as u16 * 11) & 0xff) as u16,
+                ]);
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(decode(&coded).unwrap().0, img);
+
+        // A small map whose guaranteed savings cannot pay for its framing
+        // must fall back to the ordinary model stream.
+        let small = rgb_image(64, 64);
+        let coded = encode(&small, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(decode(&coded).unwrap().0, small);
     }
 
     #[test]

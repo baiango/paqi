@@ -7578,6 +7578,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.cur_c = c as u8;
     }
 
+    /// Synchronise per-row model state for a row that may begin part-way
+    /// through the raster after exact region modes skipped earlier pixels.
+    #[inline]
+    pub fn begin_region_row(&mut self, y: usize) {
+        if self.small28 {
+            self.tile14_begin_row::<true>(y);
+        } else {
+            self.tile14_begin_row::<false>(y);
+        }
+        if !self.flat_rm_err_cur.is_empty() {
+            while self.flat_rm_err_y != y {
+                if self.flat_rm_err_y != usize::MAX {
+                    std::mem::swap(&mut self.flat_rm_err_prev2, &mut self.flat_rm_err_prev);
+                    std::mem::swap(&mut self.flat_rm_err_prev, &mut self.flat_rm_err_cur);
+                    self.flat_rm_err_y += 1;
+                } else {
+                    self.flat_rm_err_y = y;
+                }
+                self.flat_rm_err_cur.fill(0);
+            }
+        }
+    }
+
     /// Lightweight start for a bypassed red byte: preserve the match-model
     /// byte boundary and the source-domain cache required by the following
     /// green/blue bytes of the same pixel.
