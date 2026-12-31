@@ -7794,6 +7794,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const FUSED: bool,
         const CACHED: bool,
+        const AVX: bool,
     >(
         &mut self,
         enc_bit: u32,
@@ -7953,7 +7954,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         {
             let half = res_half as usize;
             let mid = res_mid;
-            let avx_rm = self.avx2;
+            let avx_rm = AVX;
             let _ = avx_rm;
             let cached_rm = avx_rm
                 && (FUSED || CACHED)
@@ -8607,7 +8608,44 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     );
                                 }
                             } else if ext {
-                                if BP == 0 {
+                                if CACHED && !FUSED {
+                                    if BP == 0 {
+                                        crate::x86simd::rm_cached_init_pred_large(
+                                            rows, self.flat_rm_preds8.as_ptr(),
+                                            mass_ptr, rm_ptr, mid,
+                                            self.inputs.as_mut_ptr(), tbl.as_ptr(),
+                                        );
+                                    } else {
+                                        let h = 64u16 >> (BP - 1);
+                                        crate::x86simd::rm_cached_advance_pred_large(
+                                            rm_ptr, mass_ptr, rows,
+                                            self.inputs.as_mut_ptr(), tbl.as_ptr(),
+                                            enc_bit, h,
+                                        );
+                                    }
+                                } else if FUSED && !CACHED {
+                                    let h = 64u16 >> BP;
+                                    if BP == 0 {
+                                        crate::x86simd::rm_cached_init_update_large(
+                                            rows, self.flat_rm_preds8.as_ptr(),
+                                            mass_ptr, rm_ptr, mid,
+                                            self.inputs.as_mut_ptr(), tbl.as_ptr(),
+                                            enc_bit, h,
+                                        );
+                                    } else if BP < 7 {
+                                        crate::x86simd::rm_cached_step_update_large::<true>(
+                                            rm_ptr, mass_ptr, rows,
+                                            self.inputs.as_mut_ptr(), tbl.as_ptr(),
+                                            enc_bit, h,
+                                        );
+                                    } else {
+                                        crate::x86simd::rm_cached_step_update_large::<false>(
+                                            rm_ptr, mass_ptr, rows,
+                                            self.inputs.as_mut_ptr(), tbl.as_ptr(),
+                                            enc_bit, h,
+                                        );
+                                    }
+                                } else if BP == 0 {
                                     crate::x86simd::rm_cached_init_large::<true>(
                                         rows,
                                         self.flat_rm_preds8.as_ptr(),
@@ -8830,8 +8868,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     out_sel = mout.backoff_sel_small(fine, coarse);
                 }
             } else {
-                sel3 = self.ch * (256 * 9) + (prefix as usize) * 9 + left_hi;
-                out_sel = ch_shift | ((prefix as usize) << 7) | tile_q;
+                sel3 = self.ch * (256 * 9) + left_hi * 256 + (prefix as usize);
+                out_sel = ch_shift + tile_q * 256 + (prefix as usize);
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
@@ -8875,7 +8913,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mout_row = mout_row;
             }
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -8892,7 +8930,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
-            if FUSED && self.avx2 {
+            if FUSED && AVX {
                 return if bitpos < 4 {
                     unsafe {
                         crate::x86simd::mixer_small_fused::<true>(
@@ -8926,7 +8964,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
                 #[cfg(target_arch = "x86_64")]
-                let bit = if self.avx2 {
+                let bit = if AVX {
                     if bitpos >= 4 {
                         unsafe {
                             crate::x86simd::mixer_small_decode_update::<true>(
@@ -8986,7 +9024,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self as *const Self as *const usize,
                 );
                 let nx = (prefix << 1) | bit;
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX>(
                     bit,
                     bitpos,
                     nx,
@@ -9100,7 +9138,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 p
             };
             let p3 = if FUSED || CACHED {
-                unsafe { mix_cache.m3_base.add((prefix as usize) * 180) }
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 20) }
             } else {
                 unsafe {
                     self.mixer3.as_mut().unwrap_unchecked().row_ptr_mut(sel3, 20)
@@ -9117,7 +9155,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.m3_row = p3;
             }
             let mout_row = if FUSED || CACHED {
-                unsafe { mix_cache.mout_base.add((prefix as usize) * 512) }
+                unsafe { mix_cache.mout_base.add((prefix as usize) * 4) }
             } else {
                 unsafe {
                     self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 4)
@@ -9126,8 +9164,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if !FUSED && !CACHED {
                 self.mout_row = mout_row;
             }
+            #[cfg(target_arch = "x86_64")]
+            if BP < 7 && FUSED {
+                unsafe {
+                    let np = next_prefix as usize;
+                    let p3n = mix_cache.m3_base.add(np * 20);
+                    let pon = mix_cache.mout_base.add(np * 4);
+                    crate::tables::prefetch_l1_ptr_nomem(p3n as *const u32);
+                    crate::tables::prefetch_l1_ptr_nomem(p3n.add(16) as *const u32);
+                    crate::tables::prefetch_l1_ptr_nomem(pon as *const u32);
+                }
+            }
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -9144,7 +9193,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let view = unsafe { self.inputs.get_unchecked(..20usize) };
             #[cfg(target_arch = "x86_64")]
-            if FUSED && self.avx2 {
+            if FUSED && AVX {
                 let s2 = mix_cache.large_s2;
                 return if bitpos >= 4 {
                     unsafe {
@@ -9188,7 +9237,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let _ = l3_clamp;
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
                 #[cfg(target_arch = "x86_64")]
-                let bit = if self.avx2 {
+                let bit = if AVX {
                     if bitpos >= 4 {
                         unsafe {
                             crate::x86simd::mixer_large_decode_update::<true>(
@@ -9256,7 +9305,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self as *const Self as *const usize,
                 );
                 let nx = (prefix << 1) | bit;
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true>(
+                #[cfg(target_arch = "x86_64")]
+                if BP < 7 {
+                    unsafe {
+                        let np = nx as usize;
+                        let p3n = mix_cache.m3_base.add(np * 20);
+                        let pon = mix_cache.mout_base.add(np * 4);
+                        crate::tables::prefetch_l1_ptr_nomem(p3n as *const u32);
+                        crate::tables::prefetch_l1_ptr_nomem(p3n.add(16) as *const u32);
+                        crate::tables::prefetch_l1_ptr_nomem(pon as *const u32);
+                    }
+                }
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX>(
                     bit,
                     bitpos,
                     nx,
@@ -9375,6 +9435,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const FUSED: bool,
         const CACHED: bool,
+        const AVX: bool,
     >(
         &mut self,
         bit: u32,
@@ -9499,9 +9560,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
-                        self.dense_hashes[0] = raw ^ ps;
-                        for a in 0..6usize {
-                            let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
+                        next_state.idx[0] = raw;
+                        for a in 1..6usize {
+                            let idx = (self.dense_hashes[a] ^ ps) as usize;
                             next_state.idx[a] = idx as u32;
                             pf_slot!(*ptrs.ct.get_unchecked(a), idx);
                         }
@@ -9532,7 +9593,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if bitpos >= 4 {
                         if extra_on {
                             #[cfg(target_arch = "x86_64")]
-                            if self.avx2 {
+                            if AVX {
                                 crate::x86simd::compact_update_small_high6(
                                     ptrs.ct.as_ptr(),
                                     i0,
@@ -9573,7 +9634,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         } else {
                             #[cfg(target_arch = "x86_64")]
-                            if self.avx2 {
+                            if AVX {
                                 crate::x86simd::compact_update_small_high5(
                                     ptrs.ct.as_ptr(),
                                     i0,
@@ -9623,7 +9684,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if extra_on {
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
-                        if self.avx2 {
+                        if AVX {
                             crate::x86simd::compact_update_eight_ptrs(
                                 ct,
                                 ctxa,
@@ -9661,7 +9722,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
-                        if self.avx2 {
+                        if AVX {
                             crate::x86simd::compact_update_seven_ptrs(
                                 ct,
                                 ctxa,
@@ -9694,7 +9755,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
-                    if self.avx2 {
+                    if AVX {
                         crate::x86simd::compact_update_six_ptrs(
                             ptrs.ct.as_ptr(),
                             ptrs.ct.as_ptr().add(3),
@@ -9773,7 +9834,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if BP < 7 {
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
-                    if self.avx2 {
+                    if AVX {
                         let cache = &mut *rm_cache;
                         if SMALL || ext {
                             // Combined with the RM interval advance below.
@@ -9816,9 +9877,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             unsafe {
                 #[cfg(target_arch = "x86_64")]
-                if self.avx2 {
-                    if FUSED && (SMALL || ext) && BP < 7 {
-                        // Combined with the RM interval advance below.
+                if AVX {
+                    if (FUSED && !CACHED && !SMALL && ext)
+                        || (FUSED && (SMALL || ext) && BP < 7)
+                    {
+                        // Combined with RM prediction (large) or the RM
+                        // interval advance below (small).
                     } else if SMALL {
                         crate::x86simd::rm_mass_update::<6>(
                             self.flat_rm_mass.as_mut_ptr(),
@@ -9866,10 +9930,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if self.avx2
+        if AVX
             && (FUSED || CACHED)
             && BP < 7
             && (SMALL || ext)
+            && !(
+                (FUSED && !CACHED && !SMALL && ext)
+                    || (CACHED && !FUSED && !SMALL && ext)
+            )
         {
             unsafe {
                 let rows = (self as *const Self as *const usize).add(32);
@@ -9951,9 +10019,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
-                        self.dense_hashes[0] = raw ^ ps;
-                        for a in 0..6usize {
-                            let idx = ((self.dense_hashes[a] ^ ps) & self.flat_masks[a]) as usize;
+                        state.idx[0] = raw;
+                        for a in 1..6usize {
+                            let idx = (self.dense_hashes[a] ^ ps) as usize;
                             state.idx[a] = idx as u32;
                             pf_slot!(*ptrs.ct.get_unchecked(a), idx);
                         }
@@ -9979,6 +10047,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const BP: usize,
         const EXT: bool,
         const FUSED: bool,
+        const AVX: bool,
     >(
         &mut self,
         bit: u32,
@@ -9990,7 +10059,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ptrs = self.flat_table_ptrs::<SMALL>();
             let mut state = self.flat_bit_state();
             let mut rm_cache = FlatRmCache::zero();
-            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false, AVX>(
                 bit,
                 bitpos,
                 next_prefix,
@@ -10119,13 +10188,13 @@ pub fn flat_full_fast(&self) -> bool {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_m3 | left_hi) * 20),
+                    .add((ch_shift_m3 + left_hi * 256) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_out | tile_q) * 4),
+                    .add((ch_shift_out + tile_q * 256) * 4),
                 uses2: std::ptr::null_mut(),
                 small_out_base: 0,
                 large_s2: 0,
@@ -10146,13 +10215,13 @@ pub fn flat_full_fast(&self) -> bool {
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_m3 | left_hi) * 20),
+                    .add((ch_shift_m3 + left_hi * 256) * 20),
                 mout_base: self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_out | tile_q) * 4),
+                    .add((ch_shift_out + tile_q * 256) * 4),
                 uses2: std::ptr::null_mut(),
                 small_out_base: 0,
                 large_s2: 0,
@@ -10208,13 +10277,13 @@ fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache 
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_m3 | left_hi) * 20);
+                    .add((ch_shift_m3 + left_hi * 256) * 20);
                 cache.mout_base = self
                     .mixer_out
                     .as_ref()
                     .unwrap_unchecked()
                     .row_base_ptr()
-                    .add((ch_shift_out | tile_q) * 4);
+                    .add((ch_shift_out + tile_q * 256) * 4);
                 cache.large_s2 = self
                     .mixer_pred
                     .as_mut()
@@ -10455,6 +10524,7 @@ fn decode_flat_full_byte_impl<
     const EXT: bool,
     const EXTRA: bool,
     const DEFAULT_SCHED: bool,
+    const AVX: bool,
 >(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
@@ -10505,16 +10575,18 @@ fn decode_flat_full_byte_impl<
         } else {
             self.active_sched
         };
+        let mut prev_bit = 0u32;
         macro_rules! bit_step {
             ($k:expr) => {{
-                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true>(
-                    0, prefix, 0, tblp, tbl, squash_tbl,
+                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, AVX>(
+                    prev_bit, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
                     sched, Some(&mut *dec),
                 ) as u32;
                 prefix = (prefix << 1) | bit;
+                prev_bit = bit;
             }};
         }
         bit_step!(0);
@@ -10542,7 +10614,14 @@ pub fn decode_flat_full_byte<
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            return unsafe {
+                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+            };
+        }
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, false>(dec)
     }
 
     #[inline(never)]
@@ -10556,7 +10635,29 @@ pub fn decode_flat_full_byte_outlined<
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            return unsafe {
+                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+            };
+        }
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, false>(dec)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "decoder"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_flat_full_byte_avx2<
+        const SMALL: bool,
+        const EXT: bool,
+        const EXTRA: bool,
+        const DEFAULT_SCHED: bool,
+    >(
+        &mut self,
+        dec: &mut crate::arith::Decoder<'_>,
+    ) -> u8 {
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, true>(dec)
     }
 
     #[inline]
@@ -10566,6 +10667,52 @@ pub fn encode_flat_full_byte_fast<
     const EXT: bool,
     const EXTRA: bool,
     const DEFAULT_SCHED: bool,
+>(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            unsafe {
+                self.encode_flat_full_byte_fast_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(
+                    enc, byte,
+                );
+            }
+            return;
+        }
+        self.encode_flat_full_byte_fast_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, false>(
+            enc, byte,
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "encoder"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_flat_full_byte_fast_avx2<
+        const SMALL: bool,
+        const EXT: bool,
+        const EXTRA: bool,
+        const DEFAULT_SCHED: bool,
+    >(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        self.encode_flat_full_byte_fast_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, true>(
+            enc, byte,
+        );
+    }
+
+    #[inline(always)]
+    #[cfg(feature = "encoder")]
+fn encode_flat_full_byte_fast_impl<
+    const SMALL: bool,
+    const EXT: bool,
+    const EXTRA: bool,
+    const DEFAULT_SCHED: bool,
+    const AVX: bool,
 >(
         &mut self,
         enc: &mut crate::arith::Encoder,
@@ -10609,13 +10756,13 @@ pub fn encode_flat_full_byte_fast<
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 probs[$k] = self
-                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
                         &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                     ) as u16;
-                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit, sched);
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
             }};
         }
@@ -10638,6 +10785,35 @@ pub fn encode_flat_full_byte_fast<
     #[inline]
     #[cfg(feature = "encoder")]
 pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            unsafe {
+                self.encode_flat_full_byte_avx2::<SMALL, EXT, EXTRA>(enc, byte);
+            }
+            return;
+        }
+        self.encode_flat_full_byte_impl::<SMALL, EXT, EXTRA, false>(enc, byte);
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "encoder"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_flat_full_byte_avx2<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        self.encode_flat_full_byte_impl::<SMALL, EXT, EXTRA, true>(enc, byte);
+    }
+
+    #[inline(always)]
+    #[cfg(feature = "encoder")]
+fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: bool, const AVX: bool>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -10674,13 +10850,13 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false>(
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 ) as u32;
-                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit, sched);
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
                 enc.encode(bit, p);
             }};
@@ -11067,6 +11243,23 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
     /// Probability (12 bit) that the next bit is 1.
     #[inline]
     pub fn predict(&mut self) -> i32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            return unsafe { self.predict_avx2() };
+        }
+        self.predict_impl::<false>()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn predict_avx2(&mut self) -> i32 {
+        self.predict_impl::<true>()
+    }
+
+    #[inline(always)]
+    fn predict_impl<const AVX: bool>(&mut self) -> i32 {
         let prefix = self.prefix;
         let tblp: *const i16 = if self.small28 { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
@@ -11096,14 +11289,14 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
         let sched = self.active_sched;
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false, false, false>(
+                self.predict_flat_top5::<true, true, 8, false, false, false, AVX>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
-                self.predict_flat_top5::<true, false, 8, false, false, false>(
+                self.predict_flat_top5::<true, false, 8, false, false, false, AVX>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -11112,14 +11305,14 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true, false, false>(
+                self.predict_flat_top5::<false, true, 8, true, false, false, AVX>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
-                self.predict_flat_top5::<false, false, 8, true, false, false>(
+                self.predict_flat_top5::<false, false, 8, true, false, false, AVX>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -11127,14 +11320,14 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 )
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false, false, false>(
+            self.predict_flat_top5::<false, true, 8, false, false, false, AVX>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             )
         } else {
-            self.predict_flat_top5::<false, false, 8, false, false, false>(
+            self.predict_flat_top5::<false, false, 8, false, false, false, AVX>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -11145,23 +11338,41 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: runtime dispatch above confirmed AVX2 support.
+            unsafe { self.update_avx2(bit) };
+            return;
+        }
+        self.update_impl::<false>(bit);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn update_avx2(&mut self, bit: u32) {
+        self.update_impl::<true>(bit);
+    }
+
+    #[inline(always)]
+    fn update_impl<const AVX: bool>(&mut self, bit: u32) {
         let sched = self.active_sched;
         if self.small28 {
             if self.extra_on {
-                self.update_flat_top5::<true, true, 8, false, false>(bit, sched)
+                self.update_flat_top5::<true, true, 8, false, false, AVX>(bit, sched)
             } else {
-                self.update_flat_top5::<true, false, 8, false, false>(bit, sched)
+                self.update_flat_top5::<true, false, 8, false, false, AVX>(bit, sched)
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.update_flat_top5::<false, true, 8, true, false>(bit, sched)
+                self.update_flat_top5::<false, true, 8, true, false, AVX>(bit, sched)
             } else {
-                self.update_flat_top5::<false, false, 8, true, false>(bit, sched)
+                self.update_flat_top5::<false, false, 8, true, false, AVX>(bit, sched)
             }
         } else if self.extra_on {
-            self.update_flat_top5::<false, true, 8, false, false>(bit, sched)
+            self.update_flat_top5::<false, true, 8, false, false, AVX>(bit, sched)
         } else {
-            self.update_flat_top5::<false, false, 8, false, false>(bit, sched)
+            self.update_flat_top5::<false, false, 8, false, false, AVX>(bit, sched)
         }
     }
 
