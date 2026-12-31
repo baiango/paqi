@@ -684,9 +684,10 @@ fn tile14_dot4<const NF: usize>(
     feat: *const i8,
     smp: usize,
     sample_tbl: *const u8,
+    avx2: bool,
 ) -> [i32; 4] {
     #[cfg(target_arch = "x86_64")]
-    if crate::x86simd::has_avx2() {
+    if avx2 {
         return unsafe { crate::x86simd::tile14_dot4::<NF>(w0, feat, smp) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -834,9 +835,10 @@ fn tile14_dot_legacy<const NF: usize>(
     feat: *const i8,
     smp: usize,
     sample_tbl: *const u8,
+    avx2: bool,
 ) -> i32 {
     #[cfg(target_arch = "x86_64")]
-    if crate::x86simd::has_avx2() {
+    if avx2 {
         return unsafe { crate::x86simd::tile14_dot::<NF>(w, feat, smp) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -883,9 +885,10 @@ fn tile14_dot<const NF: usize>(
     feat: *const i8,
     smp: usize,
     sample_tbl: *const u8,
+    avx2: bool,
 ) -> i32 {
     #[cfg(target_arch = "x86_64")]
-    if crate::x86simd::has_avx2() {
+    if avx2 {
         return unsafe { crate::x86simd::tile14_dot::<NF>(w, feat, smp) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -3640,6 +3643,7 @@ pub struct Model<
     pd_idx_a: usize,
     use_ext: bool,
     small28: bool,
+    avx2: bool,
     fit_rows: usize,
     flat_res_pbyte: u8,
     t17_shift: [i32; 3],
@@ -3912,6 +3916,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pd_idx_a: 0,
             use_ext: false,
             small28,
+            avx2: crate::x86simd::has_avx2(),
             fit_rows,
             flat_res_pbyte: 0,
             t17_shift: if small28 { [10, 10, 12] } else { [10, 11, 11] },
@@ -4446,6 +4451,106 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
+                #[cfg(target_arch = "x86_64")]
+                if self.avx2 {
+                    let zp = TILE14_ZERO.as_ptr();
+                    let (lta_p, lra_p) = la.unwrap_or((zp, zp));
+                    let (rta_p, rra_p) = ra.unwrap_or((zp, zp));
+                    let (ltb_p, lrb_p) = lb.unwrap_or((zp, zp));
+                    let (rtb_p, rrb_p) = rb.unwrap_or((zp, zp));
+                    crate::x86simd::tile14_solve_build::<NF, SMALL>(
+                        tslot_a,
+                        rslot_a,
+                        lta_p,
+                        lra_p,
+                        rta_p,
+                        rra_p,
+                        tslot_b,
+                        rslot_b,
+                        ltb_p,
+                        lrb_p,
+                        rtb_p,
+                        rrb_p,
+                        augp,
+                        rhsp,
+                        pc,
+                        ridge,
+                        pool_nb,
+                    );
+                } else {
+                    for i in 0..NF {
+                        let off = *TILE14_GA_OFF.get_unchecked(i);
+                        let mut j = i;
+                        while j < NF {
+                            let idx = off + (j - i);
+                            let own = (*tslot_a.add(idx))
+                                .wrapping_add(if SMALL {
+                                    (*rslot_a.add(idx)).wrapping_mul(2)
+                                } else {
+                                    *rslot_a.add(idx)
+                                });
+                            let acc = if !pool_nb {
+                                own
+                            } else {
+                                let mut a = pc.wrapping_mul(own);
+                                if let Some((tp, rp)) = la {
+                                    a = a.wrapping_add(
+                                        (*tp.add(idx)).wrapping_add(if SMALL {
+                                            (*rp.add(idx)).wrapping_mul(2)
+                                        } else {
+                                            *rp.add(idx)
+                                        }),
+                                    );
+                                }
+                                if let Some((tp, rp)) = ra {
+                                    a = a.wrapping_add(
+                                        (*tp.add(idx)).wrapping_add(if SMALL {
+                                            (*rp.add(idx)).wrapping_mul(2)
+                                        } else {
+                                            *rp.add(idx)
+                                        }),
+                                    );
+                                }
+                                a
+                            };
+                            *augp.add(idx) = acc;
+                            j += 1;
+                        }
+                        *augp.add(off) += ridge;
+                        let ownb = (*tslot_b.add(i))
+                            .wrapping_add(if SMALL {
+                                (*rslot_b.add(i)).wrapping_mul(2)
+                            } else {
+                                *rslot_b.add(i)
+                            });
+                        let accb = if !pool_nb {
+                            ownb
+                        } else {
+                            let mut a = pc.wrapping_mul(ownb);
+                            if let Some((tp, rp)) = lb {
+                                a = a.wrapping_add(
+                                    (*tp.add(i)).wrapping_add(if SMALL {
+                                        (*rp.add(i)).wrapping_mul(2)
+                                    } else {
+                                        *rp.add(i)
+                                    }),
+                                );
+                            }
+                            if let Some((tp, rp)) = rb {
+                                a = a.wrapping_add(
+                                    (*tp.add(i)).wrapping_add(if SMALL {
+                                        (*rp.add(i)).wrapping_mul(2)
+                                    } else {
+                                        *rp.add(i)
+                                    }),
+                                );
+                            }
+                            a
+                        };
+                        *rhsp.add(i) = accb;
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 for i in 0..NF {
                     let off = *TILE14_GA_OFF.get_unchecked(i);
                     let mut j = i;
@@ -4758,7 +4863,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(not(target_arch = "aarch64"))]
             {
                 #[cfg(target_arch = "x86_64")]
-                if crate::x86simd::has_avx2() {
+                if self.avx2 {
                     crate::x86simd::rm_begin_avg_small(
                         left,
                         up,
@@ -5102,7 +5207,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(not(target_arch = "aarch64"))]
             {
                 #[cfg(target_arch = "x86_64")]
-                if crate::x86simd::has_avx2() {
+                if self.avx2 {
                     crate::x86simd::rm_begin_avg_large(
                         left,
                         up,
@@ -6734,9 +6839,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         self.tile14_w.as_ptr().add((slot - 6) * TILE14_B_LEN)
                     };
                     let d = match ch_t {
-                        0 => tile14_dot4::<24>(base, feat_base, smp, tile_sample_tbl),
-                        1 => tile14_dot4::<26>(base, feat_base, smp, tile_sample_tbl),
-                        _ => tile14_dot4::<35>(base, feat_base, smp, tile_sample_tbl),
+                        0 => tile14_dot4::<24>(base, feat_base, smp, tile_sample_tbl, self.avx2),
+                        1 => tile14_dot4::<26>(base, feat_base, smp, tile_sample_tbl, self.avx2),
+                        _ => tile14_dot4::<35>(base, feat_base, smp, tile_sample_tbl, self.avx2),
                     };
                     let bias = 1 << (sh - 1);
                     let pred = |v: i32| out(l32 + ((v + bias) >> sh)) as i32;
@@ -6757,15 +6862,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl),
-                        1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl),
-                        _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl),
+                        0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                        1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                        _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
                     }
                 } else {
                     match ch_t {
-                        0 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl),
-                        1 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl),
-                        _ => tile14_dot_legacy::<32>(wp, feat_base, smp, tile_sample_tbl),
+                        0 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                        1 => tile14_dot_legacy::<24>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                        _ => tile14_dot_legacy::<32>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
                     }
                 };
                 self.flat_tile_pred =
@@ -6777,9 +6882,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl),
-                            1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl),
-                            _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl),
+                            0 => tile14_dot::<24>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                            1 => tile14_dot::<26>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
+                            _ => tile14_dot::<35>(wp, feat_base, smp, tile_sample_tbl, self.avx2),
                         };
                         out(l32 + ((d + (1 << (sh - 1))) >> sh)) as i32 as u32
                     };
@@ -7467,7 +7572,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         {
             let half = res_half as usize;
             let mid = res_mid;
-            let avx_rm = crate::x86simd::has_avx2();
+            let avx_rm = self.avx2;
             let _ = avx_rm;
             let cached_rm = avx_rm
                 && (FUSED || CACHED)
@@ -8386,7 +8491,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
-            if FUSED && crate::x86simd::has_avx2() {
+            if FUSED && self.avx2 {
                 return if bitpos < 4 {
                     unsafe {
                         crate::x86simd::mixer_small_fused::<true>(
@@ -8418,7 +8523,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if CACHED {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
                 #[cfg(target_arch = "x86_64")]
-                let bit = if crate::x86simd::has_avx2() {
+                let bit = if self.avx2 {
                     if bitpos >= 4 {
                         unsafe {
                             crate::x86simd::mixer_small_decode_update::<true>(
@@ -8629,7 +8734,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             let view = unsafe { self.inputs.get_unchecked(..20usize) };
             #[cfg(target_arch = "x86_64")]
-            if FUSED && crate::x86simd::has_avx2() {
+            if FUSED && self.avx2 {
                 let s2 = mix_cache.large_s2;
                 return if bitpos >= 4 {
                     unsafe {
@@ -8671,7 +8776,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let _ = l3_clamp;
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
                 #[cfg(target_arch = "x86_64")]
-                let bit = if crate::x86simd::has_avx2() {
+                let bit = if self.avx2 {
                     if bitpos >= 4 {
                         unsafe {
                             crate::x86simd::mixer_large_decode_update::<true>(
@@ -9009,7 +9114,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if bitpos >= 4 {
                         if extra_on {
                             #[cfg(target_arch = "x86_64")]
-                            if crate::x86simd::has_avx2() {
+                            if self.avx2 {
                                 crate::x86simd::compact_update_small_high6(
                                     ptrs.ct.as_ptr(),
                                     i0,
@@ -9050,7 +9155,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         } else {
                             #[cfg(target_arch = "x86_64")]
-                            if crate::x86simd::has_avx2() {
+                            if self.avx2 {
                                 crate::x86simd::compact_update_small_high5(
                                     ptrs.ct.as_ptr(),
                                     i0,
@@ -9100,7 +9205,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if extra_on {
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
-                        if crate::x86simd::has_avx2() {
+                        if self.avx2 {
                             crate::x86simd::compact_update_eight_ptrs(
                                 ct,
                                 ctxa,
@@ -9138,7 +9243,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     unsafe {
                         #[cfg(target_arch = "x86_64")]
-                        if crate::x86simd::has_avx2() {
+                        if self.avx2 {
                             crate::x86simd::compact_update_seven_ptrs(
                                 ct,
                                 ctxa,
@@ -9171,7 +9276,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
-                    if crate::x86simd::has_avx2() {
+                    if self.avx2 {
                         crate::x86simd::compact_update_six_ptrs(
                             ptrs.ct.as_ptr(),
                             ptrs.ct.as_ptr().add(3),
@@ -9250,20 +9355,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             if BP < 7 {
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
-                    if crate::x86simd::has_avx2() {
+                    if self.avx2 {
                         let cache = &mut *rm_cache;
-                        if SMALL {
-                            crate::x86simd::rm_mass_update::<6>(
-                                cache.mass.as_mut_ptr(),
-                                cache.upper.as_ptr(),
-                                bit,
-                            );
-                        } else if ext {
-                            crate::x86simd::rm_mass_update::<11>(
-                                cache.mass.as_mut_ptr(),
-                                cache.upper.as_ptr(),
-                                bit,
-                            );
+                        if SMALL || ext {
+                            // Combined with the RM interval advance below.
                         } else {
                             crate::x86simd::rm_mass_update::<8>(
                                 cache.mass.as_mut_ptr(),
@@ -9303,8 +9398,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             unsafe {
                 #[cfg(target_arch = "x86_64")]
-                if crate::x86simd::has_avx2() {
-                    if SMALL {
+                if self.avx2 {
+                    if FUSED && (SMALL || ext) && BP < 7 {
+                        // Combined with the RM interval advance below.
+                    } else if SMALL {
                         crate::x86simd::rm_mass_update::<6>(
                             self.flat_rm_mass.as_mut_ptr(),
                             self.flat_rm_upper.as_ptr(),
@@ -9351,7 +9448,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if crate::x86simd::has_avx2()
+        if self.avx2
             && (FUSED || CACHED)
             && BP < 7
             && (SMALL || ext)
@@ -9361,13 +9458,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let h = 64u16 >> BP;
                 let rm_ptr = &mut rm_cache.rm
                     as *mut crate::x86simd::RmCacheState;
+                let (mass_ptr, upper_ptr) = if CACHED {
+                    (
+                        rm_cache.mass.as_mut_ptr(),
+                        rm_cache.upper.as_ptr(),
+                    )
+                } else {
+                    (
+                        self.flat_rm_mass.as_mut_ptr(),
+                        self.flat_rm_upper.as_ptr(),
+                    )
+                };
                 if SMALL {
-                    crate::x86simd::rm_cached_advance_small(
-                        rm_ptr, rows, bit, h,
+                    crate::x86simd::rm_mass_advance_small(
+                        mass_ptr, upper_ptr, rm_ptr, rows, bit, h,
                     );
-                } else if ext {
-                    crate::x86simd::rm_cached_advance_large_ext(
-                        rm_ptr, rows, bit, h,
+                } else {
+                    crate::x86simd::rm_mass_advance_large_ext(
+                        mass_ptr, upper_ptr, rm_ptr, rows, bit, h,
                     );
                 }
             }

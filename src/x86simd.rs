@@ -2569,3 +2569,303 @@ pub(crate) unsafe fn rm_cached_advance_large_noext(
 ) {
     rm_advance_large_mode::<false>(rm, rows, bit, h);
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_mass_advance_small(
+    mass: *mut u32,
+    upper: *const u16,
+    rm: *mut RmCacheState,
+    rows: *const usize,
+    bit: u32,
+    h: u16,
+) {
+    rm_mass_update::<6>(mass, upper, bit);
+    rm_cached_advance_small(rm, rows, bit, h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_mass_advance_large_ext(
+    mass: *mut u32,
+    upper: *const u16,
+    rm: *mut RmCacheState,
+    rows: *const usize,
+    bit: u32,
+    h: u16,
+) {
+    rm_mass_update::<11>(mass, upper, bit);
+    rm_advance_large_mode::<true>(rm, rows, bit, h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_solve_build<const NF: usize, const SMALL: bool>(
+    tslot_a: *const i32,
+    rslot_a: *const i32,
+    lta: *const i32,
+    lra: *const i32,
+    rta: *const i32,
+    rra: *const i32,
+    tslot_b: *const i32,
+    rslot_b: *const i32,
+    ltb: *const i32,
+    lrb: *const i32,
+    rtb: *const i32,
+    rrb: *const i32,
+    augp: *mut i32,
+    rhsp: *mut i32,
+    pc: i32,
+    ridge: i32,
+    pool_nb: bool,
+) {
+    let ga_off = crate::model::TILE14_GA_OFF.as_ptr();
+    let vpc = _mm256_set1_epi32(pc);
+    let vz = _mm256_setzero_si256();
+    macro_rules! load8 {
+        ($p:expr, $i:expr) => {
+            _mm256_loadu_si256($p.add($i) as *const __m256i)
+        };
+    }
+    macro_rules! own_vec {
+        ($ta:expr, $ra:expr, $i:expr) => {{
+            let t = load8!($ta, $i);
+            let r = load8!($ra, $i);
+            if SMALL {
+                _mm256_add_epi32(t, _mm256_add_epi32(r, r))
+            } else {
+                _mm256_add_epi32(t, r)
+            }
+        }};
+    }
+    macro_rules! build_rows {
+        ($ta:expr, $ra:expr, $lta:expr, $lra:expr, $rta:expr, $rra:expr, $out:expr, $rows:expr) => {{
+            if !pool_nb {
+                for i in 0..$rows {
+                    let off = *ga_off.add(i);
+                    let len = NF - i;
+                    let mut j = 0usize;
+                    while j + 8 <= len {
+                        let own = own_vec!($ta, $ra, off + j);
+                        _mm256_storeu_si256(
+                            $out.add(off + j) as *mut __m256i,
+                            own,
+                        );
+                        j += 8;
+                    }
+                    while j + 4 <= len {
+                        let idx = off + j;
+                        let t = _mm_loadu_si128($ta.add(idx) as *const __m128i);
+                        let r = _mm_loadu_si128($ra.add(idx) as *const __m128i);
+                        let own = if SMALL {
+                            _mm_add_epi32(t, _mm_add_epi32(r, r))
+                        } else {
+                            _mm_add_epi32(t, r)
+                        };
+                        _mm_storeu_si128($out.add(idx) as *mut __m128i, own);
+                        j += 4;
+                    }
+                    while j < len {
+                        let idx = off + j;
+                        let own = (*$ta.add(idx)).wrapping_add(if SMALL {
+                            (*$ra.add(idx)).wrapping_mul(2)
+                        } else {
+                            *$ra.add(idx)
+                        });
+                        *$out.add(idx) = own;
+                        j += 1;
+                    }
+                    let p = $out.add(off);
+                    *p = (*p).wrapping_add(ridge);
+                }
+            } else {
+                for i in 0..$rows {
+                    let off = *ga_off.add(i);
+                    let len = NF - i;
+                    let mut j = 0usize;
+                    while j + 8 <= len {
+                        let idx = off + j;
+                        let own = own_vec!($ta, $ra, idx);
+                        let lt = load8!($lta, idx);
+                        let lr = load8!($lra, idx);
+                        let rt = load8!($rta, idx);
+                        let rr = load8!($rra, idx);
+                        let lp = if SMALL {
+                            _mm256_add_epi32(lt, _mm256_add_epi32(lr, lr))
+                        } else {
+                            _mm256_add_epi32(lt, lr)
+                        };
+                        let rp = if SMALL {
+                            _mm256_add_epi32(rt, _mm256_add_epi32(rr, rr))
+                        } else {
+                            _mm256_add_epi32(rt, rr)
+                        };
+                        let acc = _mm256_add_epi32(
+                            _mm256_add_epi32(_mm256_mullo_epi32(own, vpc), lp),
+                            rp,
+                        );
+                        _mm256_storeu_si256($out.add(idx) as *mut __m256i, acc);
+                        j += 8;
+                    }
+                    while j + 4 <= len {
+                        let idx = off + j;
+                        let t = _mm_loadu_si128($ta.add(idx) as *const __m128i);
+                        let r = _mm_loadu_si128($ra.add(idx) as *const __m128i);
+                        let own = if SMALL {
+                            _mm_add_epi32(t, _mm_add_epi32(r, r))
+                        } else {
+                            _mm_add_epi32(t, r)
+                        };
+                        let ltv = _mm_loadu_si128($lta.add(idx) as *const __m128i);
+                        let lrv = _mm_loadu_si128($lra.add(idx) as *const __m128i);
+                        let rtv = _mm_loadu_si128($rta.add(idx) as *const __m128i);
+                        let rrv = _mm_loadu_si128($rra.add(idx) as *const __m128i);
+                        let lp = if SMALL {
+                            _mm_add_epi32(ltv, _mm_add_epi32(lrv, lrv))
+                        } else {
+                            _mm_add_epi32(ltv, lrv)
+                        };
+                        let rp = if SMALL {
+                            _mm_add_epi32(rtv, _mm_add_epi32(rrv, rrv))
+                        } else {
+                            _mm_add_epi32(rtv, rrv)
+                        };
+                        let pcv = _mm_set1_epi32(pc);
+                        let acc = _mm_add_epi32(
+                            _mm_add_epi32(_mm_mullo_epi32(own, pcv), lp),
+                            rp,
+                        );
+                        _mm_storeu_si128($out.add(idx) as *mut __m128i, acc);
+                        j += 4;
+                    }
+                    while j < len {
+                        let idx = off + j;
+                        let t = *$ta.add(idx);
+                        let r = *$ra.add(idx);
+                        let own = t.wrapping_add(if SMALL { r.wrapping_mul(2) } else { r });
+                        let lt = *$lta.add(idx);
+                        let lr = *$lra.add(idx);
+                        let lpart = lt.wrapping_add(if SMALL { lr.wrapping_mul(2) } else { lr });
+                        let rt = *$rta.add(idx);
+                        let rr = *$rra.add(idx);
+                        let rpart = rt.wrapping_add(if SMALL { rr.wrapping_mul(2) } else { rr });
+                        *$out.add(idx) = pc
+                            .wrapping_mul(own)
+                            .wrapping_add(lpart)
+                            .wrapping_add(rpart);
+                        j += 1;
+                    }
+                    let p = $out.add(off);
+                    *p = (*p).wrapping_add(ridge);
+                }
+            }
+        }};
+    }
+    build_rows!(
+        tslot_a, rslot_a, lta, lra, rta, rra, augp, NF
+    );
+    // Right-hand side vector uses un-packed indices 0..NF.
+    if !pool_nb {
+        let mut i = 0usize;
+        while i + 8 <= NF {
+            let own = own_vec!(tslot_b, rslot_b, i);
+            _mm256_storeu_si256(rhsp.add(i) as *mut __m256i, own);
+            i += 8;
+        }
+        while i + 4 <= NF {
+            let t = _mm_loadu_si128(tslot_b.add(i) as *const __m128i);
+            let r = _mm_loadu_si128(rslot_b.add(i) as *const __m128i);
+            let own = if SMALL {
+                _mm_add_epi32(t, _mm_add_epi32(r, r))
+            } else {
+                _mm_add_epi32(t, r)
+            };
+            _mm_storeu_si128(rhsp.add(i) as *mut __m128i, own);
+            i += 4;
+        }
+        while i < NF {
+            let own = (*tslot_b.add(i)).wrapping_add(if SMALL {
+                (*rslot_b.add(i)).wrapping_mul(2)
+            } else {
+                *rslot_b.add(i)
+            });
+            *rhsp.add(i) = own;
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        while i + 8 <= NF {
+            let own = own_vec!(tslot_b, rslot_b, i);
+            let lt = load8!(ltb, i);
+            let lr = load8!(lrb, i);
+            let rt = load8!(rtb, i);
+            let rr = load8!(rrb, i);
+            let lp = if SMALL {
+                _mm256_add_epi32(lt, _mm256_add_epi32(lr, lr))
+            } else {
+                _mm256_add_epi32(lt, lr)
+            };
+            let rp = if SMALL {
+                _mm256_add_epi32(rt, _mm256_add_epi32(rr, rr))
+            } else {
+                _mm256_add_epi32(rt, rr)
+            };
+            let acc = _mm256_add_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(own, vpc), lp),
+                rp,
+            );
+            _mm256_storeu_si256(rhsp.add(i) as *mut __m256i, acc);
+            i += 8;
+        }
+        while i + 4 <= NF {
+            let t = _mm_loadu_si128(tslot_b.add(i) as *const __m128i);
+            let r = _mm_loadu_si128(rslot_b.add(i) as *const __m128i);
+            let own = if SMALL {
+                _mm_add_epi32(t, _mm_add_epi32(r, r))
+            } else {
+                _mm_add_epi32(t, r)
+            };
+            let ltv = _mm_loadu_si128(ltb.add(i) as *const __m128i);
+            let lrv = _mm_loadu_si128(lrb.add(i) as *const __m128i);
+            let rtv = _mm_loadu_si128(rtb.add(i) as *const __m128i);
+            let rrv = _mm_loadu_si128(rrb.add(i) as *const __m128i);
+            let lp = if SMALL {
+                _mm_add_epi32(ltv, _mm_add_epi32(lrv, lrv))
+            } else {
+                _mm_add_epi32(ltv, lrv)
+            };
+            let rp = if SMALL {
+                _mm_add_epi32(rtv, _mm_add_epi32(rrv, rrv))
+            } else {
+                _mm_add_epi32(rtv, rrv)
+            };
+            let pcv = _mm_set1_epi32(pc);
+            let acc = _mm_add_epi32(
+                _mm_add_epi32(_mm_mullo_epi32(own, pcv), lp),
+                rp,
+            );
+            _mm_storeu_si128(rhsp.add(i) as *mut __m128i, acc);
+            i += 4;
+        }
+        while i < NF {
+            let t = *tslot_b.add(i);
+            let r = *rslot_b.add(i);
+            let own = t.wrapping_add(if SMALL { r.wrapping_mul(2) } else { r });
+            let lt = *ltb.add(i);
+            let lr = *lrb.add(i);
+            let lpart = lt.wrapping_add(if SMALL { lr.wrapping_mul(2) } else { lr });
+            let rt = *rtb.add(i);
+            let rr = *rrb.add(i);
+            let rpart = rt.wrapping_add(if SMALL { rr.wrapping_mul(2) } else { rr });
+            *rhsp.add(i) = pc
+                .wrapping_mul(own)
+                .wrapping_add(lpart)
+                .wrapping_add(rpart);
+            i += 1;
+        }
+    }
+    let _ = vz;
+}
