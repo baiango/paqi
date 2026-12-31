@@ -6980,7 +6980,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     { let v = (flat_s(ur as i32 - l32)); *fp.add(2 * 4) = v as i8; }
                     { let v = (flat_s(ll as i32 - l32)); *fp.add(3 * 4) = v as i8; }
                     { let v = (flat_s(uu as i32 - l32)); *fp.add(4 * 4) = v as i8; }
-                    { let v = (flat_s(uuu as i32 - l32)); *fp.add(5 * 4) = v as i8; }
+                    // Blue replaces the vertical lag in slot 5 with a
+                    // cross-channel horizontal gradient residual below.
+                    if !(C == 2) {
+                        let v = flat_s(uuu as i32 - l32);
+                        *fp.add(5 * 4) = v as i8;
+                    }
                     { let v = (flat_s(lll as i32 - l32)); *fp.add(6 * 4) = v as i8; }
                     { let v = (flat_s(nne as i32 - l32)); *fp.add(7 * 4) = v as i8; }
                     { let v = (flat_s(lul as i32 - l32)); *fp.add(9 * 4) = v as i8; }
@@ -7083,6 +7088,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else { 0 };
                             let g_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let p2_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
+                            { let v = (flat_s((pc_cur as i32 - pc_left as i32) - (pc2_cur as i32 - pc2_left as i32))); *fp.add(5 * 4) = v as i8; }
                             { let v = (flat_s(uur as i32 - l32)); *fp.add(8 * 4) = v as i8; }
                             { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10 * 4) = v as i8; }
                             { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11 * 4) = v as i8; }
