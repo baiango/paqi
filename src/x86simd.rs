@@ -1605,21 +1605,24 @@ pub(crate) unsafe fn rm_predict_small(
     let u0 = rm_upper_one(rows, 0, *preds.add(0), mid, half);
     let u1 = rm_upper_one(rows, 1, *preds.add(1), mid, half);
     let u2 = rm_upper_one(rows, 2, *preds.add(2), mid, half);
+    let u3 = rm_upper_one(rows, 3, *preds.add(3), mid, half);
     let u4 = rm_upper_one(rows, 4, *preds.add(4), mid, half);
     let u5 = rm_upper_one(rows, 5, *preds.add(5), mid, half);
     *upper_out.add(0) = u0 as u16;
     *upper_out.add(1) = u1 as u16;
     *upper_out.add(2) = u2 as u16;
+    *upper_out.add(3) = u3 as u16;
     *upper_out.add(4) = u4 as u16;
     *upper_out.add(5) = u5 as u16;
     let uvec = _mm256_setr_epi32(
-        u0 as i32, u1 as i32, u2 as i32, 0, u4 as i32, u5 as i32, 0, 0,
+        u0 as i32, u1 as i32, u2 as i32, u3 as i32, u4 as i32, u5 as i32, 0, 0,
     );
     let mvec = _mm256_loadu_si256(mass as *const __m256i);
     let p = rm_pval_vec(uvec, mvec);
     let p0 = _mm256_extract_epi32::<0>(p) as usize;
     let p1 = _mm256_extract_epi32::<1>(p) as usize;
     let p2 = _mm256_extract_epi32::<2>(p) as usize;
+    let p3 = _mm256_extract_epi32::<3>(p) as usize;
     let p4 = _mm256_extract_epi32::<4>(p) as usize;
     let p5 = _mm256_extract_epi32::<5>(p) as usize;
     *inputs.add(2) = *stretch.add(p0) as i32;
@@ -1627,6 +1630,7 @@ pub(crate) unsafe fn rm_predict_small(
     *inputs.add(4) = *stretch.add(p2) as i32;
     *inputs.add(5) = *stretch.add(p4) as i32;
     *inputs.add(6) = *stretch.add(p5) as i32;
+    *inputs.add(7) = *stretch.add(p3) as i32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1796,6 +1800,7 @@ pub(crate) unsafe fn rm_cdf_update_small5_avx2(
     upd!(0);
     upd!(1);
     upd!(2);
+    upd!(3);
     upd!(4);
     upd!(5);
 }
@@ -2411,6 +2416,7 @@ unsafe fn rm_emit_small(
     let p0 = _mm256_extract_epi32::<0>(p) as usize;
     let p1 = _mm256_extract_epi32::<1>(p) as usize;
     let p2 = _mm256_extract_epi32::<2>(p) as usize;
+    let p3 = _mm256_extract_epi32::<3>(p) as usize;
     let p4 = _mm256_extract_epi32::<4>(p) as usize;
     let p5 = _mm256_extract_epi32::<5>(p) as usize;
     *inputs.add(2) = *stretch.add(p0) as i32;
@@ -2418,6 +2424,7 @@ unsafe fn rm_emit_small(
     *inputs.add(4) = *stretch.add(p2) as i32;
     *inputs.add(5) = *stretch.add(p4) as i32;
     *inputs.add(6) = *stretch.add(p5) as i32;
+    *inputs.add(7) = *stretch.add(p3) as i32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2472,6 +2479,7 @@ pub(crate) unsafe fn rm_cached_init_small(
     init_one!(0);
     init_one!(1);
     init_one!(2);
+    init_one!(3);
     init_one!(4);
     init_one!(5);
     let l = _mm_loadu_si128(rm.l.as_ptr() as *const __m128i);
@@ -2587,6 +2595,7 @@ pub(crate) unsafe fn rm_cached_advance_small(
     load_lane!(0, 0);
     load_lane!(1, 1);
     load_lane!(2, 2);
+    load_lane!(3, 3);
     load_lane!(4, 4);
     load_lane!(5, 5);
     let x = _mm_add_epi16(x, add0);

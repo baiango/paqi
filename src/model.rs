@@ -3713,6 +3713,8 @@ pub(crate) unsafe fn flat_rm_small_update(
     x = vld1q_lane_u16::<1>(p1.add(vgetq_lane_u8::<2>(sb) as usize), x);
     let p2 = *rows.add(34) as *const u16;
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
+    let p3 = *rows.add(35) as *const u16;
+    x = vld1q_lane_u16::<3>(p3.add(vgetq_lane_u8::<6>(sb) as usize), x);
     let (p4, p5) = load_row_pair!(rows, "288");
     x = vld1q_lane_u16::<4>(p4.add(vgetq_lane_u8::<8>(sb) as usize), x);
     x = vld1q_lane_u16::<5>(p5.add(vgetq_lane_u8::<10>(sb) as usize), x);
@@ -3746,6 +3748,8 @@ pub(crate) unsafe fn flat_rm_small_advance(
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
     let p2 = *rows.add(34) as *const u16;
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
+    let p3 = *rows.add(35) as *const u16;
+    x = vld1q_lane_u16::<3>(p3.add(vgetq_lane_u8::<6>(sb) as usize), x);
     let (p4, p5) = load_row_pair!(rows, "288");
     let idx4 = vgetq_lane_u8::<8>(sb) as usize;
     let idx5 = vgetq_lane_u8::<10>(sb) as usize;
@@ -3858,6 +3862,14 @@ pub struct Model<
     flat_left_pred: u8,
     flat_raw_up: u8,
     flat_up_pred: u8,
+    adapt_pred: u8,
+    ap_err_cur: Vec<i8>,
+    ap_err_prev: Vec<i8>,
+    ap_w: [[i32; 4]; 4],
+    ap_feat: [i32; 4],
+    ap_c: u8,
+    ap_idx: usize,
+    ap_y: usize,
     _flat_pred_pad: [u8; 15],
     pd_ctx_a: u32,
     ctx_pred_a: Compact16,
@@ -4167,6 +4179,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_right2_pred: 0,
             flat_left_pred: 0,
             flat_raw_up: 0,
+            adapt_pred: 0,
+            ap_err_cur: Vec::new(),
+            ap_err_prev: Vec::new(),
+            ap_w: [[0; 4]; 4],
+            ap_feat: [0; 4],
+            ap_c: 0,
+            ap_idx: 0,
+            ap_y: usize::MAX,
             _flat_pred_pad: [0; 15],
             pd_ctx_a: 0,
             ctx_pred_a,
@@ -4454,6 +4474,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_rm_err_prev2.resize(cap, 0);
         self.flat_rm_err_y = usize::MAX;
         self.flat_rm_bytes = 0;
+        let ap_len = (width + 4).saturating_mul(channels.max(1)) + 16;
+        self.ap_err_cur.clear();
+        self.ap_err_cur.resize(ap_len, 0);
+        self.ap_err_prev.clear();
+        self.ap_err_prev.resize(ap_len, 0);
+        self.ap_y = usize::MAX;
+        self.ap_w = [[0; 4]; 4];
     }
 
     #[inline]
@@ -5254,6 +5281,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 std::ptr::write_unaligned(preds8_p as *mut u32, packed_head);
                 rm_pair_small!(0, 0, 1, 1, "256", "0");
                 rm_setup_a!(2, 2, false);
+                rm_setup_a!(3, 3, false);
                 rm_pair_small!(4, 4, 5, 6, "288", "16");
             } else {
                 rm_setup_a!(0, 0, true);
@@ -5282,6 +5310,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_setup!(0, 0);
                     rm_setup!(1, 1);
                     rm_setup!(2, 2);
+                    rm_setup!(3, 3);
                     rm_setup!(4, 4);
                     rm_setup!(5, 6);
                 } else {
@@ -7431,13 +7460,67 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             self.flat_up_pred = u as u8;
         }
+        // Causal per-channel 4-tap LMS error-feedback predictor over the tile
+        // predictor's residuals. Small profile feeds it into an unused RM map
+        // lane; large profile uses it only in green/blue confidence features.
+        if SMALL || (EXT && c != 0) {
+            if self.ap_y != y {
+                if self.ap_y == usize::MAX {
+                    self.ap_y = y;
+                } else {
+                    std::mem::swap(&mut self.ap_err_prev, &mut self.ap_err_cur);
+                    self.ap_err_cur.fill(0);
+                    self.ap_y = y;
+                }
+            }
+            let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
+            let idx = (x + 2) * lanes + c;
+            let curp = self.ap_err_cur.as_ptr();
+            let prevp = self.ap_err_prev.as_ptr();
+            let feats = unsafe {
+                [
+                    *curp.offset(idx as isize - lanes as isize) as i32,
+                    *prevp.add(idx) as i32,
+                    *prevp.offset(idx as isize - lanes as isize) as i32,
+                    *prevp.offset(idx as isize + lanes as isize) as i32,
+                ]
+            };
+            let chi = c.min(3);
+            self.ap_feat = feats;
+            let corr = {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let f0 = vld1q_s32(feats.as_ptr());
+                    let w0 = vld1q_s32(self.ap_w[chi].as_ptr());
+                    vaddvq_s32(vmulq_s32(w0, f0))
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let w = self.ap_w[chi];
+                    let mut acc = 0i32;
+                    for i in 0..4usize {
+                        acc += w[i] * feats[i];
+                    }
+                    acc
+                }
+            };
+            let basep = self.flat_tile_pred as i32;
+            let pred = out(basep + (corr >> 16)) as u8;
+            self.adapt_pred = pred;
+            self.ap_idx = idx;
+            self.ap_c = chi as u8;
+            if SMALL {
+                self.pred_bytes[3] = pred;
+            }
+        }
         if SMALL {
             if C == 2 && INT && FEAT {
                 let pred_bytes_local = [
                     p0 as u8,
                     p1 as u8,
                     p2_value as u8,
-                    0,
+                    self.pred_bytes[3],
                     p4_value as u8,
                 ];
                 let pred_bytes = pred_bytes_local.as_ptr();
@@ -8046,10 +8129,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
                             let rp2 = *rm_base_l.add(34) as *const u16;
+                            let rp3 = *rm_base_l.add(35) as *const u16;
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
                             load_map!(0, 0, rp0);
                             load_map!(1, 2, rp1);
                             load_map!(2, 4, rp2);
+                            load_map!(3, 6, rp3);
                             load_map!(4, 8, rp4);
                             load_map!(5, 10, rp5);
                             let r0_lo = rm_cache.r0v_lo;
@@ -8080,6 +8165,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(0);
                         rm_upper_lane!(1);
                         rm_upper_lane!(2);
+                        rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
@@ -8095,6 +8181,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_from_start!(0, vgetq_lane_u32::<0>(p0) as usize);
                         rm_upper_from_start!(1, vgetq_lane_u32::<1>(p0) as usize);
                         rm_upper_from_start!(2, vgetq_lane_u32::<2>(p0) as usize);
+                        rm_upper_from_start!(3, vgetq_lane_u32::<3>(p0) as usize);
                         rm_upper_from_start!(4, vgetq_lane_u32::<0>(p1) as usize);
                         rm_upper_from_start!(5, vgetq_lane_u32::<1>(p1) as usize);
                         let s16 = vcombine_u16(vmovn_u32(p0), vmovn_u32(p1));
@@ -8105,6 +8192,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(0);
                         rm_upper_lane!(1);
                         rm_upper_lane!(2);
+                        rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
                     }
@@ -8306,12 +8394,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             *inp.add(6) = p6;
                         }
-                        // Small RGB's freed lane 7 carries a static tile
-                        // predictor-confidence feature on the lower bit tree.
-                        if bitpos >= 2 {
-                            let idx = ((bitpos as usize) << 9)
-                                + (self.flat_tile_pred as i32 - res_mid + 256) as usize;
-                            *inp.add(7) = *RESID_FEAT_TBL_SMALL.as_ptr().add(idx) as i32;
+                        let p7 = st!(vgetq_lane_s32::<3>(p0i));
+                        if !EXTRA {
+                            *inp.add(7) = p7;
                         }
                     }
                     #[cfg(not(target_arch = "aarch64"))]
@@ -8366,7 +8451,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let feat_tbl = RESID_FEAT_TBL.as_ptr();
                             (
                                 *feat_tbl.add(
-                                    base + (self.flat_rm_preds8[8] as i32 - res_mid + 256) as usize,
+                                    base + ((if (6 & (1 << self.ch)) != 0 { self.adapt_pred as i32 } else { self.flat_rm_preds8[8] as i32 }) - res_mid + 256) as usize,
                                 ) as i32,
                                 *feat_tbl.add(
                                     base + (self.flat_rm_preds8[10] as i32 - res_mid + 256) as usize,
@@ -8453,6 +8538,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 *self.inputs.get_unchecked_mut(4) = st!(pvals[2]);
                                 *self.inputs.get_unchecked_mut(5) = st!(pvals[4]);
                                 *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
+                                *self.inputs.get_unchecked_mut(7) = st!(pvals[3]);
                             } else {
                                 for a in 0..5usize {
                                     *self.inputs.get_unchecked_mut(9 + a) = st!(pvals[a]);
@@ -8576,20 +8662,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // lane 7). Keep this in the generic RM block so AVX2 and
                 // scalar x86 paths feed identical values to the mixer.
                 unsafe {
-                if SMALL {
-                    if bitpos >= 2 {
-                        let idx = ((bitpos as usize) << 9)
-                            + (self.flat_tile_pred as i32 - res_mid + 256) as usize;
-                        self.inputs[7] =
-                            *RESID_FEAT_TBL_SMALL.as_ptr().add(idx) as i32;
-                    }
-                } else if ext {
+                if !SMALL && ext {
                     let (f_right, f_raw) = if bitpos >= 4 {
                         let base = (bitpos as usize) << 9;
                         let feat_tbl = RESID_FEAT_TBL.as_ptr();
                         (
                             *feat_tbl.add(
-                                base + (self.flat_rm_preds8[8] as i32 - res_mid + 256)
+                                base + ((if (6 & (1 << self.ch)) != 0 { self.adapt_pred as i32 } else { self.flat_rm_preds8[8] as i32 }) - res_mid + 256)
                                     as usize,
                             ) as i32,
                             *feat_tbl.add(
@@ -10620,6 +10699,48 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
         byte: u8,
         x_cur: usize,
     ) {
+        {
+            let ac = if C < 3 { C } else { self.cur_c as usize };
+            if !SMALL && (!EXT || ac == 0) {
+                // Large profile uses the adaptive predictor only on the
+                // confidence lanes of green and blue.
+            } else {
+            let byte_i = byte as i32;
+            let e_base = flat_s(byte_i - self.flat_tile_pred as i32);
+            self.ap_err_cur[self.ap_idx] = e_base as i8;
+            let e = flat_s(byte_i - self.adapt_pred as i32);
+            let chi = self.ap_c as usize;
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let f0 = vld1q_s32(self.ap_feat.as_ptr());
+                let wp = self.ap_w[chi].as_mut_ptr();
+                let ev = vdupq_n_s32(e);
+                let d0 = vmulq_s32(ev, f0);
+                let d0 = if SMALL { d0 } else { vshlq_n_s32::<3>(d0) };
+                let w0 = vld1q_s32(wp);
+                let lim = if SMALL { 1 << 16 } else { 2 << 16 };
+                let vlim = vdupq_n_s32(lim);
+                let vnlim = vdupq_n_s32(-lim);
+                let n0 = vminq_s32(vmaxq_s32(vaddq_s32(w0, d0), vnlim), vlim);
+                vst1q_s32(wp, n0);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut w = self.ap_w[chi];
+                for i in 0..4usize {
+                    let delta = e * self.ap_feat[i];
+                    let nw = if SMALL { w[i] + delta } else { w[i] + (delta << 3) };
+                    w[i] = if SMALL {
+                        nw.clamp(-(1 << 16), 1 << 16)
+                    } else {
+                        nw.clamp(-(2 << 16), 2 << 16)
+                    };
+                }
+                self.ap_w[chi] = w;
+            }
+            }
+        }
         if FULL || (!self.flat_rm_bypass && !self.flat_rm_cdf.is_empty()) {
             let ext = EXT;
             let maps = if ext { 11usize } else { 8usize };
@@ -10653,6 +10774,7 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                     if do_update {
                         let (b0, b1) = load_row_pair!(bases, "256");
                         let b2 = *bases.add(34) as *const u16;
+                        let b3 = *bases.add(35) as *const u16;
                         let (b4, b5) = load_row_pair!(bases, "288");
                         macro_rules! rm_upd_small_row {
                             ($row:expr, $r:expr) => {{
@@ -10665,6 +10787,7 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                         rm_upd_small_row!(b0, vgetq_lane_u8::<0>(errv) as u32);
                         rm_upd_small_row!(b1, vgetq_lane_u8::<1>(errv) as u32);
                         rm_upd_small_row!(b2, vgetq_lane_u8::<2>(errv) as u32);
+                        rm_upd_small_row!(b3, vgetq_lane_u8::<3>(errv) as u32);
                         rm_upd_small_row!(b4, vgetq_lane_u8::<4>(errv) as u32);
                         rm_upd_small_row!(b5, vgetq_lane_u8::<6>(errv) as u32);
                     }
@@ -10692,12 +10815,14 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                                 rm_end_small!(0, 0, true);
                                 rm_end_small!(1, 1, true);
                                 rm_end_small!(2, 2, true);
+                                rm_end_small!(3, 3, true);
                                 rm_end_small!(4, 4, true);
                                 rm_end_small!(5, 6, true);
                             } else {
                                 rm_end_small!(0, 0, false);
                                 rm_end_small!(1, 1, false);
                                 rm_end_small!(2, 2, false);
+                                rm_end_small!(3, 3, false);
                                 rm_end_small!(4, 4, false);
                                 rm_end_small!(5, 6, false);
                             }
@@ -10721,6 +10846,7 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                             small_dst!(0, 0);
                             small_dst!(1, 1);
                             small_dst!(2, 2);
+                            small_dst!(3, 3);
                             small_dst!(4, 4);
                             small_dst!(5, 6);
                             *dst.add(5) = 0;
