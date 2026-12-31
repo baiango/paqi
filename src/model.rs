@@ -2652,6 +2652,24 @@ const FLAT_RM_SUFFIX_MASK: [u16; 72] = [
     0, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1,
 ];
+
+#[cfg(target_arch = "aarch64")]
+const fn build_cdf_delta_mask17() -> [[u16; 8]; 18] {
+    let mut out = [[0u16; 8]; 18];
+    let mut n = 0usize;
+    while n <= 8 {
+        let mut i = 0usize;
+        while i < 8 {
+            out[n][i] = if i < n { 1 } else { 0 };
+            out[9 + n][i] = if i >= n { u16::MAX } else { 0 };
+            i += 1;
+        }
+        n += 1;
+    }
+    out
+}
+#[cfg(target_arch = "aarch64")]
+static CDF_DELTA_MASK17: [[u16; 8]; 18] = build_cdf_delta_mask17();
 /// Companded local-error quantisation for the V21 residual map context.
 const FLAT_RM_Q: [u8; 256] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
 const fn build_flat_rm_q_pair() -> [u8; 512] {
@@ -2721,10 +2739,17 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
             let r0p = ptr.add(FLAT_RM_R0_OFF);
             *r0p = (*r0p).wrapping_add(1);
         }
-        if len <= 8 {
-            let mask = vld1q_u16(FLAT_RM_TAIL_MASK.as_ptr().add(len * 8));
-            let v = vld1q_u16(ptr);
-            vst1q_u16(ptr, vaddq_u16(v, mask));
+        if len <= 8 || len >= 248 {
+            let is_suf = (len > 128) as usize;
+            let m = 0usize.wrapping_sub(is_suf);
+            let offset = 248 & m;
+            let idx = (len & !m) | (len.wrapping_sub(248).wrapping_add(9) & m);
+            let mask = vld1q_u16(CDF_DELTA_MASK17.get_unchecked(idx).as_ptr());
+            let p = ptr.add(offset);
+            let v = vld1q_u16(p);
+            vst1q_u16(p, vaddq_u16(v, mask));
+            let basep = ptr.add(FLAT_RM_BASE_OFF);
+            *basep = (*basep).wrapping_add(is_suf as u16);
             return;
         }
         if len <= 128 {
@@ -10338,22 +10363,59 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                             }
                         }};
                     }
-                    if do_update {
-                        rm_end_small!(0, 0, true);
-                        rm_end_small!(1, 1, true);
-                        rm_end_small!(2, 2, true);
-                        rm_end_small!(4, 4, true);
-                        rm_end_small!(5, 6, true);
-                    } else {
-                        rm_end_small!(0, 0, false);
-                        rm_end_small!(1, 1, false);
-                        rm_end_small!(2, 2, false);
-                        rm_end_small!(4, 4, false);
-                        rm_end_small!(5, 6, false);
+                    macro_rules! rm_end_small_all {
+                        () => {{
+                            if do_update {
+                                rm_end_small!(0, 0, true);
+                                rm_end_small!(1, 1, true);
+                                rm_end_small!(2, 2, true);
+                                rm_end_small!(4, 4, true);
+                                rm_end_small!(5, 6, true);
+                            } else {
+                                rm_end_small!(0, 0, false);
+                                rm_end_small!(1, 1, false);
+                                rm_end_small!(2, 2, false);
+                                rm_end_small!(4, 4, false);
+                                rm_end_small!(5, 6, false);
+                            }
+                            unsafe {
+                                *dst.add(5) = 0;
+                                *dst.add(7) = 0;
+                            }
+                        }};
                     }
-                    unsafe {
-                        *dst.add(5) = 0;
-                        *dst.add(7) = 0;
+                    #[cfg(target_arch = "x86_64")]
+                    if self.avx2 {
+                        unsafe {
+                            macro_rules! small_dst {
+                                ($a:expr, $dstidx:expr) => {{
+                                    let pred = (*preds.add($a) & 255) as usize;
+                                    *dst.add($dstidx) = flat_s(byte_i - pred as i32)
+                                        .unsigned_abs()
+                                        .min(255) as u8;
+                                }};
+                            }
+                            small_dst!(0, 0);
+                            small_dst!(1, 1);
+                            small_dst!(2, 2);
+                            small_dst!(4, 4);
+                            small_dst!(5, 6);
+                            *dst.add(5) = 0;
+                            *dst.add(7) = 0;
+                            if do_update {
+                                crate::x86simd::rm_cdf_update_small5_avx2(
+                                    bases.add(32),
+                                    preds,
+                                    byte,
+                                );
+                            }
+                        }
+                    } else {
+                        rm_end_small_all!();
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        rm_end_small_all!();
                     }
                 }
             } else if ext {
@@ -10376,6 +10438,15 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                         }
                     }
                 }
+                #[cfg(target_arch = "x86_64")]
+                if self.avx2 {
+                    unsafe {
+                        crate::x86simd::rm_cdf_update_large_ext_avx2(
+                            bases.add(32),
+                            dst as *const u8,
+                        );
+                    }
+                } else {
                 let (b0, b1) = load_row_pair!(bases, "256");
                 let (b2, b3) = load_row_pair!(bases, "272");
                 let (b4, b5) = load_row_pair!(bases, "288");
@@ -10399,6 +10470,33 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 rm_upd_ext_row!(b5, 5);
                 rm_upd_ext_row!(b7, 9);
                 rm_upd_ext_row!(b8, 7);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                let (b0, b1) = load_row_pair!(bases, "256");
+                let (b2, b3) = load_row_pair!(bases, "272");
+                let (b4, b5) = load_row_pair!(bases, "288");
+                let (b7, b8) = load_row_pair!(bases, "312");
+                macro_rules! rm_upd_ext_row {
+                    ($row:expr, $a:expr) => {{
+                        unsafe {
+                            let r = *dst.add($a) as usize;
+                            let row = std::slice::from_raw_parts_mut(
+                                $row as *mut u16, FLAT_RM_ROW,
+                            );
+                            flat_rm_cdf_add::<false>(row, r + 1);
+                        }
+                    }};
+                }
+                rm_upd_ext_row!(b0, 0);
+                rm_upd_ext_row!(b1, 1);
+                rm_upd_ext_row!(b2, 2);
+                rm_upd_ext_row!(b3, 3);
+                rm_upd_ext_row!(b4, 4);
+                rm_upd_ext_row!(b5, 5);
+                rm_upd_ext_row!(b7, 9);
+                rm_upd_ext_row!(b8, 7);
+                }
             } else {
                 for a in 0..upd_maps {
                     unsafe {
@@ -10664,6 +10762,43 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
 mod tests {
     use super::*;
     use crate::image::ImageData;
+
+    #[test]
+    fn flat_rm_cdf_add_matches_reference() {
+        let mut seed = 0x9e37_79b9u32;
+        for len in 0..=256usize {
+            let mut row = [0u16; FLAT_RM_ROW];
+            for v in row.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 16) as u16;
+            }
+            for small in [false, true] {
+                let mut expected = row;
+                if small {
+                    expected[FLAT_RM_R0_OFF] =
+                        expected[FLAT_RM_R0_OFF].wrapping_add(1);
+                }
+                if len <= 128 {
+                    for v in expected[..len].iter_mut() {
+                        *v = v.wrapping_add(1);
+                    }
+                } else {
+                    expected[FLAT_RM_BASE_OFF] =
+                        expected[FLAT_RM_BASE_OFF].wrapping_add(1);
+                    for v in expected[len..256].iter_mut() {
+                        *v = v.wrapping_sub(1);
+                    }
+                }
+                let mut actual = row;
+                if small {
+                    flat_rm_cdf_add::<true>(&mut actual, len);
+                } else {
+                    flat_rm_cdf_add::<false>(&mut actual, len);
+                }
+                assert_eq!(actual, expected, "len={len} small={small}");
+            }
+        }
+    }
 
     #[test]
     fn interior_neighbours_match_generic() {

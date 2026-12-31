@@ -11,7 +11,47 @@ struct Align16([i32; 4]);
 /// 16-byte aligned mixer weight storage so paired 128-bit loads/stores on
 /// AArch64 row starts stay naturally aligned for every row width that uses
 /// them.
+#[cfg(target_os = "linux")]
+struct WeightStorage {
+    ptr: *mut Align16,
+    alloc_bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl WeightStorage {
+    fn filled(nblocks: usize, val: i32) -> Self {
+        const ALIGN: usize = 2 * 1024 * 1024;
+        let bytes = nblocks * core::mem::size_of::<Align16>();
+        let alloc_bytes = (bytes + ALIGN - 1) & !(ALIGN - 1);
+        let layout = std::alloc::Layout::from_size_align(alloc_bytes, ALIGN).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) } as *mut Align16;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            crate::hint_huge_pages(ptr as *mut u8, alloc_bytes);
+            for i in 0..nblocks {
+                ptr.add(i).write(Align16([val; 4]));
+            }
+        }
+        Self { ptr, alloc_bytes }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WeightStorage {
+    fn drop(&mut self) {
+        const ALIGN: usize = 2 * 1024 * 1024;
+        let layout =
+            std::alloc::Layout::from_size_align(self.alloc_bytes, ALIGN).unwrap();
+        unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
+    }
+}
+
 struct AlignedWeights {
+    #[cfg(target_os = "linux")]
+    blocks: WeightStorage,
+    #[cfg(not(target_os = "linux"))]
     blocks: Vec<Align16>,
     len: usize,
 }
@@ -19,20 +59,36 @@ struct AlignedWeights {
 impl AlignedWeights {
     #[inline]
     fn filled(len: usize, val: i32) -> Self {
-        Self {
-            blocks: vec![Align16([val; 4]); (len + 3) / 4],
-            len,
-        }
+        let nblocks = (len + 3) / 4;
+        #[cfg(target_os = "linux")]
+        let blocks = WeightStorage::filled(nblocks, val);
+        #[cfg(not(target_os = "linux"))]
+        let blocks = vec![Align16([val; 4]); nblocks];
+        Self { blocks, len }
     }
 
     #[inline(always)]
     fn as_ptr(&self) -> *const i32 {
-        self.blocks.as_ptr() as *const i32
+        #[cfg(target_os = "linux")]
+        {
+            self.blocks.ptr as *const i32
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.blocks.as_ptr() as *const i32
+        }
     }
 
     #[inline(always)]
     fn as_mut_ptr(&mut self) -> *mut i32 {
-        self.blocks.as_mut_ptr() as *mut i32
+        #[cfg(target_os = "linux")]
+        {
+            self.blocks.ptr as *mut i32
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.blocks.as_mut_ptr() as *mut i32
+        }
     }
 }
 

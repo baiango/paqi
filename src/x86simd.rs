@@ -1708,9 +1708,137 @@ pub(crate) unsafe fn rm_mass_update<const N: usize>(
     }
 }
 
+const fn build_cdf_delta_mask33() -> [[u16; 16]; 34] {
+    let mut t = [[0u16; 16]; 34];
+    let mut n = 0usize;
+    while n <= 16 {
+        let mut i = 0usize;
+        while i < 16 {
+            t[n][i] = if i < n { 1 } else { 0 };
+            t[17 + n][i] = if i >= n { u16::MAX } else { 0 };
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+}
+static CDF_DELTA_MASK33: [[u16; 16]; 34] = build_cdf_delta_mask33();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn rm_cdf_update_row_avx2(row: *mut u16, len: usize) {
+    if len <= 16 || len >= 240 {
+        let is_suf = (len > 128) as usize;
+        let m = 0usize.wrapping_sub(is_suf);
+        let offset = 240 & m;
+        let idx = (len & !m) | (len.wrapping_sub(240).wrapping_add(17) & m);
+        let ptr = row.add(offset);
+        let v = _mm256_loadu_si256(ptr as *const __m256i);
+        let dm = _mm256_loadu_si256(
+            CDF_DELTA_MASK33.get_unchecked(idx).as_ptr() as *const __m256i,
+        );
+        _mm256_storeu_si256(ptr as *mut __m256i, _mm256_add_epi16(v, dm));
+        *row.add(256) = (*row.add(256)).wrapping_add(is_suf as u16);
+    } else if len <= 128 {
+        let mut i = 0usize;
+        while i < len {
+            *row.add(i) = (*row.add(i)).wrapping_add(1);
+            i += 1;
+        }
+    } else {
+        *row.add(256) = (*row.add(256)).wrapping_add(1);
+        let mut i = len;
+        while i < 256 {
+            *row.add(i) = (*row.add(i)).wrapping_sub(1);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cdf_update_small5_avx2(
+    rows: *const usize,
+    preds: *const i32,
+    byte: u8,
+) {
+    macro_rules! upd {
+        ($a:expr) => {{
+            let pred = (*preds.add($a) & 255) as usize;
+            let r = (byte as usize + 256 - pred) & 255;
+            let row = *rows.add($a) as *mut u16;
+            rm_cdf_update_row_avx2(row, r + 1);
+            *row.add(257) = (*row.add(257)).wrapping_add(1);
+        }};
+    }
+    upd!(0);
+    upd!(1);
+    upd!(2);
+    upd!(4);
+    upd!(5);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cdf_update_large_ext_avx2(
+    rows: *const usize,
+    dst: *const u8,
+) {
+    macro_rules! upd {
+        ($row:expr, $dst:expr) => {{
+            let row = *rows.add($row) as *mut u16;
+            rm_cdf_update_row_avx2(row, *dst.add($dst) as usize + 1);
+        }};
+    }
+    upd!(0, 0);
+    upd!(1, 1);
+    upd!(2, 2);
+    upd!(3, 3);
+    upd!(4, 4);
+    upd!(5, 5);
+    // Collapsed large RM layout: flat_rm_base[7] is map 9 (left2,
+    // prediction lane 9) and flat_rm_base[8] is map 7 (tile, lane 7).
+    upd!(7, 9);
+    upd!(8, 7);
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod rm_tests {
     use super::*;
+
+    #[test]
+    fn cdf_update_avx2_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut seed = 0x1234_5678u32;
+        for len in 0..=256usize {
+            let mut expected = [0u16; 264];
+            let mut actual = [0u16; 264];
+            for i in 0..264usize {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                expected[i] = (seed >> 16) as u16;
+                actual[i] = expected[i];
+            }
+            if len <= 128 {
+                for v in expected[..len].iter_mut() {
+                    *v = v.wrapping_add(1);
+                }
+            } else {
+                expected[256] = expected[256].wrapping_add(1);
+                for v in expected[len..256].iter_mut() {
+                    *v = v.wrapping_sub(1);
+                }
+            }
+            unsafe {
+                rm_cdf_update_row_avx2(actual.as_mut_ptr(), len);
+            }
+            assert_eq!(actual, expected, "len={len}");
+        }
+    }
 
     fn upper_scalar(row: *const u16, pred: i32, mid: i32, half: usize) -> u32 {
         let start = ((mid - pred) as usize) & 255;
