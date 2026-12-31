@@ -4478,8 +4478,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let tx = slot / 3;
         let pc: i32 = if !SMALL {
             match ci { 0 => 20, 1 => 17, _ => 9 }
-        } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 1 };
-        let pool_nb = !SMALL || ci != 1;
+        } else if ci == 0 { 5 } else if ci == 2 { 9 } else { 6 };
+        // Small-profile green now pools neighbouring tile statistics like
+        // red/blue, with its own neighbour strength.
+        let pool_nb = true;
         let left = if pool_nb && tx > 0 { Some(slot - 3) } else { None };
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
