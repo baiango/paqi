@@ -140,7 +140,8 @@ remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
 All timings below were measured single-threaded, one core per image on an
 Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings in the
 Kodak24/VN4 tables were measured at commit `366938d`; the screenshot table was
-measured fresh at commit `9df9462`. paq8px timings are representative
+measured fresh at commit `9df9462`; the CLIC2021/DIV2K HR table was measured at
+commit `b22bb99`. paq8px timings are representative
 single-image measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`,
 and the screenshot for its `-8S` row); its full-suite archive sizes for
 Kodak24/VN4 are from the recorded reference run. EMMA is the GDCC'20
@@ -159,9 +160,20 @@ Corpus and comparison references:
   in Git; the expected local reference location is `bench/vn/` (ignored by
   the repository), and their SHA-256 hashes are recorded in
   `docs/lowcontrast_manifest.json`.
-- Kodak24 is the standard 24-image Kodak lossless suite. Other image-codec
-  benchmark comparisons follow
-  [WangXuan95/Image-Compression-Benchmark](https://github.com/WangXuan95/Image-Compression-Benchmark).
+- Kodak24 is the standard 24-image Kodak lossless suite.
+- CLIC2021 is the 585-image professional training set from the
+  [CLIC2021 competition](https://clic.compression.cc/2021/tasks/index.html)
+  (`professional_train_2020.zip`), supplied as 8-bit RGB PNGs. Decoded RGB
+  pixels total 4,091,832,138 B; the corresponding PNM total including headers
+  is 4,091,841,959 B, matching the
+  [WangXuan95/Image-Compression-Benchmark](https://github.com/WangXuan95/Image-Compression-Benchmark)
+  reference.
+- DIV2K HR is the 900-image 2K high-resolution set from the
+  [ETH DIV2K dataset](https://data.vision.ee.ethz.ch/cvl/DIV2K/) (800 train
+  images from `DIV2K_train_HR.zip` plus 100 validation images from
+  `DIV2K_valid_HR.zip`), supplied as 8-bit RGB PNGs; decoded RGB pixels total
+  7,541,773,920 B. Other image-codec benchmark comparisons follow the
+  WangXuan95 README.
 
 ### Kodak24 — 24 × 768×512
 
@@ -203,6 +215,26 @@ produces 526,075 B (4.77 s encode / 5.17 s decode), both pixel-exact.
 | JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
 | WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
 | PNG | 1,465,224 | 0.093 s | 0.023 s |
+
+### CLIC2021 and DIV2K HR
+
+Measured at commit `b22bb99e29162db5d2d85b791a7ccb56e61c68c0` (`b22bb99`) on
+the original 8-bit RGB PNG inputs. All 1,485 images encoded, decoded, and
+passed pixel-exact verification. Timings are single-threaded, one image at a
+time; encode/decode figures are codec-only CLI timings, excluding image
+load/save. DIV2K HR consists of 800 train and 100 validation images.
+
+| benchmark | images | total bytes | % of PNG | % of raw pixels | bpp | encode / image | decode / image |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CLIC2021** | 585 | **1,206,749,760** | **60.20%** | **29.49%** | 7.08 | 2.085 s (1,219.47 s total) | 2.653 s (1,551.83 s total) |
+| **DIV2K HR** | 900 | **2,441,247,908** | **61.29%** | **32.37%** | 7.77 | 2.604 s (2,343.86 s total) | 3.412 s (3,070.69 s total) |
+| DIV2K train | 800 | 2,169,186,819 | 61.38% | 32.42% | 7.78 | 2.602 s | 3.409 s |
+| DIV2K valid | 100 | 272,061,089 | 60.52% | 31.99% | 7.68 | 2.623 s | 3.439 s |
+
+PNG input totals are 2,004,549,809 B for CLIC2021 and 3,983,267,330 B for
+DIV2K HR. Combined, the 1,485 images compress to 3,647,997,668 B from
+11,633,606,058 raw pixel bytes and 5,987,817,139 PNG bytes (60.92% of PNG,
+31.36% of raw pixels), averaging 1.088 Mpx/s encode and 0.839 Mpx/s decode.
 
 Encoding and decoding are single-threaded, one core per image. The image
 format is fixed to the flat-top5 profile: there is no level or profile switch.
@@ -252,11 +284,11 @@ RGBA alpha routes in the feature mask.
     platform-independent.
 * **Residual/CDF banks:** six residual maps in the small profile and eight or
   eleven on large streams (extended mode), grouped around the predictors and
-  tile/nearest references. Each map uses adaptive CDF rows (normalized at
-  98,304 mass small / 105,900 large) with mass/upper summaries, wrapped-prefix
-  tail rows, and logical row-zero/row-base state; the small profile updates
-  its five active CDF maps every fourth byte while large profiles update each
-  map every byte.
+  tile/nearest references. Each map uses adaptive CDF rows (normalized every
+  min(98,304 small / 105,900 large, 32,768 × channels) bytes, bounding the
+  16-bit row mass) with mass/upper summaries, wrapped-prefix tail rows, and
+  logical row-zero/row-base state; the small profile updates its five active
+  CDF maps every fourth byte while large profiles update each map every byte.
 * **Mixers:** the small profile uses two width-8 logistic gates plus a width-5
   output mixer; the large profile uses three width-20 gates plus a width-4
   output mixer. Gates depend on channel, bit position, local activity, tile
