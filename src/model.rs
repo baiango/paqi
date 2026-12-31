@@ -436,6 +436,24 @@ const fn context_bin9_lut() -> [u8; 256] {
     }
     t
 }
+const fn build_resid_feat_tbl() -> [i16; 8 * 512] {
+    let mut t = [0i16; 8 * 512];
+    let mut bp = 0usize;
+    while bp < 8 {
+        let scale = 1i32 << bp;
+        let mut d = -256i32;
+        while d < 256 {
+            let x = d * scale;
+            let v = if x < -256 { -256 } else if x > 256 { 256 } else { x };
+            t[bp * 512 + (d + 256) as usize] = v as i16;
+            d += 1;
+        }
+        bp += 1;
+    }
+    t
+}
+static RESID_FEAT_TBL: [i16; 8 * 512] = build_resid_feat_tbl();
+
 const LEFT_RED_BIN: [u8; 256] = context_bin9_lut();
 
 const fn flat_res_bin_lut(chroma: bool) -> [u8; 512] {
@@ -8087,6 +8105,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             *inp.add(6) = p6;
                         }
+                        // Small RGB's freed lane 7 carries a static tile
+                        // predictor-confidence feature on the lower bit tree.
+                        if bitpos >= 2 {
+                            let idx = ((bitpos as usize) << 9)
+                                + (self.flat_tile_pred as i32 - res_mid + 256) as usize;
+                            *inp.add(7) = *RESID_FEAT_TBL.as_ptr().add(idx) as i32;
+                        }
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
@@ -8131,6 +8156,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         // Map 9 now shares the single RM probability vector;
                         // maps 8 and 10 (right2/raw_up) are folded out.
                         let p_map9 = st!(vgetq_lane_s32::<2>(p1i));
+                        // Cheap static predictor-confidence features replace
+                        // the dropped right2/raw_up adaptive RM maps in the two
+                        // dead mixer lanes. Scale by half-width and clamp so
+                        // the value is an odd, bounded logit-like signal.
+                        let (f_right, f_raw) = if bitpos >= 4 {
+                            let base = (bitpos as usize) << 9;
+                            let feat_tbl = RESID_FEAT_TBL.as_ptr();
+                            (
+                                *feat_tbl.add(
+                                    base + (self.flat_rm_preds8[8] as i32 - res_mid + 256) as usize,
+                                ) as i32,
+                                *feat_tbl.add(
+                                    base + (self.flat_rm_preds8[10] as i32 - res_mid + 256) as usize,
+                                ) as i32,
+                            )
+                        } else {
+                            (0, 0)
+                        };
                         #[cfg(target_arch = "aarch64")]
                         {
                             if CACHED {
@@ -8138,14 +8181,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 store_pair_w!(inp, "40", p9 as u32, p10 as u32);
                                 store_pair_w!(inp, "48", p11 as u32, p12 as u32);
                                 store_pair_w!(inp, "56", p13 as u32, p14 as u32);
+                                *inp.add(6) = f_raw;
                             } else {
                                 let _ = res_in_val;
                                 store_pair_w!(inp, "36", p9 as u32, p10 as u32);
                                 store_pair_w!(inp, "44", p11 as u32, p12 as u32);
                                 store_pair_w!(inp, "52", p13 as u32, p14 as u32);
                                 *inp.add(6) = p6;
+                                *inp.add(15) = f_raw;
                             }
                             *inp.add(16) = p_map9;
+                            *inp.add(17) = f_right;
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
