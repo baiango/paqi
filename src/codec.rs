@@ -1522,26 +1522,51 @@ fn build_region_copy_map(img: &ImageData) -> Vec<u8> {
     modes
 }
 
+#[inline(always)]
+fn region_map_ctxs(
+    modes: &[u8],
+    cols: usize,
+    ty: usize,
+    tx: usize,
+) -> (usize, usize) {
+    let i = ty * cols + tx;
+    let l = if tx > 0 { modes[i - 1] as usize } else { 0 };
+    let u = if ty > 0 { modes[i - cols] as usize } else { 0 };
+    let ll = if tx > 1 { modes[i - 2] } else { 0 };
+    let uu = if ty > 1 { modes[i - cols * 2] } else { 0 };
+    let ul = if ty > 0 && tx > 0 { modes[i - cols - 1] } else { 0 };
+    let ur = if ty > 0 && tx + 1 < cols {
+        modes[i - cols + 1]
+    } else {
+        0
+    };
+    let ne = (ll != 0) as usize
+        + (((uu != 0) as usize) << 1)
+        + (((ul != 0) as usize) << 2)
+        + (((ur != 0) as usize) << 3);
+    let copy = (l * 3 + u) * 16 + ne;
+    let dir = (l * 3 + u) * 3 + ul as usize;
+    (copy, dir)
+}
+
 #[cfg(feature = "encoder")]
 fn encode_region_map(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
     let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
-    let mut copy_ctrs = [BinCounter::new(); 4];
-    let mut dir_ctrs = [BinCounter::new(); 4];
+    let mut copy_ctrs = [BinCounter::new(); 144];
+    let mut dir_ctrs = [BinCounter::new(); 27];
     for ty in 0..rows {
         for tx in 0..cols {
             let i = ty * cols + tx;
-            let left = if tx > 0 { (modes[i - 1] != 0) as usize } else { 0 };
-            let up = if ty > 0 { (modes[i - cols] != 0) as usize } else { 0 };
-            let ctx = left | (up << 1);
+            let (cctx, dctx) = region_map_ctxs(modes, cols, ty, tx);
             let bit = (modes[i] != 0) as u32;
-            let p = copy_ctrs[ctx].p();
+            let p = copy_ctrs[cctx].p();
             enc.encode(bit, p);
-            copy_ctrs[ctx].observe(bit);
+            copy_ctrs[cctx].observe(bit);
             if bit != 0 {
                 let dbit = (modes[i] == 2) as u32;
-                let p = dir_ctrs[ctx].p();
+                let p = dir_ctrs[dctx].p();
                 enc.encode(dbit, p);
-                dir_ctrs[ctx].observe(dbit);
+                dir_ctrs[dctx].observe(dbit);
             }
         }
     }
@@ -1551,20 +1576,18 @@ fn encode_region_map(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
 #[cfg(feature = "decoder")]
 fn decode_region_map(data: &[u8], cols: usize, rows: usize) -> Result<Vec<u8>, String> {
     let mut dec = Decoder::new(data);
-    let mut copy_ctrs = [BinCounter::new(); 4];
-    let mut dir_ctrs = [BinCounter::new(); 4];
+    let mut copy_ctrs = [BinCounter::new(); 144];
+    let mut dir_ctrs = [BinCounter::new(); 27];
     let mut modes = vec![0u8; cols * rows];
     for ty in 0..rows {
         for tx in 0..cols {
             let i = ty * cols + tx;
-            let left = if tx > 0 { (modes[i - 1] != 0) as usize } else { 0 };
-            let up = if ty > 0 { (modes[i - cols] != 0) as usize } else { 0 };
-            let ctx = left | (up << 1);
-            let bit = dec.decode(copy_ctrs[ctx].p());
-            copy_ctrs[ctx].observe(bit);
+            let (cctx, dctx) = region_map_ctxs(&modes, cols, ty, tx);
+            let bit = dec.decode(copy_ctrs[cctx].p());
+            copy_ctrs[cctx].observe(bit);
             if bit != 0 {
-                let dbit = dec.decode(dir_ctrs[ctx].p());
-                dir_ctrs[ctx].observe(dbit);
+                let dbit = dec.decode(dir_ctrs[dctx].p());
+                dir_ctrs[dctx].observe(dbit);
                 let mode = if dbit == 0 { 1 } else { 2 };
                 if mode == 1 && ty == 0 {
                     return Err("invalid region copy-up on first tile row".into());
