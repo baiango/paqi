@@ -1229,23 +1229,11 @@ fn encode_flat_top5_profile(
     if orient != 0 {
         feature_mask |= FLAT_ORIENT_FEATURE;
     }
+    let mut region_phase = (0usize, 0usize);
     if region == 0 && source.channels == 3 && source.bits == 8 {
-        let modes = build_region_copy_map(&work);
-        let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
-        if selected != 0 {
-            let cols = (work.width as usize + REGION_TILE - 1) / REGION_TILE;
-            let rows = (work.height as usize + REGION_TILE - 1) / REGION_TILE;
-            let map = encode_region_map(&modes, cols, rows);
-            // Conservative lower bound on model bits saved: every coded bit
-            // costs at least -log2(4095/4096) bits, which is > 23/65536
-            // bytes per sample. Require twice the encoded map plus framing.
-            let guaranteed = selected.saturating_mul(
-                (REGION_TILE * REGION_TILE * 3 * 23) as u64,
-            );
-            let overhead = (map.len() as u64 + 5) * 65536 * 2;
-            if guaranteed > overhead {
-                feature_mask |= REGION_COPY_FEATURE;
-            }
+        if let Some(phase) = choose_region_phase(&work) {
+            feature_mask |= REGION_COPY_FEATURE;
+            region_phase = phase;
         }
     }
     encode_current_stream(
@@ -1257,6 +1245,7 @@ fn encode_flat_top5_profile(
         color,
         config,
         orient,
+        region_phase,
     )
 }
 
@@ -1701,26 +1690,86 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
 
 const REGION_TILE: usize = 16;
 
+#[inline]
+fn region_dims(w: usize, h: usize, ox: usize, oy: usize) -> (usize, usize) {
+    let cols = if w >= ox + REGION_TILE {
+        (w - ox) / REGION_TILE
+    } else {
+        0
+    };
+    let rows = if h >= oy + REGION_TILE {
+        (h - oy) / REGION_TILE
+    } else {
+        0
+    };
+    (cols, rows)
+}
+
+#[inline(always)]
+fn region_mode_at(
+    modes: &[u8],
+    cols: usize,
+    rows: usize,
+    ox: usize,
+    oy: usize,
+    x: usize,
+    y: usize,
+) -> u8 {
+    if x < ox || y < oy {
+        return 0;
+    }
+    let tx = (x - ox) / REGION_TILE;
+    let ty = (y - oy) / REGION_TILE;
+    if tx >= cols || ty >= rows {
+        0
+    } else {
+        modes[ty * cols + tx]
+    }
+}
+
+#[inline]
+fn first_region_model_x(
+    modes: &[u8],
+    cols: usize,
+    rows: usize,
+    ox: usize,
+    oy: usize,
+    w: usize,
+    y: usize,
+) -> Option<usize> {
+    if y < oy || rows == 0 || y >= oy + rows * REGION_TILE {
+        return Some(0);
+    }
+    if ox > 0 || cols == 0 {
+        return Some(0);
+    }
+    let ty = (y - oy) / REGION_TILE;
+    for tx in 0..cols {
+        if modes[ty * cols + tx] == 0 {
+            return Some(tx * REGION_TILE);
+        }
+    }
+    let right = cols * REGION_TILE;
+    if right < w {
+        Some(right)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "encoder")]
-fn build_region_copy_map(img: &ImageData) -> Vec<u8> {
+fn build_region_copy_map(img: &ImageData, ox: usize, oy: usize) -> Vec<u8> {
     let w = img.width as usize;
     let h = img.height as usize;
-    let cols = (w + REGION_TILE - 1) / REGION_TILE;
-    let rows = (h + REGION_TILE - 1) / REGION_TILE;
+    let (cols, rows) = region_dims(w, h, ox, oy);
     let mut modes = vec![0u8; cols * rows];
     let samples = &img.samples;
     let tw = REGION_TILE * 3;
     let row_stride = w * 3;
     for ty in 0..rows {
-        let y0 = ty * REGION_TILE;
-        if y0 + REGION_TILE > h {
-            continue;
-        }
+        let y0 = oy + ty * REGION_TILE;
         for tx in 0..cols {
-            let x0 = tx * REGION_TILE;
-            if x0 + REGION_TILE > w {
-                continue;
-            }
+            let x0 = ox + tx * REGION_TILE;
             let off = (y0 * w + x0) * 3;
             let mut mode = 0u8;
             if ty > 0 {
@@ -1756,6 +1805,179 @@ fn build_region_copy_map(img: &ImageData) -> Vec<u8> {
         }
     }
     modes
+}
+
+#[cfg(feature = "encoder")]
+fn count_region_copy_phases(img: &ImageData) -> [u32; 256] {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let mut counts = [0u32; 256];
+    if w < REGION_TILE || h < REGION_TILE || img.channels != 3 {
+        return counts;
+    }
+    let samples = img.samples.as_ptr();
+    let aw = w - REGION_TILE + 1;
+    let mut u_col = vec![0u16; w];
+    let mut v_ring = vec![0u8; REGION_TILE * w];
+    let mut h_row = vec![0u8; w];
+    let mut row_l = vec![0u16; aw];
+    let mut l_ring = vec![0u16; REGION_TILE * aw];
+    let mut l_vert = vec![0u16; aw];
+    for r in 0..h {
+        let slot = r & 15;
+        if r >= 16 {
+            let cur = unsafe { samples.add(r * w * 3) };
+            let prev = unsafe { samples.add((r - 16) * w * 3) };
+            let ring = unsafe { v_ring.as_mut_ptr().add(slot * w) };
+            for x in 0..w {
+                let a = x * 3;
+                let neq = (unsafe { *cur.add(a) } ^ unsafe { *prev.add(a) })
+                    | (unsafe { *cur.add(a + 1) } ^ unsafe { *prev.add(a + 1) })
+                    | (unsafe { *cur.add(a + 2) } ^ unsafe { *prev.add(a + 2) });
+                let new = (neq == 0) as u8;
+                let old = unsafe { *ring.add(x) };
+                unsafe { *ring.add(x) = new };
+                u_col[x] = u_col[x] - old as u16 + new as u16;
+            }
+            let row = unsafe { samples.add(r * w * 3) };
+            unsafe {
+                for x in 0..16 {
+                    *h_row.get_unchecked_mut(x) = 0;
+                }
+                for x in 16..w {
+                    let a = x * 3;
+                    let neq = (*row.add(a) ^ *row.add(a - 48))
+                        | (*row.add(a + 1) ^ *row.add(a - 47))
+                        | (*row.add(a + 2) ^ *row.add(a - 46));
+                    *h_row.get_unchecked_mut(x) = (neq == 0) as u8;
+                }
+            }
+        } else {
+            unsafe {
+                v_ring[slot * w..slot * w + w].fill(0);
+                h_row.fill(0);
+            }
+        }
+        let mut sum_l = 0u16;
+        for ax in 0..aw {
+            if ax > 0 {
+                sum_l -= h_row[ax - 1] as u16;
+                sum_l += h_row[ax + 15] as u16;
+            }
+            row_l[ax] = sum_l;
+        }
+        let old_off = slot * aw;
+        for ax in 0..aw {
+            let old = l_ring[old_off + ax];
+            let new = row_l[ax];
+            l_vert[ax] = l_vert[ax] - old + new;
+            l_ring[old_off + ax] = new;
+        }
+        if r >= 15 {
+            let ay = r - 15;
+            let ty = ay >> 4;
+            let mut sum_u: u32 = u_col[..16].iter().map(|&v| v as u32).sum();
+            for ax in 0..aw {
+                if ax > 0 {
+                    sum_u = sum_u + u_col[ax + 15] as u32 - u_col[ax - 1] as u32;
+                }
+                let up_ok = ty > 0 && sum_u == 256;
+                let left_ok = (ax >> 4) > 0 && l_vert[ax] == 256;
+                if up_ok || left_ok {
+                    counts[(ax & 15) | ((ay & 15) << 4)] += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[cfg(feature = "encoder")]
+fn region_phase_score(
+    img: &ImageData,
+    ox: usize,
+    oy: usize,
+) -> Option<(u64, u64)> {
+    let modes = build_region_copy_map(img, ox, oy);
+    let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
+    if selected == 0 {
+        return None;
+    }
+    let (cols, rows) = region_dims(
+        img.width as usize,
+        img.height as usize,
+        ox,
+        oy,
+    );
+    let map = encode_region_map(&modes, cols, rows);
+    let guaranteed = selected.saturating_mul(
+        (REGION_TILE * REGION_TILE * 3 * 23) as u64,
+    );
+    let framing = if ox != 0 || oy != 0 { 7 } else { 5 };
+    let overhead = (map.len() as u64 + framing) * 65536 * 2;
+    if guaranteed > overhead {
+        Some((guaranteed - overhead, guaranteed))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "encoder")]
+fn choose_region_phase(img: &ImageData) -> Option<(usize, usize)> {
+    if img.channels != 3 || img.bits != 8 {
+        return None;
+    }
+    let counts = count_region_copy_phases(img);
+    let base_count = counts[0] as u64;
+    let max_count = *counts.iter().max().unwrap_or(&0) as u64;
+    // The conservative gate needs enough selected tiles to pay for its
+    // framing; below 67 tiles no phase can be accepted.
+    if max_count < 67 {
+        return None;
+    }
+    let mut phases = vec![0usize];
+    let mut ranked: Vec<(u32, usize)> = (1..256usize)
+        .map(|p| (counts[p], p))
+        .filter(|&(c, _)| c != 0)
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let threshold = base_count.saturating_add(16);
+    for &(count, phase) in ranked.iter().take(4) {
+        if count as u64 >= threshold {
+            phases.push(phase);
+        }
+    }
+    let mut base_score = None;
+    let mut best: Option<(u64, usize)> = None;
+    for &phase in &phases {
+        let ox = phase & 15;
+        let oy = (phase >> 4) & 15;
+        if let Some((score, _)) = region_phase_score(img, ox, oy) {
+            if phase == 0 {
+                base_score = Some(score);
+            }
+            let replace = match best {
+                None => true,
+                Some((bs, bp)) => {
+                    score > bs || (score == bs && phase < bp)
+                }
+            };
+            if replace {
+                best = Some((score, phase));
+            }
+        }
+    }
+    if let Some((score, phase)) = best {
+        if phase != 0 {
+            if let Some(base) = base_score {
+                if score <= base.saturating_add(32 * 65536) {
+                    return Some((0, 0));
+                }
+            }
+        }
+        return Some((phase & 15, (phase >> 4) & 15));
+    }
+    None
 }
 
 #[inline(always)]
@@ -1848,9 +2070,10 @@ fn encode_current_stream(
     color: ColorMode,
     flat_config: FlatConfig,
     orient: u8,
+    region_phase: (usize, usize),
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config)?;
+    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config, region_phase)?;
     if orient != 0 {
         let mut with_orient = Vec::with_capacity(payload.len() + 1);
         with_orient.push(orient);
@@ -1881,11 +2104,12 @@ fn encode_payload(
     feature_mask: u32,
     flat_mode: u8,
     flat_config: FlatConfig,
+    region_phase: (usize, usize),
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    encode_stream(img, feature_mask, flat_mode, flat_config)
+    encode_stream(img, feature_mask, flat_mode, flat_config, region_phase)
 }
 
 /// Adaptive binary counter for the Worker B route tests. Starts at (1,1),
@@ -2292,13 +2516,15 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
     w: usize,
     h: usize,
     modes: &[u8],
+    phase: (usize, usize),
 ) -> Result<(), String> {
     let need = w.saturating_mul(h).saturating_mul(3);
     if img.samples.len() < need {
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_ptr();
-    let cols = (w + REGION_TILE - 1) / REGION_TILE;
+    let (ox, oy) = phase;
+    let (cols, rows) = region_dims(w, h, ox, oy);
     macro_rules! enc_chan {
         ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr, $c:literal) => {{
             let x = $x;
@@ -2319,15 +2545,7 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         }};
     }
     for y in 0..h {
-        let ty = y / REGION_TILE;
-        let mut first_model_x = None;
-        for tx in 0..cols {
-            if modes[ty * cols + tx] == 0 {
-                first_model_x = Some(tx * REGION_TILE);
-                break;
-            }
-        }
-        let Some(first_x) = first_model_x else {
+        let Some(first_x) = first_region_model_x(modes, cols, rows, ox, oy, w, y) else {
             continue;
         };
         if first_x != 0 {
@@ -2336,7 +2554,7 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         let row_off = y * w * 3;
         let row_interior = img.bits <= 8 && y >= 4;
         for x in 0..w {
-            if modes[ty * cols + x / REGION_TILE] != 0 {
+            if region_mode_at(modes, cols, rows, ox, oy, x, y) != 0 {
                 continue;
             }
             let interior = row_interior && x >= 5 && x + 2 < w;
@@ -2356,6 +2574,7 @@ fn encode_stream(
     feature_mask: u32,
     _flat_mode: u8,
     flat_config: FlatConfig,
+    region_phase: (usize, usize),
 ) -> Result<Vec<u8>, String> {
     let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
         img.samples.len(),
@@ -2376,8 +2595,10 @@ fn encode_stream(
         None
     };
     let region = feature_mask & REGION_COPY_FEATURE != 0;
+    let (rox, roy) = if region { region_phase } else { (0, 0) };
+    let (rcols, rrows) = region_dims(w, h, rox, roy);
     let modes = if region {
-        Some(build_region_copy_map(img))
+        Some(build_region_copy_map(img, rox, roy))
     } else {
         None
     };
@@ -2387,20 +2608,20 @@ fn encode_stream(
             if model.is_small28() {
                 if def {
                     encode_rgb_region_stream::<true, false, true>(
-                        img, &mut model, &mut enc, w, h, modes,
+                        img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 } else {
                     encode_rgb_region_stream::<true, false, false>(
-                        img, &mut model, &mut enc, w, h, modes,
+                        img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 }
             } else if def {
                 encode_rgb_region_stream::<false, true, true>(
-                    img, &mut model, &mut enc, w, h, modes,
+                    img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             } else {
                 encode_rgb_region_stream::<false, true, false>(
-                    img, &mut model, &mut enc, w, h, modes,
+                    img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             }
         } else if model.is_small28() {
@@ -2419,10 +2640,12 @@ fn encode_stream(
     }
     let coded = enc.finish();
     if let Some(modes) = modes.as_deref() {
-        let cols = (w + REGION_TILE - 1) / REGION_TILE;
-        let rows = (h + REGION_TILE - 1) / REGION_TILE;
-        let map = encode_region_map(modes, cols, rows);
-        let mut out = Vec::with_capacity(coded.len() + map.len() + 4);
+        let map = encode_region_map(modes, rcols, rrows);
+        let mut out = Vec::with_capacity(coded.len() + map.len() + 6);
+        if rox != 0 || roy != 0 {
+            out.push(0);
+            out.push((rox as u8) | ((roy as u8) << 4));
+        }
         let mut v = map.len() as u32;
         loop {
             let mut b = (v & 0x7f) as u8;
@@ -2713,13 +2936,15 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
     w: usize,
     h: usize,
     modes: &[u8],
+    phase: (usize, usize),
 ) -> Result<(), String> {
     let need = w.saturating_mul(h).saturating_mul(3);
     if img.samples.len() < need {
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_mut_ptr();
-    let cols = (w + REGION_TILE - 1) / REGION_TILE;
+    let (ox, oy) = phase;
+    let (cols, rows) = region_dims(w, h, ox, oy);
     macro_rules! dec_chan {
         ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr, $c:literal) => {{
             let x = $x;
@@ -2742,15 +2967,8 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         }};
     }
     for y in 0..h {
-        let ty = y / REGION_TILE;
-        let mut first_model_x = None;
-        for tx in 0..cols {
-            if modes[ty * cols + tx] == 0 {
-                first_model_x = Some(tx * REGION_TILE);
-                break;
-            }
-        }
-        if let Some(first_x) = first_model_x {
+        let first_x = first_region_model_x(modes, cols, rows, ox, oy, w, y);
+        if let Some(first_x) = first_x {
             if first_x != 0 {
                 model.begin_region_row(y);
             }
@@ -2758,7 +2976,7 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         let row_off = y * w * 3;
         let row_interior = img.bits <= 8 && y >= 4;
         for x in 0..w {
-            let mode = modes[ty * cols + x / REGION_TILE];
+            let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
             let px = row_off + x * 3;
             if mode == 0 {
                 let interior = row_interior && x >= 5 && x + 2 < w;
@@ -2809,9 +3027,23 @@ fn decode_stream(
     model.configure_layout(img.width as usize, img.channels as usize, false);
     let region = feature_mask & REGION_COPY_FEATURE != 0;
     let mut modes = None;
+    let mut region_phase = (0usize, 0usize);
     let mut coded = payload;
     if region {
         let mut pos = 0usize;
+        if !payload.is_empty() && payload[0] == 0 {
+            if payload.len() < 2 {
+                return Err("truncated region grid phase".into());
+            }
+            let code = payload[1] as usize;
+            let ox = code & 15;
+            let oy = (code >> 4) & 15;
+            if ox == 0 && oy == 0 {
+                return Err("invalid zero region grid phase".into());
+            }
+            region_phase = (ox, oy);
+            pos = 2;
+        }
         let mut len = 0usize;
         let mut shift = 0u32;
         loop {
@@ -2829,8 +3061,7 @@ fn decode_stream(
         if pos + len > payload.len() {
             return Err("truncated region map".into());
         }
-        let cols = (w + REGION_TILE - 1) / REGION_TILE;
-        let rows = (h + REGION_TILE - 1) / REGION_TILE;
+        let (cols, rows) = region_dims(w, h, region_phase.0, region_phase.1);
         let map = decode_region_map(&payload[pos..pos + len], cols, rows)?;
         modes = Some(map);
         coded = &payload[pos + len..];
@@ -2847,20 +3078,20 @@ fn decode_stream(
             if model.is_small28() {
                 if def {
                     decode_rgb_region_stream::<true, false, true>(
-                        img, &mut model, &mut dec, w, h, modes,
+                        img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 } else {
                     decode_rgb_region_stream::<true, false, false>(
-                        img, &mut model, &mut dec, w, h, modes,
+                        img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 }
             } else if def {
                 decode_rgb_region_stream::<false, true, true>(
-                    img, &mut model, &mut dec, w, h, modes,
+                    img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             } else {
                 decode_rgb_region_stream::<false, true, false>(
-                    img, &mut model, &mut dec, w, h, modes,
+                    img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             }
         } else if model.is_small28() {
@@ -3092,6 +3323,45 @@ mod tests {
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
+    }
+
+    #[test]
+    fn region_grid_phase_repeated_strips_roundtrip() {
+        let (w, h) = (512u32, 512u32);
+        let mut samples = vec![0u16; (w * h * 3) as usize];
+        let mut seed = 0x1234_5678u32;
+        for v in samples.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        let ww = w as usize;
+        let hh = h as usize;
+        let mut x0 = 5usize;
+        while x0 + 16 <= ww {
+            for y in 7..hh {
+                let r = (y + 9) % 16;
+                for c in 0..16usize {
+                    let base = (y * ww + x0 + c) * 3;
+                    for ch in 0..3usize {
+                        samples[base + ch] =
+                            ((r * 37 + c * 53 + ch * 91 + r * c * 7) & 0xff) as u16;
+                    }
+                }
+            }
+            x0 += 64;
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(decode(&coded).unwrap().0, img);
     }
 
     #[test]
