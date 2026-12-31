@@ -11,6 +11,19 @@ pub const SCHED_LARGE: [u8; 16] = [
 pub const SCHED_SMALL: [u8; 16] = [
     255, 255, 255, 254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 251,
 ];
+/// Per-image configuration menu for compact counter adaptation:
+/// fast-update preset (shifts 1,1 then 2 through count 7).
+pub const SCHED_FAST: [u8; 16] = [
+    255, 255, 254, 254, 254, 254, 254, 254, 253, 253, 253, 253, 253, 253, 253, 251,
+];
+/// Very fast initial adaptation for low-entropy/flat graphics.
+pub const SCHED_VERY_FAST: [u8; 16] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 254, 254, 254, 254, 251,
+];
+/// Slow adaptation preset for high-entropy channels.
+pub const SCHED_SLOW: [u8; 16] = [
+    253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 251,
+];
 
 #[cfg(target_os = "linux")]
 struct SlotStorage {

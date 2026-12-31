@@ -3800,6 +3800,38 @@ pub(crate) unsafe fn flat_rm_large_advance(
     cache.r = r_new;
 }
 
+/// Self-describing flat-top5 model configuration stored in the container
+/// header. Bits 0..5 hold three 2-bit per-channel schedule menu selections;
+/// bit 6 enables wider small-profile counter tables; bit 7 is reserved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatConfig {
+    pub schedules: [u8; 3],
+    pub wide_tables: bool,
+}
+
+impl FlatConfig {
+    pub const BYTE_MASK: u8 = 0x3f;
+    pub const WIDE_TABLES_BIT: u8 = 0x40;
+
+    pub fn to_byte(self) -> u8 {
+        let mut v = if self.wide_tables { Self::WIDE_TABLES_BIT } else { 0 };
+        v |= (self.schedules[0] & 3)
+            | ((self.schedules[1] & 3) << 2)
+            | ((self.schedules[2] & 3) << 4);
+        v
+    }
+
+    pub fn from_byte(v: u8) -> Result<Self, String> {
+        if v & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0 {
+            return Err(format!("invalid flat configuration byte {v}"));
+        }
+        Ok(Self {
+            schedules: [v & 3, (v >> 2) & 3, (v >> 4) & 3],
+            wide_tables: v & Self::WIDE_TABLES_BIT != 0,
+        })
+    }
+}
+
 /// Per-byte context indices carried in locals across the fused bit steps.
 #[derive(Clone, Copy)]
 struct FlatBitState {
@@ -3831,6 +3863,9 @@ pub struct Model<
     pd_idx_a: usize,
     use_ext: bool,
     small28: bool,
+    flat_sched: [&'static [u8; 16]; 4],
+    active_sched: &'static [u8; 16],
+    sched_is_default: bool,
     avx2: bool,
     fit_rows: usize,
     flat_res_pbyte: u8,
@@ -3942,16 +3977,39 @@ pub struct Model<
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     pub fn new(total_bytes: usize) -> Self {
+        Self::new_with_config(total_bytes, FlatConfig::default())
+    }
+
+    pub fn new_with_config(total_bytes: usize, config: FlatConfig) -> Self {
         let original_total = total_bytes;
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
         let solve_mask = if small28 { [3u32, 3, 7] } else { [1, 1, 3] };
         let fit_rows = if small28 { 14 } else { 12 };
-        let sched: &'static [u8; 16] = if small28 {
+        let default_sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
         } else {
             &crate::compact::SCHED_LARGE
         };
+        let sched_menu: [&'static [u8; 16]; 4] = [
+            default_sched,
+            &crate::compact::SCHED_FAST,
+            &crate::compact::SCHED_VERY_FAST,
+            &crate::compact::SCHED_SLOW,
+        ];
+        let flat_sched = [
+            sched_menu[(config.schedules[0] & 3) as usize],
+            sched_menu[(config.schedules[1] & 3) as usize],
+            sched_menu[(config.schedules[2] & 3) as usize],
+            default_sched,
+        ];
+        let sched = flat_sched[0];
+        let sched_is_default = if small28 {
+            config.schedules[0] & 3 == 0
+        } else {
+            config.schedules.iter().all(|&v| v & 3 == 0)
+        };
+        let wide = small28 && config.wide_tables;
         let active_slots: [u8; 6] = if small28 {
             [0, 4, 7, 8, 13, 0]
         } else {
@@ -3960,8 +4018,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let n_active_ctx = if small28 { 5usize } else { 6usize };
         let table_bits = [17u32, 23, 23, 23, 23, 23];
         let compact_tables: Vec<Compact16> = if small28 {
-            let real0 = Compact16::new_sched((table_bits[0].min(cap) + 1).min(24), sched);
-            let real4 = Compact16::new_sched((table_bits[4].min(cap) + 1).min(24), sched);
+            let wide_delta = if wide { 2 } else { 0 };
+            let real0 = Compact16::new_sched((table_bits[0].min(cap) + 1).min(25), sched);
+            let real4 = Compact16::new_sched(
+                (table_bits[4].min(cap) + 1 + wide_delta).min(25),
+                sched,
+            );
             vec![
                 real0,
                 Compact16::new_sched(8, sched),
@@ -3989,8 +4051,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // budget in the remaining extended context tables. The extra bit
         // lowers hash collisions once the static confidence lane is active.
         let flat_ext16: Vec<Compact16> = if small28 {
+            let wide_delta = if wide { 1 } else { 0 };
             (0..3)
-                .map(|_| Compact16::new_sched((cap.min(21) + 1).min(24), sched))
+                .map(|_| Compact16::new_sched((cap.min(21) + 1 + wide_delta).min(25), sched))
                 .collect()
         } else {
             Vec::new()
@@ -4002,7 +4065,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
                 let b = if small28 { cap.min(21) } else { cap.min(23) };
-                Compact16::new_sched((b + 1).min(24), sched)
+                let wide_delta = if wide { 1 } else { 0 };
+                Compact16::new_sched((b + 1 + wide_delta).min(25), sched)
             })
             .collect();
         let mut extra_masks = [0u32; 4];
@@ -4107,6 +4171,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pd_idx_a: 0,
             use_ext: false,
             small28,
+            flat_sched,
+            active_sched: flat_sched[0],
+            sched_is_default,
             avx2: crate::x86simd::has_avx2(),
             fit_rows,
             flat_res_pbyte: 0,
@@ -6689,6 +6756,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // large predictor reads `self.ch` after the start.
         if !SMALL {
             self.ch = ch;
+            self.active_sched = self.flat_sched[(ch as usize).min(3)];
         }
         if !RGB3 {
             self.extra_on = ch == 1 || ch == 2;
@@ -7641,6 +7709,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         ptrs: &FlatTablePtrs,
         mix_cache: &mut FlatMixerCache,
         rm_cache: &mut FlatRmCache,
+        sched: &'static [u8; 16],
         dec: Option<&'a mut crate::arith::Decoder<'_>>,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
@@ -8709,6 +8778,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     rm_cache,
+                    sched,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
@@ -8819,6 +8889,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     rm_cache,
+                    sched,
                 );
                 bit as i32
                 }
@@ -8959,6 +9030,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     rm_cache,
+                    sched,
                 );
             }
             let view = unsafe { self.inputs.get_unchecked(..20usize) };
@@ -9087,6 +9159,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     state,
                     ptrs,
                     rm_cache,
+                    sched,
                 );
                 bit as i32
                 }
@@ -9206,6 +9279,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         state: &mut FlatBitState,
         ptrs: &FlatTablePtrs,
         rm_cache: &mut FlatRmCache,
+        sched: &'static [u8; 16],
     ) {
         let target = bit as i32 * 65535;
         let ext = EXT;
@@ -9338,7 +9412,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let idx = state.idx.as_ptr();
             let target12 = (bit * 4095) as u16;
             if SMALL {
-                let sched = &crate::compact::SCHED_SMALL;
                 let ct0 = ptrs.ct[0];
                 let ct4 = ptrs.ct[4];
                 let i0 = state.idx[0] as usize;
@@ -9450,7 +9523,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 pd_idx_a,
                                 *state.extra_idx.get_unchecked(2) as usize,
                                 target12,
-                                crate::compact::SCHED_LARGE.as_ptr(),
+                                sched.as_ptr(),
                             );
                         } else {
                             Compact16::update_alt2_eight_ptrs::<CACHED>(
@@ -9461,7 +9534,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 pd_idx_a,
                                 *state.extra_idx.get_unchecked(2) as usize,
                                 target12,
-                                &crate::compact::SCHED_LARGE,
+                                sched,
                             );
                         }
                         #[cfg(not(target_arch = "x86_64"))]
@@ -9473,7 +9546,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             pd_idx_a,
                             *state.extra_idx.get_unchecked(2) as usize,
                             target12,
-                            &crate::compact::SCHED_LARGE,
+                            sched,
                         );
                     }
                 } else {
@@ -9486,7 +9559,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 idx,
                                 pd_idx_a,
                                 target12,
-                                crate::compact::SCHED_LARGE.as_ptr(),
+                                sched.as_ptr(),
                             );
                         } else {
                             Compact16::update_alt2_seven_ptrs::<CACHED>(
@@ -9495,7 +9568,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 idx,
                                 pd_idx_a,
                                 target12,
-                                &crate::compact::SCHED_LARGE,
+                                sched,
                             );
                         }
                         #[cfg(not(target_arch = "x86_64"))]
@@ -9505,7 +9578,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             idx,
                             pd_idx_a,
                             target12,
-                            &crate::compact::SCHED_LARGE,
+                            sched,
                         );
                     }
                 }
@@ -9519,7 +9592,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             idx,
                             idx.add(3),
                             target12,
-                            crate::compact::SCHED_LARGE.as_ptr(),
+                            sched.as_ptr(),
                         );
                     } else {
                         Compact16::update_alt2_six_ptrs::<CACHED>(
@@ -9528,7 +9601,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             idx,
                             idx.add(3),
                             target12,
-                            &crate::compact::SCHED_LARGE,
+                            sched,
                         );
                     }
                     #[cfg(not(target_arch = "x86_64"))]
@@ -9538,7 +9611,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         idx,
                         idx.add(3),
                         target12,
-                        &crate::compact::SCHED_LARGE,
+                        sched,
                     );
                 }
             }
@@ -9722,7 +9795,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *ptrs.extra.get_unchecked(2),
                     *state.extra_idx.get_unchecked(2) as usize,
                     (bit * 4095) as u16,
-                    &crate::compact::SCHED_LARGE,
+                    sched,
                 );
             }
         }
@@ -9800,6 +9873,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     >(
         &mut self,
         bit: u32,
+        sched: &'static [u8; 16],
     ) {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         if !FUSED {
@@ -9819,6 +9893,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 &mut state,
                 &ptrs,
                 &mut rm_cache,
+                sched,
             );
             self.store_flat_bit_state(&state);
             self.prefix = next_prefix;
@@ -10266,7 +10341,12 @@ fn load_flat_rm_cache_decode<const SMALL: bool>(&self) -> FlatRmCache {
 
     #[inline(always)]
     #[cfg(feature = "decoder")]
-fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+fn decode_flat_full_byte_impl<
+    const SMALL: bool,
+    const EXT: bool,
+    const EXTRA: bool,
+    const DEFAULT_SCHED: bool,
+>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
@@ -10311,6 +10391,11 @@ fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             self.load_flat_decode_mixer_cache::<false>()
         };
         let mut rm_cache = self.load_flat_rm_cache_decode::<SMALL>();
+        let sched = if DEFAULT_SCHED {
+            if SMALL { &crate::compact::SCHED_SMALL } else { &crate::compact::SCHED_LARGE }
+        } else {
+            self.active_sched
+        };
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true>(
@@ -10318,7 +10403,7 @@ fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
-                    Some(&mut *dec),
+                    sched, Some(&mut *dec),
                 ) as u32;
                 prefix = (prefix << 1) | bit;
             }};
@@ -10339,25 +10424,40 @@ fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
 
     #[inline(always)]
     #[cfg(feature = "decoder")]
-pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+pub fn decode_flat_full_byte<
+    const SMALL: bool,
+    const EXT: bool,
+    const EXTRA: bool,
+    const DEFAULT_SCHED: bool,
+>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA>(dec)
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
     }
 
     #[inline(never)]
     #[cfg(feature = "decoder")]
-pub fn decode_flat_full_byte_outlined<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+pub fn decode_flat_full_byte_outlined<
+    const SMALL: bool,
+    const EXT: bool,
+    const EXTRA: bool,
+    const DEFAULT_SCHED: bool,
+>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA>(dec)
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
     }
 
     #[inline]
     #[cfg(feature = "encoder")]
-pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+pub fn encode_flat_full_byte_fast<
+    const SMALL: bool,
+    const EXT: bool,
+    const EXTRA: bool,
+    const DEFAULT_SCHED: bool,
+>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -10389,6 +10489,11 @@ pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTR
         } else {
             self.load_flat_rm_r0_only()
         };
+        let sched = if DEFAULT_SCHED {
+            if SMALL { &crate::compact::SCHED_SMALL } else { &crate::compact::SCHED_LARGE }
+        } else {
+            self.active_sched
+        };
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -10399,9 +10504,9 @@ pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTR
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                        &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                        &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                     ) as u16;
-                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit, sched);
                 prefix = next_prefix;
             }};
         }
@@ -10454,6 +10559,7 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
         } else {
             self.load_flat_rm_r0_only()
         };
+        let sched = self.active_sched;
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
         macro_rules! bit_step {
             ($k:expr) => {{
@@ -10463,9 +10569,9 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 ) as u32;
-                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit);
+                self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true>(bit, sched);
                 prefix = next_prefix;
                 enc.encode(bit, p);
             }};
@@ -10821,20 +10927,21 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
             self.load_flat_mixer_cache()
         };
         let mut rm_cache = self.load_flat_rm_r0_only();
+        let sched = self.active_sched;
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             }
         } else if self.use_ext {
@@ -10843,14 +10950,14 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                    &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             }
         } else if self.extra_on {
@@ -10858,42 +10965,48 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
-                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, None,
+                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             )
         }
     }
 
     #[inline]
     pub fn update(&mut self, bit: u32) {
+        let sched = self.active_sched;
         if self.small28 {
             if self.extra_on {
-                self.update_flat_top5::<true, true, 8, false, false>(bit)
+                self.update_flat_top5::<true, true, 8, false, false>(bit, sched)
             } else {
-                self.update_flat_top5::<true, false, 8, false, false>(bit)
+                self.update_flat_top5::<true, false, 8, false, false>(bit, sched)
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.update_flat_top5::<false, true, 8, true, false>(bit)
+                self.update_flat_top5::<false, true, 8, true, false>(bit, sched)
             } else {
-                self.update_flat_top5::<false, false, 8, true, false>(bit)
+                self.update_flat_top5::<false, false, 8, true, false>(bit, sched)
             }
         } else if self.extra_on {
-            self.update_flat_top5::<false, true, 8, false, false>(bit)
+            self.update_flat_top5::<false, true, 8, false, false>(bit, sched)
         } else {
-            self.update_flat_top5::<false, false, 8, false, false>(bit)
+            self.update_flat_top5::<false, false, 8, false, false>(bit, sched)
         }
     }
 
     #[inline(always)]
     pub fn is_small28(&self) -> bool {
         self.small28
+    }
+
+    #[inline(always)]
+    pub fn schedule_is_default(&self) -> bool {
+        self.sched_is_default
     }
 
     /// Record the joint plateau route for the current pixel's blue lane
@@ -10996,6 +11109,19 @@ mod tests {
                 assert_eq!(actual, expected, "len={len} small={small}");
             }
         }
+    }
+
+    #[test]
+    fn flat_config_byte_roundtrips() {
+        let cfg = FlatConfig {
+            schedules: [1, 2, 3],
+            wide_tables: true,
+        };
+        let byte = cfg.to_byte();
+        assert_eq!(byte, 0x40 | 1 | (2 << 2) | (3 << 4));
+        assert_eq!(FlatConfig::from_byte(byte).unwrap(), cfg);
+        assert!(FlatConfig::from_byte(0x80).is_err());
+        assert_eq!(FlatConfig::from_byte(0).unwrap(), FlatConfig::default());
     }
 
     #[test]

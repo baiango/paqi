@@ -115,7 +115,7 @@ fn current_format_rejects_legacy_and_unsupported_inputs() {
     bad_flags[6] |= 0x80;
     assert!(codec::decode(&bad_flags).is_err());
     let mut reserved = good.clone();
-    reserved[36] = 1;
+    reserved[37] = 1;
     assert!(codec::decode(&reserved).is_err());
 
     let gray = make_image(8, 8, 1, |x, y, c| ((x + y + c) % 256) as u16);
