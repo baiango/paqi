@@ -3214,9 +3214,26 @@ pub(crate) unsafe fn tile14_pcg_matvec(
     np: usize,
 ) {
     const S: usize = 36;
-    let n8 = nf & !7;
+    // 16-column batches share the xk broadcast while keeping each lane's
+    // sequential k accumulation order identical to the scalar path.
     let mut i = 0usize;
-    while i < n8 {
+    while i + 16 <= nf {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < nf {
+            let xk = _mm256_set1_ps(*x.add(k));
+            let col0 = _mm256_loadu_ps(ap.add(k * S + i));
+            let col1 = _mm256_loadu_ps(ap.add(k * S + i + 8));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(col0, xk));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(col1, xk));
+            k += 1;
+        }
+        _mm256_storeu_ps(out.add(i), acc0);
+        _mm256_storeu_ps(out.add(i + 8), acc1);
+        i += 16;
+    }
+    while i + 8 <= nf {
         let mut acc = _mm256_setzero_ps();
         let mut k = 0usize;
         while k < nf {

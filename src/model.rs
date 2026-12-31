@@ -2725,7 +2725,7 @@ fn tile14_pcg_solve<const NF: usize>(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
     const S: usize = 36;
-    let np: usize = (NF + 3) & !3;
+    let np: usize = NF;
     let scale = (1i32 << shift) as f32;
     let mut am = std::mem::MaybeUninit::<[f32; S * S]>::uninit();
     let mut x = [0f32; S];
@@ -2794,6 +2794,79 @@ fn tile14_pcg_solve<const NF: usize>(
             *o0 = s0;
             *o1 = s1;
         }
+        // Each row keeps its original sequential-k f32 accumulation order so
+        // grouped rows share x loads without changing quantized weights.
+        #[inline(always)]
+        unsafe fn rowdot4(
+            row0: *const f32,
+            row1: *const f32,
+            row2: *const f32,
+            row3: *const f32,
+            x: *const f32,
+            n: usize,
+            o0: *mut f32,
+            o1: *mut f32,
+            o2: *mut f32,
+            o3: *mut f32,
+        ) {
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            for k in 0..n {
+                let xk = *x.add(k);
+                s0 += *row0.add(k) * xk;
+                s1 += *row1.add(k) * xk;
+                s2 += *row2.add(k) * xk;
+                s3 += *row3.add(k) * xk;
+            }
+            *o0 = s0;
+            *o1 = s1;
+            *o2 = s2;
+            *o3 = s3;
+        }
+        #[inline(always)]
+        unsafe fn rowdot8(
+            row0: *const f32,
+            row1: *const f32,
+            row2: *const f32,
+            row3: *const f32,
+            row4: *const f32,
+            row5: *const f32,
+            row6: *const f32,
+            row7: *const f32,
+            x: *const f32,
+            n: usize,
+            o: *mut f32,
+        ) {
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            let mut s4 = 0.0f32;
+            let mut s5 = 0.0f32;
+            let mut s6 = 0.0f32;
+            let mut s7 = 0.0f32;
+            for k in 0..n {
+                let xk = *x.add(k);
+                s0 += *row0.add(k) * xk;
+                s1 += *row1.add(k) * xk;
+                s2 += *row2.add(k) * xk;
+                s3 += *row3.add(k) * xk;
+                s4 += *row4.add(k) * xk;
+                s5 += *row5.add(k) * xk;
+                s6 += *row6.add(k) * xk;
+                s7 += *row7.add(k) * xk;
+            }
+            *o.add(0) = s0;
+            *o.add(1) = s1;
+            *o.add(2) = s2;
+            *o.add(3) = s3;
+            *o.add(4) = s4;
+            *o.add(5) = s5;
+            *o.add(6) = s6;
+            *o.add(7) = s7;
+        }
         let matvec = |x: *const f32, out: *mut f32| unsafe {
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
@@ -2801,6 +2874,37 @@ fn tile14_pcg_solve<const NF: usize>(
                 return;
             }
             let mut i = 0usize;
+            while i + 8 <= NF {
+                rowdot8(
+                    ap.add(i * S),
+                    ap.add((i + 1) * S),
+                    ap.add((i + 2) * S),
+                    ap.add((i + 3) * S),
+                    ap.add((i + 4) * S),
+                    ap.add((i + 5) * S),
+                    ap.add((i + 6) * S),
+                    ap.add((i + 7) * S),
+                    x,
+                    np,
+                    out.add(i),
+                );
+                i += 8;
+            }
+            while i + 4 <= NF {
+                rowdot4(
+                    ap.add(i * S),
+                    ap.add((i + 1) * S),
+                    ap.add((i + 2) * S),
+                    ap.add((i + 3) * S),
+                    x,
+                    np,
+                    out.add(i),
+                    out.add(i + 1),
+                    out.add(i + 2),
+                    out.add(i + 3),
+                );
+                i += 4;
+            }
             while i + 2 <= NF {
                 rowdot2(
                     ap.add(i * S),
@@ -2814,11 +2918,6 @@ fn tile14_pcg_solve<const NF: usize>(
             }
             if i < NF {
                 *out.add(i) = rowdot(ap.add(i * S), x, np);
-            }
-            let mut zc = NF;
-            while zc < np {
-                *out.add(zc) = 0.0;
-                zc += 1;
             }
         };
         matvec(xp, app);
