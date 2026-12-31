@@ -2686,20 +2686,6 @@ fn tile14_pcg_solve<const NF: usize>(
             let dst = ap.add(i * S + i);
             let len = NF - i;
             let mut t = 0usize;
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                use std::arch::aarch64::*;
-                while t + 4 <= len {
-                    let vi = vld1q_s32(src.add(t) as *const i32);
-                    let vf = vcvtq_f32_s32(vi);
-                    vst1q_f32(dst.add(t), vf);
-                    *ap.add((i + t) * S + i) = vgetq_lane_f32::<0>(vf);
-                    *ap.add((i + t + 1) * S + i) = vgetq_lane_f32::<1>(vf);
-                    *ap.add((i + t + 2) * S + i) = vgetq_lane_f32::<2>(vf);
-                    *ap.add((i + t + 3) * S + i) = vgetq_lane_f32::<3>(vf);
-                    t += 4;
-                }
-            }
             while t < len {
                 let v = *src.add(t) as f32;
                 *dst.add(t) = v;
@@ -2716,49 +2702,15 @@ fn tile14_pcg_solve<const NF: usize>(
         for i in 0..np {
             let d = if i < NF { *ap.add(i * S + i) } else { 1.0 };
             *zp.add(i) = if d > 1.0 { d } else { 1.0 };
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::*;
-            let ones = vdupq_n_f32(1.0);
-            let mut i = 0usize;
-            while i < np {
-                let vd = vld1q_f32(zp.add(i));
-                vst1q_f32(dp.add(i), vdivq_f32(ones, vd));
-                i += 4;
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        for i in 0..np {
             *dp.add(i) = 1.0 / *zp.add(i);
         }
         #[inline(always)]
         unsafe fn rowdot(row: *const f32, x: *const f32, n: usize) -> f32 {
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let mut a0 = vdupq_n_f32(0.0);
-                let mut a1 = vdupq_n_f32(0.0);
-                let mut k = 0usize;
-                while k + 8 <= n {
-                    a0 = vfmaq_f32(a0, vld1q_f32(row.add(k)), vld1q_f32(x.add(k)));
-                    a1 = vfmaq_f32(a1, vld1q_f32(row.add(k + 4)), vld1q_f32(x.add(k + 4)));
-                    k += 8;
-                }
-                while k + 4 <= n {
-                    a0 = vfmaq_f32(a0, vld1q_f32(row.add(k)), vld1q_f32(x.add(k)));
-                    k += 4;
-                }
-                vaddvq_f32(vaddq_f32(a0, a1))
+            let mut sum = 0.0f32;
+            for k in 0..n {
+                sum += *row.add(k) * *x.add(k);
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let mut sum = 0.0f32;
-                for k in 0..n {
-                    sum += *row.add(k) * *x.add(k);
-                }
-                sum
-            }
+            sum
         }
         #[inline(always)]
         unsafe fn rowdot2(
@@ -2769,44 +2721,15 @@ fn tile14_pcg_solve<const NF: usize>(
             o0: *mut f32,
             o1: *mut f32,
         ) {
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let mut a0 = vdupq_n_f32(0.0);
-                let mut a1 = vdupq_n_f32(0.0);
-                let mut b0 = vdupq_n_f32(0.0);
-                let mut b1 = vdupq_n_f32(0.0);
-                let mut k = 0usize;
-                while k + 8 <= n {
-                    let x0 = vld1q_f32(x.add(k));
-                    let x1 = vld1q_f32(x.add(k + 4));
-                    a0 = vfmaq_f32(a0, vld1q_f32(row0.add(k)), x0);
-                    b0 = vfmaq_f32(b0, vld1q_f32(row1.add(k)), x0);
-                    a1 = vfmaq_f32(a1, vld1q_f32(row0.add(k + 4)), x1);
-                    b1 = vfmaq_f32(b1, vld1q_f32(row1.add(k + 4)), x1);
-                    k += 8;
-                }
-                while k + 4 <= n {
-                    let xv = vld1q_f32(x.add(k));
-                    a0 = vfmaq_f32(a0, vld1q_f32(row0.add(k)), xv);
-                    b0 = vfmaq_f32(b0, vld1q_f32(row1.add(k)), xv);
-                    k += 4;
-                }
-                *o0 = vaddvq_f32(vaddq_f32(a0, a1));
-                *o1 = vaddvq_f32(vaddq_f32(b0, b1));
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            for k in 0..n {
+                let xk = *x.add(k);
+                s0 += *row0.add(k) * xk;
+                s1 += *row1.add(k) * xk;
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let mut s0 = 0.0f32;
-                let mut s1 = 0.0f32;
-                for k in 0..n {
-                    let xk = *x.add(k);
-                    s0 += *row0.add(k) * xk;
-                    s1 += *row1.add(k) * xk;
-                }
-                *o0 = s0;
-                *o1 = s1;
-            }
+            *o0 = s0;
+            *o1 = s1;
         }
         let matvec = |x: *const f32, out: *mut f32| unsafe {
             let mut i = 0usize;
@@ -2848,58 +2771,15 @@ fn tile14_pcg_solve<const NF: usize>(
             if !pap.is_finite() { return false; }
             if pap <= 0.0 { break; }
             let alpha = rz / pap;
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let va = vdupq_n_f32(alpha);
-                let mut i = 0usize;
-                while i < np {
-                    let vx = vld1q_f32(xp.add(i));
-                    let vp = vld1q_f32(pp.add(i));
-                    vst1q_f32(xp.add(i), vfmaq_f32(vx, va, vp));
-                    let vr = vld1q_f32(rp.add(i));
-                    let vap = vld1q_f32(app.add(i));
-                    vst1q_f32(rp.add(i), vfmsq_f32(vr, va, vap));
-                    i += 4;
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
             for i in 0..np {
                 *xp.add(i) += alpha * *pp.add(i);
                 *rp.add(i) -= alpha * *app.add(i);
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let mut i = 0usize;
-                while i < np {
-                    let vr = vld1q_f32(rp.add(i));
-                    let vd = vld1q_f32(dp.add(i));
-                    vst1q_f32(zp.add(i), vmulq_f32(vr, vd));
-                    i += 4;
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            for i in 0..np {
                 *zp.add(i) = *rp.add(i) * *dp.add(i);
             }
             let rz_new = rowdot(rp, zp, np);
             if !rz_new.is_finite() { return false; }
             if rz_new <= 0.0 { break; }
             let beta = rz_new / rz;
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let vb = vdupq_n_f32(beta);
-                let mut i = 0usize;
-                while i < np {
-                    let vz = vld1q_f32(zp.add(i));
-                    let vp = vld1q_f32(pp.add(i));
-                    vst1q_f32(pp.add(i), vfmaq_f32(vz, vb, vp));
-                    i += 4;
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
             for i in 0..np {
                 *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
             }
@@ -5318,6 +5198,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *bases_p.add(32 + $new) = r;
                         *masses_p.add($new) = m;
                         *preds_p.add($new) = p;
+                        if !SMALL {
+                            *preds8_p.add($a) = p as u8;
+                        }
                     }};
                 }
                 if SMALL {
@@ -5715,6 +5598,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 *bases_p.add(40) = r7;
                 *masses_p.add(7) = m7 as u32;
                 *preds_p.add(7) = p7;
+                if INT {
+                    *preds_p.add(8) = self.flat_right2_pred;
+                    *preds_p.add(10) = self.flat_raw_up;
+                }
+                *preds_p.add(9) = self.flat_left_pred;
             }
         }
     }
@@ -7886,13 +7774,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 && BP < 8
                 && (SMALL || ext);
             let _ = cached_rm;
-            let rm_maps = if SMALL {
-                6usize
-            } else if ext {
-                11usize
-            } else {
-                8usize
-            };
+            let rm_maps = if SMALL { 6usize } else { 8usize };
             unsafe {
                 let rm_base_l = self as *const Self as *const usize;
                 let preds_p = self.flat_rm_preds.as_ptr();
@@ -8597,6 +8479,39 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 rm_scalar_pvals!();
+                // Static predictor-confidence features shared with the
+                // AArch64 path (the freed large lanes 15/17 and the small
+                // lane 7). Keep this in the generic RM block so AVX2 and
+                // scalar x86 paths feed identical values to the mixer.
+                unsafe {
+                if SMALL {
+                    if bitpos >= 2 {
+                        let idx = ((bitpos as usize) << 9)
+                            + (self.flat_tile_pred as i32 - res_mid + 256) as usize;
+                        self.inputs[7] =
+                            *RESID_FEAT_TBL_SMALL.as_ptr().add(idx) as i32;
+                    }
+                } else if ext {
+                    let (f_right, f_raw) = if bitpos >= 4 {
+                        let base = (bitpos as usize) << 9;
+                        let feat_tbl = RESID_FEAT_TBL.as_ptr();
+                        (
+                            *feat_tbl.add(
+                                base + (self.flat_rm_preds8[8] as i32 - res_mid + 256)
+                                    as usize,
+                            ) as i32,
+                            *feat_tbl.add(
+                                base + (self.flat_rm_preds8[10] as i32 - res_mid + 256)
+                                    as usize,
+                            ) as i32,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    self.inputs[15] = f_raw;
+                    self.inputs[17] = f_right;
+                }
+                }
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -9678,7 +9593,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         }
                     } else {
-                        let rm_maps = if SMALL { 6usize } else if ext { 11usize } else { 8usize };
+                        let rm_maps = if SMALL { 6usize } else { 8usize };
                         let cache = &mut *rm_cache;
                         for a in 0..rm_maps {
                             let upper = *cache.upper.get_unchecked(a) as u32;
@@ -9692,7 +9607,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     #[cfg(not(target_arch = "x86_64"))]
                     {
-                        let rm_maps = if SMALL { 6usize } else if ext { 11usize } else { 8usize };
+                        let rm_maps = if SMALL { 6usize } else { 8usize };
                         let cache = &mut *rm_cache;
                         for a in 0..rm_maps {
                             let upper = *cache.upper.get_unchecked(a) as u32;
@@ -9719,7 +9634,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             bit,
                         );
                     } else if ext {
-                        crate::x86simd::rm_mass_update::<11>(
+                        crate::x86simd::rm_mass_update::<8>(
                             self.flat_rm_mass.as_mut_ptr(),
                             self.flat_rm_upper.as_ptr(),
                             bit,
@@ -9732,7 +9647,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         );
                     }
                 } else {
-                    let rm_maps = if SMALL { 6usize } else if ext { 11usize } else { 8usize };
+                    let rm_maps = if SMALL { 6usize } else { 8usize };
                     for a in 0..rm_maps {
                         let upper = *self.flat_rm_upper.get_unchecked(a) as u32;
                         let old = *self.flat_rm_mass.get_unchecked(a);
@@ -9745,7 +9660,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                    let rm_maps = if SMALL { 6usize } else if ext { 11usize } else { 8usize };
+                    let rm_maps = if SMALL { 6usize } else { 8usize };
                     for a in 0..rm_maps {
                         let upper = *self.flat_rm_upper.get_unchecked(a) as u32;
                         let old = *self.flat_rm_mass.get_unchecked(a);
