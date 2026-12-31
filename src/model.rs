@@ -3484,27 +3484,15 @@ pub(crate) unsafe fn flat_rm_large_update<const EXT: bool>(
     let (p4, p5) = load_row_pair!(rows, "288");
     x = vld1q_lane_u16::<4>(p4.add(vgetq_lane_u8::<8>(sb) as usize), x);
     x = vld1q_lane_u16::<5>(p5.add(vgetq_lane_u8::<10>(sb) as usize), x);
-    let (p7, p8) = load_row_pair!(rows, "312");
+    let (p6, p7) = load_row_pair!(rows, "312");
+    x = vld1q_lane_u16::<6>(p6.add(vgetq_lane_u8::<12>(sb) as usize), x);
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u8::<14>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = vbslq_u16(mask, cache.r, cache.l);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
-
-    let s_new = vaddq_s16(cache.s_hi, vd);
-    let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
-    let negmask = vcltzq_s16(s_new);
-    let mut x = vdupq_n_u16(0);
-    let (p9, p10) = load_row_pair!(rows, "328");
-    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u8::<0>(sb) as usize), x);
-    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u8::<2>(sb) as usize), x);
-    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u8::<4>(sb) as usize), x);
-    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
-    let r_new = select_vec_u16(mask, cache.r_hi, cache.l_hi);
-    cache.s_hi = s_new;
-    cache.l_hi = x;
-    cache.r_hi = r_new;
+    let _ = EXT;
 }
 
 /// Fused small-profile RM update: advance the interval state first with the
@@ -3609,27 +3597,14 @@ pub(crate) unsafe fn flat_rm_large_advance(
     let idx5 = vgetq_lane_u8::<10>(sb) as usize;
     x = vld1q_lane_u16::<4>(p4.add(idx4), x);
     x = vld1q_lane_u16::<5>(p5.add(idx5), x);
-    let (p7, p8) = load_row_pair!(rows, "312");
+    let (p6, p7) = load_row_pair!(rows, "312");
+    x = vld1q_lane_u16::<6>(p6.add(vgetq_lane_u8::<12>(sb) as usize), x);
     x = vld1q_lane_u16::<7>(p7.add(vgetq_lane_u8::<14>(sb) as usize), x);
     let x = vaddq_u16(x, vandq_u16(negmask, cache.r0));
     let r_new = select_vec_u16(mask, cache.r, cache.l);
     cache.s = s_new;
     cache.l = x;
     cache.r = r_new;
-
-    let s_new = vaddq_s16(cache.s_hi, vd);
-    let sb = vreinterpretq_u8_u16(vreinterpretq_u16_s16(s_new));
-    let negmask = vcltzq_s16(s_new);
-    let mut x = vdupq_n_u16(0);
-    let (p9, p10) = load_row_pair!(rows, "328");
-    x = vld1q_lane_u16::<0>(p8.add(vgetq_lane_u8::<0>(sb) as usize), x);
-    x = vld1q_lane_u16::<1>(p9.add(vgetq_lane_u8::<2>(sb) as usize), x);
-    x = vld1q_lane_u16::<2>(p10.add(vgetq_lane_u8::<4>(sb) as usize), x);
-    let x = vaddq_u16(x, vandq_u16(negmask, cache.r0_hi));
-    let r_new = select_vec_u16(mask, cache.r_hi, cache.l_hi);
-    cache.s_hi = s_new;
-    cache.l_hi = x;
-    cache.r_hi = r_new;
 }
 
 /// Per-byte context indices carried in locals across the fused bit steps.
@@ -5407,8 +5382,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_pair!(0, 0, 0, 1, 1, 2048, "256", 0, "0");
                 rm_pair!(2, 2, 4096, 3, 3, 6144, "272", 2, "2");
                 rm_pair!(4, 4, 8192, 5, 5, 10240, "288", 4, "4");
-                rm_pair_tail!(7, 7, 14336, 8, 8, 15360, "312", 7);
-                rm_pair_tail!(9, 9, 17408, 10, 10, 19456, "328", 9);
+                // Keep map 9 (left2) in lane 6 and map 7 (tile) in lane 7:
+                // both rows fit in the single upper_lo vector.
+                rm_pair_tail!(9, 9, 17408, 7, 7, 14336, "312", 6);
                 // flat_tile_pred, flat_right2_pred, flat_left2_pred and
                 // flat_raw_up are contiguous u8 fields; copy all four map
                 // predictions for maps 7..=10 in one unaligned word move.
@@ -5421,6 +5397,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         packed,
                     );
                 }
+                *preds_p.add(6) = self.flat_left2_pred;
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -5438,10 +5415,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup!(3, 3, 6144);
                 rm_setup!(4, 4, 8192);
                 rm_setup!(5, 5, 10240);
-                rm_setup!(7, 7, 14336);
-                rm_setup!(8, 8, 15360);
-                rm_setup!(9, 9, 17408);
-                rm_setup!(10, 10, 19456);
+                let (r9, m9, p9) = rm_calc!(9, 17408);
+                *bases_p.add(39) = r9;
+                *masses_p.add(6) = m9 as u32;
+                *preds_p.add(6) = p9;
+                let (r7, m7, p7) = rm_calc!(7, 14336);
+                *bases_p.add(40) = r7;
+                *masses_p.add(7) = m7 as u32;
+                *preds_p.add(7) = p7;
             }
         }
     }
@@ -7695,6 +7676,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *upper_p.add($a) = upper as u16;
                     }};
                 }
+                #[cfg(not(target_arch = "aarch64"))]
+                macro_rules! rm_upper_lane_at {
+                    ($put:expr, $row_a:expr, $pred_a:expr) => {{
+                        let pbyte = *preds8_p.add($pred_a) as i32;
+                        let start = ((mid - pbyte) as usize) & 255;
+                        let row = *rm_base_l.add(32 + $row_a) as *const u16;
+                        let end = start + half;
+                        let s = *row.add(start) as u32;
+                        let upper = if end < 256 {
+                            s.wrapping_sub(*row.add(end) as u32) & 0xffff
+                        } else {
+                            s.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32,
+                            )
+                                .wrapping_sub(*row.add(end - 256) as u32)
+                                & 0xffff
+                        };
+                        *upper_p.add($put) = upper as u16;
+                    }};
+                }
                 // Derive all RM quantiser start indices with NEON subtract/mask
                 // and feed the scalar per-map row loads.
                 macro_rules! rm_upper_from_start {
@@ -7718,6 +7719,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         }
                         rm_upper_put_small!($a, upper);
+                    }};
+                }
+                macro_rules! rm_upper_from_start_lane {
+                    ($put:expr, $row_a:expr, $start:expr) => {{
+                        let start = $start;
+                        let row = *rm_base_l.add(32 + $row_a) as *const u16;
+                        let end = start + half;
+                        let s = *row.add(start);
+                        let e = *row.add(end & 255);
+                        let mut upper = s.wrapping_sub(e);
+                        #[cfg(not(target_arch = "aarch64"))]
+                        if end >= 256 {
+                            upper = upper.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
+                            );
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        if BP >= 8 && end >= 256 {
+                            upper = upper.wrapping_add(
+                                (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
+                            );
+                        }
+                        rm_upper_put_small!($put, upper);
                     }};
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -7849,15 +7873,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let v128 = vdupq_n_u16(128);
                             let vzero = vdupq_n_u16(0);
                             let preds_lo = vmovl_u8(vget_low_u8(preds_v));
-                            let preds_hi = vmovl_high_u8(preds_v);
                             let s_lo = vsubq_u16(v128, preds_lo);
-                            let s_hi = vsubq_u16(v128, preds_hi);
                             let idx_lo = vreinterpretq_u8_u16(s_lo);
-                            let idx_hi = vreinterpretq_u8_u16(s_hi);
                             let mut la = vdupq_n_u16(0);
                             let mut ra = vdupq_n_u16(0);
-                            let mut la2 = vdupq_n_u16(0);
-                            let mut ra2 = vdupq_n_u16(0);
                             macro_rules! load_map {
                                 ($la_v:ident, $ra_v:ident, $idx_v:ident, $lane:literal, $b_lane:literal, $row:expr) => {{
                                     let idx =
@@ -7870,37 +7889,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let (rp0, rp1) = load_row_pair!(rm_base_l, "256");
                             let (rp2, rp3) = load_row_pair!(rm_base_l, "272");
                             let (rp4, rp5) = load_row_pair!(rm_base_l, "288");
-                            let (rp7, rp8) = load_row_pair!(rm_base_l, "312");
-                            let (rp9, rp10) = load_row_pair!(rm_base_l, "328");
+                            let (rp_m9, rp_m7) = load_row_pair!(rm_base_l, "312");
                             load_map!(la, ra, idx_lo, 0, 0, rp0);
                             load_map!(la, ra, idx_lo, 1, 2, rp1);
                             load_map!(la, ra, idx_lo, 2, 4, rp2);
                             load_map!(la, ra, idx_lo, 3, 6, rp3);
                             load_map!(la, ra, idx_lo, 4, 8, rp4);
                             load_map!(la, ra, idx_lo, 5, 10, rp5);
-                            load_map!(la, ra, idx_lo, 7, 14, rp7);
-                            load_map!(la2, ra2, idx_hi, 0, 0, rp8);
-                            load_map!(la2, ra2, idx_hi, 1, 2, rp9);
-                            load_map!(la2, ra2, idx_hi, 2, 4, rp10);
+                            // Lane 6 carries map 9 (left2); map 7 stays in
+                            // lane 7, so the whole RM state fits upper_lo.
+                            load_map!(la, ra, idx_lo, 6, 12, rp_m9);
+                            load_map!(la, ra, idx_lo, 7, 14, rp_m7);
                             let r0_lo = rm_cache.r0v_lo;
-                            let r0_hi = rm_cache.r0v_hi;
                             let neg_lo = vcltzq_s16(vreinterpretq_s16_u16(s_lo));
-                            let neg_hi = vcltzq_s16(vreinterpretq_s16_u16(s_hi));
                             let zero_lo = vceqq_u16(preds_lo, vzero);
-                            let zero_hi = vceqq_u16(preds_hi, vzero);
                             rm_cache.s = vreinterpretq_s16_u16(s_lo);
                             rm_cache.l = vaddq_u16(la, vandq_u16(r0_lo, neg_lo));
                             rm_cache.r = vsubq_u16(ra, vandq_u16(r0_lo, zero_lo));
                             rm_cache.r0 = r0_lo;
-                            rm_cache.s_hi = vreinterpretq_s16_u16(s_hi);
-                            rm_cache.l_hi = vaddq_u16(la2, vandq_u16(r0_hi, neg_hi));
-                            rm_cache.r_hi = vsubq_u16(ra2, vandq_u16(r0_hi, zero_hi));
-                            rm_cache.r0_hi = r0_hi;
                             upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
-                            upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
                         } else {
                             upper_lo = vsubq_u16(rm_cache.l, rm_cache.r);
-                            upper_hi = vsubq_u16(rm_cache.l_hi, rm_cache.r_hi);
                         }
                         if FUSED && BP < 7 {
                             flat_rm_large_advance(
@@ -7919,10 +7928,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
-                        rm_upper_lane!(7);
-                        rm_upper_lane!(8);
-                        rm_upper_lane!(9);
-                        rm_upper_lane!(10);
+                        rm_upper_lane_at!(6, 7, 6);
+                        rm_upper_lane_at!(7, 8, 7);
                     }
                 } else if ext {
                     #[cfg(target_arch = "aarch64")]
@@ -7936,10 +7943,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_from_start!(3, vgetq_lane_u8::<3>(starts) as usize);
                         rm_upper_from_start!(4, vgetq_lane_u8::<4>(starts) as usize);
                         rm_upper_from_start!(5, vgetq_lane_u8::<5>(starts) as usize);
-                        rm_upper_from_start!(7, vgetq_lane_u8::<7>(starts) as usize);
-                        rm_upper_from_start!(8, vgetq_lane_u8::<8>(starts) as usize);
-                        rm_upper_from_start!(9, vgetq_lane_u8::<9>(starts) as usize);
-                        rm_upper_from_start!(10, vgetq_lane_u8::<10>(starts) as usize);
+                        rm_upper_from_start_lane!(6, 7, vgetq_lane_u8::<6>(starts) as usize);
+                        rm_upper_from_start_lane!(7, 8, vgetq_lane_u8::<7>(starts) as usize);
                         rm_apply_r0_large!(starts);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
@@ -7950,10 +7955,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         rm_upper_lane!(3);
                         rm_upper_lane!(4);
                         rm_upper_lane!(5);
-                        rm_upper_lane!(7);
-                        rm_upper_lane!(8);
-                        rm_upper_lane!(9);
-                        rm_upper_lane!(10);
+                        rm_upper_lane_at!(6, 7, 6);
+                        rm_upper_lane_at!(7, 8, 7);
                     }
                 } else {
                     #[cfg(target_arch = "aarch64")]
@@ -8005,7 +8008,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 );
                 if CACHED && !SMALL {
                     rm_cache.upper_lo = upper_lo;
-                    rm_cache.upper_hi = upper_hi;
                 }
                 #[cfg(target_arch = "aarch64")]
                 let (m0, m1) = if CACHED && SMALL {
@@ -8101,6 +8103,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let p13 = st!(vgetq_lane_s32::<0>(p1i));
                         let p14 = st!(vgetq_lane_s32::<3>(p1i));
                         let p6 = st!(vgetq_lane_s32::<1>(p1i));
+                        // Map 9 now shares the single RM probability vector;
+                        // maps 8 and 10 (right2/raw_up) are folded out.
+                        let p_map9 = st!(vgetq_lane_s32::<2>(p1i));
                         #[cfg(target_arch = "aarch64")]
                         {
                             if CACHED {
@@ -8115,6 +8120,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 store_pair_w!(inp, "52", p13 as u32, p14 as u32);
                                 *inp.add(6) = p6;
                             }
+                            *inp.add(16) = p_map9;
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         {
@@ -8125,69 +8131,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *inp.add(13) = p13;
                             *inp.add(14) = p14;
                             *inp.add(6) = p6;
-                        }
-                    }
-                    if ext {
-                        let off = 8usize;
-                        let u2 = vmovl_u16(vget_low_u16(upper_hi));
-
-                        #[cfg(target_arch = "aarch64")]
-                        let m2 = if CACHED || (FUSED && SMALL) {
-                            rm_cache.mass[2]
-                        } else {
-                            vld1q_u32(self.flat_rm_mass.as_ptr().add(off))
-                        };
-                        #[cfg(not(target_arch = "aarch64"))]
-                        let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(off));
-                        let n2 = vcvtq_f32_u32(vaddq_u32(vshlq_n_u32::<12>(u2), qbias));
-                        let d2 = vcvtq_f32_u32(vaddq_u32(m2, one_u));
-                        let p2i = vcvtq_s32_f32(vdivq_f32(n2, d2));
-                        let p17 = st!(vgetq_lane_s32::<0>(p2i));
-                        let p16 = st!(vgetq_lane_s32::<1>(p2i));
-                        let p18 = st!(vgetq_lane_s32::<2>(p2i));
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            store_pair_w!(inp, "64", p16 as u32, p17 as u32);
-                            if CACHED {
-                                *inp.add(6) = p18;
-                            } else {
-                                *inp.add(15) = p18;
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            *inp.add(17) = p17;
-                            *inp.add(16) = p16;
-                            *inp.add(15) = p18;
-                        }
-                        if FUSED && BP < 7 {
-                            let n2b = vbslq_u32(mask, u2, vsubq_u32(m2, u2));
-                            #[cfg(target_arch = "aarch64")]
-                            if SMALL {
-                                rm_cache.mass[2] = n2b;
-                            } else {
-                                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
-                            {
-                                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(off), n2b);
-                            }
-                        }
-                    } else {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            store_pair_w!(inp, "64", 0u32, 0u32);
-                            if CACHED {
-                                *inp.add(6) = 0;
-                            } else {
-                                *inp.add(15) = 0;
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            *inp.add(16) = 0;
-                            *inp.add(17) = 0;
-                            *inp.add(15) = 0;
+                            *inp.add(16) = p_map9;
                         }
                     }
                 }
@@ -8213,13 +8157,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             {
                 macro_rules! rm_scalar_pvals {
                     () => {{
-                        let rm_maps = if SMALL {
-                            6usize
-                        } else if ext {
-                            11usize
-                        } else {
-                            8usize
-                        };
+                        let rm_maps = if SMALL { 6usize } else { 8usize };
                         let mut pvals = [0i32; 16];
                         for a in 0..rm_maps {
                             let (mass, upper) = if CACHED {
@@ -8249,10 +8187,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 }
                                 if ext {
                                     *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
-                                    *self.inputs.get_unchecked_mut(16) = st!(pvals[9]);
-                                    *self.inputs.get_unchecked_mut(17) = st!(pvals[8]);
-                                    *self.inputs.get_unchecked_mut(15) = st!(pvals[10]);
+                                    *self.inputs.get_unchecked_mut(16) = st!(pvals[6]);
                                     *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
+                                    *self.inputs.get_unchecked_mut(15) = 0;
+                                    *self.inputs.get_unchecked_mut(17) = 0;
                                 } else {
                                     *self.inputs.get_unchecked_mut(14) = 0;
                                     *self.inputs.get_unchecked_mut(16) = 0;
@@ -10442,7 +10380,6 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 let (b2, b3) = load_row_pair!(bases, "272");
                 let (b4, b5) = load_row_pair!(bases, "288");
                 let (b7, b8) = load_row_pair!(bases, "312");
-                let (b9, b10) = load_row_pair!(bases, "328");
                 macro_rules! rm_upd_ext_row {
                     ($row:expr, $a:expr) => {{
                         unsafe {
@@ -10460,10 +10397,8 @@ pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bo
                 rm_upd_ext_row!(b3, 3);
                 rm_upd_ext_row!(b4, 4);
                 rm_upd_ext_row!(b5, 5);
-                rm_upd_ext_row!(b7, 7);
-                rm_upd_ext_row!(b8, 8);
-                rm_upd_ext_row!(b9, 9);
-                rm_upd_ext_row!(b10, 10);
+                rm_upd_ext_row!(b7, 9);
+                rm_upd_ext_row!(b8, 7);
             } else {
                 for a in 0..upd_maps {
                     unsafe {
