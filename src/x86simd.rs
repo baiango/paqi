@@ -73,8 +73,8 @@ unsafe fn reduce4(acc: __m256i) -> __m128i {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn commit4(acc: __m256i, dst: *mut i32, tot: *mut i32) {
-    let new = reduce4(acc);
+unsafe fn commit4(acc: __m256i, dst: *mut i32, tot: *mut i32, vw: i32) {
+    let new = _mm_mullo_epi32(reduce4(acc), _mm_set1_epi32(vw));
     let o = _mm_loadu_si128(dst as *const __m128i);
     let t = _mm_loadu_si128(tot as *const __m128i);
     let nt = _mm_sub_epi32(_mm_add_epi32(t, new), o);
@@ -85,9 +85,9 @@ unsafe fn commit4(acc: __m256i, dst: *mut i32, tot: *mut i32) {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn commit_partial(acc: __m256i, dst: *mut i32, tot: *mut i32, valid: usize) {
+unsafe fn commit_partial(acc: __m256i, dst: *mut i32, tot: *mut i32, valid: usize, vw: i32) {
     if valid == 4 {
-        commit4(acc, dst, tot);
+        commit4(acc, dst, tot, vw);
         return;
     }
     let mut tmp = [0i32; 4];
@@ -95,7 +95,7 @@ unsafe fn commit_partial(acc: __m256i, dst: *mut i32, tot: *mut i32, valid: usiz
     let mut k = 0usize;
     while k < valid {
         let old = *dst.add(k);
-        let v = tmp[k];
+        let v = tmp[k].wrapping_mul(vw);
         *dst.add(k) = v;
         *tot.add(k) = (*tot.add(k)).wrapping_add(v).wrapping_sub(old);
         k += 1;
@@ -115,8 +115,10 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
+    small: bool,
 ) {
     const BLOCK: usize = 36 * 4;
+    let vw = crate::model::tile14_activity_weight(ts, n, small);
     let ga_off = crate::model::TILE14_GA_OFF.as_ptr();
     let ng = (n + 3) >> 2;
 
@@ -137,7 +139,7 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                     acc = _mm256_add_epi32(acc, _mm256_madd_epi16(fi, x));
                     g += 1;
                 }
-                commit4(acc, row_a.add(off_a + col), tot_a.add(off_a + col));
+                commit4(acc, row_a.add(off_a + col), tot_a.add(off_a + col), vw);
                 col += 4;
             }
             if col < rem {
@@ -157,6 +159,7 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                     row_a.add(off_a + col),
                     tot_a.add(off_a + col),
                     valid,
+                    vw,
                 );
             }
         }};
@@ -179,7 +182,7 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                     acc = _mm256_add_epi32(acc, _mm256_madd_epi16(fa, x));
                     g += 1;
                 }
-                commit4(acc, row_a.add(off_a), tot_a.add(off_a));
+                commit4(acc, row_a.add(off_a), tot_a.add(off_a), vw);
             }
             let rem = NF - b;
             let mut col = 0usize;
@@ -200,8 +203,8 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                     acc_b = _mm256_add_epi32(acc_b, q);
                     g += 1;
                 }
-                commit4(acc_a, row_a.add(off_a + 4 + col), tot_a.add(off_a + 4 + col));
-                commit4(acc_b, row_a.add(off_b + col), tot_a.add(off_b + col));
+                commit4(acc_a, row_a.add(off_a + 4 + col), tot_a.add(off_a + 4 + col), vw);
+                commit4(acc_b, row_a.add(off_b + col), tot_a.add(off_b + col), vw);
                 col += 4;
             }
             if col < rem {
@@ -227,12 +230,14 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                     row_a.add(off_a + 4 + col),
                     tot_a.add(off_a + 4 + col),
                     valid,
+                    vw,
                 );
                 commit_partial(
                     acc_b,
                     row_a.add(off_b + col),
                     tot_a.add(off_b + col),
                     valid,
+                    vw,
                 );
             }
         }};
@@ -250,7 +255,7 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(t, x));
             g += 1;
         }
-        commit_partial(acc, row_b.add(j), tot_b.add(j), valid);
+        commit_partial(acc, row_b.add(j), tot_b.add(j), valid, vw);
         j += 4;
     }
 
@@ -293,7 +298,9 @@ mod tests {
         feats: &[i8],
         ts: &[i8],
         n: usize,
+        small: bool,
     ) {
+        let vw = unsafe { crate::model::tile14_activity_weight(ts.as_ptr(), n, small) };
         let ng = (n + 3) >> 2;
         for j in 0..NF {
             let mut acc = 0i32;
@@ -306,6 +313,7 @@ mod tests {
                     );
                 }
             }
+            let acc = acc.wrapping_mul(vw);
             let old = row_b[j];
             row_b[j] = acc;
             tot_b[j] = tot_b[j].wrapping_add(acc).wrapping_sub(old);
@@ -324,6 +332,7 @@ mod tests {
                     }
                 }
                 let idx = off + j - i;
+                let acc = acc.wrapping_mul(vw);
                 let old = row_a[idx];
                 row_a[idx] = acc;
                 tot_a[idx] = tot_a[idx].wrapping_add(acc).wrapping_sub(old);
@@ -374,7 +383,7 @@ mod tests {
             let mut b1 = b0.clone();
             let mut ta1 = ta0.clone();
             let mut tb1 = tb0.clone();
-            scalar_flush::<NF>(&mut a0, &mut b0, &mut ta0, &mut tb0, &feats, &ts, n);
+            scalar_flush::<NF>(&mut a0, &mut b0, &mut ta0, &mut tb0, &feats, &ts, n, true);
             unsafe {
                 tile14_flush::<NF>(
                     a1.as_mut_ptr(),
@@ -384,6 +393,7 @@ mod tests {
                     feats.as_ptr(),
                     ts.as_ptr(),
                     n,
+                    true,
                 );
             }
             assert_eq!(a0, a1, "row_a NF={NF} n={n}");

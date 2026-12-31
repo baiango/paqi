@@ -2042,6 +2042,26 @@ unsafe fn tile14_sdot(
     r
 }
 
+/// Per-row activity weight for tile normal-equation history.
+///
+/// Rows with low target-residual energy are upweighted and high-energy rows
+/// are downweighted, in powers of two around the unit weight 4. The scale 4
+/// is matched by scaling the solver ridge by 4.
+#[inline(always)]
+pub(crate) unsafe fn tile14_activity_weight(ts: *const i8, n: usize, small: bool) -> i32 {
+    let (t, step) = if small { (11i32, 2i32) } else { (14i32, 4i32) };
+    let mut e = 0i32;
+    let mut q = 0usize;
+    while q < n {
+        let v = *ts.add(q) as i32;
+        e += v * v;
+        q += 1;
+    }
+    let bits = if e == 0 { 0 } else { 32 - e.leading_zeros() as i32 };
+    let sh = ((t - bits).div_euclid(step)).clamp(-2, 1);
+    if sh >= 0 { 4 << sh } else { 4 >> (-sh) }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 unsafe fn flat_tile14_flush<const NF: usize>(
@@ -2052,6 +2072,7 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
+    small: bool,
 ) {
     use std::arch::aarch64::*;
     let ng = (n + 3) >> 2;
@@ -2068,8 +2089,8 @@ unsafe fn flat_tile14_flush<const NF: usize>(
         p
     };
     macro_rules! commit_row {
-        ($dst:expr, $tot:expr, $off:expr, $v:expr) => {{
-            let v = $v;
+        ($dst:expr, $tot:expr, $off:expr, $v:expr, $w:expr) => {{
+            let v = vmulq_n_s32($v, $w);
             let o = vld1q_s32($dst.add($off));
             let t = vld1q_s32($tot.add($off));
             vst1q_s32($tot.add($off), vsubq_s32(vaddq_s32(t, v), o));
@@ -2077,9 +2098,9 @@ unsafe fn flat_tile14_flush<const NF: usize>(
         }};
     }
     macro_rules! commit_pair {
-        ($dst:expr, $tot:expr, $off:expr, $v0:expr, $v1:expr) => {{
-            let v0 = $v0;
-            let v1 = $v1;
+        ($dst:expr, $tot:expr, $off:expr, $v0:expr, $v1:expr, $w:expr) => {{
+            let v0 = vmulq_n_s32($v0, $w);
+            let v1 = vmulq_n_s32($v1, $w);
             let o0 = vld1q_s32($dst.add($off));
             let o1 = vld1q_s32($dst.add($off + 4));
             let t0 = vld1q_s32($tot.add($off));
@@ -2093,29 +2114,29 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     macro_rules! commit8 {
         ($dst:expr, $tot:expr, $vecs:expr,
          $v0:expr, $v1:expr, $v2:expr, $v3:expr,
-         $v4:expr, $v5:expr, $v6:expr, $v7:expr) => {{
-            if $vecs > 1 { commit_pair!($dst, $tot, 0, $v0, $v1); }
-            else { commit_row!($dst, $tot, 0, $v0); }
+         $v4:expr, $v5:expr, $v6:expr, $v7:expr, $w:expr) => {{
+            if $vecs > 1 { commit_pair!($dst, $tot, 0, $v0, $v1, $w); }
+            else { commit_row!($dst, $tot, 0, $v0, $w); }
             if $vecs > 2 {
-                if $vecs > 3 { commit_pair!($dst, $tot, 8, $v2, $v3); }
-                else { commit_row!($dst, $tot, 8, $v2); }
+                if $vecs > 3 { commit_pair!($dst, $tot, 8, $v2, $v3, $w); }
+                else { commit_row!($dst, $tot, 8, $v2, $w); }
             }
             if $vecs > 4 {
-                if $vecs > 5 { commit_pair!($dst, $tot, 16, $v4, $v5); }
-                else { commit_row!($dst, $tot, 16, $v4); }
+                if $vecs > 5 { commit_pair!($dst, $tot, 16, $v4, $v5, $w); }
+                else { commit_row!($dst, $tot, 16, $v4, $w); }
             }
             if $vecs > 6 {
-                if $vecs > 7 { commit_pair!($dst, $tot, 24, $v6, $v7); }
-                else { commit_row!($dst, $tot, 24, $v6); }
+                if $vecs > 7 { commit_pair!($dst, $tot, 24, $v6, $v7, $w); }
+                else { commit_row!($dst, $tot, 24, $v6, $w); }
             }
         }};
     }
     macro_rules! commit9 {
         ($dst:expr, $tot:expr, $vecs:expr,
          $v0:expr, $v1:expr, $v2:expr, $v3:expr,
-         $v4:expr, $v5:expr, $v6:expr, $v7:expr, $v8:expr) => {{
-            commit8!($dst, $tot, $vecs, $v0, $v1, $v2, $v3, $v4, $v5, $v6, $v7);
-            if $vecs > 8 { commit_row!($dst, $tot, 32, $v8); }
+         $v4:expr, $v5:expr, $v6:expr, $v7:expr, $v8:expr, $w:expr) => {{
+            commit8!($dst, $tot, $vecs, $v0, $v1, $v2, $v3, $v4, $v5, $v6, $v7, $w);
+            if $vecs > 8 { commit_row!($dst, $tot, 32, $v8, $w); }
         }};
     }
     let bvecs = (NF + 3) / 4;
@@ -2142,7 +2163,8 @@ unsafe fn flat_tile14_flush<const NF: usize>(
         if bvecs > 7 { b7 = tile14_sdot(b7, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(112) as *const i32))); }
         if bvecs > 8 { b8 = tile14_sdot(b8, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(128) as *const i32))); }
     }
-    commit9!(bp, tbp, bvecs, b0, b1, b2, b3, b4, b5, b6, b7, b8);
+    let vw = tile14_activity_weight(ts, n, small);
+    commit9!(bp, tbp, bvecs, b0, b1, b2, b3, b4, b5, b6, b7, b8, vw);
     let gp = row_a;
     macro_rules! flush_row {
         ($i:literal, $off:literal) => {{
@@ -2176,7 +2198,7 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                     if vecs > 8 { a8 = tile14_sdot(a8, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(128) as *const i32))); }
                 }
                 let tr = tap.add($off);
-                commit9!(rp, tr, vecs, a0, a1, a2, a3, a4, a5, a6, a7, a8);
+                commit9!(rp, tr, vecs, a0, a1, a2, a3, a4, a5, a6, a7, a8, vw);
             }
         }};
     }
@@ -2259,8 +2281,8 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                 }
                 let ti = tap.add($oi);
                 let tj = tap.add($oj);
-                commit9!(rpi, ti, vi, a0, a1, a2, a3, a4, a5, a6, a7, a8);
-                commit8!(rpj, tj, vj, b0, b1, b2, b3, b4, b5, b6, b7);
+                commit9!(rpi, ti, vi, a0, a1, a2, a3, a4, a5, a6, a7, a8, vw);
+                commit8!(rpj, tj, vj, b0, b1, b2, b3, b4, b5, b6, b7, vw);
             } else if NF > $i {
                 flush_row!($i, $oi);
             }
@@ -2297,14 +2319,16 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
+    small: bool,
 ) {
     #[cfg(target_arch = "x86_64")]
     if crate::x86simd::has_avx2() {
         crate::x86simd::tile14_flush::<NF>(
-            row_a, row_b, tot_a, tot_b, feats, ts, n,
+            row_a, row_b, tot_a, tot_b, feats, ts, n, small,
         );
         return;
     }
+    let vw = tile14_activity_weight(ts, n, small);
     let ng = (n + 3) >> 2;
     for j in 0..NF {
         let mut acc = 0i32;
@@ -2317,6 +2341,7 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                 acc = acc.wrapping_add(f.wrapping_mul(t));
             }
         }
+        let acc = acc.wrapping_mul(vw);
         let old = *row_b.add(j);
         *row_b.add(j) = acc;
         *tot_b.add(j) = (*tot_b.add(j)).wrapping_add(acc).wrapping_sub(old);
@@ -2334,6 +2359,7 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                 }
             }
             let idx = off + j - i;
+            let acc = acc.wrapping_mul(vw);
             let old = *row_a.add(idx);
             *row_a.add(idx) = acc;
             *tot_a.add(idx) = (*tot_a.add(idx)).wrapping_add(acc).wrapping_sub(old);
@@ -4513,7 +4539,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let right = if pool_nb && tx + 1 < ncols { Some(slot + 3) } else { None };
         let mut aug = std::mem::MaybeUninit::<[i32; TILE14_GA_LEN]>::uninit();
         let mut rhs = std::mem::MaybeUninit::<[i32; TILE14_MAXF]>::uninit();
-        let ridge = if SMALL {
+        let ridge = 4 * if SMALL {
             if ci == 1 { 3i32 } else { 40i32 }
         } else {
             match ci { 0 => 14, 1 => 21, _ => 20 }
@@ -4995,24 +5021,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tot_b = tot_b_base.add(sb);
                 match slot % 3 {
                     0 => flat_tile14_flush::<24>(
-                        row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                        row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
                     ),
                     1 => if large_flush {
                         flat_tile14_flush::<26>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
                         )
                     } else {
                         flat_tile14_flush::<24>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
                         )
                     },
                     _ => if large_flush {
                         flat_tile14_flush::<35>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
                         )
                     } else {
                         flat_tile14_flush::<32>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
                         )
                     },
                 }
