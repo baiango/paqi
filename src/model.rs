@@ -1733,25 +1733,89 @@ unsafe fn tile14_sdot(
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 unsafe fn flat_tile14_flush<const NF: usize>(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
+    row_a: *mut i32,
+    row_b: *mut i32,
+    tot_a: *mut i32,
+    tot_b: *mut i32,
     feats: *const i8,
     ts: *const i8,
     n: usize,
 ) {
     use std::arch::aarch64::*;
     let ng = (n + 3) >> 2;
-    let bp = row_b.as_mut_ptr();
+    let bp = row_b;
+    let tap = tot_a;
+    let tbp = tot_b;
+    let zrow = {
+        let mut p = TILE14_ZERO.as_ptr();
+        core::arch::asm!(
+            "/* {p} */",
+            p = inout(reg) p,
+            options(nomem, nostack, preserves_flags)
+        );
+        p
+    };
+    macro_rules! commit_row {
+        ($dst:expr, $tot:expr, $off:expr, $v:expr) => {{
+            let v = $v;
+            let o = vld1q_s32($dst.add($off));
+            let t = vld1q_s32($tot.add($off));
+            vst1q_s32($tot.add($off), vsubq_s32(vaddq_s32(t, v), o));
+            vst1q_s32($dst.add($off), v);
+        }};
+    }
+    macro_rules! commit_pair {
+        ($dst:expr, $tot:expr, $off:expr, $v0:expr, $v1:expr) => {{
+            let v0 = $v0;
+            let v1 = $v1;
+            let o0 = vld1q_s32($dst.add($off));
+            let o1 = vld1q_s32($dst.add($off + 4));
+            let t0 = vld1q_s32($tot.add($off));
+            let t1 = vld1q_s32($tot.add($off + 4));
+            vst1q_s32($tot.add($off), vsubq_s32(vaddq_s32(t0, v0), o0));
+            vst1q_s32($tot.add($off + 4), vsubq_s32(vaddq_s32(t1, v1), o1));
+            vst1q_s32($dst.add($off), v0);
+            vst1q_s32($dst.add($off + 4), v1);
+        }};
+    }
+    macro_rules! commit8 {
+        ($dst:expr, $tot:expr, $vecs:expr,
+         $v0:expr, $v1:expr, $v2:expr, $v3:expr,
+         $v4:expr, $v5:expr, $v6:expr, $v7:expr) => {{
+            if $vecs > 1 { commit_pair!($dst, $tot, 0, $v0, $v1); }
+            else { commit_row!($dst, $tot, 0, $v0); }
+            if $vecs > 2 {
+                if $vecs > 3 { commit_pair!($dst, $tot, 8, $v2, $v3); }
+                else { commit_row!($dst, $tot, 8, $v2); }
+            }
+            if $vecs > 4 {
+                if $vecs > 5 { commit_pair!($dst, $tot, 16, $v4, $v5); }
+                else { commit_row!($dst, $tot, 16, $v4); }
+            }
+            if $vecs > 6 {
+                if $vecs > 7 { commit_pair!($dst, $tot, 24, $v6, $v7); }
+                else { commit_row!($dst, $tot, 24, $v6); }
+            }
+        }};
+    }
+    macro_rules! commit9 {
+        ($dst:expr, $tot:expr, $vecs:expr,
+         $v0:expr, $v1:expr, $v2:expr, $v3:expr,
+         $v4:expr, $v5:expr, $v6:expr, $v7:expr, $v8:expr) => {{
+            commit8!($dst, $tot, $vecs, $v0, $v1, $v2, $v3, $v4, $v5, $v6, $v7);
+            if $vecs > 8 { commit_row!($dst, $tot, 32, $v8); }
+        }};
+    }
     let bvecs = (NF + 3) / 4;
-    let mut b0 = vld1q_s32(bp);
-    let mut b1 = if bvecs > 1 { vld1q_s32(bp.add(4)) } else { vdupq_n_s32(0) };
-    let mut b2 = if bvecs > 2 { vld1q_s32(bp.add(8)) } else { vdupq_n_s32(0) };
-    let mut b3 = if bvecs > 3 { vld1q_s32(bp.add(12)) } else { vdupq_n_s32(0) };
-    let mut b4 = if bvecs > 4 { vld1q_s32(bp.add(16)) } else { vdupq_n_s32(0) };
-    let mut b5 = if bvecs > 5 { vld1q_s32(bp.add(20)) } else { vdupq_n_s32(0) };
-    let mut b6 = if bvecs > 6 { vld1q_s32(bp.add(24)) } else { vdupq_n_s32(0) };
-    let mut b7 = if bvecs > 7 { vld1q_s32(bp.add(28)) } else { vdupq_n_s32(0) };
-    let mut b8 = if bvecs > 8 { vld1q_s32(bp.add(32)) } else { vdupq_n_s32(0) };
+    let mut b0 = vld1q_s32(zrow);
+    let mut b1 = if bvecs > 1 { vld1q_s32(zrow.add(4)) } else { vdupq_n_s32(0) };
+    let mut b2 = if bvecs > 2 { vld1q_s32(zrow.add(8)) } else { vdupq_n_s32(0) };
+    let mut b3 = if bvecs > 3 { vld1q_s32(zrow.add(12)) } else { vdupq_n_s32(0) };
+    let mut b4 = if bvecs > 4 { vld1q_s32(zrow.add(16)) } else { vdupq_n_s32(0) };
+    let mut b5 = if bvecs > 5 { vld1q_s32(zrow.add(20)) } else { vdupq_n_s32(0) };
+    let mut b6 = if bvecs > 6 { vld1q_s32(zrow.add(24)) } else { vdupq_n_s32(0) };
+    let mut b7 = if bvecs > 7 { vld1q_s32(zrow.add(28)) } else { vdupq_n_s32(0) };
+    let mut b8 = if bvecs > 8 { vld1q_s32(zrow.add(32)) } else { vdupq_n_s32(0) };
     for g in 0..ng {
         let block = feats.add(g * (TILE14_B_LEN * 4));
         let tw = vld1q_dup_u32(ts.add(g * 4) as *const u32);
@@ -1766,30 +1830,23 @@ unsafe fn flat_tile14_flush<const NF: usize>(
         if bvecs > 7 { b7 = tile14_sdot(b7, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(112) as *const i32))); }
         if bvecs > 8 { b8 = tile14_sdot(b8, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(128) as *const i32))); }
     }
-    vst1q_s32(bp, b0);
-    if bvecs > 1 { vst1q_s32(bp.add(4), b1); }
-    if bvecs > 2 { vst1q_s32(bp.add(8), b2); }
-    if bvecs > 3 { vst1q_s32(bp.add(12), b3); }
-    if bvecs > 4 { vst1q_s32(bp.add(16), b4); }
-    if bvecs > 5 { vst1q_s32(bp.add(20), b5); }
-    if bvecs > 6 { vst1q_s32(bp.add(24), b6); }
-    if bvecs > 7 { vst1q_s32(bp.add(28), b7); }
-    if bvecs > 8 { vst1q_s32(bp.add(32), b8); }
-    let gp = row_a.as_mut_ptr();
+    commit9!(bp, tbp, bvecs, b0, b1, b2, b3, b4, b5, b6, b7, b8);
+    let gp = row_a;
     macro_rules! flush_row {
         ($i:literal, $off:literal) => {{
             if NF > $i {
                 let vecs = (NF - $i + 3) / 4;
                 let rp = gp.add($off);
-                let mut a0 = vld1q_s32(rp);
-                let mut a1 = if vecs > 1 { vld1q_s32(rp.add(4)) } else { vdupq_n_s32(0) };
-                let mut a2 = if vecs > 2 { vld1q_s32(rp.add(8)) } else { vdupq_n_s32(0) };
-                let mut a3 = if vecs > 3 { vld1q_s32(rp.add(12)) } else { vdupq_n_s32(0) };
-                let mut a4 = if vecs > 4 { vld1q_s32(rp.add(16)) } else { vdupq_n_s32(0) };
-                let mut a5 = if vecs > 5 { vld1q_s32(rp.add(20)) } else { vdupq_n_s32(0) };
-                let mut a6 = if vecs > 6 { vld1q_s32(rp.add(24)) } else { vdupq_n_s32(0) };
-                let mut a7 = if vecs > 7 { vld1q_s32(rp.add(28)) } else { vdupq_n_s32(0) };
-                let mut a8 = if vecs > 8 { vld1q_s32(rp.add(32)) } else { vdupq_n_s32(0) };
+                let zp = zrow.add($off);
+                let mut a0 = vld1q_s32(zp);
+                let mut a1 = if vecs > 1 { vld1q_s32(zp.add(4)) } else { vdupq_n_s32(0) };
+                let mut a2 = if vecs > 2 { vld1q_s32(zp.add(8)) } else { vdupq_n_s32(0) };
+                let mut a3 = if vecs > 3 { vld1q_s32(zp.add(12)) } else { vdupq_n_s32(0) };
+                let mut a4 = if vecs > 4 { vld1q_s32(zp.add(16)) } else { vdupq_n_s32(0) };
+                let mut a5 = if vecs > 5 { vld1q_s32(zp.add(20)) } else { vdupq_n_s32(0) };
+                let mut a6 = if vecs > 6 { vld1q_s32(zp.add(24)) } else { vdupq_n_s32(0) };
+                let mut a7 = if vecs > 7 { vld1q_s32(zp.add(28)) } else { vdupq_n_s32(0) };
+                let mut a8 = if vecs > 8 { vld1q_s32(zp.add(32)) } else { vdupq_n_s32(0) };
                 for g in 0..ng {
                     let fi = feats
                         .add(g * (TILE14_B_LEN * 4))
@@ -1806,15 +1863,8 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                     if vecs > 7 { a7 = tile14_sdot(a7, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(112) as *const i32))); }
                     if vecs > 8 { a8 = tile14_sdot(a8, va, vreinterpretq_s8_s32(vld1q_s32(fi.add(128) as *const i32))); }
                 }
-                vst1q_s32(rp, a0);
-                if vecs > 1 { vst1q_s32(rp.add(4), a1); }
-                if vecs > 2 { vst1q_s32(rp.add(8), a2); }
-                if vecs > 3 { vst1q_s32(rp.add(12), a3); }
-                if vecs > 4 { vst1q_s32(rp.add(16), a4); }
-                if vecs > 5 { vst1q_s32(rp.add(20), a5); }
-                if vecs > 6 { vst1q_s32(rp.add(24), a6); }
-                if vecs > 7 { vst1q_s32(rp.add(28), a7); }
-                if vecs > 8 { vst1q_s32(rp.add(32), a8); }
+                let tr = tap.add($off);
+                commit9!(rp, tr, vecs, a0, a1, a2, a3, a4, a5, a6, a7, a8);
             }
         }};
     }
@@ -1824,24 +1874,26 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                 let vi = (NF - $i + 3) / 4;
                 let vj = (NF - $j + 3) / 4;
                 let rpi = gp.add($oi);
-                let mut a0 = vld1q_s32(rpi);
-                let mut a1 = if vi > 1 { vld1q_s32(rpi.add(4)) } else { vdupq_n_s32(0) };
-                let mut a2 = if vi > 2 { vld1q_s32(rpi.add(8)) } else { vdupq_n_s32(0) };
-                let mut a3 = if vi > 3 { vld1q_s32(rpi.add(12)) } else { vdupq_n_s32(0) };
-                let mut a4 = if vi > 4 { vld1q_s32(rpi.add(16)) } else { vdupq_n_s32(0) };
-                let mut a5 = if vi > 5 { vld1q_s32(rpi.add(20)) } else { vdupq_n_s32(0) };
-                let mut a6 = if vi > 6 { vld1q_s32(rpi.add(24)) } else { vdupq_n_s32(0) };
-                let mut a7 = if vi > 7 { vld1q_s32(rpi.add(28)) } else { vdupq_n_s32(0) };
-                let mut a8 = if vi > 8 { vld1q_s32(rpi.add(32)) } else { vdupq_n_s32(0) };
+                let zpi = zrow.add($oi);
+                let mut a0 = vld1q_s32(zpi);
+                let mut a1 = if vi > 1 { vld1q_s32(zpi.add(4)) } else { vdupq_n_s32(0) };
+                let mut a2 = if vi > 2 { vld1q_s32(zpi.add(8)) } else { vdupq_n_s32(0) };
+                let mut a3 = if vi > 3 { vld1q_s32(zpi.add(12)) } else { vdupq_n_s32(0) };
+                let mut a4 = if vi > 4 { vld1q_s32(zpi.add(16)) } else { vdupq_n_s32(0) };
+                let mut a5 = if vi > 5 { vld1q_s32(zpi.add(20)) } else { vdupq_n_s32(0) };
+                let mut a6 = if vi > 6 { vld1q_s32(zpi.add(24)) } else { vdupq_n_s32(0) };
+                let mut a7 = if vi > 7 { vld1q_s32(zpi.add(28)) } else { vdupq_n_s32(0) };
+                let mut a8 = if vi > 8 { vld1q_s32(zpi.add(32)) } else { vdupq_n_s32(0) };
                 let rpj = gp.add($oj);
-                let mut b0 = vld1q_s32(rpj);
-                let mut b1 = if vj > 1 { vld1q_s32(rpj.add(4)) } else { vdupq_n_s32(0) };
-                let mut b2 = if vj > 2 { vld1q_s32(rpj.add(8)) } else { vdupq_n_s32(0) };
-                let mut b3 = if vj > 3 { vld1q_s32(rpj.add(12)) } else { vdupq_n_s32(0) };
-                let mut b4 = if vj > 4 { vld1q_s32(rpj.add(16)) } else { vdupq_n_s32(0) };
-                let mut b5 = if vj > 5 { vld1q_s32(rpj.add(20)) } else { vdupq_n_s32(0) };
-                let mut b6 = if vj > 6 { vld1q_s32(rpj.add(24)) } else { vdupq_n_s32(0) };
-                let mut b7 = if vj > 7 { vld1q_s32(rpj.add(28)) } else { vdupq_n_s32(0) };
+                let zpj = zrow.add($oj);
+                let mut b0 = vld1q_s32(zpj);
+                let mut b1 = if vj > 1 { vld1q_s32(zpj.add(4)) } else { vdupq_n_s32(0) };
+                let mut b2 = if vj > 2 { vld1q_s32(zpj.add(8)) } else { vdupq_n_s32(0) };
+                let mut b3 = if vj > 3 { vld1q_s32(zpj.add(12)) } else { vdupq_n_s32(0) };
+                let mut b4 = if vj > 4 { vld1q_s32(zpj.add(16)) } else { vdupq_n_s32(0) };
+                let mut b5 = if vj > 5 { vld1q_s32(zpj.add(20)) } else { vdupq_n_s32(0) };
+                let mut b6 = if vj > 6 { vld1q_s32(zpj.add(24)) } else { vdupq_n_s32(0) };
+                let mut b7 = if vj > 7 { vld1q_s32(zpj.add(28)) } else { vdupq_n_s32(0) };
                 for g in 0..ng {
                     let fi = feats
                         .add(g * (TILE14_B_LEN * 4))
@@ -1893,23 +1945,10 @@ unsafe fn flat_tile14_flush<const NF: usize>(
                         b7 = tile14_sdot(b7, vaj, w);
                     }
                 }
-                vst1q_s32(rpi, a0);
-                if vi > 1 { vst1q_s32(rpi.add(4), a1); }
-                if vi > 2 { vst1q_s32(rpi.add(8), a2); }
-                if vi > 3 { vst1q_s32(rpi.add(12), a3); }
-                if vi > 4 { vst1q_s32(rpi.add(16), a4); }
-                if vi > 5 { vst1q_s32(rpi.add(20), a5); }
-                if vi > 6 { vst1q_s32(rpi.add(24), a6); }
-                if vi > 7 { vst1q_s32(rpi.add(28), a7); }
-                if vi > 8 { vst1q_s32(rpi.add(32), a8); }
-                vst1q_s32(rpj, b0);
-                if vj > 1 { vst1q_s32(rpj.add(4), b1); }
-                if vj > 2 { vst1q_s32(rpj.add(8), b2); }
-                if vj > 3 { vst1q_s32(rpj.add(12), b3); }
-                if vj > 4 { vst1q_s32(rpj.add(16), b4); }
-                if vj > 5 { vst1q_s32(rpj.add(20), b5); }
-                if vj > 6 { vst1q_s32(rpj.add(24), b6); }
-                if vj > 7 { vst1q_s32(rpj.add(28), b7); }
+                let ti = tap.add($oi);
+                let tj = tap.add($oj);
+                commit9!(rpi, ti, vi, a0, a1, a2, a3, a4, a5, a6, a7, a8);
+                commit8!(rpj, tj, vj, b0, b1, b2, b3, b4, b5, b6, b7);
             } else if NF > $i {
                 flush_row!($i, $oi);
             }
@@ -1939,101 +1978,46 @@ unsafe fn flat_tile14_flush<const NF: usize>(
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(never)]
 unsafe fn flat_tile14_flush<const NF: usize>(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
+    row_a: *mut i32,
+    row_b: *mut i32,
+    tot_a: *mut i32,
+    tot_b: *mut i32,
     feats: *const i8,
     ts: *const i8,
     n: usize,
 ) {
     let ng = (n + 3) >> 2;
-    for g in 0..ng {
-        let base = g * (TILE14_B_LEN * 4);
-        let tbase = g * 4;
-        for j in 0..NF {
-            let mut acc = 0i32;
+    for j in 0..NF {
+        let mut acc = 0i32;
+        for g in 0..ng {
+            let base = g * (TILE14_B_LEN * 4);
+            let tbase = g * 4;
             for q in 0..4 {
                 let f = *feats.add(base + j * 4 + q) as i32;
                 let t = *ts.add(tbase + q) as i32;
                 acc = acc.wrapping_add(f.wrapping_mul(t));
             }
-            row_b[j] = row_b[j].wrapping_add(acc);
         }
-        for i in 0..NF {
-            let off = TILE14_GA_OFF[i];
-            for j in i..NF {
-                let mut acc = 0i32;
+        let old = *row_b.add(j);
+        *row_b.add(j) = acc;
+        *tot_b.add(j) = (*tot_b.add(j)).wrapping_add(acc).wrapping_sub(old);
+    }
+    for i in 0..NF {
+        let off = TILE14_GA_OFF[i];
+        for j in i..NF {
+            let mut acc = 0i32;
+            for g in 0..ng {
+                let base = g * (TILE14_B_LEN * 4);
                 for q in 0..4 {
                     let fi = *feats.add(base + i * 4 + q) as i32;
                     let fj = *feats.add(base + j * 4 + q) as i32;
                     acc = acc.wrapping_add(fi.wrapping_mul(fj));
                 }
-                let idx = off + j - i;
-                row_a[idx] = row_a[idx].wrapping_add(acc);
             }
-        }
-    }
-}
-
-
-fn tile14_roll_only<const NF: usize>(
-    row_a: &mut [i32; TILE14_GA_LEN],
-    row_b: &mut [i32; TILE14_B_LEN],
-    tot_a: &mut [i32; TILE14_GA_LEN],
-    tot_b: &mut [i32; TILE14_B_LEN],
-    ring_a: &mut [i32],
-    ring_b: &mut [i32],
-) {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let zero = vdupq_n_s32(0);
-        let rap = row_a.as_mut_ptr();
-        let tap = tot_a.as_mut_ptr();
-        let rga = ring_a.as_mut_ptr();
-        for i in 0..NF {
-            let off = *TILE14_GA_OFF.get_unchecked(i);
-            for c in 0..((NF - i + 3) / 4) {
-                let idx = off + c * 4;
-                let v = vld1q_s32(rap.add(idx));
-                let tot = vld1q_s32(tap.add(idx));
-                let old = vld1q_s32(rga.add(idx));
-                let nt = vsubq_s32(vaddq_s32(tot, v), old);
-                vst1q_s32(tap.add(idx), nt);
-                vst1q_s32(rga.add(idx), v);
-                vst1q_s32(rap.add(idx), zero);
-            }
-        }
-        let rbp = row_b.as_mut_ptr();
-        let tbp = tot_b.as_mut_ptr();
-        let rgb = ring_b.as_mut_ptr();
-        for c in 0..((NF + 3) / 4) {
-            let idx = c * 4;
-            let v = vld1q_s32(rbp.add(idx));
-            let tot = vld1q_s32(tbp.add(idx));
-            let old = vld1q_s32(rgb.add(idx));
-            let nt = vsubq_s32(vaddq_s32(tot, v), old);
-            vst1q_s32(tbp.add(idx), nt);
-            vst1q_s32(rgb.add(idx), v);
-            vst1q_s32(rbp.add(idx), zero);
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for i in 0..NF {
-            let off = TILE14_GA_OFF[i];
-            for j in i..NF {
-                let k = off + j - i;
-                let v = row_a[k];
-                let old = ring_a[k];
-                tot_a[k] = tot_a[k].wrapping_add(v).wrapping_sub(old);
-                ring_a[k] = v;
-                row_a[k] = 0;
-            }
-            let v = row_b[i];
-            let old = ring_b[i];
-            tot_b[i] = tot_b[i].wrapping_add(v).wrapping_sub(old);
-            ring_b[i] = v;
-            row_b[i] = 0;
+            let idx = off + j - i;
+            let old = *row_a.add(idx);
+            *row_a.add(idx) = acc;
+            *tot_a.add(idx) = (*tot_a.add(idx)).wrapping_add(acc).wrapping_sub(old);
         }
     }
 }
@@ -3391,8 +3375,6 @@ pub struct Model<
     tile14_w: Vec<i16>,
     tile14_tot_a: Vec<[i32; TILE14_GA_LEN]>,
     tile14_tot_b: Vec<[i32; TILE14_B_LEN]>,
-    tile14_row_a: Vec<[i32; TILE14_GA_LEN]>,
-    tile14_row_b: Vec<[i32; TILE14_B_LEN]>,
     tile14_ring_a: Vec<i32>,
     tile14_ring_b: Vec<i32>,
     tile14_cur_t: i32,
@@ -3664,8 +3646,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_w: Vec::new(),
             tile14_tot_a: Vec::new(),
             tile14_tot_b: Vec::new(),
-            tile14_row_a: Vec::new(),
-            tile14_row_b: Vec::new(),
             tile14_ring_a: Vec::new(),
             tile14_ring_b: Vec::new(),
             tile14_cur_t: 0,
@@ -3907,8 +3887,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tile14_w = vec![0i16; slots * TILE14_B_LEN];
         self.tile14_tot_a = vec![[0i32; TILE14_GA_LEN]; slots];
         self.tile14_tot_b = vec![[0i32; TILE14_B_LEN]; slots];
-        self.tile14_row_a = vec![[0i32; TILE14_GA_LEN]; slots];
-        self.tile14_row_b = vec![[0i32; TILE14_B_LEN]; slots];
         self.tile14_ring_a = vec![0i32; self.fit_rows * slots * TILE14_GA_LEN];
         self.tile14_ring_b = vec![0i32; self.fit_rows * slots * TILE14_B_LEN];
         // Keep 64 bytes of tail padding for the final 16-byte feature chunk load.
@@ -4289,12 +4267,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             for b in self.tile14_tot_b.iter_mut() {
                 b.fill(0);
             }
-            for a in self.tile14_row_a.iter_mut() {
-                a.fill(0);
-            }
-            for b in self.tile14_row_b.iter_mut() {
-                b.fill(0);
-            }
             self.tile14_ring_a.fill(0);
             self.tile14_ring_b.fill(0);
             for slot in 0..slots {
@@ -4313,73 +4285,56 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let large_flush = !SMALL;
-        for slot in 0..slots {
-            let cnt = self.tile14_row_cnt[slot] as usize;
-            if cnt > 0 {
-                let feats = unsafe {
-                    self.tile14_feat_buf
-                        .as_ptr()
-                        .add(slot * TILE14_STRIDE * TILE14_B_LEN)
-                };
-                let ts = unsafe {
-                    self.tile14_t_buf.as_ptr().add(slot * TILE14_STRIDE)
-                };
-                let row_a = &mut self.tile14_row_a[slot];
-                let row_b = &mut self.tile14_row_b[slot];
+        let (ring_base_a, ring_base_b) = unsafe {
+            let ring_idx = (y - 1) % self.fit_rows;
+            let slots_a = slots * TILE14_GA_LEN;
+            let slots_b = slots * TILE14_B_LEN;
+            let ring_base_a = ring_idx * slots_a;
+            let ring_base_b = ring_idx * slots_b;
+            let ring_a_ptr = self.tile14_ring_a.as_mut_ptr();
+            let ring_b_ptr = self.tile14_ring_b.as_mut_ptr();
+            let tot_a_base = self.tile14_tot_a.as_mut_ptr() as *mut i32;
+            let tot_b_base = self.tile14_tot_b.as_mut_ptr() as *mut i32;
+            let feat_base = self.tile14_feat_buf.as_ptr();
+            let t_base = self.tile14_t_buf.as_ptr();
+            let row_cnt_ptr = self.tile14_row_cnt.as_mut_ptr();
+            for slot in 0..slots {
+                let cnt = *row_cnt_ptr.add(slot) as usize;
+                let feats = feat_base.add(slot * TILE14_STRIDE * TILE14_B_LEN);
+                let ts = t_base.add(slot * TILE14_STRIDE);
+                let sa = slot * TILE14_GA_LEN;
+                let sb = slot * TILE14_B_LEN;
+                let row_a = ring_a_ptr.add(ring_base_a + sa);
+                let row_b = ring_b_ptr.add(ring_base_b + sb);
+                let tot_a = tot_a_base.add(sa);
+                let tot_b = tot_b_base.add(sb);
                 match slot % 3 {
-                    0 => unsafe { flat_tile14_flush::<24>(row_a, row_b, feats, ts, cnt) },
+                    0 => flat_tile14_flush::<24>(
+                        row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                    ),
                     1 => if large_flush {
-                        unsafe { flat_tile14_flush::<26>(row_a, row_b, feats, ts, cnt) }
+                        flat_tile14_flush::<26>(
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                        )
                     } else {
-                        unsafe { flat_tile14_flush::<24>(row_a, row_b, feats, ts, cnt) }
+                        flat_tile14_flush::<24>(
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                        )
                     },
                     _ => if large_flush {
-                        unsafe { flat_tile14_flush::<35>(row_a, row_b, feats, ts, cnt) }
+                        flat_tile14_flush::<35>(
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                        )
                     } else {
-                        unsafe { flat_tile14_flush::<32>(row_a, row_b, feats, ts, cnt) }
+                        flat_tile14_flush::<32>(
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt,
+                        )
                     },
                 }
-                self.tile14_row_cnt[slot] = 0;
+                *row_cnt_ptr.add(slot) = 0;
             }
-        }
-        let prev = y - 1;
-        let ring_idx = prev % self.fit_rows;
-        let ring_base_a = ring_idx * slots * TILE14_GA_LEN;
-        let ring_base_b = ring_idx * slots * TILE14_B_LEN;
-        let large = !SMALL;
-        for slot in 0..slots {
-            let off_a = ring_base_a + slot * TILE14_GA_LEN;
-            let off_b = ring_base_b + slot * TILE14_B_LEN;
-            let row_a = &mut self.tile14_row_a[slot];
-            let row_b = &mut self.tile14_row_b[slot];
-            let tot_a = &mut self.tile14_tot_a[slot];
-            let tot_b = &mut self.tile14_tot_b[slot];
-            let ring_a = &mut self.tile14_ring_a[off_a..off_a + TILE14_GA_LEN];
-            let ring_b = &mut self.tile14_ring_b[off_b..off_b + TILE14_B_LEN];
-            match slot % 3 {
-                0 => tile14_roll_only::<24>(
-                    row_a, row_b, tot_a, tot_b, ring_a, ring_b,
-                ),
-                1 => if large {
-                    tile14_roll_only::<26>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
-                    )
-                } else {
-                    tile14_roll_only::<24>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
-                    )
-                },
-                _ => if large {
-                    tile14_roll_only::<35>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
-                    )
-                } else {
-                    tile14_roll_only::<32>(
-                        row_a, row_b, tot_a, tot_b, ring_a, ring_b,
-                    )
-                },
-            }
-        }
+            (ring_base_a, ring_base_b)
+        };
         if SMALL {
             for slot in 0..slots {
                 let ci = slot % 3;
