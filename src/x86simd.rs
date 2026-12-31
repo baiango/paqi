@@ -569,6 +569,7 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
     pa: *mut i32,
     pb: *mut i32,
     pout: *mut i32,
+    pout_pred: *mut i32,
     inputs: *const i32,
     ext: *const i32,
     bit: u32,
@@ -599,17 +600,19 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
         let e2 = *ext.add(2) as i32;
         let logits = _mm_setr_epi32(l0, l1, e0, e1);
         let wout = _mm_loadu_si128(pout as *const __m128i);
-        let dot = dot_i64_4(wout, logits) + (*pout.add(4) as i64) * (e2 as i64);
+        let qout = _mm_loadu_si128(pout_pred as *const __m128i);
+        let wsum = _mm_add_epi32(wout, qout);
+        let w4v = *pout.add(4);
+        let q4v = *pout_pred.add(4);
+        let dot = dot_i64_4(wsum, logits) + ((w4v + q4v) as i64) * (e2 as i64);
         p = squash_ptr(squash, (dot >> 16) as i32);
         let err = target - p;
-        update_row4_i32(
-            pout,
-            logits,
-            _mm_set1_epi32(err),
-            _mm_setzero_si128(),
-            13,
-        );
-        *pout.add(4) += (err * e2) >> 13;
+        let verr = _mm_set1_epi32(err);
+        update_row4_i32(pout, logits, verr, _mm_setzero_si128(), 13);
+        update_row4_i32(pout_pred, logits, verr, _mm_set1_epi32(1 << 13), 14);
+        let p4 = err * e2;
+        *pout.add(4) = w4v + (p4 >> 13);
+        *pout_pred.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
     }
     let va = _mm256_set1_epi32(target - pra);
     let vb = _mm256_set1_epi32(target - prb);
@@ -626,6 +629,7 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
     pa: *mut i32,
     pb: *mut i32,
     pout: *mut i32,
+    pout_pred: *mut i32,
     inputs: *const i32,
     ext: *const i32,
     squash: *const i16,
@@ -650,18 +654,20 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
         let e2 = *ext.add(2) as i32;
         let logits = _mm_setr_epi32(l0, l1, e0, e1);
         let wout = _mm_loadu_si128(pout as *const __m128i);
-        let dot = dot_i64_4(wout, logits) + (*pout.add(4) as i64) * (e2 as i64);
+        let qout = _mm_loadu_si128(pout_pred as *const __m128i);
+        let wsum = _mm_add_epi32(wout, qout);
+        let w4v = *pout.add(4);
+        let q4v = *pout_pred.add(4);
+        let dot = dot_i64_4(wsum, logits) + ((w4v + q4v) as i64) * (e2 as i64);
         let p = squash_ptr(squash, (dot >> 16) as i32);
         bit = (*dec).decode_raw(p as u32);
         let err = bit as i32 * 4096 - p;
-        update_row4_i32(
-            pout,
-            logits,
-            _mm_set1_epi32(err),
-            _mm_setzero_si128(),
-            13,
-        );
-        *pout.add(4) += (err * e2) >> 13;
+        let verr = _mm_set1_epi32(err);
+        update_row4_i32(pout, logits, verr, _mm_setzero_si128(), 13);
+        update_row4_i32(pout_pred, logits, verr, _mm_set1_epi32(1 << 13), 14);
+        let p4 = err * e2;
+        *pout.add(4) = w4v + (p4 >> 13);
+        *pout_pred.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
     } else {
         let dot = (*pout as i64) * (l0 as i64) + (*pout.add(1) as i64) * (l1 as i64);
         let p = squash_ptr(squash, (dot >> 16) as i32);
@@ -925,6 +931,7 @@ mod mixer_tests {
                 let mut pa = [0i32; 8];
                 let mut pb = [0i32; 8];
                 let mut pout = [0i32; 5];
+                let mut pout_pred = [0i32; 5];
                 for v in pa.iter_mut() {
                     *v = rng(&mut seed) / 256;
                 }
@@ -940,7 +947,7 @@ mod mixer_tests {
                 }
                 let ext = [rng(&mut seed) / 2048, rng(&mut seed) / 2048, rng(&mut seed) / 2048];
                 let bit = ((rng(&mut seed) >> 4) & 1) as u32;
-                let (mut sa, mut sb, mut so) = (pa, pb, pout);
+                let (mut sa, mut sb, mut so, mut sq) = (pa, pb, pout, pout_pred);
                 let mut dota = 0i64;
                 let mut dotb = 0i64;
                 for i in 0..8 {
@@ -962,12 +969,14 @@ mod mixer_tests {
                     let logits = [l0, l1, ext[0], ext[1], ext[2]];
                     let mut dot = 0i64;
                     for i in 0..5 {
-                        dot += so[i] as i64 * logits[i] as i64;
+                        dot += (so[i] + sq[i]) as i64 * logits[i] as i64;
                     }
                     let p = squash_scalar(squash, (dot >> 16) as i32);
                     let err = bit as i32 * 4096 - p;
                     for i in 0..5 {
-                        so[i] += (err * logits[i]) >> 13;
+                        let x = logits[i];
+                        so[i] += (err * x) >> 13;
+                        sq[i] += (err * x + (1 << 13)) >> 14;
                     }
                     p
                 };
@@ -984,6 +993,7 @@ mod mixer_tests {
                             pa.as_mut_ptr(),
                             pb.as_mut_ptr(),
                             pout.as_mut_ptr(),
+                            pout_pred.as_mut_ptr(),
                             inputs.as_ptr(),
                             ext.as_ptr(),
                             bit,
@@ -997,6 +1007,7 @@ mod mixer_tests {
                             pa.as_mut_ptr(),
                             pb.as_mut_ptr(),
                             pout.as_mut_ptr(),
+                            pout_pred.as_mut_ptr(),
                             inputs.as_ptr(),
                             ext.as_ptr(),
                             bit,
@@ -1009,6 +1020,7 @@ mod mixer_tests {
                 assert_eq!(sa, pa);
                 assert_eq!(sb, pb);
                 assert_eq!(so, pout);
+                assert_eq!(sq, pout_pred);
             }
         }
     }
@@ -1026,6 +1038,7 @@ mod mixer_tests {
             let mut pa = [0i32; 8];
             let mut pb = [0i32; 8];
             let mut pout = [0i32; 5];
+            let mut pout_pred = [0i32; 5];
             for v in pa.iter_mut() {
                 *v = rng(&mut seed) / 256;
             }
@@ -1043,6 +1056,7 @@ mod mixer_tests {
             let mut pa2 = pa;
             let mut pb2 = pb;
             let mut pout2 = pout;
+            let mut pout_pred2 = pout_pred;
             let mut da = crate::arith::Decoder::new(&data);
             let mut db = crate::arith::Decoder::new(&data);
             for _ in 0..200 {
@@ -1061,13 +1075,15 @@ mod mixer_tests {
                     let logits = [l0, l1, ext[0], ext[1], ext[2]];
                     let mut dot = 0i64;
                     for i in 0..5 {
-                        dot += pout[i] as i64 * logits[i] as i64;
+                        dot += (pout[i] + pout_pred[i]) as i64 * logits[i] as i64;
                     }
                     let p = squash_scalar(squash, (dot >> 16) as i32);
                     let bit = da.decode_raw(p as u32);
                     let err = bit as i32 * 4096 - p;
                     for i in 0..5 {
-                        pout[i] += (err * logits[i]) >> 13;
+                        let x = logits[i];
+                        pout[i] += (err * x) >> 13;
+                        pout_pred[i] += (err * x + (1 << 13)) >> 14;
                     }
                     bit
                 } else {
@@ -1092,6 +1108,7 @@ mod mixer_tests {
                             pa2.as_mut_ptr(),
                             pb2.as_mut_ptr(),
                             pout2.as_mut_ptr(),
+                            pout_pred2.as_mut_ptr(),
                             inputs.as_ptr(),
                             ext.as_ptr(),
                             squash.as_ptr(),
@@ -1105,6 +1122,7 @@ mod mixer_tests {
                             pa2.as_mut_ptr(),
                             pb2.as_mut_ptr(),
                             pout2.as_mut_ptr(),
+                            pout_pred2.as_mut_ptr(),
                             inputs.as_ptr(),
                             ext.as_ptr(),
                             squash.as_ptr(),
@@ -1117,6 +1135,7 @@ mod mixer_tests {
                 assert_eq!(pa, pa2);
                 assert_eq!(pb, pb2);
                 assert_eq!(pout, pout2);
+                assert_eq!(pout_pred, pout_pred2);
                 // Feed the same weights forward to exercise the next decoder state.
                 // Both decoders advance identically when probabilities match.
                 db.renorm();

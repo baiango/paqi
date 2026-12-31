@@ -707,6 +707,7 @@ impl Mixer {
         pa: *mut i32,
         pb: *mut i32,
         pout: *mut i32,
+        pout_pred: *mut i32,
         inputs: &[i32],
         ext_logits: &[i32; 3],
         stretch: &'static [i16; 4097],
@@ -759,9 +760,13 @@ impl Mixer {
                 xout = vsetq_lane_s32::<2>(ext_logits[0], xout);
                 xout = vsetq_lane_s32::<3>(ext_logits[1], xout);
                 let wout = vld1q_s32(pout);
-                let acc = dot4_n32_wide(wout, xout);
+                let qout = vld1q_s32(pout_pred);
+                let wsum = vaddq_s32(wout, qout);
+                let w4v = *pout.add(4);
+                let q4v = *pout_pred.add(4);
+                let acc = dot4_n32_wide(wsum, xout);
                 let dot = vaddvq_s64(acc)
-                    + (*pout.add(4) as i64) * (ext_logits[2] as i64);
+                    + ((w4v + q4v) as i64) * (ext_logits[2] as i64);
                 let p = squash_centered(squash_ctr, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
@@ -772,11 +777,12 @@ impl Mixer {
                 }
                 let err = bit as i32 * 4096 - p;
                 let verr = vdupq_n_s32(err);
-                vst1q_s32(
-                    pout,
-                    vsraq_n_s32::<13>(wout, vmulq_s32(verr, xout)),
-                );
-                *pout.add(4) += (err * ext_logits[2]) >> 13;
+                let d = vmulq_s32(verr, xout);
+                vst1q_s32(pout, vsraq_n_s32::<13>(wout, d));
+                vst1q_s32(pout_pred, vrsraq_n_s32::<14>(qout, d));
+                let p4 = err * ext_logits[2];
+                *pout.add(4) = w4v + (p4 >> 13);
+                *pout_pred.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
                 (p, bit, err)
             } else {
                 let dot = (*pout as i64) * (l0 as i64)
@@ -828,7 +834,8 @@ impl Mixer {
                 let logits = [l0, l1, ext_logits[0], ext_logits[1], ext_logits[2]];
                 let mut dot = 0i64;
                 for i in 0..5usize {
-                    dot += (*pout.add(i) as i64) * (logits[i] as i64);
+                    dot += ((*pout.add(i) + *pout_pred.add(i)) as i64)
+                        * (logits[i] as i64);
                 }
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
@@ -840,7 +847,9 @@ impl Mixer {
                 }
                 let err = bit as i32 * 4096 - p;
                 for i in 0..5usize {
-                    *pout.add(i) += (err * logits[i]) >> 13;
+                    let x = logits[i];
+                    *pout.add(i) += (err * x) >> 13;
+                    *pout_pred.add(i) += (err * x + (1 << 13)) >> 14;
                 }
                 (p, bit)
             } else {
@@ -1157,6 +1166,22 @@ impl Mixer {
             sel: 0,
             pr: 2048,
             lr_shift: lr_shift.clamp(8, 24),
+        }
+    }
+
+    /// Zero-initialised mixer used as an accumulation table.
+    pub fn zeroed(n: usize, n_sets: usize) -> Self {
+        Self {
+            n,
+            n_sets,
+            w: AlignedWeights::filled(n * n_sets, 0),
+            use_count: vec![0; n_sets],
+            uses: vec![0; n_sets],
+            inputs: vec![0; n],
+            squash_tbl: std::sync::LazyLock::force(&crate::tables::SQUASH),
+            sel: 0,
+            pr: 2048,
+            lr_shift: 12,
         }
     }
 
@@ -3377,6 +3402,103 @@ impl Mixer {
                 *wp.add(i) += (err * logits[i]) >> 13;
             }
             pr
+        }
+    }
+
+    /// Fused width-5 output mixer with a prefix-conditioned companion row
+    /// (base row uses floor shift 13, prefix row uses rounded shift 14).
+    #[inline(always)]
+    pub fn predict_update_n5_dual_raw(
+        wp: *mut i32,
+        wq: *mut i32,
+        l0: i32,
+        l1: i32,
+        e0: i32,
+        e1: i32,
+        e2: i32,
+        bit: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let w = vld1q_s32(wp);
+            let q = vld1q_s32(wq);
+            let ws = vaddq_s32(w, q);
+            let mut x = vdupq_n_s32(0);
+            x = vsetq_lane_s32::<0>(l0, x);
+            x = vsetq_lane_s32::<1>(l1, x);
+            x = vsetq_lane_s32::<2>(e0, x);
+            x = vsetq_lane_s32::<3>(e1, x);
+            let w4v = *wp.add(4);
+            let q4v = *wq.add(4);
+            let acc = dot4_n32_wide(ws, x);
+            let dot = vaddvq_s64(acc) + ((w4v + q4v) as i64) * (e2 as i64);
+            let pr = squash_centered(squash.as_ptr().add(2048), (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            let verr = vdupq_n_s32(err);
+            let d = vmulq_s32(verr, x);
+            vst1q_s32(wp, vsraq_n_s32::<13>(w, d));
+            vst1q_s32(wq, vrsraq_n_s32::<14>(q, d));
+            let p4 = err * e2;
+            *wp.add(4) = w4v + (p4 >> 13);
+            *wq.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
+            pr
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let logits = [l0, l1, e0, e1, e2];
+            let mut dot = 0i64;
+            for i in 0..5usize {
+                dot += ((*wp.add(i) + *wq.add(i)) as i64) * (logits[i] as i64);
+            }
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = bit as i32 * 4096 - pr;
+            for i in 0..5usize {
+                *wp.add(i) += (err * logits[i]) >> 13;
+                *wq.add(i) += (err * logits[i] + (1 << 13)) >> 14;
+            }
+            pr
+        }
+    }
+
+    #[inline(always)]
+    pub fn predict_n5_dual_at(
+        &mut self,
+        wp: *const i32,
+        wq: *const i32,
+        inputs: &[i32],
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        let mut dot = 0i64;
+        unsafe {
+            let xp = inputs.as_ptr();
+            for i in 0..5usize {
+                dot += ((*wp.add(i) + *wq.add(i)) as i64)
+                    * (*xp.add(i) as i64);
+            }
+        }
+        self.pr = squash_at(squash, (dot >> 16) as i32);
+        self.pr
+    }
+
+    #[inline(always)]
+    pub fn update_n5_dual_shift_at(
+        &mut self,
+        wp: *mut i32,
+        wq: *mut i32,
+        bit: u32,
+        inputs: &[i32],
+        lr_shift: u32,
+    ) {
+        let err = (bit as i32) * 4096 - self.pr;
+        unsafe {
+            let xp = inputs.as_ptr();
+            for i in 0..5usize {
+                let x = *xp.add(i);
+                *wp.add(i) += (err * x) >> lr_shift;
+                *wq.add(i) += (err * x + (1 << 13)) >> 14;
+            }
         }
     }
 

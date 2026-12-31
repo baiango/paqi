@@ -4194,7 +4194,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut mixer = Mixer::with_lr_scaled(mixer_n, mixer_init, mix1_sets, lr1);
         let pred_init = if small28 { 14 } else { 16 };
         let mp_sets = if small28 { 20480 } else { 5 * 6 * 256 };
-        let mut mixer_pred = Mixer::with_lr_scaled(mixer_n, pred_init, mp_sets, lr1);
+        let mut mixer_pred = if small28 {
+            // Repurpose the unused small-profile intermediate mixer table as
+            // a prefix-conditioned companion output-weight row.
+            Mixer::zeroed(8, mp_sets)
+        } else {
+            Mixer::with_lr_scaled(mixer_n, pred_init, mp_sets, lr1)
+        };
         let m3_sets = if small28 { 80 * 256 } else { 3 * 256 * 9 };
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
@@ -9069,12 +9075,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
             if FUSED && AVX {
+                let p_pred = if bitpos >= 4 {
+                    if cached_ptrs {
+                        unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
+                    } else {
+                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        unsafe {
+                            self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
+                        }
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
                 return if bitpos < 4 {
                     unsafe {
                         crate::x86simd::mixer_small_fused::<true>(
                             p1,
                             p3,
                             mout_row,
+                            p_pred,
                             view.as_ptr(),
                             ext_logits.as_ptr(),
                             enc_bit,
@@ -9088,6 +9107,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             p1,
                             p3,
                             mout_row,
+                            p_pred,
                             view.as_ptr(),
                             ext_logits.as_ptr(),
                             enc_bit,
@@ -9101,6 +9121,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(feature = "decoder")]
                 {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
+                let p_pred = if bitpos >= 4 {
+                    if cached_ptrs {
+                        unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
+                    } else {
+                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        unsafe {
+                            self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
+                        }
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
                 #[cfg(target_arch = "x86_64")]
                 let bit = if AVX {
                     if bitpos >= 4 {
@@ -9109,6 +9141,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 p1,
                                 p3,
                                 mout_row,
+                                p_pred,
                                 view.as_ptr(),
                                 ext_logits.as_ptr(),
                                 squash_in.as_ptr(),
@@ -9122,6 +9155,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 p1,
                                 p3,
                                 mout_row,
+                                p_pred,
                                 view.as_ptr(),
                                 ext_logits.as_ptr(),
                                 squash_in.as_ptr(),
@@ -9135,6 +9169,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         p1,
                         p3,
                         mout_row,
+                        p_pred,
                         view,
                         &ext_logits,
                         tbl,
@@ -9151,6 +9186,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     p1,
                     p3,
                     mout_row,
+                    p_pred,
                     view,
                     &ext_logits,
                     tbl,
@@ -9183,12 +9219,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     unreachable!()
                 }
             } else {
-                let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let (pr_a, pr_b) = if FUSED {
                     Mixer::predict_update_two_n16_raw(
                         p1, p3, view, enc_bit, squash,
                     )
                 } else {
+                    let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                     Mixer::predict_two_n16_raw(
                         &mut self.mixer,
                         mixer3,
@@ -9202,8 +9238,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let l0 = st!(pr_a);
                     let l1 = st!(pr_b);
                     if bitpos >= 4 {
-                        Mixer::predict_update_n5_raw(
-                            mout_row, l0, l1, ext_logits[0], ext_logits[1],
+                        let p_pred = if cached_ptrs {
+                            unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
+                        } else {
+                            let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                            unsafe {
+                                self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
+                            }
+                        };
+                        Mixer::predict_update_n5_dual_raw(
+                            mout_row, p_pred, l0, l1, ext_logits[0], ext_logits[1],
                             ext_logits[2], enc_bit, squash,
                         )
                     } else {
@@ -9219,9 +9263,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *lp.add(2) = ext_logits[0];
                         *lp.add(3) = ext_logits[1];
                         *lp.add(4) = ext_logits[2];
+                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        let p_pred = self.mixer_pred.as_mut().unwrap_unchecked()
+                            .row_ptr_mut(prow, 8);
+                        self.m2_row = p_pred;
                         let logits = std::slice::from_raw_parts(lp, 5);
                         self.mixer_out.as_mut().unwrap_unchecked()
-                            .predict_n5_at(mout_row, logits, squash)
+                            .predict_n5_dual_at(mout_row, p_pred, logits, squash)
                     }
                 } else {
                     unsafe {
@@ -10256,7 +10304,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let wp = self.mout_row;
                 if bitpos >= 4 {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
-                    mout.update_n5_shift_at(wp, bit, slice, sh);
+                    let wq = self.m2_row;
+                    mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
                 } else {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
                     mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
@@ -10467,6 +10516,8 @@ fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
                 .row_base_ptr()
                 .add((self.sel3_base >> 3) * (256 * 8));
             cache.mout_base = self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr();
+            cache.m2_row = self.mixer_pred.as_ref().unwrap_unchecked().row_base_ptr()
+                .add(((self.mix_gate >> 3) & 79) * (256 * 8));
         }
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
         let out_base = mout.backoff_sel_small_block(self.out_fine_base, self.out_coarse_base);
