@@ -24,6 +24,13 @@ Backward compatibility is **not required**.
   fixture coverage unless explicitly requested.
 - Use the single-threaded, one-thread-per-image encoder/decoder. Do not add
   background threads, worker pools, or parallel per-image trials.
+- **Prefer architectural changes over micro-optimizations.** Focus optimization
+  work on macro-level architecture changes that yield meaningful speed and/or
+  compression-ratio gains. Do not spend iterations on marginal instruction
+  shaving, tiny constant tuning, or local micro-tweaks unless they are needed
+  to unblock a broader architectural change. Evaluate architectural candidates
+  on full VN/Kodak plus representative larger/general inputs and report both
+  speed and ratio tradeoffs.
 - Do not read, copy, adapt, or port paq8px, EMMA, or other external codec code;
   implementations must be original.
 - **No Claude- or GPT-written code.** This restriction applies only to Claude
