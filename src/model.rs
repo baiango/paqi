@@ -5330,7 +5330,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             if c > 0 {
                 let rsh = c.min(3) as u32 * 8;
-                let raw_l = (self.src_cache.l >> rsh) & 0xff;
+                let raw_l = ((self.src_cache.l >> rsh) & 0xff) & !1;
                 let q = if c == 2 {
                     (flat_s(pc_cur as i32 - pc2_cur as i32).clamp(-3, 3) + 4) as u32
                 } else {
@@ -5415,7 +5415,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h5 = mix_salt_first!(
                 4,
                 0x1000_005F,
-                ((gl as u32) << 8) | bgl as u32,
+                (((gl >> 1) << 7) | (bgl >> 1)) as u32,
             );
             if c == 0 {
                 // Quantised source-domain colour neighbourhoods of the up
@@ -6669,7 +6669,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         if !SMALL {
-            let raw_l = (self.src_cache.l & 255) as usize;
+            let raw_all = self.src_cache.l;
+            let b0 = (raw_all & 255) as u16;
+            let b1 = ((raw_all >> 8) & 255) as u16;
+            let b2 = ((raw_all >> 16) & 255) as u16;
+            let avg_rg = ((b0 + b1) >> 1) as usize;
+            let avg_rb = ((b0 + b2) >> 1) as usize;
+            let m3_feat = if c == 1 { avg_rb } else { avg_rg };
+            self.sel3_base = LEFT_RED_BIN[m3_feat] as usize;
+            let raw_l = b0 as usize;
             let gidx = LEFT_RED_BIN[raw_l] as usize;
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
@@ -8725,7 +8733,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
             let ch_shift_m3 = self.ch * (256 * 9);
             let ch_shift_out = self.ch << 15;
-            let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+            let left_hi = self.sel3_base;
             let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
                 pa: [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))],
@@ -8752,7 +8760,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         unsafe {
             let ch_shift_m3 = self.ch * (256 * 9);
             let ch_shift_out = self.ch << 15;
-            let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+            let left_hi = self.sel3_base;
             let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
                 pa: [0; 1],
@@ -8817,7 +8825,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 let ch_shift_m3 = self.ch * (256 * 9);
                 let ch_shift_out = self.ch << 15;
-                let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+                let left_hi = self.sel3_base;
                 let tile_q = (self.flat_tile_pred as usize) >> 1;
                 cache.m3_base = self
                     .mixer3
@@ -9075,7 +9083,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
-        let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+        let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         #[allow(unused_mut)]
@@ -9165,7 +9173,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
-        let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+        let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
@@ -9229,7 +9237,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
-        let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+        let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
@@ -9526,7 +9534,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch << 15;
-        let left_hi = LEFT_RED_BIN[self.left_byte as usize] as usize;
+        let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
         let ptrs = if self.small28 {
