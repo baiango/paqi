@@ -5966,96 +5966,73 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
         }
         let has_prev2 = c > 1;
-        let (p2dh, p2dv, pdul) = if SMALL && has_prev {
-            let pch = c - 1;
-            let pc_ul = getw(-1, -1, pch) & 0xff;
-            let (a, b) = if has_prev2 {
-                let pch2 = c - 2;
-                let p2c = pc2_cur & 0xff;
-                let p2l = pc2_left & 0xff;
-                let p2u = getw(0, -1, pch2) & 0xff;
-                (
-                    flat_s(p2c as i32 - p2l as i32) as u32,
-                    flat_s(p2c as i32 - p2u as i32) as u32,
-                )
-            } else {
-                (0, 0)
-            };
-            (
-                a,
-                b,
-                flat_s(pc_cur as i32 - pc_ul as i32) as u32,
-            )
+        // Small RGB ext1 keeps the vertical previous-channel delta; the
+        // other two ext hashes use the large-profile colour contexts below.
+        let p2dv = if SMALL && has_prev2 {
+            let pch2 = c - 2;
+            let p2c = pc2_cur & 0xff;
+            let p2u = getw(0, -1, pch2) & 0xff;
+            flat_s(p2c as i32 - p2u as i32) as u32
         } else {
-            (0, 0, 0)
+            0
         };
         let bm = self.big_mask as u32;
         if SMALL {
-        self.flat_ext_hashes[0] = (if has_prev {
-            let side = if has_prev2 {
-                mix2(pdh | 0x10000, p2dh | 0x20000)
-            } else {
-                mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDH_OR], pdh)
-            };
-            mix2(
-                mix_salt_byte_small_mixed!(
-                    l,
-                    0x1111_0001,
-                    self.mix_table_ptrs[MIX_TBL_A1_C1],
-                    self.mix_table_ptrs[MIX_TBL_A1_C2]
-                ),
-                side,
-            )
-        } else {
-            mix_salt_first!(7, 0x2222_0001, (cur_dh << 8) | l)
-        }) & bm;
-        self.flat_ext_hashes[1] = (if has_prev {
-            let side = if has_prev2 {
-                mix2(pdv | 0x10000, p2dv | 0x20000)
-            } else {
-                mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDH_OR], pdv)
-            };
-            mix2(
-                mix_salt_byte_small_mixed!(
-                    u,
-                    0x1111_0002,
-                    self.mix_table_ptrs[MIX_TBL_A2_C1],
-                    self.mix_table_ptrs[MIX_TBL_A2_C2]
-                ),
-                side,
-            )
-        } else {
-            mix_salt_first!(8, 0x2222_0002, (cur_dv << 8) | u)
-        }) & bm;
-        self.flat_ext_hashes[2] = (if SMALL {
-            if has_prev {
-                mix2(
-                    mix_salt_byte_small_ptr!(
-                        ul,
-                        0x1111_0005,
-                        self.mix_table_ptrs[MIX_TBL_A5_C1],
-                        self.mix_table_ptrs[MIX_TBL_A5_C2]
-                    ),
-                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDUL_CONST], pdul),
-                )
+            // Small RGB uses the large-profile left/up colour and directional
+            // contexts in the ext0/ext2 banks and keeps the vertical delta in
+            // ext1.
+            let h_i: u32 = if c >= 2 {
+                let h_l = mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H4_L_C2], l);
+                let pdh_m = unsafe {
+                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xfe) as usize)
+                };
+                mix2(h_l, pdh_m)
+            } else if c == 1 {
+                mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l)
             } else {
                 mix_salt_first!(
-                    9,
-                    0x2222_0005,
-                    (cur_dh << 12) | (cur_dv << 4) | (l >> 4),
+                    5,
+                    0x2222_0003,
+                    ((gu >> 2) << 16) | ((bgu >> 2) << 8) | (u >> 1),
                 )
-            }
-        } else {
-            let gur = (self.src_cache.ur >> 8) & 255;
-            let key = if c == 0 {
-                ((gur as u32) << 8) | bgl as u32
-            } else if c == 1 {
-                ((gl as u32) << 8) | gur as u32
-            } else {
-                ((bgl as u32) << 8) | bgu as u32
             };
-            mix_salt_first!(10, 0x1000_0067, key)
-        }) & bm;
+            let h_j: u32 = if c == 0 {
+                mix_salt_first!(
+                    6,
+                    0x2222_0006,
+                    ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1),
+                )
+            } else {
+                let h_ur = if c == 1 {
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H7_UR_C1], ur)
+                } else {
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H7_UR_C2], ur)
+                };
+                let pdur_m = unsafe {
+                    *self.mix_table_ptrs[MIX_TBL_PDUR_4567].add((pdur & 0xff) as usize)
+                };
+                mix2(h_ur, pdur_m)
+            };
+            self.flat_ext_hashes[0] = h_j & bm;
+            self.flat_ext_hashes[1] = (if has_prev {
+                let side = if has_prev2 {
+                    mix2(pdv | 0x10000, p2dv | 0x20000)
+                } else {
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDH_OR], pdv)
+                };
+                mix2(
+                    mix_salt_byte_small_mixed!(
+                        u,
+                        0x1111_0002,
+                        self.mix_table_ptrs[MIX_TBL_A2_C1],
+                        self.mix_table_ptrs[MIX_TBL_A2_C2]
+                    ),
+                    side,
+                )
+            } else {
+                mix_salt_first!(8, 0x2222_0002, (cur_dv << 8) | u)
+            }) & bm;
+            self.flat_ext_hashes[2] = h_i & bm;
             // big_mask is the minimum of all small-profile extension masks,
             // so the & bm above already keeps each hash within its table.
         }
