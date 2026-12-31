@@ -436,7 +436,7 @@ const fn context_bin9_lut() -> [u8; 256] {
     }
     t
 }
-const fn build_resid_feat_tbl() -> [i16; 8 * 512] {
+const fn build_resid_feat_tbl_scaled(amp: i32) -> [i16; 8 * 512] {
     let mut t = [0i16; 8 * 512];
     let mut bp = 0usize;
     while bp < 8 {
@@ -444,15 +444,18 @@ const fn build_resid_feat_tbl() -> [i16; 8 * 512] {
         let mut d = -256i32;
         while d < 256 {
             let x = d * scale;
-            let v = if x < -256 { -256 } else if x > 256 { 256 } else { x };
-            t[bp * 512 + (d + 256) as usize] = v as i16;
+            let c = if x < -256 { -256 } else if x > 256 { 256 } else { x };
+            t[bp * 512 + (d + 256) as usize] = ((c * amp) >> 8) as i16;
             d += 1;
         }
         bp += 1;
     }
     t
 }
-static RESID_FEAT_TBL: [i16; 8 * 512] = build_resid_feat_tbl();
+// Small-profile tile confidence uses a slightly stronger calibrated scale
+// than the large-profile predictor confidence table.
+static RESID_FEAT_TBL: [i16; 8 * 512] = build_resid_feat_tbl_scaled(256);
+static RESID_FEAT_TBL_SMALL: [i16; 8 * 512] = build_resid_feat_tbl_scaled(384);
 
 const LEFT_RED_BIN: [u8; 256] = context_bin9_lut();
 
@@ -3836,10 +3839,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_masks[i] = c.mask() as u32;
         }
         // Small RGB skips the extra context lane; reinvest its hash-table
-        // budget in the remaining extended context tables.
+        // budget in the remaining extended context tables. The extra bit
+        // lowers hash collisions once the static confidence lane is active.
         let flat_ext16: Vec<Compact16> = if small28 {
             (0..3)
-                .map(|_| Compact16::new_sched((cap.min(20) + 1).min(24), sched))
+                .map(|_| Compact16::new_sched((cap.min(21) + 1).min(24), sched))
                 .collect()
         } else {
             Vec::new()
@@ -3850,7 +3854,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
-                let b = if small28 { cap.min(20) } else { cap.min(23) };
+                let b = if small28 { cap.min(21) } else { cap.min(23) };
                 Compact16::new_sched((b + 1).min(24), sched)
             })
             .collect();
@@ -8110,7 +8114,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         if bitpos >= 2 {
                             let idx = ((bitpos as usize) << 9)
                                 + (self.flat_tile_pred as i32 - res_mid + 256) as usize;
-                            *inp.add(7) = *RESID_FEAT_TBL.as_ptr().add(idx) as i32;
+                            *inp.add(7) = *RESID_FEAT_TBL_SMALL.as_ptr().add(idx) as i32;
                         }
                     }
                     #[cfg(not(target_arch = "aarch64"))]
