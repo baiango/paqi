@@ -115,10 +115,9 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
-    small: bool,
+    vw: i32,
 ) {
     const BLOCK: usize = 36 * 4;
-    let vw = crate::model::tile14_activity_weight(ts, n, small);
     let ga_off = crate::model::TILE14_GA_OFF.as_ptr();
     let ng = (n + 3) >> 2;
 
@@ -298,9 +297,8 @@ mod tests {
         feats: &[i8],
         ts: &[i8],
         n: usize,
-        small: bool,
+        vw: i32,
     ) {
-        let vw = unsafe { crate::model::tile14_activity_weight(ts.as_ptr(), n, small) };
         let ng = (n + 3) >> 2;
         for j in 0..NF {
             let mut acc = 0i32;
@@ -383,7 +381,10 @@ mod tests {
             let mut b1 = b0.clone();
             let mut ta1 = ta0.clone();
             let mut tb1 = tb0.clone();
-            scalar_flush::<NF>(&mut a0, &mut b0, &mut ta0, &mut tb0, &feats, &ts, n, true);
+            let vw = unsafe {
+                crate::model::tile14_activity_weight(ts.as_ptr(), n, true, n % 3)
+            };
+            scalar_flush::<NF>(&mut a0, &mut b0, &mut ta0, &mut tb0, &feats, &ts, n, vw);
             unsafe {
                 tile14_flush::<NF>(
                     a1.as_mut_ptr(),
@@ -393,7 +394,7 @@ mod tests {
                     feats.as_ptr(),
                     ts.as_ptr(),
                     n,
-                    true,
+                    vw,
                 );
             }
             assert_eq!(a0, a1, "row_a NF={NF} n={n}");

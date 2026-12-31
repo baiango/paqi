@@ -2042,13 +2042,40 @@ unsafe fn tile14_sdot(
     r
 }
 
+/// Integer floor square root for tile row energy (at most 32 * 128^2).
+#[inline(always)]
+fn tile14_energy_isqrt(e: i32) -> i32 {
+    let mut op = e.max(0) as u32;
+    let mut res = 0u32;
+    let mut one = 1u32 << 20;
+    while one > op {
+        one >>= 2;
+    }
+    while one != 0 {
+        if op >= res + one {
+            op -= res + one;
+            res = (res >> 1) + one;
+        } else {
+            res >>= 1;
+        }
+        one >>= 2;
+    }
+    res as i32
+}
+
 /// Per-row activity weight for tile normal-equation history.
 ///
 /// Rows with low target-residual energy are upweighted and high-energy rows
-/// are downweighted, in powers of two around the unit weight 4. The scale 4
-/// is matched by scaling the solver ridge by 4.
+/// are downweighted. The quantized weights are powers of two around unit
+/// weight 4, matched by scaling the solver ridge by 4. On the small-profile
+/// red/blue channels, a finer inverse-square-root weighting is used instead.
 #[inline(always)]
-pub(crate) unsafe fn tile14_activity_weight(ts: *const i8, n: usize, small: bool) -> i32 {
+pub(crate) unsafe fn tile14_activity_weight(
+    ts: *const i8,
+    n: usize,
+    small: bool,
+    ci: usize,
+) -> i32 {
     let (t, step) = if small { (11i32, 2i32) } else { (14i32, 4i32) };
     let mut e = 0i32;
     let mut q = 0usize;
@@ -2056,6 +2083,10 @@ pub(crate) unsafe fn tile14_activity_weight(ts: *const i8, n: usize, small: bool
         let v = *ts.add(q) as i32;
         e += v * v;
         q += 1;
+    }
+    if small && ci != 1 {
+        let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
+        return ((256 + s / 2) / s).clamp(1, 16);
     }
     let bits = if e == 0 { 0 } else { 32 - e.leading_zeros() as i32 };
     let sh = ((t - bits).div_euclid(step)).clamp(-2, 1);
@@ -2072,7 +2103,7 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
-    small: bool,
+    vw: i32,
 ) {
     use std::arch::aarch64::*;
     let ng = (n + 3) >> 2;
@@ -2163,7 +2194,6 @@ unsafe fn flat_tile14_flush<const NF: usize>(
         if bvecs > 7 { b7 = tile14_sdot(b7, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(112) as *const i32))); }
         if bvecs > 8 { b8 = tile14_sdot(b8, tv, vreinterpretq_s8_s32(vld1q_s32(block.add(128) as *const i32))); }
     }
-    let vw = tile14_activity_weight(ts, n, small);
     commit9!(bp, tbp, bvecs, b0, b1, b2, b3, b4, b5, b6, b7, b8, vw);
     let gp = row_a;
     macro_rules! flush_row {
@@ -2319,16 +2349,15 @@ unsafe fn flat_tile14_flush<const NF: usize>(
     feats: *const i8,
     ts: *const i8,
     n: usize,
-    small: bool,
+    vw: i32,
 ) {
     #[cfg(target_arch = "x86_64")]
     if crate::x86simd::has_avx2() {
         crate::x86simd::tile14_flush::<NF>(
-            row_a, row_b, tot_a, tot_b, feats, ts, n, small,
+            row_a, row_b, tot_a, tot_b, feats, ts, n, vw,
         );
         return;
     }
-    let vw = tile14_activity_weight(ts, n, small);
     let ng = (n + 3) >> 2;
     for j in 0..NF {
         let mut acc = 0i32;
@@ -5056,26 +5085,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let row_b = ring_b_ptr.add(ring_base_b + sb);
                 let tot_a = tot_a_base.add(sa);
                 let tot_b = tot_b_base.add(sb);
-                match slot % 3 {
+                let ci = slot % 3;
+                let vw = tile14_activity_weight(ts, cnt, SMALL, ci);
+                match ci {
                     0 => flat_tile14_flush::<24>(
-                        row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
+                        row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
                     ),
                     1 => if large_flush {
                         flat_tile14_flush::<26>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
                         )
                     } else {
                         flat_tile14_flush::<24>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
                         )
                     },
                     _ => if large_flush {
                         flat_tile14_flush::<35>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
                         )
                     } else {
                         flat_tile14_flush::<32>(
-                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, SMALL,
+                            row_a, row_b, tot_a, tot_b, feats, ts, cnt, vw,
                         )
                     },
                 }
