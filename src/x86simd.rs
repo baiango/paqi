@@ -2337,6 +2337,7 @@ pub(crate) unsafe fn rm_begin_avg_small(
     ur: *const u8,
     l2: *const u8,
     u2: *const u8,
+    ur2: *const u8,
     prev_ch: *const u8,
     has_prev: bool,
     is_blue: bool,
@@ -2349,12 +2350,13 @@ pub(crate) unsafe fn rm_begin_avg_small(
     let urp = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur as *const __m128i));
     let l2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(l2 as *const __m128i));
     let u2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(u2 as *const __m128i));
+    let ur2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur2 as *const __m128i));
     let pv = _mm_cvtepu8_epi16(_mm_loadl_epi64(prev_ch as *const __m128i));
     let acc = if is_blue {
         let part_a = _mm_slli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(l, u), pv));
         let part_b = _mm_slli_epi16::<1>(_mm_add_epi16(
             _mm_add_epi16(ulp, l2v),
-            u2v,
+            _mm_add_epi16(u2v, ur2v),
         ));
         let part_c = _mm_add_epi16(urp, _mm_slli_epi16::<1>(urp));
         _mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c)
@@ -2362,7 +2364,8 @@ pub(crate) unsafe fn rm_begin_avg_small(
         let mut acc = _mm_slli_epi16::<1>(_mm_add_epi16(l, u));
         acc = _mm_add_epi16(acc, _mm_add_epi16(ulp, urp));
         acc = _mm_add_epi16(acc, _mm_add_epi16(l2v, u2v));
-        _mm_add_epi16(acc, pv)
+        acc = _mm_add_epi16(acc, pv);
+        _mm_add_epi16(acc, ur2v)
     };
     let eavg = _mm_min_epi16(
         _mm_srli_epi16::<3>(acc),
@@ -2393,6 +2396,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     ur: *const u8,
     l2: *const u8,
     u2: *const u8,
+    ur2: *const u8,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -2410,6 +2414,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     let ura = abs16!(ur);
     let l2a = abs16!(l2);
     let u2a = abs16!(u2);
+    let ur2a = abs16!(ur2);
     let pv = _mm256_cvtepu8_epi16(_mm_abs_epi8(_mm_loadu_si128(
         prev_ch as *const __m128i,
     )));
@@ -2419,7 +2424,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
                 _mm256_slli_epi16::<2>(_mm256_add_epi16(la, ua)),
                 _mm256_slli_epi16::<1>(_mm256_add_epi16(
                     _mm256_add_epi16(ula, l2a),
-                    u2a,
+                    _mm256_add_epi16(u2a, ur2a),
                 )),
             ),
             _mm256_add_epi16(ura, _mm256_slli_epi16::<1>(ura)),
