@@ -6678,13 +6678,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
                 self.tile14_cur_t = l32;
                 self.tile14_cur_slot = slot;
-                self.tile14_cur_nf = nfe;
+                if !RGB3 {
+                    self.tile14_cur_nf = nfe;
+                }
             } else {
                 self.flat_tile_pred = l32 as u8;
                 right_pred_val = l32;
                 self.flat_right2_pred = l32 as u8;
                 self.flat_left2_pred = l32 as u8;
-                self.tile14_cur_nf = 0;
+                if !RGB3 {
+                    self.tile14_cur_nf = 0;
+                }
             }
         }
         if EXT {
@@ -6740,7 +6744,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.pd_ctx_a = flat_b(rd(3, -1, 2) - c0) as u32 & 255;
             }
         }
-        self.left_byte = l as u8;
+        if SMALL {
+            self.left_byte = l as u8;
+        }
         let (gs, pst) = if SMALL {
             let gate_ps = (self.flat_tile_pred >> 6) as usize;
             let sel_base = (self.ch * 4 + gate_state) * 4 + gate_ps;
