@@ -3187,18 +3187,21 @@ impl Mixer {
         l0: i32,
         l1: i32,
         l2: i32,
+        l3_clamp: *const i16,
         bit: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
+        let mut l3 = unsafe { *l3_clamp.offset((3 * l0 + l1 - l2) as isize) as i32 };
         #[cfg(target_arch = "aarch64")]
         unsafe {
+            core::arch::asm!("/* {x} */", x = inout(reg) l3, options(nomem, nostack, preserves_flags));
             use std::arch::aarch64::*;
             let w0 = vld1q_s32(wp);
             let mut x0 = vdupq_n_s32(0);
             x0 = vsetq_lane_s32::<0>(l0, x0);
             x0 = vsetq_lane_s32::<1>(l1, x0);
             x0 = vsetq_lane_s32::<2>(l2, x0);
-            x0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-448, 448), x0);
+            x0 = vsetq_lane_s32::<3>(l3, x0);
             let a = dot4_n32_wide(w0, x0);
             let narrowed = vshrn_n_s64::<16>(pair_sum_dup_s64(a));
             let clamped = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
@@ -3232,18 +3235,21 @@ impl Mixer {
         l0: i32,
         l1: i32,
         l2: i32,
+        l3_clamp: *const i16,
         bit: u32,
         squash: &'static [i16; 4096],
     ) -> i32 {
+        let mut l3 = unsafe { *l3_clamp.offset((3 * l0 + l1 - l2) as isize) as i32 };
         #[cfg(target_arch = "aarch64")]
         unsafe {
+            core::arch::asm!("/* {x} */", x = inout(reg) l3, options(nomem, nostack, preserves_flags));
             use std::arch::aarch64::*;
             let w0 = vld1q_s32(wp);
             let mut x0 = vdupq_n_s32(0);
             x0 = vsetq_lane_s32::<0>(l0, x0);
             x0 = vsetq_lane_s32::<1>(l1, x0);
             x0 = vsetq_lane_s32::<2>(l2, x0);
-            x0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-640, 640), x0);
+            x0 = vsetq_lane_s32::<3>(l3, x0);
             let a = dot4_n32_wide(w0, x0);
             let narrowed = vshrn_n_s64::<16>(pair_sum_dup_s64(a));
             let clamped = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));

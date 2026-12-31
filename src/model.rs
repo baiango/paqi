@@ -8406,10 +8406,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let l3 = st!(pr_c);
                 let l0 = st!(pr_a);
                 let l1 = st!(pr_b);
+                let l3_clamp = if bitpos >= 4 {
+                    self.flat_l3_448_center
+                } else {
+                    self.flat_l3_640_center
+                };
                 if bitpos >= 4 {
                     if FUSED {
                         Mixer::predict_update_n8_raw(
-                            mout_row, l0, l1, l3, enc_bit, squash,
+                            mout_row, l0, l1, l3, l3_clamp, enc_bit, squash,
                         )
                     } else {
                         unsafe {
@@ -8425,7 +8430,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                 } else if FUSED {
                     Mixer::predict_update_n8_lo4_raw(
-                        mout_row, l0, l1, l3, enc_bit, squash,
+                        mout_row, l0, l1, l3, l3_clamp, enc_bit, squash,
                     )
                 } else {
                     unsafe {
