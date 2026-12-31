@@ -43,6 +43,11 @@ fn flat_top5_lr_m3_v24(uses: u16) -> u32 {
 pub const N_PRED_EXPERTS_V14: usize = 34;
 pub const N_INPUTS_V14: usize = N_MODELS_V11 + 2 + N_PRED_EXPERTS_V14 + 1;
 
+#[inline(always)]
+fn small_pred_base_row(mix_gate: usize, med: u32) -> usize {
+    ((mix_gate >> 7) << 12) | ((((med as usize) >> 20) & 15) << 8)
+}
+
 #[inline]
 const fn mix2(a: u32, b: u32) -> u32 {
     let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
@@ -9208,7 +9213,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
-                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
                         unsafe {
                             self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
                         }
@@ -9254,7 +9259,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
-                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
                         unsafe {
                             self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
                         }
@@ -9370,7 +9375,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let p_pred = if cached_ptrs {
                             unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                         } else {
-                            let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                            let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
                             unsafe {
                                 self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
                             }
@@ -9392,7 +9397,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *lp.add(2) = ext_logits[0];
                         *lp.add(3) = ext_logits[1];
                         *lp.add(4) = ext_logits[2];
-                        let prow = ((self.mix_gate >> 3) & 79) * 256 + prefix as usize;
+                        let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
                         let p_pred = self.mixer_pred.as_mut().unwrap_unchecked()
                             .row_ptr_mut(prow, 8);
                         self.m2_row = p_pred;
@@ -10646,7 +10651,7 @@ fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
                 .add((self.sel3_base >> 3) * (256 * 8));
             cache.mout_base = self.mixer_out.as_ref().unwrap_unchecked().row_base_ptr();
             cache.m2_row = self.mixer_pred.as_ref().unwrap_unchecked().row_base_ptr()
-                .add(((self.mix_gate >> 3) & 79) * (256 * 8));
+                .add(small_pred_base_row(self.mix_gate, self.src_cache.med) * 8);
         }
         let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
         let out_base = mout.backoff_sel_small_block(self.out_fine_base, self.out_coarse_base);
