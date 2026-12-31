@@ -74,6 +74,7 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::DiffBR
             | ColorMode::DiffRBAlt
             | ColorMode::DiffGFirst
+            | ColorMode::DiffRHybrid
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -91,6 +92,22 @@ fn green_first_layout_roundtrips() {
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let header = codec::read_header(&coded).unwrap();
     assert_eq!(header.color, ColorMode::DiffGFirst);
+    assert_eq!(codec::decode(&coded).unwrap().0, img);
+}
+
+#[test]
+fn r_hybrid_layout_roundtrips() {
+    let img = make_image(400, 300, 3, |x, y, c| {
+        let v = match c {
+            0 => x * 37 + y * 91 + ((x * y * 13) >> 5),
+            1 => x * x * 3 + y * 53 + x * y * 7,
+            _ => 30 + (x * 200) / 400,
+        };
+        (v & 255) as u16
+    });
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    let header = codec::read_header(&coded).unwrap();
+    assert_eq!(header.color, ColorMode::DiffRHybrid);
     assert_eq!(codec::decode(&coded).unwrap().0, img);
 }
 
@@ -162,6 +179,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::DiffBR,
         ColorMode::DiffRBAlt,
         ColorMode::DiffGFirst,
+        ColorMode::DiffRHybrid,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
