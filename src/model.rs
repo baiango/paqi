@@ -4461,7 +4461,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let map_base = cdf_cq.add(RM_ROW_OFF[$new] * FLAT_RM_ROW);
                     let row = map_base.add(h * FLAT_RM_ROW);
-                    let mass = *row.add(FLAT_RM_R0_OFF) as u32;
+                    let mass = if SMALL {
+                        *row.add(FLAT_RM_R0_OFF) as u32
+                    } else {
+                        (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)) as u32
+                    };
                     let pbyte = if a == 6 || a == 7 {
                         self.flat_tile_pred as i32
                     } else if a == 5 {
