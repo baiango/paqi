@@ -3995,9 +3995,10 @@ pub(crate) unsafe fn flat_rm_large_advance(
 
 /// Self-describing flat-top5 model configuration stored in the container
 /// header. Byte 0 holds three 2-bit per-channel schedule menu selections
-/// plus the wide-small-table bit; bytes 1 and 2 hold 2-bit per-channel
-/// solver refit-cadence and iteration-menu selections. Remaining bytes are
-/// reserved zero.
+/// plus the wide-small-table bit; byte 1 holds 2-bit per-channel solver
+/// refit-cadence selections; byte 2 holds the low two bits and byte 3 bits
+/// 0..2 hold the high bit of the 3-bit per-channel iteration-menu
+/// selections. Remaining bytes are reserved zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlatConfig {
     pub schedules: [u8; 3],
@@ -4022,32 +4023,46 @@ impl FlatConfig {
             (src[0] & 3) | ((src[1] & 3) << 2) | ((src[2] & 3) << 4)
         };
         out[1] = pack(self.cadence);
-        out[2] = pack(self.solver_iters);
+        out[2] = pack([
+            self.solver_iters[0] & 3,
+            self.solver_iters[1] & 3,
+            self.solver_iters[2] & 3,
+        ]);
+        out[3] = ((self.solver_iters[0] >> 2) & 1)
+            | (((self.solver_iters[1] >> 2) & 1) << 1)
+            | (((self.solver_iters[2] >> 2) & 1) << 2);
         out
     }
 
     pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Result<Self, String> {
-        if bytes[3..].iter().any(|&v| v != 0) {
+        if bytes[4..].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in flat config".into());
         }
         if bytes[0] & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0
             || bytes[1] & 0xc0 != 0
             || bytes[2] & 0xc0 != 0
+            || bytes[3] & !0x07 != 0
         {
             return Err("invalid flat configuration bits".into());
         }
         let unpack = |v: u8| [v & 3, (v >> 2) & 3, (v >> 4) & 3];
+        let lo = unpack(bytes[2]);
+        let hi = bytes[3];
         Ok(Self {
             schedules: unpack(bytes[0]),
             wide_tables: bytes[0] & Self::WIDE_TABLES_BIT != 0,
             cadence: unpack(bytes[1]),
-            solver_iters: unpack(bytes[2]),
+            solver_iters: [
+                lo[0] | (((hi >> 0) & 1) << 2),
+                lo[1] | (((hi >> 1) & 1) << 2),
+                lo[2] | (((hi >> 2) & 1) << 2),
+            ],
         })
     }
 }
 
-// Small-profile per-channel solver iteration menu.
-const SMALL_ITERS_MENU: [usize; 4] = [16, 11, 12, 14];
+// Small-profile per-channel solver iteration menu (3-bit menu codes).
+const SMALL_ITERS_MENU: [usize; 8] = [16, 11, 12, 14, 4, 5, 6, 8];
 
 /// Solver refit cadence menu: 0 keeps the profile default mask, 1 refits
 /// every second row, 2 every row, and 3 every fourth row.
@@ -4233,9 +4248,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             [1, 1, 3]
         };
         let solver_iters = [
-            SMALL_ITERS_MENU[(config.solver_iters[0] & 3) as usize],
-            SMALL_ITERS_MENU[(config.solver_iters[1] & 3) as usize],
-            SMALL_ITERS_MENU[(config.solver_iters[2] & 3) as usize],
+            SMALL_ITERS_MENU[(config.solver_iters[0] & 7) as usize],
+            SMALL_ITERS_MENU[(config.solver_iters[1] & 7) as usize],
+            SMALL_ITERS_MENU[(config.solver_iters[2] & 7) as usize],
         ];
         let fit_rows = if small28 { 14 } else { 12 };
         let default_sched: &'static [u8; 16] = if small28 {
@@ -11913,10 +11928,11 @@ mod tests {
             schedules: [1, 2, 3],
             wide_tables: true,
             cadence: [3, 2, 1],
-            solver_iters: [2, 1, 3],
+            solver_iters: [4, 2, 7],
         };
         let bytes = cfg.to_bytes();
         assert_eq!(bytes[0], 0x40 | 1 | (2 << 2) | (3 << 4));
+        assert_eq!(bytes[3], 1 | (0 << 1) | (1 << 2));
         assert_eq!(FlatConfig::from_bytes(&bytes).unwrap(), cfg);
         let mut bad = bytes;
         bad[0] |= 0x80;
@@ -11925,12 +11941,22 @@ mod tests {
         bad[1] |= 0x40;
         assert!(FlatConfig::from_bytes(&bad).is_err());
         let mut bad = bytes;
-        bad[3] = 1;
+        bad[3] |= 0x08;
+        assert!(FlatConfig::from_bytes(&bad).is_err());
+        let mut bad = bytes;
+        bad[4] = 1;
         assert!(FlatConfig::from_bytes(&bad).is_err());
         assert_eq!(
             FlatConfig::from_bytes(&[0u8; FlatConfig::BYTES]).unwrap(),
             FlatConfig::default()
         );
+        let low = FlatConfig {
+            schedules: [0; 3],
+            wide_tables: false,
+            cadence: [0; 3],
+            solver_iters: [2, 1, 3],
+        };
+        assert_eq!(low.to_bytes()[3], 0);
     }
 
     #[test]

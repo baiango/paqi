@@ -1563,7 +1563,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
 /// Sample every eighth pixel and return the per-lane median-residual
 /// entropy (bits per sampled pixel) in transformed image lane order.
 #[cfg(feature = "encoder")]
-fn sampled_lane_entropies(img: &ImageData) -> Option<[f64; 3]> {
+fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], f64)> {
     if img.channels != 3 || img.bits != 8 {
         return None;
     }
@@ -1611,7 +1611,8 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<[f64; 3]> {
         }
         (total * libm::log2(total) - sum) / total
     };
-    Some([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])])
+    let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
+    Some(([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])], zero))
 }
 
 /// Choose the self-describing flat-top5 configuration. Small-profile images
@@ -1627,11 +1628,16 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
     if img.samples.len() < 2_000_000 {
         if img.samples.len() >= 262_144 {
             cfg.wide_tables = true;
-            if let Some(h) = sampled_lane_entropies(work) {
+            if let Some((h, zero)) = sampled_lane_entropies(work) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
                 if mean >= 1.0 {
-                    cfg.cadence = [0, 0, 3];
-                    cfg.solver_iters = [2, 2, 2];
+                    if mean >= 2.5 && zero < 0.42 {
+                        cfg.cadence = [1, 1, 1];
+                        cfg.solver_iters = [4, 4, 4];
+                    } else {
+                        cfg.cadence = [0, 0, 3];
+                        cfg.solver_iters = [2, 2, 2];
+                    }
                 }
             }
         }
@@ -3044,7 +3050,7 @@ mod tests {
         bad_mask[31] ^= 1;
         assert!(decode(&bad_mask).is_err());
         let mut bad_reserved = coded.clone();
-        bad_reserved[39] = 1;
+        bad_reserved[40] = 1;
         assert!(decode(&bad_reserved).is_err());
         let mut bad_config = coded.clone();
         bad_config[36] = 0x80;
@@ -3052,6 +3058,9 @@ mod tests {
         let mut bad_cadence = coded.clone();
         bad_cadence[37] = 0x40;
         assert!(decode(&bad_cadence).is_err());
+        let mut bad_iter_hi = coded.clone();
+        bad_iter_hi[39] = 0x08;
+        assert!(decode(&bad_iter_hi).is_err());
     }
 
     #[test]
@@ -3078,8 +3087,8 @@ mod tests {
         let header = read_header(&coded).unwrap();
         assert_eq!(header.kind, KIND_FLAT_V2);
         assert!(header.flat_config.wide_tables);
-        assert_eq!(header.flat_config.cadence, [0, 0, 3]);
-        assert_eq!(header.flat_config.solver_iters, [2, 2, 2]);
+        assert_eq!(header.flat_config.cadence, [1, 1, 1]);
+        assert_eq!(header.flat_config.solver_iters, [4, 4, 4]);
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
