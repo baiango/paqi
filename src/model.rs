@@ -18,6 +18,7 @@ use crate::mixer::Mixer;
 
 
 
+
 pub const N_MODELS_V11: usize = 26;
 
 /// Per-gate adaptive learning-rate schedule for the revision-6 flat-top5
@@ -2649,6 +2650,271 @@ fn tile14_chol_solve<const NF: usize>(
         }
     }
 }
+/// Vectorized preconditioned conjugate-gradient solver for the causal tile
+/// predictor's normal equations. Warm-starts from the previous weights and
+/// falls back to the integer Cholesky solver if a CG step becomes invalid.
+#[inline(always)]
+fn tile14_pcg_solve<const NF: usize>(
+    aug: *const i32,
+    rhs: *const i32,
+    w_out: &mut [i16],
+    shift: i32,
+    iters: usize,
+) -> bool {
+    const S: usize = 36;
+    let np: usize = (NF + 3) & !3;
+    let scale = (1i32 << shift) as f32;
+    let mut am = std::mem::MaybeUninit::<[f32; S * S]>::uninit();
+    let mut x = [0f32; S];
+    let mut r = [0f32; S];
+    let mut z = [0f32; S];
+    let mut p = [0f32; S];
+    let mut apv = [0f32; S];
+    let mut invd = [0f32; S];
+    unsafe {
+        let augp = aug;
+        let rhsp = rhs;
+        let ap = am.as_mut_ptr() as *mut f32;
+        let xp = x.as_mut_ptr();
+        let rp = r.as_mut_ptr();
+        let zp = z.as_mut_ptr();
+        let pp = p.as_mut_ptr();
+        let app = apv.as_mut_ptr();
+        let dp = invd.as_mut_ptr();
+        for i in 0..NF {
+            let src = augp.add(*TILE14_GA_OFF.get_unchecked(i));
+            let dst = ap.add(i * S + i);
+            let len = NF - i;
+            let mut t = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                while t + 4 <= len {
+                    let vi = vld1q_s32(src.add(t) as *const i32);
+                    let vf = vcvtq_f32_s32(vi);
+                    vst1q_f32(dst.add(t), vf);
+                    *ap.add((i + t) * S + i) = vgetq_lane_f32::<0>(vf);
+                    *ap.add((i + t + 1) * S + i) = vgetq_lane_f32::<1>(vf);
+                    *ap.add((i + t + 2) * S + i) = vgetq_lane_f32::<2>(vf);
+                    *ap.add((i + t + 3) * S + i) = vgetq_lane_f32::<3>(vf);
+                    t += 4;
+                }
+            }
+            while t < len {
+                let v = *src.add(t) as f32;
+                *dst.add(t) = v;
+                *ap.add((i + t) * S + i) = v;
+                t += 1;
+            }
+            let mut zc = NF;
+            while zc < np {
+                *ap.add(i * S + zc) = 0.0;
+                zc += 1;
+            }
+            *xp.add(i) = w_out[i] as f32 / scale;
+        }
+        for i in 0..np {
+            let d = if i < NF { *ap.add(i * S + i) } else { 1.0 };
+            *zp.add(i) = if d > 1.0 { d } else { 1.0 };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let ones = vdupq_n_f32(1.0);
+            let mut i = 0usize;
+            while i < np {
+                let vd = vld1q_f32(zp.add(i));
+                vst1q_f32(dp.add(i), vdivq_f32(ones, vd));
+                i += 4;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..np {
+            *dp.add(i) = 1.0 / *zp.add(i);
+        }
+        #[inline(always)]
+        unsafe fn rowdot(row: *const f32, x: *const f32, n: usize) -> f32 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let mut a0 = vdupq_n_f32(0.0);
+                let mut a1 = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                while k + 8 <= n {
+                    a0 = vfmaq_f32(a0, vld1q_f32(row.add(k)), vld1q_f32(x.add(k)));
+                    a1 = vfmaq_f32(a1, vld1q_f32(row.add(k + 4)), vld1q_f32(x.add(k + 4)));
+                    k += 8;
+                }
+                while k + 4 <= n {
+                    a0 = vfmaq_f32(a0, vld1q_f32(row.add(k)), vld1q_f32(x.add(k)));
+                    k += 4;
+                }
+                vaddvq_f32(vaddq_f32(a0, a1))
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut sum = 0.0f32;
+                for k in 0..n {
+                    sum += *row.add(k) * *x.add(k);
+                }
+                sum
+            }
+        }
+        #[inline(always)]
+        unsafe fn rowdot2(
+            row0: *const f32,
+            row1: *const f32,
+            x: *const f32,
+            n: usize,
+            o0: *mut f32,
+            o1: *mut f32,
+        ) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let mut a0 = vdupq_n_f32(0.0);
+                let mut a1 = vdupq_n_f32(0.0);
+                let mut b0 = vdupq_n_f32(0.0);
+                let mut b1 = vdupq_n_f32(0.0);
+                let mut k = 0usize;
+                while k + 8 <= n {
+                    let x0 = vld1q_f32(x.add(k));
+                    let x1 = vld1q_f32(x.add(k + 4));
+                    a0 = vfmaq_f32(a0, vld1q_f32(row0.add(k)), x0);
+                    b0 = vfmaq_f32(b0, vld1q_f32(row1.add(k)), x0);
+                    a1 = vfmaq_f32(a1, vld1q_f32(row0.add(k + 4)), x1);
+                    b1 = vfmaq_f32(b1, vld1q_f32(row1.add(k + 4)), x1);
+                    k += 8;
+                }
+                while k + 4 <= n {
+                    let xv = vld1q_f32(x.add(k));
+                    a0 = vfmaq_f32(a0, vld1q_f32(row0.add(k)), xv);
+                    b0 = vfmaq_f32(b0, vld1q_f32(row1.add(k)), xv);
+                    k += 4;
+                }
+                *o0 = vaddvq_f32(vaddq_f32(a0, a1));
+                *o1 = vaddvq_f32(vaddq_f32(b0, b1));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut s0 = 0.0f32;
+                let mut s1 = 0.0f32;
+                for k in 0..n {
+                    let xk = *x.add(k);
+                    s0 += *row0.add(k) * xk;
+                    s1 += *row1.add(k) * xk;
+                }
+                *o0 = s0;
+                *o1 = s1;
+            }
+        }
+        let matvec = |x: *const f32, out: *mut f32| unsafe {
+            let mut i = 0usize;
+            while i + 2 <= NF {
+                rowdot2(
+                    ap.add(i * S),
+                    ap.add((i + 1) * S),
+                    x,
+                    np,
+                    out.add(i),
+                    out.add(i + 1),
+                );
+                i += 2;
+            }
+            if i < NF {
+                *out.add(i) = rowdot(ap.add(i * S), x, np);
+            }
+            let mut zc = NF;
+            while zc < np {
+                *out.add(zc) = 0.0;
+                zc += 1;
+            }
+        };
+        matvec(xp, app);
+        for i in 0..np {
+            let b = if i < NF { *rhsp.add(i) as f32 } else { 0.0 };
+            let rr = b - *app.add(i);
+            *rp.add(i) = rr;
+            let zz = rr * *dp.add(i);
+            *zp.add(i) = zz;
+            *pp.add(i) = zz;
+        }
+        let mut rz = rowdot(rp, zp, np);
+        if !rz.is_finite() { return false; }
+        if rz > 0.0 {
+        for _ in 0..iters {
+            matvec(pp, app);
+            let pap = rowdot(pp, app, np);
+            if !pap.is_finite() { return false; }
+            if pap <= 0.0 { break; }
+            let alpha = rz / pap;
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let va = vdupq_n_f32(alpha);
+                let mut i = 0usize;
+                while i < np {
+                    let vx = vld1q_f32(xp.add(i));
+                    let vp = vld1q_f32(pp.add(i));
+                    vst1q_f32(xp.add(i), vfmaq_f32(vx, va, vp));
+                    let vr = vld1q_f32(rp.add(i));
+                    let vap = vld1q_f32(app.add(i));
+                    vst1q_f32(rp.add(i), vfmsq_f32(vr, va, vap));
+                    i += 4;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..np {
+                *xp.add(i) += alpha * *pp.add(i);
+                *rp.add(i) -= alpha * *app.add(i);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let mut i = 0usize;
+                while i < np {
+                    let vr = vld1q_f32(rp.add(i));
+                    let vd = vld1q_f32(dp.add(i));
+                    vst1q_f32(zp.add(i), vmulq_f32(vr, vd));
+                    i += 4;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..np {
+                *zp.add(i) = *rp.add(i) * *dp.add(i);
+            }
+            let rz_new = rowdot(rp, zp, np);
+            if !rz_new.is_finite() { return false; }
+            if rz_new <= 0.0 { break; }
+            let beta = rz_new / rz;
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let vb = vdupq_n_f32(beta);
+                let mut i = 0usize;
+                while i < np {
+                    let vz = vld1q_f32(zp.add(i));
+                    let vp = vld1q_f32(pp.add(i));
+                    vst1q_f32(pp.add(i), vfmaq_f32(vz, vb, vp));
+                    i += 4;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..np {
+                *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
+            }
+            rz = rz_new;
+        }
+        }
+        let wp = w_out.as_mut_ptr();
+        for i in 0..NF {
+            let v = (*xp.add(i) * scale).round().clamp(-(TILE14_CLAMP as f32), TILE14_CLAMP as f32);
+            *wp.add(i) = v as i16;
+        }
+    }
+    true
+}
+
 const FLAT_RM_ROW: usize = 264;
 const FLAT_RM_BASE_OFF: usize = 256;
 const FLAT_RM_R0_OFF: usize = 257;
@@ -4672,12 +4938,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let base = slot * TILE14_B_LEN;
         let sh = self.t17_shift[ci];
-        tile14_chol_solve::<NF>(
+        let iters = if SMALL { 16 } else { 8 };
+        let ok = tile14_pcg_solve::<NF>(
             aug.as_ptr() as *const i32,
             rhs.as_ptr() as *const i32,
             &mut self.tile14_w[base..base + TILE14_B_LEN],
             sh,
+            iters,
         );
+        if !ok {
+            tile14_chol_solve::<NF>(
+                aug.as_ptr() as *const i32,
+                rhs.as_ptr() as *const i32,
+                &mut self.tile14_w[base..base + TILE14_B_LEN],
+                sh,
+            );
+        }
     }
 
     fn tile14_begin_row<const SMALL: bool>(&mut self, y: usize) {
@@ -4775,51 +5051,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         } else {
+            // Large-profile refit cadence: red/green on every row, blue on
+            // every row for startup warm-up and every other row thereafter.
             let cols = slots / 3;
-            let ym = y % 6;
-            if ym == 3 || ym == 4 {
-                let mut tx = (y & 1) ^ 1;
-                while tx < cols {
-                    let slot = tx * 3;
-                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
-                    self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
-                    tx += 2;
-                }
-            }
-            if y < 20 || y == 24 || y == 32 || y == 44 || y == 59 || y == 72 || y == 73 || y == 186 || y == 199 || y == 413 || y == 445 || y == 449 || y == 534 {
-                let mut tx = 0usize;
-                while tx < cols {
-                    let slot = tx * 3;
-                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
-                    self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
-                    tx += 1;
-                }
-            }
-            let y15 = (y + 1) % 15;
-            let nf35_active = (3..=6).contains(&y15);
-            if nf35_active || y < 3 {
-                let mut tx = if nf35_active { y15 - 3 } else { y & 3 };
-                while tx < cols {
-                    let slot = tx * 3;
+            let blue_this_row = y < 20 || (y & 1) == 0;
+            let mut tx = 0usize;
+            while tx < cols {
+                let slot = tx * 3;
+                self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
+                if blue_this_row {
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
-                    tx += 4;
                 }
-            }
-            if y == 3 {
-                let mut tx = 3usize;
-                while tx < cols {
-                    let slot = tx * 3;
-                    self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
-                    tx += 4;
-                }
-            }
-            if y < 20 || y == 23 || y == 25 || y == 27 || y == 35 || y == 44 || y == 54 || y == 72 || y == 85 || y == 89 || y == 135 || y == 155 || y == 158 || y == 160 || y == 174 || y == 176 || y == 183 || y == 189 || y == 223 || y == 236 || y == 250 || y == 263 || y == 265 || y == 338 || y == 387 || y == 402 || y == 416 || y == 448 || y == 476 || y == 489 || y == 493 || y == 501 || y == 510 || y == 522 || y == 531 || y == 533 || y == 535 || y == 536 || y == 538 || y == 540 || y == 550 || y == 564 || y == 567 || y == 593 || y == 596 || y == 599 || y == 607 || y == 611 || y == 623 || y == 625 || y == 627 || y == 631 || y == 636 || y == 638 || y == 848 || y == 878 || y == 896 || y == 444 || y == 517 || y == 554 || y == 495 || y == 516 || y == 519 || y == 525 || y == 560 || y == 616 || y == 116 || y == 204 || y == 296 || y == 401 || y == 411 || y == 645 || y == 670 || y == 705  || y == 77 || y == 86 || y == 95 || y == 101 || y == 113 || y == 119 || y == 120 || y == 127 || y == 232 || y == 311 || y == 356 || y == 650 || y == 675 || y == 685 || y == 690 || y == 865 || y == 885 || y == 547 || y == 436 || y == 570  || y == 128 || y == 129 || y == 544 || y == 545 || y == 546 || y == 548 || y == 549 || y == 562 || y == 572 || y == 574 || y == 578 || y == 657 || y == 658 || y == 659 || y == 717 || y == 718  || y == 47 || y == 68 || y == 71 || y == 83 || y == 98 || y == 104 || y == 211 || y == 218 || y == 239 || y == 253 || y == 281 || y == 291 || y == 301 || y == 316 || y == 361 || y == 366 || y == 386 || y == 391 || y == 406 || y == 660 || y == 695 || y == 700 || y == 730 || y == 735 || y == 760 || y == 780 || y == 870 || y == 880 || y == 895 {
-                let mut tx = 0usize;
-                while tx < cols {
-                    let slot = tx * 3;
-                    self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
-                    tx += 1;
-                }
+                tx += 1;
             }
         }
     }
