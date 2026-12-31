@@ -3200,7 +3200,10 @@ impl Mixer {
             x0 = vsetq_lane_s32::<2>(l2, x0);
             x0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-448, 448), x0);
             let a = dot4_n32_wide(w0, x0);
-            let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
+            let narrowed = vshrn_n_s64::<16>(pair_sum_dup_s64(a));
+            let clamped = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
+            let sp = squash.as_ptr().add(2048);
+            let pr = *sp.offset(vget_lane_s32::<0>(clamped) as isize) as i32;
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
             vst1q_s32(wp, vrsraq_n_s32::<14>(w0, vmulq_s32(verr, x0)));
@@ -3242,7 +3245,10 @@ impl Mixer {
             x0 = vsetq_lane_s32::<2>(l2, x0);
             x0 = vsetq_lane_s32::<3>(((3 * l0 + l1 - l2) / 2).clamp(-640, 640), x0);
             let a = dot4_n32_wide(w0, x0);
-            let pr = squash_at(squash, (vaddvq_s64(a) >> 16) as i32);
+            let narrowed = vshrn_n_s64::<16>(pair_sum_dup_s64(a));
+            let clamped = vshr_n_s32::<20>(vqshl_n_s32::<20>(narrowed));
+            let sp = squash.as_ptr().add(2048);
+            let pr = *sp.offset(vget_lane_s32::<0>(clamped) as isize) as i32;
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
             vst1q_s32(wp, vrsraq_n_s32::<14>(w0, vmulq_s32(verr, x0)));
@@ -3287,7 +3293,7 @@ impl Mixer {
             x = vsetq_lane_s32::<3>(e1, x);
             let acc = dot4_n32_wide(w, x);
             let dot = vaddvq_s64(acc) + (*wp.add(4) as i64) * (e2 as i64);
-            let pr = squash_at(squash, (dot >> 16) as i32);
+            let pr = squash_centered(squash.as_ptr().add(2048), (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             let verr = vdupq_n_s32(err);
             vst1q_s32(wp, vsraq_n_s32::<13>(w, vmulq_s32(verr, x)));
@@ -3321,6 +3327,9 @@ impl Mixer {
     ) -> i32 {
         unsafe {
             let dot = (*wp as i64) * (l0 as i64) + (*wp.add(1) as i64) * (l1 as i64);
+            #[cfg(target_arch = "aarch64")]
+            let pr = squash_centered(squash.as_ptr().add(2048), (dot >> 16) as i32);
+            #[cfg(not(target_arch = "aarch64"))]
             let pr = squash_at(squash, (dot >> 16) as i32);
             let err = bit as i32 * 4096 - pr;
             *wp += (err * l0) >> 13;
