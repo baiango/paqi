@@ -3890,34 +3890,70 @@ pub(crate) unsafe fn flat_rm_large_advance(
 }
 
 /// Self-describing flat-top5 model configuration stored in the container
-/// header. Bits 0..5 hold three 2-bit per-channel schedule menu selections;
-/// bit 6 enables wider small-profile counter tables; bit 7 is reserved.
+/// header. Byte 0 holds three 2-bit per-channel schedule menu selections
+/// plus the wide-small-table bit; bytes 1 and 2 hold 2-bit per-channel
+/// solver refit-cadence and iteration-menu selections. Remaining bytes are
+/// reserved zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlatConfig {
     pub schedules: [u8; 3],
     pub wide_tables: bool,
+    pub cadence: [u8; 3],
+    pub solver_iters: [u8; 3],
 }
 
 impl FlatConfig {
     pub const BYTE_MASK: u8 = 0x3f;
     pub const WIDE_TABLES_BIT: u8 = 0x40;
+    pub const BYTES: usize = 10;
 
-    pub fn to_byte(self) -> u8 {
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut out = [0u8; Self::BYTES];
         let mut v = if self.wide_tables { Self::WIDE_TABLES_BIT } else { 0 };
         v |= (self.schedules[0] & 3)
             | ((self.schedules[1] & 3) << 2)
             | ((self.schedules[2] & 3) << 4);
-        v
+        out[0] = v;
+        let pack = |src: [u8; 3]| {
+            (src[0] & 3) | ((src[1] & 3) << 2) | ((src[2] & 3) << 4)
+        };
+        out[1] = pack(self.cadence);
+        out[2] = pack(self.solver_iters);
+        out
     }
 
-    pub fn from_byte(v: u8) -> Result<Self, String> {
-        if v & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0 {
-            return Err(format!("invalid flat configuration byte {v}"));
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Result<Self, String> {
+        if bytes[3..].iter().any(|&v| v != 0) {
+            return Err("nonzero reserved bytes in flat config".into());
         }
+        if bytes[0] & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0
+            || bytes[1] & 0xc0 != 0
+            || bytes[2] & 0xc0 != 0
+        {
+            return Err("invalid flat configuration bits".into());
+        }
+        let unpack = |v: u8| [v & 3, (v >> 2) & 3, (v >> 4) & 3];
         Ok(Self {
-            schedules: [v & 3, (v >> 2) & 3, (v >> 4) & 3],
-            wide_tables: v & Self::WIDE_TABLES_BIT != 0,
+            schedules: unpack(bytes[0]),
+            wide_tables: bytes[0] & Self::WIDE_TABLES_BIT != 0,
+            cadence: unpack(bytes[1]),
+            solver_iters: unpack(bytes[2]),
         })
+    }
+}
+
+// Small-profile per-channel solver iteration menu.
+const SMALL_ITERS_MENU: [usize; 4] = [16, 11, 12, 14];
+
+/// Solver refit cadence menu: 0 keeps the profile default mask, 1 refits
+/// every second row, 2 every row, and 3 every fourth row.
+#[inline]
+fn cadence_mask(code: u8, default_mask: u32) -> u32 {
+    match code & 3 {
+        0 => default_mask,
+        1 => 1,
+        2 => 0,
+        _ => 3,
     }
 }
 
@@ -4066,6 +4102,7 @@ pub struct Model<
     match_pos: usize,
     pred_base: usize,
     solve_mask: [u32; 3],
+    solver_iters: [usize; 3],
     left_red_bin_ptr: *const u8,
     flat_rm_q_ptr: *const u8,
     flat_rm_q_pair_ptr: *const u8,
@@ -4082,7 +4119,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let original_total = total_bytes;
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
-        let solve_mask = if small28 { [3u32, 3, 7] } else { [1, 1, 3] };
+        let solve_mask = if small28 {
+            [
+                cadence_mask(config.cadence[0], 3),
+                cadence_mask(config.cadence[1], 3),
+                cadence_mask(config.cadence[2], 7),
+            ]
+        } else {
+            [1, 1, 3]
+        };
+        let solver_iters = [
+            SMALL_ITERS_MENU[(config.solver_iters[0] & 3) as usize],
+            SMALL_ITERS_MENU[(config.solver_iters[1] & 3) as usize],
+            SMALL_ITERS_MENU[(config.solver_iters[2] & 3) as usize],
+        ];
         let fit_rows = if small28 { 14 } else { 12 };
         let default_sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
@@ -4402,6 +4452,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             match_pos,
             pred_base,
             solve_mask,
+            solver_iters,
             left_red_bin_ptr: LEFT_RED_BIN.as_ptr(),
             flat_rm_q_ptr: FLAT_RM_Q.as_ptr(),
             flat_rm_q_pair_ptr: FLAT_RM_Q_TABLES.pair.as_ptr(),
@@ -5011,7 +5062,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let base = slot * TILE14_B_LEN;
         let sh = self.t17_shift[ci];
-        let iters = if SMALL { 16 } else { 8 };
+        let iters = if SMALL { self.solver_iters[ci] } else { 8 };
         let ok = tile14_pcg_solve::<NF>(
             aug.as_ptr() as *const i32,
             rhs.as_ptr() as *const i32,
@@ -11753,16 +11804,29 @@ mod tests {
     }
 
     #[test]
-    fn flat_config_byte_roundtrips() {
+    fn flat_config_bytes_roundtrip() {
         let cfg = FlatConfig {
             schedules: [1, 2, 3],
             wide_tables: true,
+            cadence: [3, 2, 1],
+            solver_iters: [2, 1, 3],
         };
-        let byte = cfg.to_byte();
-        assert_eq!(byte, 0x40 | 1 | (2 << 2) | (3 << 4));
-        assert_eq!(FlatConfig::from_byte(byte).unwrap(), cfg);
-        assert!(FlatConfig::from_byte(0x80).is_err());
-        assert_eq!(FlatConfig::from_byte(0).unwrap(), FlatConfig::default());
+        let bytes = cfg.to_bytes();
+        assert_eq!(bytes[0], 0x40 | 1 | (2 << 2) | (3 << 4));
+        assert_eq!(FlatConfig::from_bytes(&bytes).unwrap(), cfg);
+        let mut bad = bytes;
+        bad[0] |= 0x80;
+        assert!(FlatConfig::from_bytes(&bad).is_err());
+        let mut bad = bytes;
+        bad[1] |= 0x40;
+        assert!(FlatConfig::from_bytes(&bad).is_err());
+        let mut bad = bytes;
+        bad[3] = 1;
+        assert!(FlatConfig::from_bytes(&bad).is_err());
+        assert_eq!(
+            FlatConfig::from_bytes(&[0u8; FlatConfig::BYTES]).unwrap(),
+            FlatConfig::default()
+        );
     }
 
     #[test]
