@@ -84,6 +84,11 @@ verified increments (or report a clear negative result with measurements).
   report, review it, integrate or reject the result, and send its next bounded
   prompt from the updated main commit immediately—do not wait for a user
   prompt or a fixed timer.
+- In addition to event-driven follow-ups, keep a harness automation or automated
+  timer running while exploring (for example, every 30 minutes for the active
+  exploration window). Each timer firing should review subagent/worktree
+  status, integrate verified results, and dispatch next bounded prompts for
+  idle tracks from the updated main commit; remain quiet if nothing changed.
 - Keep a pre-written backlog of distinct hypotheses per track so idle slots can
   be restarted without a gap. If no useful non-overlapping hypothesis exists,
   leave that slot idle rather than assigning filler work.
