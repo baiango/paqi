@@ -2420,17 +2420,11 @@ pub(crate) unsafe fn rm_begin_avg_large(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn rm_emit_small(
-    upper: __m128i,
-    mass: *const u32,
-    upper_out: *mut u16,
+unsafe fn rm_emit_small_pvals(
+    p: __m256i,
     inputs: *mut i32,
     stretch: *const i16,
 ) {
-    _mm_storeu_si128(upper_out as *mut __m128i, upper);
-    let uvec = _mm256_cvtepu16_epi32(upper);
-    let mvec = _mm256_loadu_si256(mass as *const __m256i);
-    let p = rm_pval_vec(uvec, mvec);
     let p0 = _mm256_extract_epi32::<0>(p) as usize;
     let p1 = _mm256_extract_epi32::<1>(p) as usize;
     let p2 = _mm256_extract_epi32::<2>(p) as usize;
@@ -2443,6 +2437,23 @@ unsafe fn rm_emit_small(
     *inputs.add(5) = *stretch.add(p4) as i32;
     *inputs.add(6) = *stretch.add(p5) as i32;
     *inputs.add(7) = *stretch.add(p3) as i32;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn rm_emit_small(
+    upper: __m128i,
+    mass: *const u32,
+    upper_out: *mut u16,
+    inputs: *mut i32,
+    stretch: *const i16,
+) {
+    _mm_storeu_si128(upper_out as *mut __m128i, upper);
+    let uvec = _mm256_cvtepu16_epi32(upper);
+    let mvec = _mm256_loadu_si256(mass as *const __m256i);
+    let p = rm_pval_vec(uvec, mvec);
+    rm_emit_small_pvals(p, inputs, stretch);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2464,6 +2475,99 @@ unsafe fn rm_emit_large<const EXT: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn rm_init_state_small_core(
+    rows: *const usize,
+    preds: *const i32,
+    mass: *const u32,
+    mid: i32,
+) -> (__m128i, __m128i, __m128i, __m128i, __m256i) {
+    let pr0 = _mm_loadu_si128(preds as *const __m128i);
+    let pr1 = _mm_loadu_si128(preds.add(4) as *const __m128i);
+    let pred = _mm_packus_epi32(pr0, pr1);
+    let s = _mm_sub_epi16(_mm_set1_epi16(mid as i16), pred);
+    let idxv = _mm_and_si128(s, _mm_set1_epi16(255));
+    let idx2 = _mm_xor_si128(idxv, _mm_set1_epi16(128));
+    let mut la = _mm_setzero_si128();
+    let mut ra = _mm_setzero_si128();
+    macro_rules! load_one {
+        ($lane:literal, $row_slot:literal) => {{
+            let row = *rows.add($row_slot) as *const u16;
+            let i0 = _mm_extract_epi16::<$lane>(idxv) as usize;
+            let i1 = _mm_extract_epi16::<$lane>(idx2) as usize;
+            la = _mm_insert_epi16::<$lane>(la, *row.add(i0) as i32);
+            ra = _mm_insert_epi16::<$lane>(ra, *row.add(i1) as i32);
+        }};
+    }
+    load_one!(0, 0);
+    load_one!(1, 1);
+    load_one!(2, 2);
+    load_one!(3, 3);
+    load_one!(4, 4);
+    load_one!(5, 5);
+    let m = _mm256_loadu_si256(mass as *const __m256i);
+    let mlo = _mm256_castsi256_si128(m);
+    let mhi = _mm256_extracti128_si256::<1>(m);
+    let r0 = _mm_packus_epi32(mlo, mhi);
+    let zero = _mm_setzero_si128();
+    let neg = _mm_cmpgt_epi16(zero, s);
+    let pred_zero = _mm_cmpeq_epi16(pred, zero);
+    let l = _mm_add_epi16(la, _mm_and_si128(r0, neg));
+    let r = _mm_sub_epi16(ra, _mm_and_si128(r0, pred_zero));
+    (s, l, r, r0, m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn rm_update_mass6_vec(u: __m256i, m: __m256i, bit: u32) -> __m256i {
+    let diff = _mm256_sub_epi32(m, u);
+    let mask = _mm256_set1_epi32(-(bit as i32));
+    let n = _mm256_blendv_epi8(diff, u, mask);
+    _mm256_blend_epi32::<0x3F>(m, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn rm_advance_small_state(
+    rm: &mut RmCacheState,
+    rows: *const usize,
+    s: __m128i,
+    l: __m128i,
+    r: __m128i,
+    r0: __m128i,
+    bit: u32,
+    h: u16,
+) {
+    let d = if bit != 0 { h as i16 } else { (h as i16).wrapping_neg() };
+    let sn = _mm_add_epi16(s, _mm_set1_epi16(d));
+    let idxv = _mm_and_si128(sn, _mm_set1_epi16(255));
+    let neg = _mm_cmpgt_epi16(_mm_setzero_si128(), sn);
+    let add0 = _mm_and_si128(r0, neg);
+    let mut x = _mm_setzero_si128();
+    macro_rules! load_lane {
+        ($lane:literal, $row_slot:expr) => {{
+            let idx = _mm_extract_epi16::<$lane>(idxv) as usize;
+            let row = *rows.add($row_slot) as *const u16;
+            x = _mm_insert_epi16::<$lane>(x, *row.add(idx) as i32);
+        }};
+    }
+    load_lane!(0, 0);
+    load_lane!(1, 1);
+    load_lane!(2, 2);
+    load_lane!(3, 3);
+    load_lane!(4, 4);
+    load_lane!(5, 5);
+    let x = _mm_add_epi16(x, add0);
+    let mask = _mm_set1_epi16((bit as i16).wrapping_neg());
+    let rn = _mm_blendv_epi8(l, r, mask);
+    _mm_storeu_si128(rm.s.as_mut_ptr() as *mut __m128i, sn);
+    _mm_storeu_si128(rm.l.as_mut_ptr() as *mut __m128i, x);
+    _mm_storeu_si128(rm.r.as_mut_ptr() as *mut __m128i, rn);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn rm_cached_init_small(
@@ -2477,33 +2581,16 @@ pub(crate) unsafe fn rm_cached_init_small(
     stretch: *const i16,
 ) {
     let rm = &mut *rm;
-    macro_rules! init_one {
-        ($a:literal) => {{
-            let pred = *preds.add($a);
-            let r0 = *mass.add($a) as u16;
-            let s = (mid - pred) as i16;
-            let idx = (s as u16 & 255) as usize;
-            let row = *rows.add($a) as *const u16;
-            let la = *row.add(idx);
-            let ra = *row.add(idx ^ 128);
-            let l = la.wrapping_add(if s < 0 { r0 } else { 0 });
-            let r = ra.wrapping_sub(if pred == 0 { r0 } else { 0 });
-            rm.s[$a] = s;
-            rm.l[$a] = l;
-            rm.r[$a] = r;
-            rm.r0[$a] = r0;
-        }};
-    }
-    init_one!(0);
-    init_one!(1);
-    init_one!(2);
-    init_one!(3);
-    init_one!(4);
-    init_one!(5);
-    let l = _mm_loadu_si128(rm.l.as_ptr() as *const __m128i);
-    let r = _mm_loadu_si128(rm.r.as_ptr() as *const __m128i);
+    let (s, l, r, r0, m) = rm_init_state_small_core(rows, preds, mass, mid);
+    _mm_storeu_si128(rm.s.as_mut_ptr() as *mut __m128i, s);
+    _mm_storeu_si128(rm.l.as_mut_ptr() as *mut __m128i, l);
+    _mm_storeu_si128(rm.r.as_mut_ptr() as *mut __m128i, r);
+    _mm_storeu_si128(rm.r0.as_mut_ptr() as *mut __m128i, r0);
     let upper = _mm_sub_epi16(l, r);
-    rm_emit_small(upper, mass, upper_out, inputs, stretch);
+    _mm_storeu_si128(upper_out as *mut __m128i, upper);
+    let u = _mm256_cvtepu16_epi32(upper);
+    let p = rm_pval_vec(u, m);
+    rm_emit_small_pvals(p, inputs, stretch);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2521,6 +2608,138 @@ pub(crate) unsafe fn rm_cached_step_small(
     let r = _mm_loadu_si128(rm.r.as_ptr() as *const __m128i);
     let upper = _mm_sub_epi16(l, r);
     rm_emit_small(upper, mass, upper_out, inputs, stretch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cached_init_update_small(
+    rows: *const usize,
+    preds: *const i32,
+    mass: *mut u32,
+    rm: *mut RmCacheState,
+    mid: i32,
+    inputs: *mut i32,
+    stretch: *const i16,
+    bit: u32,
+    h: u16,
+) {
+    let rm = &mut *rm;
+    let (s, l, r, r0, m) = rm_init_state_small_core(rows, preds, mass, mid);
+    _mm_storeu_si128(rm.r0.as_mut_ptr() as *mut __m128i, r0);
+    let upper = _mm_sub_epi16(l, r);
+    let u = _mm256_cvtepu16_epi32(upper);
+    let p = rm_pval_vec(u, m);
+    rm_emit_small_pvals(p, inputs, stretch);
+    let n = rm_update_mass6_vec(u, m, bit);
+    _mm256_storeu_si256(mass as *mut __m256i, n);
+    rm_advance_small_state(rm, rows, s, l, r, r0, bit, h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cached_step_update_small<const ADVANCE: bool>(
+    rm: *mut RmCacheState,
+    mass: *mut u32,
+    rows: *const usize,
+    inputs: *mut i32,
+    stretch: *const i16,
+    bit: u32,
+    h: u16,
+) {
+    let rm = &mut *rm;
+    let l = _mm_loadu_si128(rm.l.as_ptr() as *const __m128i);
+    let r = _mm_loadu_si128(rm.r.as_ptr() as *const __m128i);
+    let upper = _mm_sub_epi16(l, r);
+    let u = _mm256_cvtepu16_epi32(upper);
+    let m = _mm256_loadu_si256(mass as *const __m256i);
+    let p = rm_pval_vec(u, m);
+    rm_emit_small_pvals(p, inputs, stretch);
+    let n = rm_update_mass6_vec(u, m, bit);
+    _mm256_storeu_si256(mass as *mut __m256i, n);
+    if ADVANCE {
+        let s = _mm_loadu_si128(rm.s.as_ptr() as *const __m128i);
+        let r0 = _mm_loadu_si128(rm.r0.as_ptr() as *const __m128i);
+        rm_advance_small_state(rm, rows, s, l, r, r0, bit, h);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cached_init_pred_small(
+    rows: *const usize,
+    preds: *const i32,
+    mass: *const u32,
+    rm: *mut RmCacheState,
+    mid: i32,
+    inputs: *mut i32,
+    stretch: *const i16,
+) {
+    let rm = &mut *rm;
+    let (s, l, r, r0, m) = rm_init_state_small_core(rows, preds, mass, mid);
+    _mm_storeu_si128(rm.s.as_mut_ptr() as *mut __m128i, s);
+    _mm_storeu_si128(rm.l.as_mut_ptr() as *mut __m128i, l);
+    _mm_storeu_si128(rm.r.as_mut_ptr() as *mut __m128i, r);
+    _mm_storeu_si128(rm.r0.as_mut_ptr() as *mut __m128i, r0);
+    let upper = _mm_sub_epi16(l, r);
+    let u = _mm256_cvtepu16_epi32(upper);
+    let p = rm_pval_vec(u, m);
+    rm_emit_small_pvals(p, inputs, stretch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cached_advance_pred_small(
+    rm: *mut RmCacheState,
+    mass: *mut u32,
+    rows: *const usize,
+    inputs: *mut i32,
+    stretch: *const i16,
+    prev_bit: u32,
+    h: u16,
+) {
+    let rm = &mut *rm;
+    let l = _mm_loadu_si128(rm.l.as_ptr() as *const __m128i);
+    let r = _mm_loadu_si128(rm.r.as_ptr() as *const __m128i);
+    let upper_prev = _mm_sub_epi16(l, r);
+    let u_prev = _mm256_cvtepu16_epi32(upper_prev);
+    let s = _mm_loadu_si128(rm.s.as_ptr() as *const __m128i);
+    let r0 = _mm_loadu_si128(rm.r0.as_ptr() as *const __m128i);
+    let d = if prev_bit != 0 { h as i16 } else { (h as i16).wrapping_neg() };
+    let sn = _mm_add_epi16(s, _mm_set1_epi16(d));
+    let idxv = _mm_and_si128(sn, _mm_set1_epi16(255));
+    let neg = _mm_cmpgt_epi16(_mm_setzero_si128(), sn);
+    let add0 = _mm_and_si128(r0, neg);
+    let mut x = _mm_setzero_si128();
+    macro_rules! load_lane {
+        ($lane:literal, $row_slot:expr) => {{
+            let idx = _mm_extract_epi16::<$lane>(idxv) as usize;
+            let row = *rows.add($row_slot) as *const u16;
+            x = _mm_insert_epi16::<$lane>(x, *row.add(idx) as i32);
+        }};
+    }
+    load_lane!(0, 0);
+    load_lane!(1, 1);
+    load_lane!(2, 2);
+    load_lane!(3, 3);
+    load_lane!(4, 4);
+    load_lane!(5, 5);
+    let x = _mm_add_epi16(x, add0);
+    let mask = _mm_set1_epi16((prev_bit as i16).wrapping_neg());
+    let rn = _mm_blendv_epi8(l, r, mask);
+    let m = _mm256_loadu_si256(mass as *const __m256i);
+    let m_new = rm_update_mass6_vec(u_prev, m, prev_bit);
+    _mm256_storeu_si256(mass as *mut __m256i, m_new);
+    let upper = _mm_sub_epi16(x, rn);
+    let u = _mm256_cvtepu16_epi32(upper);
+    let p = rm_pval_vec(u, m_new);
+    rm_emit_small_pvals(p, inputs, stretch);
+    _mm_storeu_si128(rm.s.as_mut_ptr() as *mut __m128i, sn);
+    _mm_storeu_si128(rm.l.as_mut_ptr() as *mut __m128i, x);
+    _mm_storeu_si128(rm.r.as_mut_ptr() as *mut __m128i, rn);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2940,6 +3159,143 @@ pub(crate) unsafe fn rm_mass_advance_large_ext(
 ) {
     rm_mass_update::<8>(mass, upper, bit);
     rm_advance_large_mode::<true>(rm, rows, bit, h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_pcg_matvec(
+    ap: *const f32,
+    x: *const f32,
+    out: *mut f32,
+    nf: usize,
+    np: usize,
+) {
+    const S: usize = 36;
+    let n8 = nf & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        let mut acc = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < nf {
+            let col = _mm256_loadu_ps(ap.add(k * S + i));
+            let xk = _mm256_set1_ps(*x.add(k));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(col, xk));
+            k += 1;
+        }
+        _mm256_storeu_ps(out.add(i), acc);
+        i += 8;
+    }
+    if i + 4 <= nf {
+        let mut acc = _mm_setzero_ps();
+        let mut k = 0usize;
+        while k < nf {
+            let col = _mm_loadu_ps(ap.add(k * S + i));
+            let xk = _mm_set1_ps(*x.add(k));
+            acc = _mm_add_ps(acc, _mm_mul_ps(col, xk));
+            k += 1;
+        }
+        _mm_storeu_ps(out.add(i), acc);
+        i += 4;
+    }
+    while i < nf {
+        let row = ap.add(i * S);
+        let mut sum = 0.0f32;
+        let mut k = 0usize;
+        while k < np {
+            sum += *row.add(k) * *x.add(k);
+            k += 1;
+        }
+        *out.add(i) = sum;
+        i += 1;
+    }
+    let mut zc = nf;
+    while zc < np {
+        *out.add(zc) = 0.0;
+        zc += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_pcg_update(
+    xp: *mut f32,
+    rp: *mut f32,
+    zp: *mut f32,
+    pp: *const f32,
+    app: *const f32,
+    dp: *const f32,
+    alpha: f32,
+    np: usize,
+) {
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 8 <= np {
+        let x = _mm256_loadu_ps(xp.add(i));
+        let p = _mm256_loadu_ps(pp.add(i));
+        let r = _mm256_loadu_ps(rp.add(i));
+        let a = _mm256_loadu_ps(app.add(i));
+        let d = _mm256_loadu_ps(dp.add(i));
+        let nxp = _mm256_add_ps(x, _mm256_mul_ps(va, p));
+        let nr = _mm256_sub_ps(r, _mm256_mul_ps(va, a));
+        let nz = _mm256_mul_ps(nr, d);
+        _mm256_storeu_ps(xp.add(i), nxp);
+        _mm256_storeu_ps(rp.add(i), nr);
+        _mm256_storeu_ps(zp.add(i), nz);
+        i += 8;
+    }
+    if i + 4 <= np {
+        let va4 = _mm_set1_ps(alpha);
+        let x = _mm_loadu_ps(xp.add(i));
+        let p = _mm_loadu_ps(pp.add(i));
+        let r = _mm_loadu_ps(rp.add(i));
+        let a = _mm_loadu_ps(app.add(i));
+        let d = _mm_loadu_ps(dp.add(i));
+        let nxp = _mm_add_ps(x, _mm_mul_ps(va4, p));
+        let nr = _mm_sub_ps(r, _mm_mul_ps(va4, a));
+        let nz = _mm_mul_ps(nr, d);
+        _mm_storeu_ps(xp.add(i), nxp);
+        _mm_storeu_ps(rp.add(i), nr);
+        _mm_storeu_ps(zp.add(i), nz);
+        i += 4;
+    }
+    while i < np {
+        *xp.add(i) = *xp.add(i) + alpha * *pp.add(i);
+        *rp.add(i) = *rp.add(i) - alpha * *app.add(i);
+        *zp.add(i) = *rp.add(i) * *dp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_pcg_update_p(
+    pp: *mut f32,
+    zp: *const f32,
+    beta: f32,
+    np: usize,
+) {
+    let vb = _mm256_set1_ps(beta);
+    let mut i = 0usize;
+    while i + 8 <= np {
+        let p = _mm256_loadu_ps(pp.add(i));
+        let z = _mm256_loadu_ps(zp.add(i));
+        _mm256_storeu_ps(pp.add(i), _mm256_add_ps(z, _mm256_mul_ps(vb, p)));
+        i += 8;
+    }
+    if i + 4 <= np {
+        let vb4 = _mm_set1_ps(beta);
+        let p = _mm_loadu_ps(pp.add(i));
+        let z = _mm_loadu_ps(zp.add(i));
+        _mm_storeu_ps(pp.add(i), _mm_add_ps(z, _mm_mul_ps(vb4, p)));
+        i += 4;
+    }
+    while i < np {
+        *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
+        i += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
