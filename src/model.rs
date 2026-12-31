@@ -5897,7 +5897,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     mix_salt_first!(2, 0x1111_0003, l)
                 };
                 let pdh_mix = unsafe {
-                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xff) as usize)
+                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xfe) as usize)
                 };
                 h4 = mix2(h4_l, pdh_mix);
             }
@@ -7137,8 +7137,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tp = self.flat_tile_pred as usize;
                 let b = left_red_byte!(tp) as usize;
                 let tile_q = (b + 2) / 4;
-                let res_hi = (self.flat_res_pbyte as usize) >> 7;
-                let sel2_q = tile_q * 2 + res_hi;
+                let sel2_q = tile_q;
                 let raw_l = (self.src_cache.l & 255) as usize;
                 let gidx = if raw_l == 0 { 0 } else if raw_l >= 128 { 1 } else { 2 };
                 let group = if c == 0 { gidx } else { 2 + c.min(2) };
