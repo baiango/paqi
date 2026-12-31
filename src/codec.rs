@@ -45,8 +45,8 @@ pub struct Header {
     pub feature_mask: u32,
     /// Current flat-top5 model mode (zero for structural kinds).
     pub flat_mode: u8,
-    /// Self-describing flat-top5 per-channel schedule and table configuration.
-    pub flat_config: u8,
+    /// Self-describing flat-top5 per-channel schedule/solver configuration.
+    pub flat_config: FlatConfig,
 }
 
 /// Version-19 feature bits for recommendations 6..25 are `1 << (i - 6)`.
@@ -162,7 +162,7 @@ fn validate_current_header(
     kind: u8,
     feature_mask: u32,
     flat_mode: u8,
-    flat_config: u8,
+    flat_config: FlatConfig,
     color: ColorMode,
     channels: u8,
     bits: u8,
@@ -187,7 +187,7 @@ fn validate_current_header(
             if color != ColorMode::None
                 || feature_mask != 0
                 || flat_mode != 0
-                || flat_config != 0
+                || flat_config != FlatConfig::default()
             {
                 return Err("structural stream requires raw colour and zero flat fields".into());
             }
@@ -222,8 +222,7 @@ fn validate_current_header(
             if flat_mode != CURRENT_FLAT_MODE {
                 return Err(format!("unsupported flat mode {flat_mode}"));
             }
-            let cfg = FlatConfig::from_byte(flat_config)?;
-            if cfg.wide_tables && total >= 2_000_000 {
+            if flat_config.wide_tables && total >= 2_000_000 {
                 return Err("wide flat tables require the small profile".into());
             }
             let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
@@ -823,7 +822,7 @@ fn encode_structural(
         kind,
         feature_mask: 0,
         flat_mode: 0,
-        flat_config: 0,
+        flat_config: FlatConfig::default(),
     };
     let mut out = write_header(&header);
     // 30 fixed bytes + 16-byte v19 kind/mask area + one extension byte.
@@ -1068,8 +1067,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     out.push(h.kind);
     out.extend_from_slice(&h.feature_mask.to_le_bytes());
     out.push(h.flat_mode);
-    out.push(h.flat_config);
-    out.extend_from_slice(&[0u8; 9]);
+    out.extend_from_slice(&h.flat_config.to_bytes());
     out.push(ext_code(&h.suggest_ext));
     out
 }
@@ -1106,10 +1104,8 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     let kind = area[0];
     let feature_mask = u32::from_le_bytes(area[1..5].try_into().unwrap());
     let flat_mode = area[5];
-    let flat_config = area[6];
-    if area[7..].iter().any(|&v| v != 0) {
-        return Err("nonzero reserved bytes in header".into());
-    }
+    let cfg_area: [u8; FlatConfig::BYTES] = area[6..16].try_into().unwrap();
+    let flat_config = FlatConfig::from_bytes(&cfg_area)?;
     validate_current_header(
         kind,
         feature_mask,
@@ -1207,9 +1203,9 @@ fn encode_flat_top5_profile(
         return Err("implicit opaque alpha requires all-255 alpha".into());
     }
     let color = choose_color_mode(img);
-    let config = choose_flat_config(img);
     let mut work = img.clone();
     color_forward(&mut work, color);
+    let config = choose_flat_config(img, &work);
     if region == 0 && img.channels == 3 && img.bits == 8 {
         let modes = build_region_copy_map(&work);
         let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
@@ -1236,7 +1232,7 @@ fn encode_flat_top5_profile(
         feature_mask,
         CURRENT_FLAT_MODE,
         color,
-        config.to_byte(),
+        config,
     )
 }
 
@@ -1394,28 +1390,28 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
 }
 
-/// Choose the self-describing flat-top5 configuration. Small-profile images
-/// reinvest table space in wider counter tables; larger images use sampled
-/// residual entropy to pick the shared per-channel compact-counter schedule.
+/// Sample every eighth pixel and return the per-lane median-residual
+/// entropy (bits per sampled pixel) in either original BGR lane order (for
+/// the schedule classifier) or image lane order (for transformed solver
+/// option selection).
 #[cfg(feature = "encoder")]
-fn choose_flat_config(img: &ImageData) -> FlatConfig {
-    let mut cfg = FlatConfig::default();
+fn sampled_lane_entropies(img: &ImageData, swap_bg: bool) -> Option<[f64; 3]> {
     if img.channels != 3 || img.bits != 8 {
-        return cfg;
-    }
-    if img.samples.len() < 2_000_000 {
-        cfg.wide_tables = img.samples.len() >= 262_144;
-        return cfg;
+        return None;
     }
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 2 || h < 2 {
-        return cfg;
+        return None;
     }
     let get = |x: usize, y: usize| -> [i32; 3] {
         let i = (y * w + x) * 3;
         let s = &img.samples[i..i + 3];
-        [s[2] as i32, s[1] as i32, s[0] as i32]
+        if swap_bg {
+            [s[2] as i32, s[1] as i32, s[0] as i32]
+        } else {
+            [s[0] as i32, s[1] as i32, s[2] as i32]
+        }
     };
     let mut hist = [[0u32; 256]; 3];
     let mut n = 0u32;
@@ -1438,7 +1434,7 @@ fn choose_flat_config(img: &ImageData) -> FlatConfig {
         y += step;
     }
     if n == 0 {
-        return cfg;
+        return None;
     }
     let ent = |hist: &[u32; 256]| -> f64 {
         let total = n as f64;
@@ -1449,17 +1445,57 @@ fn choose_flat_config(img: &ImageData) -> FlatConfig {
                 sum += c * libm::log2(c);
             }
         }
-        total * libm::log2(total) - sum
+        (total * libm::log2(total) - sum) / total
     };
-    let mean = (ent(&hist[0]) + ent(&hist[1]) + ent(&hist[2])) / (3.0 * n as f64);
-    let code = if mean < 1.25 {
-        2
-    } else if mean < 3.18 {
-        1
-    } else {
-        0
-    };
-    cfg.schedules = [code; 3];
+    Some([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])])
+}
+
+/// Choose the self-describing flat-top5 configuration from deterministic
+/// sampled residual statistics. Small-profile images reinvest table space in
+/// wider tables and (for non-flat images) select the faster-refit / tuned
+/// iteration solver menu; larger images use sampled lane entropies to pick
+/// the compact-counter schedule and per-channel neighbour-weight menu.
+#[cfg(feature = "encoder")]
+fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
+    let mut cfg = FlatConfig::default();
+    if img.channels != 3 || img.bits != 8 {
+        return cfg;
+    }
+    if img.samples.len() < 2_000_000 {
+        if img.samples.len() >= 262_144 {
+            cfg.wide_tables = true;
+            if let Some(h) = sampled_lane_entropies(work, false) {
+                let mean = (h[0] + h[1] + h[2]) / 3.0;
+                if mean >= 1.0 {
+                    cfg.cadence = [0, 0, 3];
+                    cfg.solver_iters = [2, 2, 2];
+                }
+            }
+        }
+        return cfg;
+    }
+    if let Some(h) = sampled_lane_entropies(img, true) {
+        let mean = (h[0] + h[1] + h[2]) / 3.0;
+        let code = if mean < 1.25 {
+            2
+        } else if mean < 3.18 {
+            1
+        } else {
+            0
+        };
+        cfg.schedules = [code; 3];
+    }
+    if let Some(h) = sampled_lane_entropies(work, false) {
+        for (ci, &lane_h) in h.iter().enumerate() {
+            if (1.0..3.4).contains(&lane_h) {
+                cfg.neighbor_weight[ci] = match ci {
+                    0 => if lane_h < 2.8 { 2 } else { 3 },
+                    1 => 3,
+                    _ => if lane_h < 3.0 { 2 } else { 3 },
+                };
+            }
+        }
+    }
     cfg
 }
 
@@ -1610,7 +1646,7 @@ fn encode_current_stream(
     feature_mask: u32,
     flat_mode: u8,
     color: ColorMode,
-    flat_config: u8,
+    flat_config: FlatConfig,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
     let payload = encode_payload(work, feature_mask, flat_mode, flat_config)?;
@@ -1637,7 +1673,7 @@ fn encode_payload(
     img: &ImageData,
     feature_mask: u32,
     flat_mode: u8,
-    flat_config: u8,
+    flat_config: FlatConfig,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
@@ -2112,12 +2148,11 @@ fn encode_stream(
     img: &ImageData,
     feature_mask: u32,
     _flat_mode: u8,
-    flat_config: u8,
+    flat_config: FlatConfig,
 ) -> Result<Vec<u8>, String> {
-    let config = FlatConfig::from_byte(flat_config)?;
     let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
         img.samples.len(),
-        config,
+        flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
     let (w, h, ch) = (
@@ -2318,7 +2353,7 @@ fn decode_payload(
     payload: &[u8],
     feature_mask: u32,
     flat_mode: u8,
-    flat_config: u8,
+    flat_config: FlatConfig,
 ) -> Result<Vec<u16>, String> {
     let total = (width as usize)
         .checked_mul(height as usize)
@@ -2535,15 +2570,14 @@ fn decode_stream(
     payload: &[u8],
     feature_mask: u32,
     _flat_mode: u8,
-    flat_config: u8,
+    flat_config: FlatConfig,
 ) -> Result<(), String> {
     let w = img.width as usize;
     let h = img.height as usize;
     let ch = img.channels as usize;
-    let config = FlatConfig::from_byte(flat_config)?;
     let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
         img.samples.len(),
-        config,
+        flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
     let region = feature_mask & REGION_COPY_FEATURE != 0;
@@ -2789,11 +2823,14 @@ mod tests {
         bad_mask[31] ^= 1;
         assert!(decode(&bad_mask).is_err());
         let mut bad_reserved = coded.clone();
-        bad_reserved[37] = 1;
+        bad_reserved[40] = 1;
         assert!(decode(&bad_reserved).is_err());
         let mut bad_config = coded.clone();
         bad_config[36] = 0x80;
         assert!(decode(&bad_config).is_err());
+        let mut bad_cadence = coded.clone();
+        bad_cadence[37] = 0x40;
+        assert!(decode(&bad_cadence).is_err());
     }
 
     #[test]
@@ -2819,7 +2856,9 @@ mod tests {
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
         let header = read_header(&coded).unwrap();
         assert_eq!(header.kind, KIND_FLAT_V2);
-        assert_ne!(header.flat_config & FlatConfig::WIDE_TABLES_BIT, 0);
+        assert!(header.flat_config.wide_tables);
+        assert_eq!(header.flat_config.cadence, [0, 0, 3]);
+        assert_eq!(header.flat_config.solver_iters, [2, 2, 2]);
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
