@@ -260,7 +260,7 @@ const fn build_grad_signed() -> [u8; 511] {
     t
 }
 
-static GRAD_SIGNED: [u8; 511] = build_grad_signed();
+pub(crate) static GRAD_SIGNED: [u8; 511] = build_grad_signed();
 
 #[inline]
 pub fn grad8(d: i32) -> u32 {

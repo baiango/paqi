@@ -12,7 +12,6 @@ use crate::compact::Compact16;
 use crate::counter::CounterTable;
 use crate::image::ImageData;
 use crate::mixer::Mixer;
-use crate::tables::grad8_byte;
 
 
 
@@ -152,6 +151,48 @@ static T_PDUR_4567: [u32; 256] = mix2_signed_first_const_second(0x4567 | 0x10000
 fn mix_lut(table: &[u32; 256], x: u32) -> u32 {
     unsafe { *table.get_unchecked((x & 0xff) as usize) }
 }
+
+#[inline(always)]
+fn mix_lut_ptr(table: *const u32, x: u32) -> u32 {
+    unsafe { *table.add((x & 0xff) as usize) }
+}
+
+// Cached lookup-table bases for flat starts. Keeping them in one inline
+// array lets Model construction copy a single pointer block; the byte-table
+// entries are cast through *const u32 and cast back at their use sites.
+const MIX_TBL_PDH_1234: usize = 0;
+const MIX_TBL_PDUR_4567: usize = 1;
+const MIX_TBL_H4_L_C2: usize = 2;
+const MIX_TBL_H7_UR_C1: usize = 3;
+const MIX_TBL_H7_UR_C2: usize = 4;
+const MIX_TBL_PDH_OR: usize = 5;
+const MIX_TBL_PDUL_CONST: usize = 6;
+const MIX_TBL_SALT_L_C1: usize = 7;
+const MIX_TBL_A1_C1: usize = 8;
+const MIX_TBL_A2_C1: usize = 9;
+const MIX_TBL_A5_C1: usize = 10;
+const MIX_TBL_A5_C2: usize = 11;
+const MIX_TBL_GRAD_SIGNED: usize = 12;
+const MIX_TBL_RES_GREEN: usize = 13;
+const MIX_TBL_RES_CHROMA: usize = 14;
+
+const MIX_TABLE_PTRS: [*const u32; 15] = [
+    T_PDH_1234.as_ptr(),
+    T_PDUR_4567.as_ptr(),
+    T_H4_L_C2.as_ptr(),
+    T_H7_UR_C1.as_ptr(),
+    T_H7_UR_C2.as_ptr(),
+    T_PDH_OR.as_ptr(),
+    T_PDUL_CONST.as_ptr(),
+    T_SALT_L_C1.as_ptr(),
+    T_A1_C1.as_ptr(),
+    T_A2_C1.as_ptr(),
+    T_A5_C1.as_ptr(),
+    T_A5_C2.as_ptr(),
+    crate::tables::GRAD_SIGNED.as_ptr() as *const u32,
+    FLAT_RES_BIN_GREEN.as_ptr() as *const u32,
+    FLAT_RES_BIN_CHROMA.as_ptr() as *const u32,
+];
 
 
 struct Frame<'a> {
@@ -3450,6 +3491,7 @@ pub struct Model<
     flat_rm_q_ptr: *const u8,
     flat_rm_q_pair_ptr: *const u8,
     flat_salt_premul: [u32; 3 * FLAT_SALT_LABEL_COUNT],
+    mix_table_ptrs: [*const u32; 15],
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -3736,6 +3778,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_rm_q_ptr: FLAT_RM_Q.as_ptr(),
             flat_rm_q_pair_ptr: FLAT_RM_Q_TABLES.pair.as_ptr(),
             flat_salt_premul: FLAT_SALT_PREMUL,
+            mix_table_ptrs: MIX_TABLE_PTRS,
         }
     }
 
@@ -5082,10 +5125,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         let c = if C < 3 { C } else { c };
         if !SMALL {
-            self.flat_bin_table = if c & 1 == 0 {
-                &FLAT_RES_BIN_CHROMA
-            } else {
-                &FLAT_RES_BIN_GREEN
+            self.flat_bin_table = unsafe {
+                &*(if c & 1 == 0 {
+                    self.mix_table_ptrs[MIX_TBL_RES_CHROMA]
+                } else {
+                    self.mix_table_ptrs[MIX_TBL_RES_GREEN]
+                } as *const [u8; 512])
             };
         }
         if !RGB3 {
@@ -5292,6 +5337,28 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }};
         }
+        macro_rules! mix_salt_byte_small_ptr {
+            ($x:expr, $label:expr, $t1:expr, $t2:expr) => {{
+                if (AUX0 || aux == 0) && c == 1 {
+                    mix_lut_ptr($t1, $x)
+                } else if (AUX0 || aux == 0) && c == 2 {
+                    mix_lut_ptr($t2, $x)
+                } else {
+                    mix2(salt ^ $label, $x)
+                }
+            }};
+        }
+        macro_rules! mix_salt_byte_small_mixed {
+            ($x:expr, $label:expr, $t1:expr, $t2:expr) => {{
+                if (AUX0 || aux == 0) && c == 1 {
+                    mix_lut_ptr($t1, $x)
+                } else if (AUX0 || aux == 0) && c == 2 {
+                    mix_lut(&$t2, $x)
+                } else {
+                    mix2(salt ^ $label, $x)
+                }
+            }};
+        }
         macro_rules! mix_salt_first {
             ($idx:expr, $label:expr, $x:expr $(,)?) => {{
                 let x = $x;
@@ -5368,21 +5435,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if !SMALL {
             if c >= 2 {
                 let h4_l = if (AUX0 || aux == 0) && c == 2 {
-                    mix_lut(&T_H4_L_C2, l)
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H4_L_C2], l)
                 } else {
                     mix_salt_first!(2, 0x1111_0003, l)
                 };
-                h4 = mix2(h4_l, mix_lut(&T_PDH_1234, pdh));
+                let pdh_mix = unsafe {
+                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xff) as usize)
+                };
+                h4 = mix2(h4_l, pdh_mix);
             }
             if c > 0 {
                 let h7_ur = if (AUX0 || aux == 0) && c == 1 {
-                    mix_lut(&T_H7_UR_C1, ur)
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H7_UR_C1], ur)
                 } else if (AUX0 || aux == 0) && c == 2 {
-                    mix_lut(&T_H7_UR_C2, ur)
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H7_UR_C2], ur)
                 } else {
                     mix_salt_first!(3, 0x1111_0006, ur)
                 };
-                h7 = mix2(h7_ur, mix_lut(&T_PDUR_4567, pdur));
+                let pdur_mix = unsafe {
+                    *self.mix_table_ptrs[MIX_TBL_PDUR_4567].add((pdur & 0xff) as usize)
+                };
+                h7 = mix2(h7_ur, pdur_mix);
             }
             h5 = mix_salt_first!(
                 4,
@@ -5434,10 +5507,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let side = if has_prev2 {
                 mix2(pdh | 0x10000, p2dh | 0x20000)
             } else {
-                mix_lut(&T_PDH_OR, pdh)
+                mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDH_OR], pdh)
             };
             mix2(
-                mix_salt_byte_small!(l, 0x1111_0001, T_A1_C1, T_A1_C2),
+                mix_salt_byte_small_mixed!(
+                    l,
+                    0x1111_0001,
+                    self.mix_table_ptrs[MIX_TBL_A1_C1],
+                    T_A1_C2
+                ),
                 side,
             )
         } else {
@@ -5447,10 +5525,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let side = if has_prev2 {
                 mix2(pdv | 0x10000, p2dv | 0x20000)
             } else {
-                mix_lut(&T_PDH_OR, pdv)
+                mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDH_OR], pdv)
             };
             mix2(
-                mix_salt_byte_small!(u, 0x1111_0002, T_A2_C1, T_A2_C2),
+                mix_salt_byte_small_mixed!(
+                    u,
+                    0x1111_0002,
+                    self.mix_table_ptrs[MIX_TBL_A2_C1],
+                    T_A2_C2
+                ),
                 side,
             )
         } else {
@@ -5459,8 +5542,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.flat_ext_hashes[2] = (if SMALL {
             if has_prev {
                 mix2(
-                    mix_salt_byte_small!(ul, 0x1111_0005, T_A5_C1, T_A5_C2),
-                    mix_lut(&T_PDUL_CONST, pdul),
+                    mix_salt_byte_small_ptr!(
+                        ul,
+                        0x1111_0005,
+                        self.mix_table_ptrs[MIX_TBL_A5_C1],
+                        self.mix_table_ptrs[MIX_TBL_A5_C2]
+                    ),
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_PDUL_CONST], pdul),
                 )
             } else {
                 mix_salt_first!(
@@ -5512,9 +5600,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let key = (l << 5) | (q << 2) | rel;
                 h13 = mix_salt_first!(11, 0x6D2B_79F5, key);
             } else {
-                let qd = grad8_byte(green_dd);
+                let qd = unsafe {
+                    *((self.mix_table_ptrs[MIX_TBL_GRAD_SIGNED] as *const u8)
+                        .add((green_dd + 255) as usize)) as u32
+                };
                 let in13 = if AUX0 || aux == 0 {
-                    mix_lut(&T_SALT_L_C1, l)
+                    mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_SALT_L_C1], l)
                 } else {
                     mix_salt_first!(0, 0, l)
                 };
