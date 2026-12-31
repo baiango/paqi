@@ -212,9 +212,10 @@ fn validate_current_header(
                     | ColorMode::MixBGR
                     | ColorMode::DiffBR
                     | ColorMode::DiffRBAlt
+                    | ColorMode::DiffGFirst
             ) || (channels != 3 && channels != 4)
             {
-                return Err("flat-top5 stream requires RGB/RGBA Diff".into());
+                return Err("flat-top5 stream requires a supported RGB/RGBA colour layout".into());
             }
             if width < 2 || height < 2 {
                 return Err("flat-top5 stream requires width and height >= 2".into());
@@ -1236,21 +1237,29 @@ fn encode_flat_top5_profile(
     )
 }
 
-/// Pick the reversible colour transform whose sampled spatial residual
-/// entropy is lower. The alternative transform puts the green difference in
-/// the middle lane; a margin avoids switching on marginal estimates.
+/// Pick a reversible colour layout from sampled spatial residual entropies.
+///
+/// Low-entropy/graphic images can spend most of their bits on a single lane;
+/// putting the green/base lane first helps those layouts, while a symmetric
+/// low-energy image keeps the green lane in the middle. Normal small-profile
+/// images use the blue-base difference layout unless the green-base difference
+/// entropy trade-off is mild and strictly lower. Larger images retain the
+/// multi-way residual-entropy heuristic.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if img.channels != 3 || img.bits != 8 {
         return ColorMode::Diff;
     }
-    if img.samples.len() < 2_000_000 {
-        return ColorMode::DiffRB;
-    }
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 2 || h < 2 {
         return ColorMode::Diff;
+    }
+    const SMALL_PROFILE_MAX: usize = 2_000_000;
+    const MIN_RELIABLE_SAMPLES: usize = 262_144;
+    let total_samples = img.samples.len();
+    if total_samples < MIN_RELIABLE_SAMPLES {
+        return ColorMode::DiffRB;
     }
     let get = |x: usize, y: usize| -> (i32, i32, i32) {
         let i = (y * w + x) * 3;
@@ -1261,6 +1270,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let mut hist_alt = [[0u32; 256]; 3];
     let mut hist_raw = [[0u32; 256]; 3];
     let mut hist_new = [[0u32; 256]; 3];
+    let mut hist_base = [[0u32; 256]; 3];
     let step = 8usize;
     let mut n = 0u32;
     let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
@@ -1273,6 +1283,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let map_new = |r: i32, g: i32, b: i32| -> [i32; 3] {
         [(g - b) & 255, b, (r - b) & 255]
     };
+    let map_base = |r: i32, g: i32, b: i32| -> [i32; 3] {
+        [(r - b) & 255, (g - b) & 255, b]
+    };
     let mut y = 0usize;
     while y < h {
         let mut x = 0usize;
@@ -1282,38 +1295,42 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             let alt = map_alt(r, g, b);
             let raw = map_raw(r, g, b);
             let new = map_new(r, g, b);
-            let (l_cur, l_alt, l_raw, l_new) = if x > 0 {
+            let base = map_base(r, g, b);
+            let (l_cur, l_alt, l_raw, l_new, l_base) = if x > 0 {
                 let (lr, lg, lb) = get(x - 1, y);
                 (
                     map_cur(lr, lg, lb),
                     map_alt(lr, lg, lb),
                     map_raw(lr, lg, lb),
                     map_new(lr, lg, lb),
+                    map_base(lr, lg, lb),
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3])
             };
-            let (u_cur, u_alt, u_raw, u_new) = if y > 0 {
+            let (u_cur, u_alt, u_raw, u_new, u_base) = if y > 0 {
                 let (ur, ug, ub) = get(x, y - 1);
                 (
                     map_cur(ur, ug, ub),
                     map_alt(ur, ug, ub),
                     map_raw(ur, ug, ub),
                     map_new(ur, ug, ub),
+                    map_base(ur, ug, ub),
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3])
             };
-            let (ul_cur, ul_alt, ul_raw, ul_new) = if x > 0 && y > 0 {
+            let (ul_cur, ul_alt, ul_raw, ul_new, ul_base) = if x > 0 && y > 0 {
                 let (dr, dg, db) = get(x - 1, y - 1);
                 (
                     map_cur(dr, dg, db),
                     map_alt(dr, dg, db),
                     map_raw(dr, dg, db),
                     map_new(dr, dg, db),
+                    map_base(dr, dg, db),
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3])
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3])
             };
             for c in 0..3 {
                 let med = |l: i32, u: i32, ul: i32| -> i32 {
@@ -1331,10 +1348,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 let pa = med(l_alt[c], u_alt[c], ul_alt[c]);
                 let pr = med(l_raw[c], u_raw[c], ul_raw[c]);
                 let pn = med(l_new[c], u_new[c], ul_new[c]);
+                let pb = med(l_base[c], u_base[c], ul_base[c]);
                 hist_cur[c][((cur[c] - pc) & 255) as usize] += 1;
                 hist_alt[c][((alt[c] - pa) & 255) as usize] += 1;
                 hist_raw[c][((raw[c] - pr) & 255) as usize] += 1;
                 hist_new[c][((new[c] - pn) & 255) as usize] += 1;
+                hist_base[c][((base[c] - pb) & 255) as usize] += 1;
             }
             n += 1;
             x += step;
@@ -1356,6 +1375,41 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             0.0
         }
     };
+    let inv_n = 1.0 / n.max(1) as f64;
+    let cur_lane = [
+        ent(&hist_cur[0]) * inv_n,
+        ent(&hist_cur[1]) * inv_n,
+        ent(&hist_cur[2]) * inv_n,
+    ];
+    let base_lane = [
+        ent(&hist_base[0]) * inv_n,
+        ent(&hist_base[1]) * inv_n,
+        ent(&hist_base[2]) * inv_n,
+    ];
+    let cur_sum = cur_lane[0] + cur_lane[1] + cur_lane[2];
+    let base_sum = base_lane[0] + base_lane[1] + base_lane[2];
+    let base_spread = base_lane[0].max(base_lane[1]).max(base_lane[2])
+        - base_lane[0].min(base_lane[1]).min(base_lane[2]);
+    if base_sum < 2.0 {
+        return ColorMode::DiffGFirst;
+    }
+    if base_sum < 6.0 {
+        return if base_spread > 0.7 {
+            ColorMode::DiffGFirst
+        } else {
+            ColorMode::Diff
+        };
+    }
+    if total_samples < SMALL_PROFILE_MAX {
+        if base_sum >= 6.0 {
+            let dh1 = cur_lane[1] - base_lane[1];
+            let dh2 = cur_lane[2] - base_lane[2];
+            if dh1 <= 1.0 && dh2 >= -1.0 && cur_sum < base_sum - 0.05 {
+                return ColorMode::Diff;
+            }
+        }
+        return ColorMode::DiffRB;
+    }
     let weights = [1.0f64, 1.8, 0.3];
     let mut score_cur = 0.0;
     let mut score_alt = 0.0;

@@ -73,8 +73,25 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::MixBGR
             | ColorMode::DiffBR
             | ColorMode::DiffRBAlt
+            | ColorMode::DiffGFirst
     ));
     assert_eq!(h.suggest_ext, "png");
+}
+
+#[test]
+fn green_first_layout_roundtrips() {
+    let colors = [[230u16, 230, 230], [10, 200, 50]];
+    let img = make_image(320, 300, 3, |x, y, c| {
+        if x == 100 || x == 101 || y == 150 {
+            colors[1][c]
+        } else {
+            colors[0][c]
+        }
+    });
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    let header = codec::read_header(&coded).unwrap();
+    assert_eq!(header.color, ColorMode::DiffGFirst);
+    assert_eq!(codec::decode(&coded).unwrap().0, img);
 }
 
 #[test]
@@ -144,6 +161,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::MixBGR,
         ColorMode::DiffBR,
         ColorMode::DiffRBAlt,
+        ColorMode::DiffGFirst,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
