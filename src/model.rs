@@ -418,34 +418,25 @@ const fn flat_res_mag_lut() -> [u8; 256] {
 
 const FLAT_RES_MAG: [u8; 256] = flat_res_mag_lut();
 
-const fn left_red_bin_lut() -> [u8; 256] {
+const fn context_bin9_lut() -> [u8; 256] {
+    let thr = [0u8, 16, 32, 64, 96, 128, 160, 192, 224];
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
-        t[i] = if i == 0 {
-            0
-        } else if i >= 192 {
-            1
-        } else if i >= 128 {
-            2
-        } else if i >= 96 {
-            3
-        } else if i >= 64 {
-            4
-        } else if i >= 48 {
-            5
-        } else if i >= 32 {
-            6
-        } else if i >= 16 {
-            7
-        } else {
-            8
-        };
+        let mut b = 0u8;
+        let mut k = 1usize;
+        while k < 9 {
+            if i >= thr[k] as usize {
+                b = k as u8;
+            }
+            k += 1;
+        }
+        t[i] = b;
         i += 1;
     }
     t
 }
-const LEFT_RED_BIN: [u8; 256] = left_red_bin_lut();
+const LEFT_RED_BIN: [u8; 256] = context_bin9_lut();
 
 const fn flat_res_bin_lut(chroma: bool) -> [u8; 512] {
     let mut out = [0u8; 512];
