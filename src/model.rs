@@ -4143,7 +4143,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let mut mixer3 = Mixer::with_lr_scaled(mixer_n, m3_init, m3_sets, lr1);
         let flat_squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
         let mut mixer_out = if small28 {
-            let mut m = Mixer::with_lr_scaled(5, out_init, 10240, 13);
+            let mut m = Mixer::with_lr_scaled(5, out_init, 10240 * 4, 13);
             for lane in 2..5 {
                 m.zero_lane(lane);
             }
@@ -7317,6 +7317,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     * 4
                     + pst)
                     * 8;
+                // Partition fine output-mixer rows by the two high bits of
+                // the source-domain median predictor's third (blue) byte.
+                // Coarse warmup rows stay shared across all four partitions.
+                self.out_fine_base +=
+                    (((self.src_cache.med as usize) >> 22) & 3) * 10240;
                 self.out_coarse_base = (ch * 4 + 1) * 512;
             } else {
                 let act_u = act as usize;
