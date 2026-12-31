@@ -3817,9 +3817,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         for (i, c) in compact_tables.iter().enumerate() {
             flat_masks[i] = c.mask() as u32;
         }
+        // Small RGB skips the extra context lane; reinvest its hash-table
+        // budget in the remaining extended context tables.
         let flat_ext16: Vec<Compact16> = if small28 {
             (0..3)
-                .map(|_| Compact16::new_sched((cap.min(18) + 1).min(24), sched))
+                .map(|_| Compact16::new_sched((cap.min(20) + 1).min(24), sched))
                 .collect()
         } else {
             Vec::new()
@@ -3830,7 +3832,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
-                let b = if small28 { cap.min(19) } else { cap.min(23) };
+                let b = if small28 { cap.min(20) } else { cap.min(23) };
                 Compact16::new_sched((b + 1).min(24), sched)
             })
             .collect();
@@ -6090,7 +6092,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // raw-source neighbourhood. The large profile keeps full byte
         // precision for c==1 and quantises c==2 to six bits per component
         // to balance context detail against hash-table density.
-        if c == 1 || c == 2 {
+        // Small RGB does not consume the extra hash lane.
+        if (c == 1 || c == 2) && !(SMALL && RGB3) {
             let pch = c - 1;
             let pc_up = if interior {
                 if INT {
@@ -6184,7 +6187,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pf_ctx_dense!(4, h8);
                 pf_ctx_dense!(5, h13);
             }
-            if c == 1 || c == 2 {
+            if (c == 1 || c == 2) && !(SMALL && RGB3) {
                 if SMALL {
                     let idx = (self.extra_hashes[1] ^ ps) as usize;
                     self.extra_idx[0] = idx as u32;

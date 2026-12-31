@@ -1713,13 +1713,25 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
+            // The small profile spends its mixer lanes on five residual
+            // maps and omits the extra context lane.
+            if SMALL {
+                model.encode_flat_full_byte_fast::<true, EXT, false>(enc, byte);
+            } else {
+                model.encode_flat_full_byte_fast::<false, EXT, true>(enc, byte);
+            }
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             let byte = unsafe { *samples.add(px + 2) as u8 };
             model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            model.encode_flat_full_byte_fast::<SMALL, EXT, true>(enc, byte);
+            // The small profile spends its mixer lanes on five residual
+            // maps and omits the extra context lane.
+            if SMALL {
+                model.encode_flat_full_byte_fast::<true, EXT, false>(enc, byte);
+            } else {
+                model.encode_flat_full_byte_fast::<false, EXT, true>(enc, byte);
+            }
             model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
         }};
     }
@@ -1964,7 +1976,12 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec);
+            // Mirrors the encoder's small-profile lane layout.
+            let byte = if SMALL {
+                model.decode_flat_full_byte_outlined::<true, EXT, false>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<false, EXT, true>(dec)
+            };
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             unsafe {
                 *samples.add(px + 1) = byte as u16;
@@ -1972,7 +1989,12 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
             model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
                 img, x, y, $interior, $feat,
             );
-            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, true>(dec);
+            // Mirrors the encoder's small-profile lane layout.
+            let byte = if SMALL {
+                model.decode_flat_full_byte_outlined::<true, EXT, false>(dec)
+            } else {
+                model.decode_flat_full_byte_outlined::<false, EXT, true>(dec)
+            };
             model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
             unsafe {
                 *samples.add(px + 2) = byte as u16;
