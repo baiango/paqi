@@ -2135,7 +2135,7 @@ pub(crate) unsafe fn tile14_dot4<const NF: usize>(
 ) -> [i32; 4] {
     let step = 3 * 36usize;
     let wp = [
-        w0,
+        w0.add(step),
         w0.add(2 * step),
         w0.add(3 * step),
         w0.add(4 * step),
@@ -2253,7 +2253,7 @@ mod tile14_dot_tests {
                     _ => unsafe { tile14_dot4::<35>(w.as_ptr(), feat.as_ptr(), smp) },
                 };
                 let exp4 = [
-                    scalar(0),
+                    scalar(3),
                     scalar(2 * 3),
                     scalar(3 * 3),
                     scalar(4 * 3),

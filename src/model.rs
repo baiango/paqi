@@ -724,6 +724,7 @@ fn tile14_dot4<const NF: usize, const CHROMA: bool>(
     unsafe {
         use std::arch::aarch64::*;
         let step = 3 * TILE14_B_LEN;
+        let wl = w0.add(step);
         let w1 = w0.add(2 * step);
         let w2 = w1.add(step);
         let w3 = w2.add(step);
@@ -733,7 +734,7 @@ fn tile14_dot4<const NF: usize, const CHROMA: bool>(
         if full > 0 {
             let f = tile14_feat16(feat, smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
-            acc0 = tile14_mul16(w0, fl, fh);
+            acc0 = tile14_mul16(wl, fl, fh);
             acc1 = tile14_mul16(w1, fl, fh);
             acc2 = tile14_mul16(w2, fl, fh);
             acc3 = tile14_mul16(w3, fl, fh);
@@ -741,7 +742,7 @@ fn tile14_dot4<const NF: usize, const CHROMA: bool>(
                 let off = c * 16;
                 let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
                 let (fl, fh) = tile14_widen16(f);
-                acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
+                acc0 = tile14_acc16_w(acc0, wl.add(off), fl, fh);
                 acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
                 acc2 = tile14_acc16_w(acc2, w2.add(off), fl, fh);
                 acc3 = tile14_acc16_w(acc3, w3.add(off), fl, fh);
@@ -756,28 +757,28 @@ fn tile14_dot4<const NF: usize, const CHROMA: bool>(
         if rem > 12 {
             let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
-            acc0 = tile14_acc16_w(acc0, w0.add(off), fl, fh);
+            acc0 = tile14_acc16_w(acc0, wl.add(off), fl, fh);
             acc1 = tile14_acc16_w(acc1, w1.add(off), fl, fh);
             acc2 = tile14_acc16_w(acc2, w2.add(off), fl, fh);
             acc3 = tile14_acc16_w(acc3, w3.add(off), fl, fh);
         } else if rem > 8 {
             let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let (fl, fh) = tile14_widen16(f);
-            acc0 = tile14_acc10_w(acc0, w0.add(off), fl, fh);
+            acc0 = tile14_acc10_w(acc0, wl.add(off), fl, fh);
             acc1 = tile14_acc10_w(acc1, w1.add(off), fl, fh);
             acc2 = tile14_acc10_w(acc2, w2.add(off), fl, fh);
             acc3 = tile14_acc10_w(acc3, w3.add(off), fl, fh);
         } else if rem > 4 {
             let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
-            acc0 = tile14_acc8_w(acc0, w0.add(off), fl);
+            acc0 = tile14_acc8_w(acc0, wl.add(off), fl);
             acc1 = tile14_acc8_w(acc1, w1.add(off), fl);
             acc2 = tile14_acc8_w(acc2, w2.add(off), fl);
             acc3 = tile14_acc8_w(acc3, w3.add(off), fl);
         } else if rem > 0 {
             let f = tile14_feat16(feat.add(off * 4), smp, sample_tbl);
             let fl = tile14_sshll(f);
-            acc0 = tile14_acc4_w(acc0, w0.add(off), fl);
+            acc0 = tile14_acc4_w(acc0, wl.add(off), fl);
             acc1 = tile14_acc4_w(acc1, w1.add(off), fl);
             acc2 = tile14_acc4_w(acc2, w2.add(off), fl);
             acc3 = tile14_acc4_w(acc3, w3.add(off), fl);
@@ -806,7 +807,7 @@ fn tile14_dot4<const NF: usize, const CHROMA: bool>(
         let _ = sample_tbl;
         unsafe {
             let step = 3 * TILE14_B_LEN;
-            let rows = [0usize, 2, 3, 4];
+            let rows = [1usize, 2, 3, 4];
             let mut out = [0i32; 4];
             let bias = 1 << (sh - 1);
             for (j, &mul) in rows.iter().enumerate() {
@@ -3675,7 +3676,7 @@ pub struct Model<
     flat_plateau: u8,
     flat_tile_pred: u8,
     flat_right2_pred: u8,
-    flat_left2_pred: u8,
+    flat_left_pred: u8,
     flat_raw_up: u8,
     flat_dep: u8,
     _flat_pred_pad: [u8; 15],
@@ -3952,7 +3953,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_dep: 0,
             flat_tile_pred: 0,
             flat_right2_pred: 0,
-            flat_left2_pred: 0,
+            flat_left_pred: 0,
             flat_raw_up: 0,
             _flat_pred_pad: [0; 15],
             pd_ctx_a: 0,
@@ -5381,7 +5382,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let pbyte = if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred as i32,
-                            9 => self.flat_left2_pred as i32,
+                            9 => self.flat_left_pred as i32,
                             _ => self.flat_raw_up as i32,
                         }
                     } else if a == 6 || a == 7 {
@@ -5429,10 +5430,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_pair!(0, 0, 0, 1, 1, 2048, "256", 0, "0");
                 rm_pair!(2, 2, 4096, 3, 3, 6144, "272", 2, "2");
                 rm_pair!(4, 4, 8192, 5, 5, 10240, "288", 4, "4");
-                // Keep map 9 (left2) in lane 6 and map 7 (tile) in lane 7:
-                // both rows fit in the single upper_lo vector.
+                // Keep map 9 (adjacent left) in lane 6 and map 7 (tile) in
+                // lane 7: both rows fit in the single upper_lo vector.
                 rm_pair_tail!(9, 9, 17408, 7, 7, 14336, "312", 6);
-                // flat_tile_pred, flat_right2_pred, flat_left2_pred and
+                // flat_tile_pred, flat_right2_pred, flat_left_pred and
                 // flat_raw_up are contiguous u8 fields; copy all four map
                 // predictions for maps 7..=10 in one unaligned word move.
                 if INT {
@@ -5444,7 +5445,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         packed,
                     );
                 }
-                *preds_p.add(6) = self.flat_left2_pred;
+                *preds_p.add(6) = self.flat_left_pred;
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -6912,14 +6913,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             ),
                         }
                     };
-                    let left2 = d[0];
+                    let left1 = d[0];
                     let own = d[1];
                     let right = d[2];
                     let right2 = d[3];
                     self.flat_tile_pred = own as u8;
                     right_pred_val = right;
                     self.flat_right2_pred = right2 as u8;
-                    self.flat_left2_pred = left2 as u8;
+                    self.flat_left_pred = left1 as u8;
                 } else {
                 let tile_sample_tbl = if SMALL || C == 2 || !INT || !FEAT {
                     self.mix_table_ptrs[MIX_TBL_TILE_SAMPLE] as *const u8
@@ -6966,14 +6967,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         right
                     };
-                    let left2 = if tx >= 2 {
-                        pred_slot(slot - 6)
-                    } else {
-                        left
-                    };
                     right_pred_val = right as i32;
                     self.flat_right2_pred = right2 as u8;
-                    self.flat_left2_pred = left2 as u8;
+                    self.flat_left_pred = left as u8;
                 }
                 }
                 self.tile14_cur_t = l32;
@@ -6985,7 +6981,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_tile_pred = l32 as u8;
                 right_pred_val = l32;
                 self.flat_right2_pred = l32 as u8;
-                self.flat_left2_pred = l32 as u8;
+                self.flat_left_pred = l32 as u8;
                 if !RGB3 {
                     self.tile14_cur_nf = 0;
                 }
