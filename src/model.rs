@@ -3824,7 +3824,7 @@ pub struct Model<
     flat_right2_pred: u8,
     flat_left_pred: u8,
     flat_raw_up: u8,
-    flat_dep: u8,
+    flat_up_pred: u8,
     _flat_pred_pad: [u8; 15],
     pd_ctx_a: u32,
     ctx_pred_a: Compact16,
@@ -4096,7 +4096,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_med_ref: 0,
             flat_orient: 0,
             flat_plateau: 0,
-            flat_dep: 0,
+            flat_up_pred: 0,
             flat_tile_pred: 0,
             flat_right2_pred: 0,
             flat_left_pred: 0,
@@ -5506,7 +5506,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let map_base = cdf_cq.add($rowoff * FLAT_RM_ROW);
                     let row = map_base.add(h * FLAT_RM_ROW);
                     let mass = (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF));
-                    let pbyte = if a >= 8 {
+                    let pbyte = if a == 1 {
+                        // Slot 1's pred1 map was weak; reuse the bank for the
+                        // right-neighbour tile predictor (map 8 was dropped by
+                        // the earlier RM-vector collapse).
+                        self.flat_right2_pred as i32
+                    } else if a >= 8 {
                         match a {
                             8 => self.flat_right2_pred as i32,
                             9 => self.flat_left_pred as i32,
@@ -5515,7 +5520,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else if a == 6 || a == 7 {
                         self.flat_tile_pred as i32
                     } else if a == 5 {
-                        self.flat_med_ref as i32
+                        // The med_ref map was the weakest large-profile RM
+                        // lane; reuse its bank for the up-neighbour predictor.
+                        self.flat_up_pred as i32
                     } else {
                         *self.pred_bytes.get_unchecked(a) as i32
                     };
@@ -7339,6 +7346,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let tile_bin = left_red_byte!(tile) as usize;
             self.mix_gate =
                 ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);
+        }
+        if !SMALL {
+            self.flat_up_pred = u as u8;
         }
         if SMALL {
             if C == 2 && INT && FEAT {
