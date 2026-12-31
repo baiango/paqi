@@ -36,16 +36,17 @@ result with a binary arithmetic coder.
 
 ## Build and use
 
-Rust stable and Cargo are required. `cargo build --release` builds all three
-executables: the combined `paqi` CLI and the standalone `paqi-encode` and
-`paqi-decode` binaries.
+Rust stable and Cargo are required. `cargo build --release` enables both the
+`encoder` and `decoder` features and builds all three executables: the combined
+`paqi` CLI and the standalone `paqi-encode` and `paqi-decode` binaries.
 
 ```sh
+# combined CLI (default: encoder + decoder features)
 cargo build --release
 
-# build only one standalone executable if needed
-cargo build --release --bin paqi-encode
-cargo build --release --bin paqi-decode
+# strict standalone builds: the opposite codec side is not compiled
+cargo build --release --no-default-features --features encoder --bin paqi-encode
+cargo build --release --no-default-features --features decoder --bin paqi-decode
 
 # combined CLI: compress (the .paq file is self-describing)
 ./target/release/paqi compress photo.png -o photo.paq --compare-png --verify
@@ -84,8 +85,11 @@ cargo build --release --bin paqi-decode
 ```
 
 `paqi-encode` cannot decode or verify its own output; `paqi-decode` cannot
-encode. The combined `paqi` binary remains available for `info`, `--verify`,
-and single-command workflows.
+encode. The standalone builds use Cargo features `encoder` and `decoder` to
+exclude the opposite codec source at compile time (`--no-default-features
+--features encoder` or `--no-default-features --features decoder`). The
+combined `paqi` binary remains available for `info`, `--verify`, and
+single-command workflows.
 
 Cross-compiling from macOS or Linux (with Rust targets installed via
 `rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-gnu`):
@@ -93,6 +97,9 @@ Cross-compiling from macOS or Linux (with Rust targets installed via
 ```sh
 # Windows x86-64 (requires x86_64-w64-mingw32-gcc, e.g. Homebrew mingw-w64)
 cargo build --release --target x86_64-pc-windows-gnu --bins
+
+# strict single-side variants use --no-default-features --features encoder
+# --bin paqi-encode (or decoder / paqi-decode) with the same target.
 
 # Linux x86-64 compatible with glibc 2.17+ (requires Zig)
 cat > zigcc-linux217 <<'EOF'

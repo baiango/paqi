@@ -1,16 +1,22 @@
+#[cfg(feature = "encoder")]
 use std::io::Read;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::av2;
-use crate::codec::{self, EncodeOptions};
-use crate::image::{self, ColorMode};
+use crate::codec;
+#[cfg(feature = "encoder")]
+use crate::codec::EncodeOptions;
+use crate::image;
+#[cfg(feature = "encoder")]
+use crate::image::ColorMode;
 use crate::jpeg;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COMMIT: &str = env!("PAQI_GIT_COMMIT");
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 const USAGE: &str = "\
 paqi - a 2D context-mixing lossless image compressor
 
@@ -52,6 +58,7 @@ and inter-channel contexts plus a match model and predictor experts are mixed
 by a single logistic network and coded with a binary arithmetic coder.
 ";
 
+#[cfg(feature = "encoder")]
 const ENCODE_USAGE: &str = "\
 paqi-encode - PAQI image encoder
 
@@ -75,6 +82,7 @@ OPTIONS:
 The standalone encoder cannot decode or verify its own output.
 ";
 
+#[cfg(feature = "decoder")]
 const DECODE_USAGE: &str = "\
 paqi-decode - PAQI image decoder
 
@@ -95,18 +103,22 @@ OPTIONS:
 The standalone decoder cannot encode.
 ";
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 fn usage_text() -> String {
     format!("{USAGE}version {VERSION} (commit {COMMIT})\n")
 }
 
+#[cfg(feature = "encoder")]
 fn encode_usage_text() -> String {
     format!("{ENCODE_USAGE}version {VERSION} (commit {COMMIT})\n")
 }
 
+#[cfg(feature = "decoder")]
 fn decode_usage_text() -> String {
     format!("{DECODE_USAGE}version {VERSION} (commit {COMMIT})\n")
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 pub fn cli_paqi() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -129,6 +141,7 @@ pub fn cli_paqi() -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "encoder")]
 pub fn cli_encode() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -150,6 +163,7 @@ pub fn cli_encode() -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "decoder")]
 pub fn cli_decode() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -171,12 +185,14 @@ pub fn cli_decode() -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "encoder")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigKind {
     FlatTop5,
     Av2,
 }
 
+#[cfg(feature = "encoder")]
 struct CompressArgs {
     input: PathBuf,
     output: PathBuf,
@@ -188,6 +204,7 @@ struct CompressArgs {
     av2_cli: av2::Av2CliPaths,
 }
 
+#[cfg(feature = "encoder")]
 fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -273,10 +290,12 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
     })
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 fn compress_cmd(args: &[String]) -> Result<(), String> {
     compress_cmd_impl::<true>(args)
 }
 
+#[cfg(feature = "encoder")]
 fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), String> {
     let a = parse_compress_args(args)?;
     if a.verify && !ALLOW_VERIFY {
@@ -365,6 +384,7 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
         pixels as f64 / enc_time.as_secs_f64().max(1e-9) / 1e6
     );
 
+    #[cfg(feature = "decoder")]
     if ALLOW_VERIFY && a.verify {
         let t2 = Instant::now();
         let (back, _) = codec::decode(&coded)?;
@@ -376,6 +396,7 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
     Ok(())
 }
 
+#[cfg(feature = "encoder")]
 fn compress_av2<const ALLOW_VERIFY: bool>(a: &CompressArgs) -> Result<(), String> {
     let t0 = Instant::now();
     let stats = av2::transcode_obu(
@@ -405,6 +426,7 @@ fn compress_av2<const ALLOW_VERIFY: bool>(a: &CompressArgs) -> Result<(), String
     Ok(())
 }
 
+#[cfg(feature = "encoder")]
 fn compress_jpeg<const ALLOW_VERIFY: bool>(
     a: &CompressArgs,
     raw: Vec<u8>,
@@ -445,6 +467,7 @@ fn compress_jpeg<const ALLOW_VERIFY: bool>(
     if a.compare_png {
         println!("png     n/a for JPEG transcode");
     }
+    #[cfg(feature = "decoder")]
     if ALLOW_VERIFY && a.verify {
         let back = if jpeg::is_container(&outcome.bytes) {
             jpeg::restore(&outcome.bytes)?
@@ -460,6 +483,7 @@ fn compress_jpeg<const ALLOW_VERIFY: bool>(
     Ok(())
 }
 
+#[cfg(feature = "decoder")]
 fn decompress_cmd(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
@@ -586,6 +610,7 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "decoder")]
 fn default_jpeg_output(input: &Path) -> PathBuf {
     let stem = input
         .file_stem()
@@ -595,6 +620,7 @@ fn default_jpeg_output(input: &Path) -> PathBuf {
     parent.join(format!("{stem}.out.jpg"))
 }
 
+#[cfg(feature = "encoder")]
 fn is_jpeg_file(path: &Path) -> bool {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -604,6 +630,7 @@ fn is_jpeg_file(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == [0xFF, 0xD8]
 }
 
+#[cfg(feature = "decoder")]
 fn default_output(input: &Path, header: &codec::Header) -> PathBuf {
     let ext = match header.suggest_ext.to_ascii_lowercase().as_str() {
         "png" | "bmp" | "tif" | "tiff" | "ppm" | "pgm" | "pnm" | "tga" => {
@@ -619,6 +646,7 @@ fn default_output(input: &Path, header: &codec::Header) -> PathBuf {
     parent.join(format!("{stem}.out.{ext}"))
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 fn info_cmd(args: &[String]) -> Result<(), String> {
     let input = args.first().ok_or("no input file given")?;
     let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
@@ -680,6 +708,7 @@ fn info_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "encoder")]
 fn color_name(mode: ColorMode) -> &'static str {
     match mode {
         ColorMode::Auto => "auto",
@@ -705,6 +734,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn suggest_ext(path: &Path) -> &'static str {
     let ext = path
         .extension()

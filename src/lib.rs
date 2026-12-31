@@ -14,5 +14,9 @@ pub mod model;
 pub mod tables;
 mod x86simd;
 
-pub use codec::{decode, encode, EncodeOptions, Header};
+#[cfg(feature = "encoder")]
+pub use codec::{encode, EncodeOptions};
+#[cfg(feature = "decoder")]
+pub use codec::decode;
+pub use codec::Header;
 pub use image::{ColorMode, ImageData};

@@ -4,6 +4,27 @@ version = "0.1.0"
 edition = "2021"
 description = "A 2D context-mixing (PAQ-style) lossless image compressor"
 license = "MIT-0"
+autobins = false
+
+[features]
+default = ["encoder", "decoder"]
+encoder = []
+decoder = []
+
+[[bin]]
+name = "paqi"
+path = "src/main.rs"
+required-features = ["encoder", "decoder"]
+
+[[bin]]
+name = "paqi-encode"
+path = "src/bin/paqi-encode.rs"
+required-features = ["encoder"]
+
+[[bin]]
+name = "paqi-decode"
+path = "src/bin/paqi-decode.rs"
+required-features = ["decoder"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]

@@ -2,8 +2,15 @@
 
 use std::sync::LazyLock;
 
-use crate::arith::{Decoder, Encoder};
-use crate::image::{color_forward, color_inverse, ColorMode, ImageData};
+#[cfg(feature = "decoder")]
+use crate::arith::Decoder;
+#[cfg(feature = "encoder")]
+use crate::arith::Encoder;
+#[cfg(feature = "encoder")]
+use crate::image::color_forward;
+#[cfg(feature = "decoder")]
+use crate::image::color_inverse;
+use crate::image::{ColorMode, ImageData};
 use crate::model::{
     med_predict, Model, N_INPUTS_V14, N_MODELS_V11, N_PRED_EXPERTS_V14,
 };
@@ -146,6 +153,7 @@ pub(crate) const FLAT_TOP5_BASE_MASK: u32 = FLAT_JOINT_FEATURE
     | FLAT_TOP5_V20_FEATURE
     | FLAT_TOP5_V21_FEATURE;
 
+#[cfg(feature = "decoder")]
 fn validate_current_header(
     kind: u8,
     feature_mask: u32,
@@ -334,6 +342,7 @@ pub(crate) fn crc32_bytes(data: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(feature = "encoder")]
 fn validate(img: &ImageData) -> Result<(), String> {
     if img.width == 0 || img.height == 0 {
         return Err("image has zero width or height".into());
@@ -357,6 +366,7 @@ fn validate(img: &ImageData) -> Result<(), String> {
 }
 
 /// Canonical unsigned LEB128 helpers used by v19 structural payloads.
+#[cfg(feature = "encoder")]
 fn push_varint(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         out.push((v as u8 & 0x7f) | 0x80);
@@ -365,6 +375,7 @@ fn push_varint(out: &mut Vec<u8>, mut v: u32) {
     out.push(v as u8);
 }
 
+#[cfg(feature = "decoder")]
 fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, String> {
     let mut result = 0u32;
     let mut shift = 0u32;
@@ -395,16 +406,19 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, String> {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn structural_budget(w: usize, h: usize, ch: usize) -> usize {
     let samples = w.saturating_mul(h).saturating_mul(ch);
     (samples / 1024).min(4096)
 }
 
 #[inline]
+#[cfg(feature = "encoder")]
 fn sample_byte(img: &ImageData, x: usize, y: usize, c: usize, ch: usize, w: usize) -> u8 {
     img.samples[(y * w + x) * ch + c] as u8
 }
 
+#[cfg(feature = "encoder")]
 fn structural_constant(img: &ImageData, w: usize, h: usize, ch: usize) -> Option<Vec<u8>> {
     let mut tuple = Vec::with_capacity(ch);
     for c in 0..ch {
@@ -431,6 +445,7 @@ fn structural_constant(img: &ImageData, w: usize, h: usize, ch: usize) -> Option
     Some(tuple)
 }
 
+#[cfg(feature = "encoder")]
 fn rows_match_row0(img: &ImageData, w: usize, h: usize, ch: usize) -> bool {
     if h <= 1 {
         return true;
@@ -461,6 +476,7 @@ fn rows_match_row0(img: &ImageData, w: usize, h: usize, ch: usize) -> bool {
     true
 }
 
+#[cfg(feature = "encoder")]
 fn structural_runs(
     img: &ImageData,
     w: usize,
@@ -501,6 +517,7 @@ fn structural_runs(
     Some(out)
 }
 
+#[cfg(feature = "encoder")]
 fn structural_ramps(
     img: &ImageData,
     w: usize,
@@ -586,6 +603,7 @@ fn structural_ramps(
     (build(ok3), build(ok4))
 }
 
+#[cfg(feature = "encoder")]
 fn structural_plane(
     img: &ImageData,
     w: usize,
@@ -685,6 +703,7 @@ fn structural_plane(
     Some(out)
 }
 
+#[cfg(feature = "encoder")]
 fn is_shorter(best: &Option<(u8, Vec<u8>)>, len: usize) -> bool {
     match best {
         None => true,
@@ -695,6 +714,7 @@ fn is_shorter(best: &Option<(u8, Vec<u8>)>, len: usize) -> bool {
 /// Try the verified v19 structural payloads (kinds 1..5) for the current
 /// Auto level-2 8-bit request. Returns the shortest accepted payload, ties
 /// going to the lower kind. All candidates verify every sample before use.
+#[cfg(feature = "encoder")]
 fn select_structural(img: &ImageData) -> Option<(u8, Vec<u8>)> {
     if img.bits != 8 {
         return None;
@@ -768,6 +788,7 @@ fn select_structural(img: &ImageData) -> Option<(u8, Vec<u8>)> {
     best
 }
 
+#[cfg(feature = "encoder")]
 fn encode_structural(
     img: &ImageData,
     kind: u8,
@@ -798,6 +819,7 @@ fn encode_structural(
     Ok(out)
 }
 
+#[cfg(feature = "decoder")]
 fn decode_structural(
     width: u32,
     height: u32,
@@ -984,6 +1006,7 @@ fn decode_structural(
 }
 
 /// Version-9 output-extension codes. `0` means no suggested extension.
+#[cfg(feature = "encoder")]
 fn ext_code(ext: &str) -> u8 {
     match ext.to_ascii_lowercase().as_str() {
         "png" => 1,
@@ -997,6 +1020,7 @@ fn ext_code(ext: &str) -> u8 {
     }
 }
 
+#[cfg(feature = "decoder")]
 fn ext_name(code: u8) -> Result<&'static str, String> {
     Ok(match code {
         0 => "",
@@ -1011,6 +1035,7 @@ fn ext_name(code: u8) -> Result<&'static str, String> {
     })
 }
 
+#[cfg(feature = "encoder")]
 fn write_header(h: &Header) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + h.suggest_ext.len());
     out.extend_from_slice(MAGIC);
@@ -1030,6 +1055,7 @@ fn write_header(h: &Header) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "decoder")]
 fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
     if data.len() < HEADER_LEN {
         return Err("file too short to be a PAQ2D image".into());
@@ -1094,12 +1120,14 @@ fn parse_header(data: &[u8]) -> Result<(Header, usize), String> {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "encoder")]
 pub struct EncodeOptions {
     /// Reversible colour transform. Current flat-top5 streams choose between
     /// the G / R-G / B-G and R / B-R / G-R transforms on 8-bit RGB images.
     pub color: ColorMode,
 }
 
+#[cfg(feature = "encoder")]
 impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
@@ -1109,6 +1137,7 @@ impl Default for EncodeOptions {
 }
 
 /// Encode a raw image into the current `.paq` container.
+#[cfg(feature = "encoder")]
 pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result<Vec<u8>, String> {
     validate(img)?;
     if opts.color != ColorMode::Auto {
@@ -1138,6 +1167,7 @@ pub fn encode(img: &ImageData, opts: EncodeOptions, suggest_ext: &str) -> Result
     encode_flat_top5_profile(img, suggest_ext, fm)
 }
 
+#[cfg(feature = "encoder")]
 fn encode_flat_top5_profile(
     img: &ImageData,
     suggest_ext: &str,
@@ -1162,6 +1192,7 @@ fn encode_flat_top5_profile(
 /// Pick the reversible colour transform whose sampled spatial residual
 /// entropy is lower. The alternative transform puts the green difference in
 /// the middle lane; a margin avoids switching on marginal estimates.
+#[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if img.channels != 3 || img.bits != 8 {
         return ColorMode::Diff;
@@ -1312,6 +1343,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn encode_current_stream(
     img: &ImageData,
     work: &ImageData,
@@ -1339,6 +1371,7 @@ fn encode_current_stream(
     Ok(out)
 }
 
+#[cfg(feature = "encoder")]
 fn encode_payload(
     img: &ImageData,
     feature_mask: u32,
@@ -1428,10 +1461,12 @@ trait BitIo {
     fn bit(&mut self, p: u32, bit: u32) -> u32;
 }
 
+#[cfg(feature = "encoder")]
 struct EncIo<'a> {
     enc: &'a mut Encoder,
 }
 
+#[cfg(feature = "encoder")]
 impl BitIo for EncIo<'_> {
     #[inline]
     fn bit(&mut self, p: u32, bit: u32) -> u32 {
@@ -1440,10 +1475,12 @@ impl BitIo for EncIo<'_> {
     }
 }
 
+#[cfg(feature = "decoder")]
 struct DecIo<'a, 'b> {
     dec: &'a mut Decoder<'b>,
 }
 
+#[cfg(feature = "decoder")]
 impl BitIo for DecIo<'_, '_> {
     #[inline]
     fn bit(&mut self, p: u32, _bit: u32) -> u32 {
@@ -1648,6 +1685,7 @@ fn code_alpha_byte<IO: BitIo>(
 }
 
 #[inline(always)]
+#[cfg(feature = "encoder")]
 fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
@@ -1728,6 +1766,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
     Ok(())
 }
 
+#[cfg(feature = "encoder")]
 fn encode_stream(
     img: &ImageData,
     feature_mask: u32,
@@ -1763,6 +1802,7 @@ fn encode_stream(
 }
 
 #[inline(never)]
+#[cfg(feature = "encoder")]
 fn encode_non_rgb_stream(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
@@ -1814,6 +1854,7 @@ fn encode_non_rgb_stream(
 
 /// Decode a `.paq` container back to raw pixels. The model configuration is
 /// read from the file header, so decoding only needs the file itself.
+#[cfg(feature = "decoder")]
 pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     let (header, off) = parse_header(data)?;
     let payload = &data[off..];
@@ -1869,6 +1910,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
     Ok((img, header))
 }
 
+#[cfg(feature = "decoder")]
 fn decode_payload(
     width: u32,
     height: u32,
@@ -1893,6 +1935,7 @@ fn decode_payload(
 }
 
 #[inline(always)]
+#[cfg(feature = "decoder")]
 fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
@@ -1979,6 +2022,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool>(
 }
 
 #[inline(never)]
+#[cfg(feature = "decoder")]
 fn decode_rgb_flat_small_stream(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
@@ -1987,6 +2031,7 @@ fn decode_rgb_flat_small_stream(
     decode_rgb_flat_stream::<true, false>(img, model, dec)
 }
 
+#[cfg(feature = "decoder")]
 fn decode_stream(
     img: &mut ImageData,
     payload: &[u8],
@@ -2019,6 +2064,7 @@ fn decode_stream(
 }
 
 #[inline(never)]
+#[cfg(feature = "decoder")]
 fn decode_non_rgb_stream(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
@@ -2069,11 +2115,12 @@ fn decode_non_rgb_stream(
 }
 
 /// Read just the container header (for `paqi info`).
+#[cfg(feature = "decoder")]
 pub fn read_header(data: &[u8]) -> Result<Header, String> {
     parse_header(data).map(|(h, _)| h)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encoder", feature = "decoder"))]
 mod tests {
     use super::*;
 

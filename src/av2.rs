@@ -10,7 +10,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "encoder")]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(feature = "encoder"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default)]
 pub struct Av2CliPaths {
@@ -19,6 +22,7 @@ pub struct Av2CliPaths {
     pub paqi_lib: Option<PathBuf>,
 }
 
+#[cfg(feature = "encoder")]
 pub struct CompressStats {
     pub raw_obu: usize,
     pub tile_size: usize,
@@ -90,6 +94,7 @@ fn temp_path(tag: &str) -> PathBuf {
     env::temp_dir().join(format!("paqi_{tag}_{}_{}.tmp", std::process::id(), nanos))
 }
 
+#[cfg(feature = "encoder")]
 fn parse_stats(stderr: &[u8]) -> Option<(usize, usize)> {
     let s = String::from_utf8_lossy(stderr);
     let marker = "PAQI_ENCODE stream bytes=";
@@ -108,6 +113,7 @@ fn parse_stats(stderr: &[u8]) -> Option<(usize, usize)> {
     Some((bytes, tile))
 }
 
+#[cfg(feature = "encoder")]
 struct ObuRec {
     start: usize,
     lfs: usize,
@@ -115,6 +121,7 @@ struct ObuRec {
     end: usize,
 }
 
+#[cfg(feature = "encoder")]
 fn parse_obus(d: &[u8]) -> Result<Vec<ObuRec>, String> {
     let mut pos = 0usize;
     let mut recs = Vec::new();
@@ -153,6 +160,7 @@ fn parse_obus(d: &[u8]) -> Result<Vec<ObuRec>, String> {
     Ok(recs)
 }
 
+#[cfg(feature = "encoder")]
 fn uleb(n: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut n = n as u64;
@@ -170,6 +178,7 @@ fn uleb(n: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "encoder")]
 fn rewrite_obu(d: &[u8], tile_size: usize, stream: &[u8]) -> Result<Vec<u8>, String> {
     if tile_size == 0 || tile_size > d.len() {
         return Err("patched dav2d reported an invalid tile size".into());
@@ -203,6 +212,7 @@ fn rewrite_obu(d: &[u8], tile_size: usize, stream: &[u8]) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
+#[cfg(feature = "encoder")]
 fn decode_md5(
     dav2d: &Path,
     lib: &Path,
@@ -241,6 +251,7 @@ fn decode_md5(
     Ok(md5)
 }
 
+#[cfg(feature = "encoder")]
 pub fn transcode_obu(
     input: &Path,
     output: &Path,
@@ -308,6 +319,7 @@ pub fn transcode_obu(
     })
 }
 
+#[cfg(feature = "decoder")]
 pub fn decompress_paqi(input: &Path, output: &Path, cli: &Av2CliPaths) -> Result<(), String> {
     let dav2d = find_dav2d(cli);
     let lib = find_paqi_lib(cli)?;

@@ -8526,6 +8526,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
             }
             if CACHED {
+                #[cfg(feature = "decoder")]
+                {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
                 #[cfg(target_arch = "x86_64")]
                 let bit = if self.avx2 {
@@ -8602,6 +8604,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                 );
                 bit as i32
+                }
+                #[cfg(not(feature = "decoder"))]
+                {
+                    unreachable!()
+                }
             } else {
                 let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let (pr_a, pr_b) = if FUSED {
@@ -8772,6 +8779,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
             }
             if CACHED {
+                #[cfg(feature = "decoder")]
+                {
                 let s2 = mix_cache.large_s2;
                 let l3_clamp = if BP >= 4 {
                     self.flat_l3_448_center
@@ -8863,6 +8872,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     rm_cache,
                 );
                 bit as i32
+                }
+                #[cfg(not(feature = "decoder"))]
+                {
+                    unreachable!()
+                }
             } else {
                 let mixer_pred = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
                 let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
@@ -9652,7 +9666,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     /// True when the full flat-top5 model can take the fused encode path.
     #[inline(always)]
-    pub fn flat_full_fast(&self) -> bool {
+    #[cfg(feature = "encoder")]
+pub fn flat_full_fast(&self) -> bool {
         true
     }
 
@@ -9745,7 +9760,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache {
+    #[cfg(feature = "decoder")]
+fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache {
         let mut cache = FlatMixerCache::zero();
         unsafe {
             if SMALL {
@@ -9809,7 +9825,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
+    #[cfg(feature = "encoder")]
+fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
         let mut cache = self.load_flat_mixer_cache();
         unsafe {
             cache.m1_base = self.mixer.row_base_ptr();
@@ -9936,7 +9953,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn load_flat_rm_cache_decode<const SMALL: bool>(&self) -> FlatRmCache {
+    #[cfg(feature = "decoder")]
+fn load_flat_rm_cache_decode<const SMALL: bool>(&self) -> FlatRmCache {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
@@ -10030,7 +10048,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    #[cfg(feature = "decoder")]
+fn decode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
@@ -10102,7 +10121,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(always)]
-    pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    #[cfg(feature = "decoder")]
+pub fn decode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
@@ -10110,7 +10130,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline(never)]
-    pub fn decode_flat_full_byte_outlined<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    #[cfg(feature = "decoder")]
+pub fn decode_flat_full_byte_outlined<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
@@ -10118,7 +10139,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     #[inline]
-    pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    #[cfg(feature = "encoder")]
+pub fn encode_flat_full_byte_fast<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -10183,7 +10205,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Fused eight-bit encode for the flat-top5 path. Mirrors the codec bit
     /// loop exactly, including the optional forced terminal bit.
     #[inline]
-    pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
+    #[cfg(feature = "encoder")]
+pub fn encode_flat_full_byte<const SMALL: bool, const EXT: bool, const EXTRA: bool>(
         &mut self,
         enc: &mut crate::arith::Encoder,
         byte: u8,
@@ -10646,7 +10669,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encoder", feature = "decoder"))]
 mod tests {
     use super::*;
     use crate::image::ImageData;

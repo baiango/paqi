@@ -611,6 +611,7 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
+#[cfg(feature = "decoder")]
 pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
     pa: *mut i32,
     pb: *mut i32,
@@ -775,6 +776,7 @@ pub(crate) unsafe fn mixer_large_fused<const HI: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
+#[cfg(feature = "decoder")]
 pub(crate) unsafe fn mixer_large_decode_update<const HI: bool>(
     pa: *mut i32,
     pb: *mut i32,

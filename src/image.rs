@@ -1,10 +1,14 @@
 //! Image container types and the reversible colour transform.
 
+#[cfg(feature = "decoder")]
 use std::fs::File;
+#[cfg(feature = "decoder")]
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use image::{DynamicImage, ImageBuffer, ImageFormat};
+use image::{DynamicImage, ImageBuffer};
+#[cfg(feature = "encoder")]
+use image::ImageFormat;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageData {
@@ -94,6 +98,7 @@ impl ColorMode {
 }
 
 /// Apply the reversible G / R-G / B-G transform in place.
+#[cfg(feature = "encoder")]
 pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
     if img.channels < 3 {
         return;
@@ -179,6 +184,7 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
 }
 
 /// Undo [`color_forward`].
+#[cfg(feature = "decoder")]
 pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
     if img.channels < 3 {
         return;
@@ -264,6 +270,7 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
 }
 
 /// Read pixels (8/16 bit, 1..4 channels) from any format the `image` crate supports.
+#[cfg(feature = "encoder")]
 pub fn load(path: &Path) -> Result<ImageData, String> {
     // PNM is read by hand so that P5/P6 files keep their exact sample layout.
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -276,6 +283,7 @@ pub fn load(path: &Path) -> Result<ImageData, String> {
     from_dynamic(img)
 }
 
+#[cfg(feature = "encoder")]
 pub fn from_dynamic(img: DynamicImage) -> Result<ImageData, String> {
     use DynamicImage::*;
     let (samples, channels, bits, width, height) = match img {
@@ -414,6 +422,7 @@ pub fn to_dynamic(img: &ImageData) -> Result<DynamicImage, String> {
 }
 
 /// Encode the image as PNG into memory (used for "vs PNG" statistics).
+#[cfg(feature = "encoder")]
 pub fn png_bytes(img: &ImageData) -> Result<Vec<u8>, String> {
     let d = to_dynamic(img)?;
     let mut out = Vec::new();
@@ -424,6 +433,7 @@ pub fn png_bytes(img: &ImageData) -> Result<Vec<u8>, String> {
 
 /// Save an image, choosing the format from the extension. Formats that cannot
 /// represent the pixel format fall back to PNG.
+#[cfg(feature = "decoder")]
 pub fn save(img: &ImageData, path: &Path) -> Result<(), String> {
     let ext = path
         .extension()
@@ -494,6 +504,7 @@ fn pnm_token(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn load_pnm(path: &Path) -> Result<ImageData, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if data.len() < 2 || data[0] != b'P' {
@@ -554,6 +565,7 @@ fn load_pnm(path: &Path) -> Result<ImageData, String> {
     })
 }
 
+#[cfg(feature = "decoder")]
 fn save_pnm(img: &ImageData, path: &Path, ext: &str) -> Result<(), String> {
     if img.channels != 1 && img.channels != 3 {
         return Err("PNM only supports 1 or 3 channels".into());

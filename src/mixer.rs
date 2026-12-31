@@ -646,6 +646,7 @@ impl Mixer {
     /// output gate. The bit is decoded after the output probability and all
     /// weight rows are updated in place without reloading them.
     #[inline(always)]
+    #[cfg(feature = "decoder")]
     pub fn decode_update_two_n16_n5<const BP: usize>(
         pa: *mut i32,
         pb: *mut i32,
@@ -818,6 +819,7 @@ impl Mixer {
     /// Decode-fused large mixer chain: three width-24 gates and the width-8
     /// output gate.
     #[inline(always)]
+    #[cfg(feature = "decoder")]
     pub fn decode_update_three_n24_n8<const BP: usize, const EXT: bool>(
         pa: *mut i32,
         pb: *mut i32,

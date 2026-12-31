@@ -6,7 +6,10 @@
 //! the *exact* original JPEG bitstream. Progressive or otherwise unsupported
 //! files fall back to an exact byte-for-byte passthrough container.
 
-use crate::arith::{Decoder, Encoder};
+#[cfg(feature = "decoder")]
+use crate::arith::Decoder;
+#[cfg(feature = "encoder")]
+use crate::arith::Encoder;
 use crate::codec::crc32_bytes;
 use crate::counter::CounterTable;
 
@@ -25,6 +28,7 @@ pub enum JpegMode {
     Raw = 1,
 }
 
+#[cfg(feature = "decoder")]
 impl JpegMode {
     fn from_u8(v: u8) -> Result<Self, String> {
         match v {
@@ -47,6 +51,7 @@ pub struct JpegInfo {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(feature = "encoder")]
 pub struct TranscodeOutcome {
     pub bytes: Vec<u8>,
     pub mode: JpegMode,
@@ -439,6 +444,7 @@ fn block_count(file: &JpegFile) -> usize {
         .sum()
 }
 
+#[cfg(feature = "encoder")]
 fn find_scan_end(data: &[u8], start: usize) -> Result<usize, String> {
     let mut i = start;
     while i + 1 < data.len() {
@@ -455,6 +461,7 @@ fn find_scan_end(data: &[u8], start: usize) -> Result<usize, String> {
     Err("entropy-coded scan is not terminated".into())
 }
 
+#[cfg(feature = "encoder")]
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -462,6 +469,7 @@ struct BitReader<'a> {
     n: u8,
 }
 
+#[cfg(feature = "encoder")]
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
@@ -600,6 +608,7 @@ impl BitWriter {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn decode_symbol(br: &mut BitReader, table: &HuffTable) -> Result<u8, String> {
     let mut code = 0i32;
     for l in 1..=16usize {
@@ -616,6 +625,7 @@ fn decode_symbol(br: &mut BitReader, table: &HuffTable) -> Result<u8, String> {
     Err("invalid Huffman code".into())
 }
 
+#[cfg(feature = "encoder")]
 fn extend(v: u32, s: u32) -> i32 {
     if s == 0 {
         return 0;
@@ -628,6 +638,7 @@ fn extend(v: u32, s: u32) -> i32 {
     }
 }
 
+#[cfg(feature = "encoder")]
 fn decode_jpeg_coeffs(file: &JpegFile) -> Result<Coeffs, String> {
     let ncomp = file.frame.comps.len();
     let mut planes = Vec::with_capacity(ncomp);
@@ -664,6 +675,7 @@ fn decode_jpeg_coeffs(file: &JpegFile) -> Result<Coeffs, String> {
     Ok(Coeffs { planes })
 }
 
+#[cfg(feature = "encoder")]
 fn decode_jpeg_block(
     br: &mut BitReader,
     dc_table: &HuffTable,
@@ -823,6 +835,7 @@ impl CoeffModel {
 }
 
 #[inline]
+#[cfg(feature = "encoder")]
 fn code_bit(t: &mut CounterTable, idx: usize, bit: u32, enc: &mut Encoder) {
     let p = t.p(idx) as u32;
     enc.encode(bit, p);
@@ -830,6 +843,7 @@ fn code_bit(t: &mut CounterTable, idx: usize, bit: u32, enc: &mut Encoder) {
 }
 
 #[inline]
+#[cfg(feature = "decoder")]
 fn decode_bit(t: &mut CounterTable, idx: usize, dec: &mut Decoder) -> u32 {
     let p = t.p(idx) as u32;
     let bit = dec.decode(p);
@@ -837,6 +851,7 @@ fn decode_bit(t: &mut CounterTable, idx: usize, dec: &mut Decoder) -> u32 {
     bit
 }
 
+#[cfg(feature = "encoder")]
 fn code_unary(t: &mut CounterTable, base: u32, e: u32, enc: &mut Encoder) {
     for j in 0..=MAX_E {
         let bit = (e > j) as u32;
@@ -847,6 +862,7 @@ fn code_unary(t: &mut CounterTable, base: u32, e: u32, enc: &mut Encoder) {
     }
 }
 
+#[cfg(feature = "decoder")]
 fn decode_unary(t: &mut CounterTable, base: u32, dec: &mut Decoder) -> Result<u32, String> {
     for j in 0..=MAX_E {
         let bit = decode_bit(t, h2(base, j) as usize, dec);
@@ -857,6 +873,7 @@ fn decode_unary(t: &mut CounterTable, base: u32, dec: &mut Decoder) -> Result<u3
     Err("coefficient exponent too large".into())
 }
 
+#[cfg(feature = "encoder")]
 fn code_mantissa(t: &mut CounterTable, base: u32, mag: u32, e: u32, enc: &mut Encoder) {
     for j in (0..e.saturating_sub(1)).rev() {
         let bit = (mag >> j) & 1;
@@ -864,6 +881,7 @@ fn code_mantissa(t: &mut CounterTable, base: u32, mag: u32, e: u32, enc: &mut En
     }
 }
 
+#[cfg(feature = "decoder")]
 fn decode_mantissa(t: &mut CounterTable, base: u32, e: u32, dec: &mut Decoder) -> u32 {
     let mut mag = 1u32 << (e - 1);
     for j in (0..e.saturating_sub(1)).rev() {
@@ -885,6 +903,7 @@ fn coeff_sign(v: i16) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "encoder")]
 fn encode_coeff_block(
     model: &mut CoeffModel,
     enc: &mut Encoder,
@@ -1018,6 +1037,7 @@ fn encode_coeff_block(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "decoder")]
 fn decode_coeff_block(
     model: &mut CoeffModel,
     dec: &mut Decoder,
@@ -1155,6 +1175,7 @@ fn decode_coeff_block(
     Ok(c)
 }
 
+#[cfg(feature = "encoder")]
 fn encode_coeffs_payload(file: &JpegFile, coeffs: &Coeffs) -> Result<Vec<u8>, String> {
     let mut enc = Encoder::new();
     let mut model = CoeffModel::new();
@@ -1192,6 +1213,7 @@ fn encode_coeffs_payload(file: &JpegFile, coeffs: &Coeffs) -> Result<Vec<u8>, St
     Ok(enc.finish())
 }
 
+#[cfg(feature = "decoder")]
 fn decode_coeffs_payload(file: &JpegFile, payload: &[u8]) -> Result<Coeffs, String> {
     let mut dec = Decoder::new(payload);
     let mut model = CoeffModel::new();
@@ -1240,6 +1262,7 @@ fn decode_coeffs_payload(file: &JpegFile, payload: &[u8]) -> Result<Coeffs, Stri
 // Container
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "encoder")]
 fn build_container(
     mode: JpegMode,
     frame: &Frame,
@@ -1271,6 +1294,7 @@ fn build_container(
     out
 }
 
+#[cfg(feature = "decoder")]
 struct ContainerHeader {
     mode: JpegMode,
     info: JpegInfo,
@@ -1280,6 +1304,7 @@ struct ContainerHeader {
     suffix_len: usize,
 }
 
+#[cfg(feature = "decoder")]
 fn parse_container(data: &[u8]) -> Result<ContainerHeader, String> {
     if data.len() < HEADER_LEN || &data[0..4] != MAGIC {
         return Err("not a PAQJ JPEG container".into());
@@ -1332,12 +1357,14 @@ fn parse_container(data: &[u8]) -> Result<ContainerHeader, String> {
     })
 }
 
+#[cfg(feature = "decoder")]
 pub fn container_info(data: &[u8]) -> Result<JpegInfo, String> {
     Ok(parse_container(data)?.info)
 }
 
 /// Information for either a PAQJ container or a passthrough/identity JPEG.
 pub fn info(data: &[u8]) -> Result<JpegInfo, String> {
+    #[cfg(feature = "decoder")]
     if is_container(data) {
         return container_info(data);
     }
@@ -1356,6 +1383,7 @@ pub fn info(data: &[u8]) -> Result<JpegInfo, String> {
     Err("not a JPEG or PAQJ file".into())
 }
 
+#[cfg(feature = "encoder")]
 pub fn transcode(data: &[u8]) -> Result<TranscodeOutcome, String> {
     if !is_jpeg(data) {
         return Err("not a JPEG file".into());
@@ -1410,32 +1438,47 @@ pub fn transcode(data: &[u8]) -> Result<TranscodeOutcome, String> {
         &file.suffix,
         &payload,
     );
-    match restore(&container) {
-        Ok(back) if back == data && container.len() < data.len() => Ok(TranscodeOutcome {
-            bytes: container,
-            mode: JpegMode::Coefficients,
-            note: format!(
-                "{}x{} {} component(s), {} MCUs{}",
-                file.frame.width,
-                file.frame.height,
-                file.frame.comps.len(),
-                file.mcux * file.mcuy,
-                if file.restart_interval > 0 {
-                    format!(", restart interval {}", file.restart_interval)
-                } else {
-                    String::new()
-                }
-            ),
-        }),
-        Ok(back) if back == data => Ok(fallback(
-            "stored as-is: coefficient coding did not make the file smaller".into(),
-        )),
-        _ => Ok(fallback(
-            "stored as-is: coefficient round-trip verification failed".into(),
-        )),
+    let outcome = || TranscodeOutcome {
+        bytes: container.clone(),
+        mode: JpegMode::Coefficients,
+        note: format!(
+            "{}x{} {} component(s), {} MCUs{}",
+            file.frame.width,
+            file.frame.height,
+            file.frame.comps.len(),
+            file.mcux * file.mcuy,
+            if file.restart_interval > 0 {
+                format!(", restart interval {}", file.restart_interval)
+            } else {
+                String::new()
+            }
+        ),
+    };
+    #[cfg(feature = "decoder")]
+    {
+        match restore(&container) {
+            Ok(back) if back == data && container.len() < data.len() => Ok(outcome()),
+            Ok(back) if back == data => Ok(fallback(
+                "stored as-is: coefficient coding did not make the file smaller".into(),
+            )),
+            _ => Ok(fallback(
+                "stored as-is: coefficient round-trip verification failed".into(),
+            )),
+        }
+    }
+    #[cfg(not(feature = "decoder"))]
+    {
+        if container.len() < data.len() {
+            Ok(outcome())
+        } else {
+            Ok(fallback(
+                "stored as-is: coefficient coding did not make the file smaller".into(),
+            ))
+        }
     }
 }
 
+#[cfg(feature = "decoder")]
 pub fn restore(data: &[u8]) -> Result<Vec<u8>, String> {
     let header = parse_container(data)?;
     if header.mode == JpegMode::Raw {
@@ -1545,7 +1588,7 @@ fn probe_frame(data: &[u8]) -> (Frame, u16) {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encoder"))]
 mod tests {
     use super::*;
 
