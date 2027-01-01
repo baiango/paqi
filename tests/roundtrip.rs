@@ -88,6 +88,7 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::MixGR
             | ColorMode::DiffRCenter
             | ColorMode::DiffGFlipB
+            | ColorMode::DiffAltFlipG
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -111,12 +112,10 @@ fn green_first_layout_roundtrips() {
 #[test]
 fn r_hybrid_layout_roundtrips() {
     let img = make_image(400, 300, 3, |x, y, c| {
-        let v = match c {
-            0 => x * 37 + y * 91 + ((x * y * 13) >> 5),
-            1 => x * x * 3 + y * 53 + x * y * 7,
-            _ => 30 + (x * 200) / 400,
-        };
-        (v & 255) as u16
+        let r = 200 + color_pattern_hash(x, y, 73, 151, 37) % 56;
+        let g = ((y / 8) % 2) as u64;
+        let b = g + 64;
+        [r, g, b][c] as u16
     });
     let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
     let header = codec::read_header(&coded).unwrap();
@@ -138,9 +137,9 @@ fn flipped_layouts_roundtrip() {
     assert_eq!(codec::decode(&coded).unwrap().0, green_first);
 
     let red_first = make_image(400, 300, 3, |x, y, c| {
-        let b = color_pattern_hash(x, y, 73, 151, 37);
-        let r = color_pattern_hash(x, y, 53, 97, 19) & 127;
-        let g = (b + 20 + (x as u64 * 200) / 400) & 255;
+        let r = ((x * 127) / 400) as u64;
+        let g = color_pattern_hash(x, y, 17, 31, 7) & 127;
+        let b = color_pattern_hash(x, y, 73, 151, 37) & 127;
         [r, g, b][c] as u16
     });
     let coded = codec::encode(&red_first, EncodeOptions::default(), "png").unwrap();
@@ -281,6 +280,24 @@ fn green_flip_layout_roundtrips() {
 }
 
 #[test]
+fn diff_alt_flip_layout_roundtrips() {
+    let img = make_image(900, 100, 3, |x, y, c| {
+        let r = 255 - 2 * y;
+        let gb = color_pattern_hash(x, y, 73, 151, 37) & 127;
+        match c {
+            0 => r as u16,
+            _ => gb as u16,
+        }
+    });
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(
+        codec::read_header(&coded).unwrap().color,
+        ColorMode::DiffAltFlipG
+    );
+    assert_eq!(codec::decode(&coded).unwrap().0, img);
+}
+
+#[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
     for mode in [
@@ -300,6 +317,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::MixGR,
         ColorMode::DiffRCenter,
         ColorMode::DiffGFlipB,
+        ColorMode::DiffAltFlipG,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);

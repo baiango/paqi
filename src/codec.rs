@@ -221,6 +221,7 @@ fn validate_current_header(
                     | ColorMode::MixGR
                     | ColorMode::DiffRCenter
                     | ColorMode::DiffGFlipB
+                    | ColorMode::DiffAltFlipG
             ) || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires a supported RGB/RGBA colour layout".into());
@@ -1361,6 +1362,8 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// casts, zero-residual rates and G-B spread favour the hybrid red-base or
 /// sign-flipped blue-base layouts. Large ultraflat images with substantial
 /// sampled R-G spread use the G / R-G / G-B layout instead of DiffGFirst.
+/// Small-profile gates also use sampled directional R/G gradients (signed
+/// mean and spread), conditional residual spread and lane-residual covariance.
 /// Other larger images retain the multi-way residual-entropy heuristic.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
@@ -1407,6 +1410,18 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let mut sum_dbg2 = 0.0f64;
     let mut sum_red_abs = 0.0f64;
     let mut sum_red_abs2 = 0.0f64;
+    let mut sum_gdy = 0.0f64;
+    let mut sum_gdy2 = 0.0f64;
+    let mut sum_gdy_signed = 0.0f64;
+    let mut sum_rdy_signed = 0.0f64;
+    let mut sum_alt_r0 = 0.0f64;
+    let mut sum_alt_r1 = 0.0f64;
+    let mut sum_alt_r0_2 = 0.0f64;
+    let mut sum_alt_r1_2 = 0.0f64;
+    let mut sum_alt_r01 = 0.0f64;
+    let mut sum_base_r0 = 0.0f64;
+    let mut sum_base_r2 = 0.0f64;
+    let mut sum_base_r02 = 0.0f64;
     let step = 8usize;
     let mut n = 0u32;
     let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
@@ -1474,6 +1489,10 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             } else {
                 ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0, 0)
             };
+            let mut alt_r0 = 0.0f64;
+            let mut alt_r1 = 0.0f64;
+            let mut base_r0 = 0.0f64;
+            let mut base_r2 = 0.0f64;
             for c in 0..3 {
                 let med = |l: i32, u: i32, ul: i32| -> i32 {
                     let mx = l.max(u);
@@ -1496,6 +1515,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 hist_raw[c][((raw[c] - pr) & 255) as usize] += 1;
                 hist_new[c][((new[c] - pn) & 255) as usize] += 1;
                 hist_base[c][((base[c] - pb) & 255) as usize] += 1;
+                if is_small {
+                    let ar = ((alt[c] - pa) & 255) as f64;
+                    if c == 0 {
+                        alt_r0 = ar;
+                    } else if c == 1 {
+                        alt_r1 = ar;
+                    }
+                    let br = ((base[c] - pb) & 255) as f64;
+                    if c == 0 {
+                        base_r0 = br;
+                    } else if c == 2 {
+                        base_r2 = br;
+                    }
+                }
             }
             if !is_small {
                 let rg = ((r - g) & 255) as f64;
@@ -1544,6 +1577,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 let dbg = ((b - g) & 255) as f64;
                 sum_dbg += dbg;
                 sum_dbg2 += dbg * dbg;
+                let dgy = ((g - u_cur[1]) & 255) as f64;
+                sum_gdy += dgy;
+                sum_gdy2 += dgy * dgy;
+                sum_gdy_signed += if dgy >= 128.0 { dgy - 256.0 } else { dgy };
+                let dry = ((r - u_red) & 255) as f64;
+                sum_rdy_signed += if dry >= 128.0 { dry - 256.0 } else { dry };
+                sum_alt_r0 += alt_r0;
+                sum_alt_r1 += alt_r1;
+                sum_alt_r0_2 += alt_r0 * alt_r0;
+                sum_alt_r1_2 += alt_r1 * alt_r1;
+                sum_alt_r01 += alt_r0 * alt_r1;
+                sum_base_r0 += base_r0;
+                sum_base_r2 += base_r2;
+                sum_base_r02 += base_r0 * base_r2;
             }
             n += 1;
             x += step;
@@ -1608,6 +1655,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         gf_std2,
         red_abs_std,
         r_zero,
+        dir_g_dy_mean,
+        dir_g_dy_std,
+        dir_r_dy_mean,
+        ra_cstd1,
+        rb_rcov02,
     ) = if is_small {
         let nf = n.max(1) as f64;
         let mean_r = sum_r / nf;
@@ -1623,11 +1675,42 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         let red_abs_std =
             (sum_red_abs2 / nf - mean_red_abs * mean_red_abs).max(0.0).sqrt();
         let r_zero = hist_raw[2][0] as f64 / nf;
+        let mean_gdy = sum_gdy / nf;
+        let dir_g_dy_std = (sum_gdy2 / nf - mean_gdy * mean_gdy).max(0.0).sqrt();
+        let dir_g_dy_mean = sum_gdy_signed / nf;
+        let dir_r_dy_mean = sum_rdy_signed / nf;
+        let ma0 = sum_alt_r0 / nf;
+        let ma1 = sum_alt_r1 / nf;
+        let va0 = (sum_alt_r0_2 / nf - ma0 * ma0).max(0.0);
+        let va1 = (sum_alt_r1_2 / nf - ma1 * ma1).max(0.0);
+        let cova = sum_alt_r01 / nf - ma0 * ma1;
+        let ra_cstd1 = if va0 > 0.0 {
+            (va1 - cova * cova / va0).max(0.0).sqrt()
+        } else {
+            va1.sqrt()
+        };
+        let mb0 = sum_base_r0 / nf;
+        let mb2 = sum_base_r2 / nf;
+        let rb_rcov02 = sum_base_r02 / nf - mb0 * mb2;
         (
-            mean_r, std_r, g_std, mean_gr, rb_std1, gf_std2, red_abs_std, r_zero,
+            mean_r,
+            std_r,
+            g_std,
+            mean_gr,
+            rb_std1,
+            gf_std2,
+            red_abs_std,
+            r_zero,
+            dir_g_dy_mean,
+            dir_g_dy_std,
+            dir_r_dy_mean,
+            ra_cstd1,
+            rb_rcov02,
         )
     } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        (
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        )
     };
     if base_sum < 2.0 {
         if !is_small {
@@ -1666,12 +1749,21 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 if g_std > 91.0 {
                     return ColorMode::DiffAlt;
                 }
+                if dir_r_dy_mean < -1.5 {
+                    return ColorMode::DiffAltFlipG;
+                }
+                if dir_g_dy_std <= 110.0 || dir_g_dy_mean > 1.9 {
+                    return ColorMode::DiffRB;
+                }
                 return ColorMode::DiffRHybrid;
             }
-            if rb_std1 <= 12.0 {
+            if rb_std1 <= 12.0 || ra_cstd1 <= 79.0 {
                 return ColorMode::DiffRBFlipG;
             }
-            if (r_zero > 0.21 && std_r <= 50.0) || mean_r <= 88.0 {
+            if (r_zero > 0.21 && std_r <= 50.0)
+                || mean_r <= 88.0
+                || rb_rcov02 >= 520.0
+            {
                 return ColorMode::DiffRBFlipR;
             }
         }
