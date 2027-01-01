@@ -2575,7 +2575,7 @@ mod tile14_dot_tests {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn rm_begin_avg_small(
+pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
     left: *const u8,
     up: *const u8,
     ul: *const u8,
@@ -2600,6 +2600,7 @@ pub(crate) unsafe fn rm_begin_avg_small(
     let ur2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur2 as *const __m128i));
     let pv = _mm_cvtepu8_epi16(_mm_loadl_epi64(prev_ch as *const __m128i));
     let lul_grad = _mm_sub_epi16(_mm_max_epu16(l, ulp), _mm_min_epu16(l, ulp));
+    let rgba_feat = _mm_max_epu16(ulp, urp);
     let acc = if is_blue {
         let part_a = _mm_slli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(l, u), pv));
         let part_b = _mm_slli_epi16::<1>(_mm_add_epi16(
@@ -2614,7 +2615,12 @@ pub(crate) unsafe fn rm_begin_avg_small(
         let mut acc = _mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c);
         acc = _mm_add_epi16(acc, ur3v);
         acc = _mm_add_epi16(acc, lul_grad);
-        _mm_add_epi16(acc, ul2h)
+        let acc = _mm_add_epi16(acc, ul2h);
+        if !SMALL {
+            _mm_add_epi16(acc, rgba_feat)
+        } else {
+            acc
+        }
     } else {
         let mut acc = _mm_slli_epi16::<1>(_mm_add_epi16(l, u));
         acc = _mm_add_epi16(acc, _mm_add_epi16(ulp, urp));
@@ -2623,7 +2629,12 @@ pub(crate) unsafe fn rm_begin_avg_small(
         acc = _mm_add_epi16(acc, ur2v);
         let grad = _mm_sub_epi16(_mm_max_epu16(l, u), _mm_min_epu16(l, u));
         acc = _mm_add_epi16(acc, grad);
-        _mm_add_epi16(acc, lul_grad)
+        acc = _mm_add_epi16(acc, lul_grad);
+        if !SMALL {
+            _mm_add_epi16(acc, rgba_feat)
+        } else {
+            acc
+        }
     };
     let eavg = _mm_min_epi16(
         _mm_srli_epi16::<3>(acc),

@@ -5787,6 +5787,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         ),
                         ul2h,
                     );
+                    let acc = if !SMALL {
+                        vaddq_u16(acc, vmovl_u8(vmax_u8(ul, ur)))
+                    } else {
+                        acc
+                    };
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
                 } else {
                     // Green/red add the local left-up and left-up-left
@@ -5799,6 +5804,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     acc = vaddq_u16(acc, ur2);
                     acc = vaddq_u16(acc, grad);
                     acc = vaddq_u16(acc, lul_grad);
+                    if !SMALL {
+                        acc = vaddq_u16(acc, vmovl_u8(vmax_u8(ul, ur)));
+                    }
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
                 };
                 vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(eavgv));
@@ -5816,7 +5824,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             {
                 #[cfg(target_arch = "x86_64")]
                 if self.avx2 {
-                    crate::x86simd::rm_begin_avg_small(
+                    crate::x86simd::rm_begin_avg_small::<SMALL>(
                         left,
                         up,
                         up_left,
@@ -5856,6 +5864,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             2 * (lv + uv) + ulv + urv + l2v + u2v
                                 + p as u32 + ur2v + lv.abs_diff(uv) + lul
                         };
+                        let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                         let e = (acc >> 3).min(255) as u8;
                         eavgs[a] = e;
                         let eu = e as usize;
@@ -5889,6 +5898,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         2 * (lv + uv) + ulv + urv + l2v + u2v
                             + p as u32 + ur2v + lv.abs_diff(uv) + lul
                     };
+                    let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                     let e = (acc >> 3).min(255) as u8;
                     eavgs[a] = e;
                     let eu = e as usize;
