@@ -131,7 +131,7 @@ pub(crate) const FLAT_TOP5_V20_FEATURE: u32 = 1 << 29;
 /// schedules and gates, relative predictor rescue for all experts, and the
 /// previous-channel raw 5-bit 2x2 context replacing the match input lane.
 pub(crate) const FLAT_TOP5_V21_FEATURE: u32 = 1 << 30;
-/// Exact coarse region-copy fallback map for RGB streams.
+/// Exact coarse region-copy fallback map for RGB/RGBA streams.
 pub(crate) const REGION_COPY_FEATURE: u32 = 1 << 31;
 pub(crate) const ALPHA_FEATURES_IMPLEMENTED: u32 = 0x1f;
 
@@ -240,8 +240,8 @@ fn validate_current_header(
             if feature_mask != FLAT_TOP5_BASE_MASK | alpha | region | orient {
                 return Err("unsupported flat-top5 feature mask".into());
             }
-            if region != 0 && (channels != 3 || alpha != 0) {
-                return Err("region copy map requires RGB input".into());
+            if region != 0 && !((channels == 3 && alpha == 0) || channels == 4) {
+                return Err("region copy map requires RGB or RGBA input".into());
             }
             if orient != 0 && (channels != 3 || alpha != 0) {
                 return Err("orientation layout requires RGB input".into());
@@ -1236,7 +1236,10 @@ fn encode_flat_top5_profile(
         feature_mask |= FLAT_ORIENT_FEATURE;
     }
     let mut region_sel = None;
-    if region == 0 && source.channels == 3 && source.bits == 8 {
+    if region == 0
+        && (source.channels == 3 || source.channels == 4)
+        && source.bits == 8
+    {
         if let Some(sel) = choose_region_phase(&work) {
             feature_mask |= REGION_COPY_FEATURE;
             region_sel = Some(sel);
@@ -1950,13 +1953,14 @@ fn build_region_copy_map(img: &ImageData, ox: usize, oy: usize) -> Vec<u8> {
     let (cols, rows) = region_dims(w, h, ox, oy);
     let mut modes = vec![0u8; cols * rows];
     let samples = &img.samples;
-    let tw = REGION_TILE * 3;
-    let row_stride = w * 3;
+    let ch = img.channels as usize;
+    let tw = REGION_TILE * ch;
+    let row_stride = w * ch;
     for ty in 0..rows {
         let y0 = oy + ty * REGION_TILE;
         for tx in 0..cols {
             let x0 = ox + tx * REGION_TILE;
-            let off = (y0 * w + x0) * 3;
+            let off = (y0 * w + x0) * ch;
             let mut mode = 0u8;
             if ty > 0 {
                 let up = off - REGION_TILE * row_stride;
@@ -2013,8 +2017,25 @@ const EQ_BIT_WEIGHTS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 /// OR of all produced 16-bit masks. Only valid for 8-bit images, whose u16
 /// samples have a zero high byte.
 #[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL4_IDX0: [u8; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL4_IDX1: [u8; 16] = [
+    1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL4_IDX2: [u8; 16] = [
+    2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL4_IDX3: [u8; 16] = [
+    3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63,
+];
+
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
 #[inline]
-unsafe fn eq_row_masks(
+unsafe fn eq_row_masks3(
     a: *const u16,
     b: *const u16,
     n: usize,
@@ -2127,32 +2148,69 @@ unsafe fn eq_row_masks(
     any
 }
 
-#[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
 #[inline]
-unsafe fn eq_row_masks(
+unsafe fn eq_row_masks4(
     a: *const u16,
     b: *const u16,
     n: usize,
     out: &mut [u64],
     start_block: usize,
 ) -> u16 {
+    use std::arch::aarch64::*;
     let full = n / 16;
     let tail = n & 15;
     let words = out.len();
+    let idx0 = vld1q_u8(EQ_TBL4_IDX0.as_ptr());
+    let idx1 = vld1q_u8(EQ_TBL4_IDX1.as_ptr());
+    let idx2 = vld1q_u8(EQ_TBL4_IDX2.as_ptr());
+    let idx3 = vld1q_u8(EQ_TBL4_IDX3.as_ptr());
+    let weights = vld1_u8(EQ_BIT_WEIGHTS.as_ptr());
+    let mut pa = a as *const u8;
+    let mut pb = b as *const u8;
+    let mut any = 0u16;
+    macro_rules! next_mask {
+        () => {{
+            let av0 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let av1 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let av2 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let av3 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let bv0 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let bv1 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let bv2 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let bv3 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let e0 = vceqq_u8(av0, bv0);
+            let e1 = vceqq_u8(av1, bv1);
+            let e2 = vceqq_u8(av2, bv2);
+            let e3 = vceqq_u8(av3, bv3);
+            let tbl = uint8x16x4_t(e0, e1, e2, e3);
+            let p0 = vqtbl4q_u8(tbl, idx0);
+            let p1 = vqtbl4q_u8(tbl, idx1);
+            let p2 = vqtbl4q_u8(tbl, idx2);
+            let p3 = vqtbl4q_u8(tbl, idx3);
+            let p = vandq_u8(vandq_u8(p0, p1), vandq_u8(p2, p3));
+            let lo = vand_u8(vget_low_u8(p), weights);
+            let hi = vand_u8(vget_high_u8(p), weights);
+            let m = vaddv_u8(lo) as u16 | ((vaddv_u8(hi) as u16) << 8);
+            any |= m;
+            m
+        }};
+    }
     let mut word_idx = start_block >> 2;
     let mut shift = (start_block & 3) * 16;
     let mut acc = 0u64;
-    let mut any = 0u16;
-    for chunk in 0..full {
-        let mut m = 0u16;
-        for j in 0..16 {
-            let off = (chunk * 16 + j) * 3;
-            let eq = *a.add(off) == *b.add(off)
-                && *a.add(off + 1) == *b.add(off + 1)
-                && *a.add(off + 2) == *b.add(off + 2);
-            m |= (eq as u16) << j;
-        }
-        any |= m;
+    let mut done = 0usize;
+    let lead = if shift == 0 { 0 } else { 4 - (start_block & 3) };
+    for _ in 0..lead.min(full) {
+        let m = next_mask!();
         acc |= (m as u64) << shift;
         shift += 16;
         if shift == 64 {
@@ -2161,15 +2219,39 @@ unsafe fn eq_row_masks(
             acc = 0;
             shift = 0;
         }
+        done += 1;
+    }
+    let groups = (full - done) / 4;
+    for _ in 0..groups {
+        let m0 = next_mask!() as u64;
+        let m1 = next_mask!() as u64;
+        let m2 = next_mask!() as u64;
+        let m3 = next_mask!() as u64;
+        *out.get_unchecked_mut(word_idx) = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+        word_idx += 1;
+        done += 4;
+    }
+    while done < full {
+        let m = next_mask!();
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+        done += 1;
     }
     if tail != 0 {
         let base = full * 16;
         let mut m = 0u16;
         for j in 0..tail {
-            let off = (base + j) * 3;
+            let off = (base + j) * 4;
             let eq = *a.add(off) == *b.add(off)
                 && *a.add(off + 1) == *b.add(off + 1)
-                && *a.add(off + 2) == *b.add(off + 2);
+                && *a.add(off + 2) == *b.add(off + 2)
+                && *a.add(off + 3) == *b.add(off + 3);
             m |= (eq as u16) << j;
         }
         any |= m;
@@ -2187,6 +2269,92 @@ unsafe fn eq_row_masks(
         acc = 0;
     }
     any
+}
+
+#[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
+#[inline]
+unsafe fn eq_row_masks_for<const CH: usize>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    let full = n / 16;
+    let tail = n & 15;
+    let words = out.len();
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc = 0u64;
+    let mut any = 0u16;
+    for chunk in 0..full {
+        let mut m = 0u16;
+        for j in 0..16 {
+            let off = (chunk * 16 + j) * CH;
+            let mut eq = true;
+            for c in 0..CH {
+                if *a.add(off + c) != *b.add(off + c) {
+                    eq = false;
+                    break;
+                }
+            }
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut m = 0u16;
+        for j in 0..tail {
+            let off = (base + j) * CH;
+            let mut eq = true;
+            for c in 0..CH {
+                if *a.add(off + c) != *b.add(off + c) {
+                    eq = false;
+                    break;
+                }
+            }
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+        }
+    }
+    while word_idx < words {
+        *out.get_unchecked_mut(word_idx) = acc;
+        word_idx += 1;
+        acc = 0;
+    }
+    any
+}
+
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+#[inline]
+unsafe fn eq_row_masks_for<const CH: usize>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    if CH == 3 {
+        eq_row_masks3(a, b, n, out, start_block)
+    } else {
+        eq_row_masks4(a, b, n, out, start_block)
+    }
 }
 
 /// Set bit x when `bits[x..x+16]` are all one. `bits` must have one extra
@@ -2259,10 +2427,22 @@ unsafe fn and16_slots(ptr: *const u64) -> u64 {
 
 #[cfg(feature = "encoder")]
 fn count_region_copy_phases(img: &ImageData) -> [u32; 256] {
+    if img.bits != 8 {
+        return [0u32; 256];
+    }
+    match img.channels {
+        3 => count_region_copy_phases_ch::<3>(img),
+        4 => count_region_copy_phases_ch::<4>(img),
+        _ => [0u32; 256],
+    }
+}
+
+#[cfg(feature = "encoder")]
+fn count_region_copy_phases_ch<const CH: usize>(img: &ImageData) -> [u32; 256] {
     let w = img.width as usize;
     let h = img.height as usize;
     let mut counts = [0u32; 256];
-    if w < REGION_TILE || h < REGION_TILE || img.channels != 3 || img.bits != 8 {
+    if w < REGION_TILE || h < REGION_TILE {
         return counts;
     }
     let samples = img.samples.as_ptr();
@@ -2276,17 +2456,25 @@ fn count_region_copy_phases(img: &ImageData) -> [u32; 256] {
     let mut v_active = 0u32;
     let mut h_active = 0u32;
     for r in 0..h {
-        let row = unsafe { samples.add(r * w * 3) };
+        let row = unsafe { samples.add(r * w * CH) };
         let h_any = if w > 16 {
-            unsafe { eq_row_masks(row.add(48), row, w - 16, &mut hbits[..words], 1) }
+            unsafe {
+                eq_row_masks_for::<CH>(
+                    row.add(REGION_TILE * CH),
+                    row,
+                    w - 16,
+                    &mut hbits[..words],
+                    1,
+                )
+            }
         } else {
             0
         };
         let v_any = if r >= 16 {
             unsafe {
-                eq_row_masks(
+                eq_row_masks_for::<CH>(
                     row,
-                    samples.add((r - 16) * w * 3),
+                    samples.add((r - 16) * w * CH),
                     w,
                     &mut vbits[..words],
                     0,
@@ -2394,6 +2582,8 @@ fn region_phase_score(
     }
     let (cols, rows) = region_dims(img.width as usize, img.height as usize, ox, oy);
     let map = encode_region_map(&modes, cols, rows);
+    // The three colour lanes are always model-coded; alpha may be fully
+    // bypassed by routes, so count only the colour samples in the guarantee.
     let guaranteed = selected.saturating_mul((REGION_TILE * REGION_TILE * 3 * 23) as u64);
     let framing = if ox != 0 || oy != 0 { 7 } else { 5 };
     let overhead = (map.len() as u64 + framing) * 65536 * 2;
@@ -2406,7 +2596,7 @@ fn region_phase_score(
 
 #[cfg(feature = "encoder")]
 fn choose_region_phase(img: &ImageData) -> Option<RegionSelection> {
-    if img.channels != 3 || img.bits != 8 {
+    if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
         return None;
     }
     let counts = count_region_copy_phases(img);
@@ -3133,6 +3323,21 @@ fn encode_stream(
         } else {
             encode_rgb_flat_stream::<false, true, false>(img, &mut model, &mut enc, w, h)?;
         }
+    } else if ch == 4 {
+        if let Some(modes) = modes.as_deref() {
+            encode_rgba_region_stream(
+                img,
+                &mut model,
+                &mut enc,
+                alpha,
+                w,
+                h,
+                modes,
+                (rox, roy),
+            )?;
+        } else {
+            encode_non_rgb_stream(img, &mut model, &mut enc, alpha)?;
+        }
     } else {
         encode_non_rgb_stream(img, &mut model, &mut enc, alpha)?;
     }
@@ -3161,6 +3366,71 @@ fn encode_stream(
         return Ok(out);
     }
     Ok(coded)
+}
+
+#[inline(never)]
+#[cfg(feature = "encoder")]
+fn encode_rgba_region_stream(
+    img: &ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    enc: &mut Encoder,
+    mut alpha: Option<AlphaRouteState>,
+    w: usize,
+    h: usize,
+    modes: &[u8],
+    phase: (usize, usize),
+) -> Result<(), String> {
+    let ch = img.channels as usize;
+    let samples = img.samples.as_ptr();
+    let (ox, oy) = phase;
+    let (cols, rows) = region_dims(w, h, ox, oy);
+    for y in 0..h {
+        let Some(first_x) = first_region_model_x(modes, cols, rows, ox, oy, w, y) else {
+            continue;
+        };
+        if first_x != 0 {
+            model.begin_region_row(y);
+        }
+        let row_base = y * w * ch;
+        for x in 0..w {
+            if region_mode_at(modes, cols, rows, ox, oy, x, y) != 0 {
+                continue;
+            }
+            let px = row_base + x * ch;
+            for c in 0..ch {
+                let byte = unsafe { *samples.add(px + c) as u8 };
+                model.start_byte(img, x, y, c, 0);
+                if c == 0 {
+                    model.set_flat_route(0, 0);
+                }
+                let handled = if c == 3 {
+                    if let Some(st) = alpha.as_mut() {
+                        let mut io = EncIo { enc };
+                        code_alpha_byte(&mut io, img, x, y, c, Some(byte), st)?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(rec) = handled {
+                    if rec != byte {
+                        return Err("internal error: shortcut mismatch".into());
+                    }
+                    model.bypass_byte(rec);
+                } else {
+                    for k in 0..8 {
+                        let bit = ((byte >> (7 - k)) & 1) as u32;
+                        let p = model.predict() as u32;
+                        enc.encode(bit, p);
+                        model.update(bit);
+                    }
+                }
+                model.end_byte(byte);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3603,8 +3873,109 @@ fn decode_stream(
         } else {
             decode_rgb_flat_stream::<false, true, false>(img, &mut model, &mut dec)?;
         }
+    } else if ch == 4 {
+        if let Some(modes) = modes.as_deref() {
+            decode_rgba_region_stream(
+                img,
+                &mut model,
+                &mut dec,
+                alpha,
+                w,
+                h,
+                modes,
+                region_phase,
+            )?;
+        } else {
+            decode_non_rgb_stream(img, &mut model, &mut dec, alpha)?;
+        }
     } else {
         decode_non_rgb_stream(img, &mut model, &mut dec, alpha)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[cfg(feature = "decoder")]
+fn decode_rgba_region_stream(
+    img: &mut ImageData,
+    model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+    dec: &mut Decoder,
+    mut alpha: Option<AlphaRouteState>,
+    w: usize,
+    h: usize,
+    modes: &[u8],
+    phase: (usize, usize),
+) -> Result<(), String> {
+    let ch = img.channels as usize;
+    let samples = img.samples.as_mut_ptr();
+    let (ox, oy) = phase;
+    let (cols, rows) = region_dims(w, h, ox, oy);
+    for y in 0..h {
+        let first_x = first_region_model_x(modes, cols, rows, ox, oy, w, y);
+        if let Some(first_x) = first_x {
+            if first_x != 0 {
+                model.begin_region_row(y);
+            }
+        }
+        let row_base = y * w * ch;
+        for x in 0..w {
+            let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
+            let px = row_base + x * ch;
+            if mode == 0 {
+                for c in 0..ch {
+                    model.start_byte(&*img, x, y, c, 0);
+                    if c == 0 {
+                        model.set_flat_route(0, 0);
+                    }
+                    let handled = if c == 3 {
+                        if let Some(st) = alpha.as_mut() {
+                            let mut io = DecIo { dec };
+                            code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let byte = if let Some(rec) = handled {
+                        model.bypass_byte(rec);
+                        rec
+                    } else {
+                        let mut byte = 0u8;
+                        for _ in 0..8 {
+                            let p = model.predict() as u32;
+                            let bit = dec.decode(p);
+                            model.update(bit);
+                            byte = (byte << 1) | bit as u8;
+                        }
+                        byte
+                    };
+                    model.end_byte(byte);
+                    unsafe {
+                        *samples.add(px + c) = byte as u16;
+                    }
+                }
+            } else {
+                let src = if mode == 1 {
+                    let sy = y
+                        .checked_sub(REGION_TILE)
+                        .ok_or("region copy-up above image")?;
+                    (sy * w + x) * ch
+                } else if mode == 2 {
+                    let sx = x
+                        .checked_sub(REGION_TILE)
+                        .ok_or("region copy-left at image edge")?;
+                    (y * w + sx) * ch
+                } else {
+                    return Err("invalid region mode".into());
+                };
+                unsafe {
+                    for c in 0..ch {
+                        *samples.add(px + c) = *samples.add(src + c);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3865,20 +4236,21 @@ mod tests {
     fn region_phase_counts_reference(img: &ImageData) -> [u32; 256] {
         let w = img.width as usize;
         let h = img.height as usize;
+        let ch = img.channels as usize;
         let mut counts = [0u32; 256];
         if w < REGION_TILE || h < REGION_TILE {
             return counts;
         }
         let s = &img.samples;
-        let row = w * 3;
-        let span = REGION_TILE * 3;
+        let row = w * ch;
+        let span = REGION_TILE * ch;
         for ay in 0..=h - REGION_TILE {
             for ax in 0..=w - REGION_TILE {
                 let mut ok = false;
                 if ay >= REGION_TILE {
                     let mut eq = true;
                     for r in 0..REGION_TILE {
-                        let a = ((ay + r) * w + ax) * 3;
+                        let a = ((ay + r) * w + ax) * ch;
                         let b = a - REGION_TILE * row;
                         if s[a..a + span] != s[b..b + span] {
                             eq = false;
@@ -3890,7 +4262,7 @@ mod tests {
                 if !ok && ax >= REGION_TILE {
                     let mut eq = true;
                     for r in 0..REGION_TILE {
-                        let a = ((ay + r) * w + ax) * 3;
+                        let a = ((ay + r) * w + ax) * ch;
                         let b = a - span;
                         if s[a..a + span] != s[b..b + span] {
                             eq = false;
@@ -3969,6 +4341,145 @@ mod tests {
             samples,
         };
         assert_eq!(count_region_copy_phases(&img), region_phase_counts_reference(&img));
+    }
+
+    #[test]
+    fn region_grid_phase_repeated_strips_rgba_roundtrip() {
+        let mut route_alpha = vec![0u16; 16 * 16];
+        for r in 0..16usize {
+            for c in 0..16usize {
+                route_alpha[r * 16 + c] = if r < 6 && c < 6 {
+                    255
+                } else if r < 6 && c >= 8 {
+                    128
+                } else if r < 6 {
+                    201 + (r & 1) as u16
+                } else if r >= 10 {
+                    190 + (c % 4) as u16
+                } else {
+                    200
+                };
+            }
+        }
+        for mode in [0u8, 1, 2] {
+            let opaque = mode == 0;
+            let (w, h) = (512u32, 512u32);
+            let mut samples = vec![0u16; (w * h * 4) as usize];
+            let mut seed = 0x1234_5678u32;
+            for v in samples.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((seed >> 24) & 0xff) as u16;
+            }
+            let ww = w as usize;
+            let hh = h as usize;
+            let mut x0 = 5usize;
+            while x0 + 16 <= ww {
+                for y in 7..hh {
+                    let r = (y + 9) % 16;
+                    for c in 0..16usize {
+                        let base = (y * ww + x0 + c) * 4;
+                        for ch in 0..3usize {
+                            samples[base + ch] =
+                                ((r * 37 + c * 53 + ch * 91 + r * c * 7) & 0xff) as u16;
+                        }
+                        samples[base + 3] = match mode {
+                            0 => 255,
+                            1 => ((r * 29 + c * 47 + 11) & 0xff) as u16,
+                            _ => route_alpha[r * 16 + c],
+                        };
+                    }
+                }
+                x0 += 64;
+            }
+            if mode == 0 {
+                for px in samples.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else if mode == 2 {
+                for y in 0..hh {
+                    for x in 0..ww {
+                        samples[(y * ww + x) * 4 + 3] =
+                            route_alpha[(y % 16) * 16 + (x % 16)];
+                    }
+                }
+            }
+            let img = ImageData {
+                width: w,
+                height: h,
+                channels: 4,
+                bits: 8,
+                samples,
+            };
+            let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+            let header = read_header(&coded).unwrap();
+            assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+            assert_eq!(
+                header.feature_mask & ALPHA_FEATURES_IMPLEMENTED,
+                if opaque { 1 } else { 0x1e }
+            );
+            assert_eq!(coded[HEADER_LEN], 0);
+            assert_eq!(decode(&coded).unwrap().0, img);
+        }
+    }
+
+    #[test]
+    fn region_grid_phase_counts_match_reference_rgba() {
+        for chn in [3usize, 4usize] {
+            let (w, h) = (103usize, 71usize);
+            let mut samples = vec![0u16; w * h * chn];
+            let mut seed = 0x9e37_79b9u32;
+            for v in samples.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((seed >> 24) & 0xff) as u16;
+            }
+            for y in 5..40 {
+                for x in 19..75 {
+                    let src = (y * w + x - 16) * chn;
+                    let dst = (y * w + x) * chn;
+                    for ch in 0..chn {
+                        samples[dst + ch] = samples[src + ch];
+                    }
+                }
+            }
+            for y in (37..67).rev() {
+                for x in 4..90 {
+                    let src = ((y - 16) * w + x) * chn;
+                    let dst = (y * w + x) * chn;
+                    for ch in 0..chn {
+                        samples[dst + ch] = samples[src + ch];
+                    }
+                }
+            }
+            let img = ImageData {
+                width: w as u32,
+                height: h as u32,
+                channels: chn as u8,
+                bits: 8,
+                samples,
+            };
+            assert_eq!(
+                count_region_copy_phases(&img),
+                region_phase_counts_reference(&img)
+            );
+        }
+        // Non-repetitive RGBA should stay on the baseline path.
+        let mut samples = vec![0u16; 64 * 64 * 4];
+        let mut seed = 0x2468_ace1u32;
+        for v in samples.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        let img = ImageData {
+            width: 64,
+            height: 64,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(decode(&coded).unwrap().0, img);
     }
 
     #[test]

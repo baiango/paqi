@@ -3548,6 +3548,7 @@ fn raw_activity_high(l: u32, u: u32, ul: u32) -> bool {
         act(lv[0], uv[0], ulv[0]) >= 12
             || act(lv[1], uv[1], ulv[1]) >= 12
             || act(lv[2], uv[2], ulv[2]) >= 12
+            || act(lv[3], uv[3], ulv[3]) >= 12
     }
 }
 
