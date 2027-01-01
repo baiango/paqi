@@ -12580,6 +12580,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let bit = bitpos as usize;
         let cached_small = CACHED || (FUSED && SMALL);
+        #[cfg(target_arch = "aarch64")]
+        let hoist_generic = !SMALL && FUSE_MIX && !FUSED && !CACHED;
+        #[cfg(not(target_arch = "aarch64"))]
+        let hoist_generic = false;
         let sel;
         let sel2;
         let sel3;
@@ -12601,6 +12605,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let coarse = self.out_coarse_base + bit;
                     out_sel = mout.backoff_sel_small(fine, coarse);
                 }
+            } else if hoist_generic {
+                sel3 = 0;
+                out_sel = 0;
             } else {
                 // Large mixers allocate three colour lanes; RGBA alpha shares
                 // the blue mixer rows rather than indexing past the tables.
@@ -12629,14 +12636,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL && !FUSED && !CACHED {
-            let skip_unused_sel = CACHE_RM && !EXT && cfg!(target_arch = "aarch64");
-            if !skip_unused_sel {
-                self.mixer.sel = sel;
-                unsafe { self.mixer3.as_mut().unwrap_unchecked().sel = sel3; }
+            if !hoist_generic {
+                let skip_unused_sel = CACHE_RM && !EXT && cfg!(target_arch = "aarch64");
+                if !skip_unused_sel {
+                    self.mixer.sel = sel;
+                    unsafe { self.mixer3.as_mut().unwrap_unchecked().sel = sel3; }
+                }
             }
             unsafe {
                 self.mixer_pred.as_mut().unwrap_unchecked().sel = sel2;
-                self.mixer_out.as_mut().unwrap_unchecked().sel = out_sel;
+                if !hoist_generic {
+                    self.mixer_out.as_mut().unwrap_unchecked().sel = out_sel;
+                }
             }
         }
         if SMALL {
@@ -12902,7 +12913,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let squash = squash_in;
             let cached_large = CACHED || FUSED;
-            let p1 = if cached_large {
+            let p1 = if hoist_generic {
+                unsafe { mix_cache.m1_base }
+            } else if cached_large {
                 unsafe { mix_cache.m1_base }
             } else if BP == 0 {
                 self.mixer.row_ptr_mut(sel, 20)
@@ -12911,7 +12924,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 self.mixer.row_ptr_mut(sel, 20)
             };
-            let p2 = if cached_large {
+            let p2 = if hoist_generic {
+                unsafe { mix_cache.m2_row.add(bitpos as usize * 20) }
+            } else if cached_large {
                 unsafe { mix_cache.m2_row.add(BP * 20) }
             } else if BP == 0 {
                 let p = unsafe {
@@ -12940,7 +12955,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if !FUSED { self.m2_row = p; }
                 p
             };
-            let p3 = if FUSED || CACHED {
+            let p3 = if hoist_generic {
+                unsafe { mix_cache.m3_base.add((prefix as usize) * 20) }
+            } else if FUSED || CACHED {
                 unsafe { mix_cache.m3_base.add((prefix as usize) * 20) }
             } else {
                 unsafe {
@@ -12951,13 +12968,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let store_m1 = !FUSED && !(CACHE_RM && !SMALL && !EXT);
             #[cfg(not(target_arch = "aarch64"))]
             let store_m1 = true;
-            if !CACHED && store_m1 && (BP == 0 || BP >= 8) {
+            if !CACHED && !hoist_generic && store_m1 && (BP == 0 || BP >= 8) {
                 self.m1_row = p1;
             }
-            if !FUSED && !CACHED {
+            if !FUSED && !CACHED && !hoist_generic {
                 self.m3_row = p3;
             }
-            let mout_row = if FUSED || CACHED {
+            let mout_row = if hoist_generic {
+                unsafe { mix_cache.mout_base.add((prefix as usize) * 4) }
+            } else if FUSED || CACHED {
                 unsafe { mix_cache.mout_base.add((prefix as usize) * 4) }
             } else {
                 unsafe {
@@ -15730,6 +15749,26 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
                 mix_cache.pa = [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))];
             }
+            let sel3_base = self.ch.min(2) * (256 * 9) + left_hi * 256;
+            let out_base = ch_shift + tile_q * 256;
+            mix_cache.m1_base = self.mixer.row_ptr_mut(self.mix_gate, 20);
+            unsafe {
+                mix_cache.m3_base = self
+                    .mixer3
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel3_base, 20);
+                mix_cache.mout_base = self
+                    .mixer_out
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(out_base, 4);
+                mix_cache.m2_row = self
+                    .mixer_pred
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel2_base, 20);
+            }
         }
         // Large non-EXT (RGBA) streams keep the RM mass and upper vectors in
         // FlatRmCache across the eight bits, matching the generic decode path.
@@ -15771,8 +15810,8 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 self.flat_res_idx,
                 0,
                 self.pd_idx_a,
-                self.res_slots_ptr,
-                self.res_update_row,
+                res_slots,
+                res_upd,
                 &mut state,
                 &ptrs,
                 &mut rm_cache,
