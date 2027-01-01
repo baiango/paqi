@@ -167,23 +167,25 @@ let (pixels, header): (ImageData, paqi::Header) = decode(&coded)?;
 
 ## Results
 
-Measured at commit `c0ff958a3e3c1e8bb91637b1ea8f863ce19f90c3` (`c0ff958`).
+Measured at commit `858c72fcff0affa49a3227c13a1c1b5b21f5e7fb` (`858c72f`).
 Current flat-top5 totals (all streams exact):
 
 | benchmark | current | source commit | reference |
 | --- | ---: | :---: | ---: |
-| VN low-contrast (4 × 1600×900) | **5,021,541 B** | `c0ff958` | EMMA GDCC'20 5,143,359 B |
-| Kodak (24 × 768×512) | **7,323,109 B** | `c0ff958` | EMMA GDCC'20 9,214,201 B |
+| VN low-contrast (4 × 1600×900) | **5,002,072 B** | `858c72f` | EMMA GDCC'20 5,143,359 B |
+| Kodak (24 × 768×512) | **7,097,312 B** | `858c72f` | EMMA GDCC'20 9,214,201 B |
 
-VN4 per-image sizes: BG1 1,527,999 B; BG10 1,393,120 B; BG265 1,185,255 B;
-BG88 915,167 B. The VN4 target budget is 5,040,492 B (18,951 B margin); Kodak24
-remains under its zero-regression budget of 7,476,998 B (153,889 B margin).
+VN4 per-image sizes: BG1 1,523,235 B; BG10 1,386,972 B; BG265 1,180,275 B;
+BG88 911,590 B. The VN4 target budget is 5,040,492 B (38,420 B margin); Kodak24
+remains under its zero-regression budget of 7,476,998 B (379,686 B margin).
 
 All timings below were measured single-threaded, one core per image on an
 Apple M4 host (EMMA via Wine; timings vary with host load). PAQI timings in the
-Kodak24/VN4 and screenshot tables were measured at commit `c0ff958`; the
-CLIC2021/DIV2K HR table was measured at commit `b22bb99`. paq8px timings are representative
-single-image measurements (`BG (1)` for `-8S`, `kodim01` for `-8` and `-8L`,
+Kodak24/VN4 and screenshot tables were measured at commit `858c72f` on an idle
+Apple M4 host (median of three CLI runs, including file I/O and output
+encoding); the CLIC2021/DIV2K HR table was measured at commit `b22bb99`.
+paq8px timings are representative single-image measurements (`BG (1)` for
+`-8S`, `kodim01` for `-8` and `-8L`,
 and the screenshot for its `-8S` row); its full-suite archive sizes for
 Kodak24/VN4 are from the recorded reference run. EMMA is the GDCC'20
 `emma_c.exe`/`emma_d.exe` build dated 2020-11-07 (the binaries carry no
@@ -219,46 +221,45 @@ Corpus and comparison references:
   7,541,773,920 B. Other image-codec benchmark comparisons follow the
   WangXuan95 README.
 
-### Kodak24 — 24 × 768×512 (PAQI at `c0ff958`)
+### Kodak24 — 24 × 768×512 (PAQI at `858c72f`)
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | HALIC 1.3.6 `-8` | 6,048,224 | — | — |
 | paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
 | paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
-| **PAQI** | **7,323,109** | **0.189 s** (4.53 s total) | **0.268 s** (6.43 s total) |
+| **PAQI** | **7,097,312** | **0.199 s** (4.78 s total) | **0.263 s** (6.31 s total) |
 | EMMA GDCC'20 | 9,214,201 | 6.627 s (159.05 s total) | 6.594 s (158.27 s total) |
 | JXL lossless `-e 9` (1 thread) | 10,209,880 | 2.245 s (53.89 s total) | 0.052 s (1.25 s total) |
 | WebP lossless `-z 9` | 11,204,040 | 4.949 s (118.78 s total) | 0.074 s (1.77 s total) |
 | PNG | 15,876,041 | 0.0165 s (0.396 s total) | 0.0054 s (0.129 s total) |
 
-### VN4 — 4 × 1600×900 (PAQI at `c0ff958`)
+### VN4 — 4 × 1600×900 (PAQI at `858c72f`)
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
-| **PAQI** | **5,021,541** | **1.348 s** (5.39 s total) | **1.678 s** (6.71 s total) |
+| **PAQI** | **5,002,072** | **1.326 s** (5.30 s total) | **1.519 s** (6.07 s total) |
 | HALIC 1.3.6 `-8` | 5,097,896 | — | — |
 | EMMA GDCC'20 | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
 | PNG | 8,088,147 | 0.0645 s (0.258 s total) | 0.0175 s (0.070 s total) |
 
-### Screenshot — 2560×1440 (Minecraft, PAQI at `c0ff958`)
+### Screenshot — 2560×1440 (Minecraft, PAQI at `858c72f`)
 
-Measured at commit `c0ff958` on `Screenshot 2026-12-23 at 23.20.50.png`
+Measured at commit `858c72f` on `Screenshot 2026-12-23 at 23.20.50.png`
 (2560×1440 opaque RGBA; original file 2,117,839 B). Because its alpha channel
 is constant 255, all codecs were compared on the same decoded RGB pixels
 (alpha removed), consistent with the other tables; the PNG row is Pillow
-`compress_level=6` of those RGB pixels. PAQI on the original RGBA input
-produced 503,683 B at `c0ff958` (4.80 s encode / 5.19 s decode), both
-pixel-exact. At current main (`9ecc88a`), the same RGB pixels encode to
-**438,885 B** and the original RGBA input to **478,549 B**, both pixel-exact.
+`compress_level=6` of those RGB pixels. PAQI encodes those RGB pixels to
+**432,664 B** and the original RGBA input to **465,924 B** (3.73 s encode /
+4.00 s decode), both pixel-exact.
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 331,885 | ~445 s | ~443 s |
-| **PAQI** | **442,278** | **2.92 s** | **3.44 s** |
+| **PAQI** | **432,664** | **2.97 s** | **3.27 s** |
 | EMMA GDCC'20 | 530,075 | 29.2 s | 25.6 s |
 | HALIC 1.3.6 `-8` | 615,569 | — | — |
 | JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
