@@ -8069,6 +8069,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 vmovl_u8(vadd_u8(vmin_u8(l, u), vmin_u8(ul, ur))),
                             );
                         }
+                        if c == 0 {
+                            acc = vaddq_u16(acc, vmovl_u8(vabd_u8(u, ur)));
+                        }
                     }
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
                 };
@@ -8101,6 +8104,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         c != 0,
                         c == 2,
                         c == 0 || c == 1,
+                        c == 0,
                         eavgs.as_mut_ptr(),
                         bins.as_mut_ptr(),
                     );
@@ -8133,6 +8137,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 } else {
                                     0
                                 }
+                                + if !SMALL && c == 0 { uv.abs_diff(urv) } else { 0 }
                         };
                         let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                         let e = (acc >> 3).min(255) as u8;
@@ -8173,6 +8178,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             } else {
                                 0
                             }
+                            + if !SMALL && c == 0 { uv.abs_diff(urv) } else { 0 }
                     };
                     let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                     let e = (acc >> 3).min(255) as u8;

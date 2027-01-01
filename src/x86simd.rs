@@ -3162,6 +3162,7 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
     has_prev: bool,
     is_blue: bool,
     red_or_green: bool,
+    is_red: bool,
     eavgs: *mut u8,
     bins: *mut u16,
 ) {
@@ -3217,6 +3218,12 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
                         _mm_add_epi16(_mm_min_epu16(l, u), _mm_min_epu16(ulp, urp)),
                         _mm_set1_epi16(255),
                     ),
+                );
+            }
+            if is_red {
+                acc = _mm_add_epi16(
+                    acc,
+                    _mm_sub_epi16(_mm_max_epu16(u, urp), _mm_min_epu16(u, urp)),
                 );
             }
             acc
