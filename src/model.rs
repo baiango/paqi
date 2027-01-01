@@ -15521,6 +15521,16 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         } else {
             FlatRmCache::zero()
         };
+        // The encoder already knows the whole byte, so eagerly prefetch the
+        // dense-table salt group selected by its top three bits once per byte
+        // instead of the decode path's predicted group plus bit-3 correction.
+        // Bytes >= 224 scatter their prefix salts across groups; the branchless
+        // top-bit hint lands on a spare line there and keeps the byte path free
+        // of a data-dependent check.
+        if cache_rm {
+            let group = 1 + ((byte >> 5) as u32);
+            self.prefetch_flat_group::<false, EXTRA, EXT>(group << 5, &ptrs);
+        }
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
         for k in 0..8u32 {
