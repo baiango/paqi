@@ -4844,6 +4844,7 @@ const REGION_RGB_CHANNEL_UNITS: u64 = (REGION_TILE * REGION_TILE * 23) as u64;
 
 #[cfg(feature = "encoder")]
 const REGION_MIN_OVERHEAD_UNITS: u64 = 9 * 65536 * 2;
+const REGION_ALPHA_MIN_OVERHEAD_UNITS: u64 = 5 * 65536 * 2;
 
 #[cfg(feature = "encoder")]
 fn region_channel_units(alpha_mask: u32) -> [u64; 4] {
@@ -4873,6 +4874,7 @@ fn region_upper_may_pass(
     units: &[u64; 4],
     nch: usize,
     alpha_cap: Option<u64>,
+    min_overhead: u64,
 ) -> bool {
     for ox in 0..16usize {
         let mut ub = 0u64;
@@ -4891,7 +4893,7 @@ fn region_upper_may_pass(
                 ub += totals[c][ox] as u64 * units[c];
             }
         }
-        if ub > REGION_MIN_OVERHEAD_UNITS {
+        if ub > min_overhead {
             return true;
         }
     }
@@ -4925,6 +4927,11 @@ fn region_rgba_channel_precheck(
     let mut totals = [[0u32; 16]; 4];
     let units = region_channel_units(alpha_mask);
     let nch = if alpha_mask == 0x1e { 4 } else { 3 };
+    let min_overhead = if alpha_mask == 0x1e {
+        REGION_ALPHA_MIN_OVERHEAD_UNITS
+    } else {
+        REGION_MIN_OVERHEAD_UNITS
+    };
     let samples = img.samples.as_ptr();
     unsafe {
         for r in (0..h).step_by(REGION_TILE) {
@@ -4945,7 +4952,7 @@ fn region_rgba_channel_precheck(
                     run_mask16_into(&bits[c], words, runbuf.as_mut_ptr(), 1);
                     region_tally_runs(&runbuf, &mut totals[c]);
                 }
-                if region_upper_may_pass(&totals, &units, nch, alpha_cap) {
+                if region_upper_may_pass(&totals, &units, nch, alpha_cap, min_overhead) {
                     return true;
                 }
             }
@@ -4966,7 +4973,7 @@ fn region_rgba_channel_precheck(
                     run_mask16_into(&bits[c], words, runbuf.as_mut_ptr(), 1);
                     region_tally_runs(&runbuf, &mut totals[c]);
                 }
-                if region_upper_may_pass(&totals, &units, nch, alpha_cap) {
+                if region_upper_may_pass(&totals, &units, nch, alpha_cap, min_overhead) {
                     return true;
                 }
             }
@@ -5163,7 +5170,12 @@ fn choose_region_phase_channels(
         scores[p] = s;
         max_score = max_score.max(s);
     }
-    if max_score <= REGION_MIN_OVERHEAD_UNITS {
+    let min_overhead = if alpha_mask == 0x1e {
+        REGION_ALPHA_MIN_OVERHEAD_UNITS
+    } else {
+        REGION_MIN_OVERHEAD_UNITS
+    };
+    if max_score <= min_overhead {
         return None;
     }
     let mut ranked: Vec<(u64, usize)> = (0..256usize)
@@ -5357,7 +5369,7 @@ fn region_phase_evaluate_modes(
     if selected == 0 {
         return None;
     }
-    let guaranteed = if legacy_gate {
+    let guaranteed = if legacy_gate && !(ch == 4 && alpha_mask == 0x1e) {
         selected.saturating_mul((REGION_TILE * REGION_TILE * 3 * 23) as u64)
     } else {
         region_modes_guaranteed_units(
@@ -5373,11 +5385,11 @@ fn region_phase_evaluate_modes(
     if guaranteed == 0 {
         return None;
     }
-    // RGB-copy (mask 0x07) partials skip channel 0 and code alpha alone, so
-    // their payload value is not bounded well by the conservative copy units.
-    // Opaque streams also keep the baseline gate to preserve canonical
-    // screen/screenshot selection exactly. For non-opaque prefix-preserving
-    // partial masks, account for the actual compact map size in the gate.
+    // Opaque streams use the compact gate for partial-only and mixed
+    // even-partial maps, while full-only opaque maps keep the baseline gate
+    // to preserve canonical screen selection exactly. Non-opaque route maps
+    // with an odd partial mask (RGB-copy 0x07) stay on the conservative
+    // selection gate below.
     let uses_odd_partial = ch == 4
         && modes
             .iter()
@@ -5389,7 +5401,7 @@ fn region_phase_evaluate_modes(
             || (alpha_mask == 1 && (!has_full_mode || has_partial_mode)));
     if !compact_gate_ok {
         let selection_format = region_selection_map_format(&modes, ch);
-        let selection_framing = match selection_format {
+        let selection_precheck = match selection_format {
             RegionSelectionMapFormat::Legacy => {
                 region_legacy_header_bytes(ox, oy) + 5
             }
@@ -5398,11 +5410,25 @@ fn region_phase_evaluate_modes(
             }
             _ => region_ext_header_bytes(ox, oy) + 5,
         };
-        if guaranteed <= (4 + selection_framing) * 65536 * 2 {
+        if guaranteed <= (4 + selection_precheck) * 65536 * 2 {
             return None;
         }
         let selection_map =
             encode_region_map_selection(&modes, cols, rows, selection_format);
+        let selection_framing = match selection_format {
+            RegionSelectionMapFormat::Legacy => selection_precheck,
+            _ => {
+                let mut varint_len = 1u64;
+                let mut v = (selection_map.len() as u32) >> 7;
+                while v != 0 {
+                    varint_len += 1;
+                    v >>= 7;
+                }
+                // Use the actual selection-map length varint and reserve an
+                // extra byte for the possible palette-bits header.
+                region_ext_header_bytes(ox, oy) + 1 + varint_len
+            }
+        };
         let overhead = (selection_map.len() as u64 + selection_framing) * 65536 * 2;
         if guaranteed <= overhead {
             return None;
@@ -5453,10 +5479,12 @@ fn region_phase_evaluate(
     modes: Vec<u8>,
     legacy_gate: bool,
 ) -> Option<(u64, Vec<u8>, Vec<u8>)> {
-    let alpha_tiles = if !legacy_gate
-        && img.channels == 4
+    let has_selected_alpha = img.channels == 4
         && alpha_mask == 0x1e
-    {
+        && modes.iter().any(|&m| {
+            m != 0 && region_copied_channels(m, 4) & 8 != 0
+        });
+    let alpha_tiles = if has_selected_alpha {
         Some(region_alpha_tile_units(img, ox, oy))
     } else {
         None
@@ -9724,6 +9752,71 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x08);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_full_rgba_alpha_near_gate_adopts_and_roundtrips() {
+        let (w, h) = (128usize, 128usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let mut seed = 0x9e37_79b9u32;
+        let mut pat = [0u16; 16 * 16 * 4];
+        for v in pat.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = (((seed >> 24) & 0xff) % 253 + 1) as u16;
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let src = ((y % 16) * 16 + (x % 16)) * 4;
+                let dst = (y * w + x) * 4;
+                samples[dst..dst + 4].copy_from_slice(&pat[src..src + 4]);
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_ne!(coded[HEADER_LEN], 0);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_rgb_copy_alpha_coded_near_gate_adopts_and_roundtrips() {
+        let (w, h) = (160usize, 160usize);
+        let mut samples = vec![0u16; w * h * 4];
+        for y in 0..h {
+            let ty = y % 16;
+            let tiley = y / 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let tilex = x / 16;
+                let dst = (y * w + x) * 4;
+                for c in 0..3 {
+                    samples[dst + c] =
+                        ((tx * 37 + ty * 53 + c * 71 + tx * ty * 7) & 0xff) as u16;
+                }
+                samples[dst + 3] =
+                    ((tilex * 17 + tiley * 31 + tx * 3 + ty * 5 + 1) & 0xff) as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x07);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
