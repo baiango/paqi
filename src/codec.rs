@@ -2441,6 +2441,14 @@ fn is_near_low_energy_rgba_ui(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
         && h[0] + 0.12 < h[1]
 }
 
+/// Sparse alpha-masked RGBA UI/graphics: moderate-low residual entropy with a
+/// high zero-residual fraction, distinct from ultra-flat screens, dense
+/// high-activity RGBA patterns and balanced near-low graphics.
+#[cfg(feature = "encoder")]
+fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
+    mean >= 1.0 && mean < 1.5 && zero > 0.87
+}
+
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for high-activity
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
@@ -2467,7 +2475,10 @@ fn is_near_low_energy_rgba_ui(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
 /// energy non-region RGB/RGBA graphics with balanced lane entropy select
 /// very-fast schedules and unit own weights; near-low-energy RGBA UI graphics
 /// with a blue-lane residual-entropy deficit select fast schedules, unit own
-/// weights, a 16-row Gram window and zero-initialized predictors.
+/// weights, a 16-row Gram window and zero-initialized predictors. Sparse
+/// alpha-masked RGBA UI graphics select fast red and very-fast green/blue
+/// schedules with unit own weights, a 16-row Gram window and zero-initialized
+/// predictors.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -2658,6 +2669,14 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         // fast schedules, unit own weights, 16-row candidate window and
         // zero-initialized predictors.
         cfg.schedules = [1, 1, 1];
+        cfg.neighbor_weight = [1, 1, 1];
+        cfg.candidate = 3;
+        cfg.solver_init = [1, 1, 1];
+    } else if img.channels == 4 && is_sparse_alpha_rgba_ui(mean, zero) {
+        // Sparse alpha-masked RGBA UI/graphics: fast red and very-fast
+        // green/blue schedules, unit own weights, 16-row candidate window and
+        // zero-initialized predictors.
+        cfg.schedules = [1, 2, 2];
         cfg.neighbor_weight = [1, 1, 1];
         cfg.candidate = 3;
         cfg.solver_init = [1, 1, 1];
@@ -8977,6 +8996,11 @@ mod tests {
         assert!(!is_near_low_energy_rgba_ui(1.41, 0.67, &[1.12, 1.30, 1.80]));
         assert!(!is_near_low_energy_rgba_ui(2.20, 0.84, &[1.35, 1.61, 1.47]));
         assert!(!is_near_low_energy_rgba_ui(1.60, 0.82, &[1.70, 1.60, 1.50]));
+        assert!(is_sparse_alpha_rgba_ui(1.10, 0.89));
+        assert!(is_sparse_alpha_rgba_ui(1.30, 0.88));
+        assert!(!is_sparse_alpha_rgba_ui(0.95, 0.90));
+        assert!(!is_sparse_alpha_rgba_ui(1.23, 0.84));
+        assert!(!is_sparse_alpha_rgba_ui(1.48, 0.84));
         assert!(is_dense_medium_rgb_graphics(
             3.25,
             0.65,
