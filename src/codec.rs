@@ -2175,6 +2175,36 @@ fn is_medium_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
     mean >= 2.5 && mean < 4.2 && zero > 0.55 && zero < 0.72 && h[0] > h[1] + 0.10
 }
 
+/// Near-balanced medium-energy RGB graphics (red/green residual entropy
+/// within a narrow band, higher zero fraction and lower mean).
+#[cfg(feature = "encoder")]
+fn is_balanced_rgb_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
+    mean >= 2.5
+        && mean < 3.1
+        && zero > 0.68
+        && zero < 0.75
+        && h[0] > h[1] - 0.02
+        && h[0] < h[1] + 0.08
+}
+
+/// Saturated medium-energy RGB graphics (green-lane entropy clearly above
+/// red, moderate-high zero fraction and higher mean).
+#[cfg(feature = "encoder")]
+fn is_green_dominant_rgb_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
+    mean >= 3.1 && mean < 3.6 && zero > 0.60 && zero < 0.70 && h[1] > h[0] + 0.08
+}
+
+/// Shared fast-refit menu for medium-energy balanced graphics (RGBA medium
+/// graphs, RGB contrast and RGB saturation graph subclasses).
+#[cfg(feature = "encoder")]
+fn apply_medium_balanced_graphics(cfg: &mut FlatConfig) {
+    cfg.schedules = [1, 2, 2];
+    cfg.solver_iters = [1, 0, 0];
+    cfg.neighbor_weight = [1, 2, 2];
+    cfg.candidate = 3;
+    cfg.solver_init = [1, 1, 1];
+}
+
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for high-activity
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
@@ -2188,8 +2218,11 @@ fn is_medium_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
 /// faster red schedule when red residual entropy is not below green.
 /// Medium-energy non-region graphics select channel-specific fast schedules
 /// and solver menus: RGB graph-like inputs use all-fast schedule, red-freeze,
-/// blue 10-iteration and 5-row candidate; RGBA inputs retain their fast red
-/// schedule, red-freeze, green/blue weight and 16-row candidate menu.
+/// blue 10-iteration and 5-row candidate; RGBA inputs and RGB balanced/saturated
+/// graph subclasses share the fast-red schedule, 16-row candidate and
+/// zero-initialized menu; high-mean RGB graphs select a 16-row green/blue
+/// 8-iteration variant. Low-energy screen-like graphics include the
+/// zero-fraction boundary subclass down to 0.88.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -2297,7 +2330,7 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         };
         cfg.schedules = [code; 3];
     }
-    if region_active && mean < 1.25 && zero > 0.90 {
+    if region_active && mean < 1.25 && zero > 0.88 {
         let screen_like = if img.channels == 4 {
             h[0] + 0.01 >= h[1] && zero < 0.97
         } else {
@@ -2318,10 +2351,13 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         cfg.solver_init = [1, 1, 1];
     } else if is_medium_graphics(mean, zero, &h) {
         if img.channels == 4 {
-            // Medium-energy non-region RGBA graphics: fast red schedule,
-            // frozen red, default 8-iteration green/blue, own weight 1/2/2,
-            // 16-row candidate window and zero-initialized predictors.
-            cfg.schedules = [1, 2, 2];
+            // Medium-energy non-region RGBA graphics.
+            apply_medium_balanced_graphics(&mut cfg);
+        } else if mean >= 3.4 {
+            // High-mean medium-energy RGB graphics: all-fast schedules,
+            // frozen red, 8-iteration green/blue, 16-row candidate window and
+            // zero-initialized predictors.
+            cfg.schedules = [1, 1, 1];
             cfg.solver_iters = [1, 0, 0];
             cfg.neighbor_weight = [1, 2, 2];
             cfg.candidate = 3;
@@ -2335,6 +2371,11 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
             cfg.neighbor_weight = [1, 2, 2];
             cfg.candidate = 1;
         }
+    } else if img.channels == 3
+        && (is_balanced_rgb_graphics(mean, zero, &h)
+            || is_green_dominant_rgb_graphics(mean, zero, &h))
+    {
+        apply_medium_balanced_graphics(&mut cfg);
     }
     cfg
 }
@@ -7943,6 +7984,10 @@ mod tests {
         assert!(!is_medium_graphics(1.43, 0.66, &[1.14, 1.33, 1.82]));
         assert!(!is_medium_graphics(1.48, 0.84, &[1.35, 1.61, 1.47]));
         assert!(!is_medium_graphics(3.47, 0.61, &[3.31, 3.46, 3.65]));
+        assert!(is_balanced_rgb_graphics(2.94, 0.70, &[2.98, 2.97, 2.88]));
+        assert!(!is_balanced_rgb_graphics(2.93, 0.67, &[2.94, 3.00, 2.84]));
+        assert!(is_green_dominant_rgb_graphics(3.23, 0.65, &[3.20, 3.31, 3.18]));
+        assert!(!is_green_dominant_rgb_graphics(1.48, 0.84, &[1.35, 1.61, 1.47]));
     }
 
     #[test]
