@@ -2346,6 +2346,8 @@ pub(crate) unsafe fn rm_begin_avg_large(
     ur2: *const u8,
     left3: *const u8,
     ur3: *const u8,
+    ur4: *const u8,
+    use_ur4: bool,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -2388,6 +2390,11 @@ pub(crate) unsafe fn rm_begin_avg_large(
         ),
         ur3a,
     );
+    let acc = if use_ur4 {
+        _mm256_add_epi16(acc, abs16!(ur4))
+    } else {
+        acc
+    };
     let eavg = _mm256_min_epi16(
         _mm256_srli_epi16::<3>(acc),
         _mm256_set1_epi16(255),
