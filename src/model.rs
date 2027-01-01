@@ -4266,7 +4266,7 @@ pub struct Model<
     byte_feat: i16,
     flat_med_ref: u8,
     flat_orient: u8,
-    flat_plateau: u8,
+    flat_out_q: u8,
     flat_tile_pred: u8,
     flat_right2_pred: u8,
     flat_left_pred: u8,
@@ -4662,7 +4662,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             byte_feat: 0,
             flat_med_ref: 0,
             flat_orient: 0,
-            flat_plateau: 0,
+            flat_out_q: 0,
             flat_up_pred: 0,
             flat_tile_pred: 0,
             flat_right2_pred: 0,
@@ -8594,6 +8594,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 self.flat_tile_pred
             };
+            let tq = (self.flat_tile_pred >> 1) as usize;
+            self.flat_out_q = if GFIRST {
+                let tp = self.flat_tile_pred as usize;
+                let md = self.src_cache.med as usize;
+                let p = if all_eq {
+                    1usize
+                } else if activity == 0 {
+                    2
+                } else if activity <= 11 {
+                    3
+                } else if activity <= 31 {
+                    4
+                } else {
+                    5
+                };
+                if p == 1 {
+                    (((tp >> 3) << 2)
+                        | ((((md >> 15) & 1) << 1) | ((md >> 23) & 1))) as u8
+                } else if p == 2 {
+                    tq as u8
+                } else {
+                    (((tp >> 3) << 2) | ((md >> 22) & 3)) as u8
+                }
+            } else {
+                tq as u8
+            };
         }
         if !RGB3 {
             self.prefix = 1;
@@ -11387,7 +11413,7 @@ pub fn flat_full_fast(&self) -> bool {
             let ch_shift_m3 = mix_ch * (256 * 9);
             let ch_shift_out = mix_ch << 15;
             let left_hi = self.sel3_base;
-            let tile_q = (self.flat_tile_pred as usize) >> 1;
+            let tile_q = self.flat_out_q as usize;
             FlatMixerCache {
                 pa: [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))],
                 m1_base: std::ptr::null_mut(),
@@ -11415,7 +11441,7 @@ pub fn flat_full_fast(&self) -> bool {
             let ch_shift_m3 = mix_ch * (256 * 9);
             let ch_shift_out = mix_ch << 15;
             let left_hi = self.sel3_base;
-            let tile_q = (self.flat_tile_pred as usize) >> 1;
+            let tile_q = self.flat_out_q as usize;
             FlatMixerCache {
                 pa: [0; 1],
                 m1_base: std::ptr::null_mut(),
@@ -11482,7 +11508,7 @@ fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache 
                 let ch_shift_m3 = mix_ch * (256 * 9);
                 let ch_shift_out = mix_ch << 15;
                 let left_hi = self.sel3_base;
-                let tile_q = (self.flat_tile_pred as usize) >> 1;
+                let tile_q = self.flat_out_q as usize;
                 cache.m3_base = self
                     .mixer3
                     .as_ref()
@@ -11754,7 +11780,7 @@ fn decode_flat_full_byte_impl<
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
-        let tile_q = (self.flat_tile_pred as usize) >> 1;
+        let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
         #[allow(unused_mut)]
         let mut ptrs = self.flat_table_ptrs::<SMALL>();
@@ -11950,7 +11976,7 @@ fn encode_flat_full_byte_fast_impl<
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
-        let tile_q = (self.flat_tile_pred as usize) >> 1;
+        let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -12049,7 +12075,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
-        let tile_q = (self.flat_tile_pred as usize) >> 1;
+        let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
         let ptrs = self.flat_table_ptrs::<SMALL>();
         let mut state = self.flat_bit_state();
@@ -12501,7 +12527,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
-        let tile_q = (self.flat_tile_pred as usize) >> 1;
+        let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
         let ptrs = if self.small28 {
             self.flat_table_ptrs::<true>()
@@ -12639,7 +12665,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
-        let tile_q = (self.flat_tile_pred as usize) >> 1;
+        let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
         let ptrs = if SMALL {
             self.flat_table_ptrs::<true>()
