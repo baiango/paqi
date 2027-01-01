@@ -3511,7 +3511,7 @@ unsafe fn eq_row_masks4_split<const ALPHA: bool>(
 
 #[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
 #[inline]
-unsafe fn eq_row_masks4_split<const ALPHA: bool>(
+unsafe fn eq_row_masks4_split_scalar<const ALPHA: bool>(
     a: *const u16,
     b: *const u16,
     n: usize,
@@ -3602,6 +3602,48 @@ unsafe fn eq_row_masks4_split<const ALPHA: bool>(
         acc_alpha = 0;
     }
     (any_rgb, any_alpha)
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+unsafe fn eq_row_masks4_split<const ALPHA: bool>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out_rgb: &mut [u64],
+    out_alpha: &mut [u64],
+    start_block: usize,
+) -> (u16, u16) {
+    if crate::x86simd::has_avx2() {
+        crate::x86simd::region_eq_row_masks4_split::<ALPHA>(
+            a,
+            b,
+            n,
+            out_rgb.as_mut_ptr(),
+            out_alpha.as_mut_ptr(),
+            out_rgb.len(),
+            start_block,
+        )
+    } else {
+        eq_row_masks4_split_scalar::<ALPHA>(a, b, n, out_rgb, out_alpha, start_block)
+    }
+}
+
+#[cfg(all(
+    feature = "encoder",
+    not(target_arch = "aarch64"),
+    not(target_arch = "x86_64")
+))]
+#[inline]
+unsafe fn eq_row_masks4_split<const ALPHA: bool>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out_rgb: &mut [u64],
+    out_alpha: &mut [u64],
+    start_block: usize,
+) -> (u16, u16) {
+    eq_row_masks4_split_scalar::<ALPHA>(a, b, n, out_rgb, out_alpha, start_block)
 }
 
 /// Fill four per-channel row bitsets with 16-pixel equality flags.
@@ -3763,7 +3805,7 @@ unsafe fn eq_row_masks4_channels(
 
 #[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
 #[inline]
-unsafe fn eq_row_masks4_channels(
+unsafe fn eq_row_masks4_channels_scalar(
     a: *const u16,
     b: *const u16,
     n: usize,
@@ -3842,6 +3884,54 @@ unsafe fn eq_row_masks4_channels(
         word_idx += 1;
     }
     any
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+unsafe fn eq_row_masks4_channels(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out0: &mut [u64],
+    out1: &mut [u64],
+    out2: &mut [u64],
+    out3: &mut [u64],
+    start_block: usize,
+) -> [u16; 4] {
+    if crate::x86simd::has_avx2() {
+        crate::x86simd::region_eq_row_masks4_channels(
+            a,
+            b,
+            n,
+            out0.as_mut_ptr(),
+            out1.as_mut_ptr(),
+            out2.as_mut_ptr(),
+            out3.as_mut_ptr(),
+            out0.len(),
+            start_block,
+        )
+    } else {
+        eq_row_masks4_channels_scalar(a, b, n, out0, out1, out2, out3, start_block)
+    }
+}
+
+#[cfg(all(
+    feature = "encoder",
+    not(target_arch = "aarch64"),
+    not(target_arch = "x86_64")
+))]
+#[inline]
+unsafe fn eq_row_masks4_channels(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out0: &mut [u64],
+    out1: &mut [u64],
+    out2: &mut [u64],
+    out3: &mut [u64],
+    start_block: usize,
+) -> [u16; 4] {
+    eq_row_masks4_channels_scalar(a, b, n, out0, out1, out2, out3, start_block)
 }
 
 /// Set bit x when `bits[x..x+16]` are all one. `bits` must have one extra
@@ -8157,6 +8247,143 @@ mod tests {
         ] {
             check::<3>(&a3, &b3, n, start);
             check::<4>(&a4, &b4, n, start);
+        }
+    }
+
+    #[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+    #[test]
+    fn region_split_and_channel_masks_avx2_match_scalar() {
+        if !crate::x86simd::has_avx2() {
+            return;
+        }
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u16
+        };
+        let len = 320usize;
+        let mut a = vec![0u16; len * 4 + 16];
+        let mut b = vec![0u16; len * 4 + 16];
+        for v in a.iter_mut() {
+            *v = next();
+        }
+        for i in 0..len * 4 {
+            b[i] = a[i];
+            if (i * 7 + i / 4 * 3) % 11 == 0 {
+                b[i] = b[i].wrapping_add(1);
+            }
+        }
+        for &(n, start) in &[
+            (0usize, 0usize),
+            (1, 0),
+            (7, 0),
+            (15, 0),
+            (16, 0),
+            (17, 0),
+            (31, 0),
+            (32, 0),
+            (63, 0),
+            (64, 0),
+            (103, 1),
+            (255, 2),
+            (256, 3),
+            (17, 3),
+        ] {
+            let words = (start * 16 + n + 63) / 64;
+            let mut sr0 = vec![0xfeed_face_dead_beefu64; words];
+            let mut sa0 = sr0.clone();
+            let mut vr0 = sr0.clone();
+            let mut va0 = sr0.clone();
+            let (sr_f, sa_f) = unsafe {
+                eq_row_masks4_split_scalar::<false>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut sr0,
+                    &mut sa0,
+                    start,
+                )
+            };
+            let (vr_f, va_f) = unsafe {
+                eq_row_masks4_split::<false>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut vr0,
+                    &mut va0,
+                    start,
+                )
+            };
+            assert_eq!((vr_f, va_f), (sr_f, sa_f), "split false n={n} start={start}");
+            assert_eq!(vr0, sr0, "split false rgb n={n} start={start}");
+            assert_eq!(va0, sa0, "split false alpha n={n} start={start}");
+            let mut sr1 = vec![0xfeed_face_dead_beefu64; words];
+            let mut sa1 = sr1.clone();
+            let mut vr1 = sr1.clone();
+            let mut va1 = sr1.clone();
+            let (sr_t, sa_t) = unsafe {
+                eq_row_masks4_split_scalar::<true>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut sr1,
+                    &mut sa1,
+                    start,
+                )
+            };
+            let (vr_t, va_t) = unsafe {
+                eq_row_masks4_split::<true>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut vr1,
+                    &mut va1,
+                    start,
+                )
+            };
+            assert_eq!((vr_t, va_t), (sr_t, sa_t), "split true n={n} start={start}");
+            assert_eq!(vr1, sr1, "split true rgb n={n} start={start}");
+            assert_eq!(va1, sa1, "split true alpha n={n} start={start}");
+            let mut so = [vec![0xfeed_face_dead_beefu64; words], vec![0u64; words], vec![0u64; words], vec![0u64; words]];
+            let mut vo = so.clone();
+            for c in 0..4 {
+                for v in so[c].iter_mut() {
+                    *v = 0x1234_5678_9abc_def0 ^ (c as u64);
+                }
+                vo[c].copy_from_slice(&so[c]);
+            }
+            let [s0, s1, s2, s3] = &mut so;
+            let sany = unsafe {
+                eq_row_masks4_channels_scalar(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    start,
+                )
+            };
+            let [v0, v1, v2, v3] = &mut vo;
+            let vany = unsafe {
+                eq_row_masks4_channels(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    start,
+                )
+            };
+            assert_eq!(vany, sany, "channels any n={n} start={start}");
+            for c in 0..4 {
+                assert_eq!(vo[c], so[c], "channels c={c} n={n} start={start}");
+            }
         }
     }
 

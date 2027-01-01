@@ -178,6 +178,266 @@ pub(crate) unsafe fn region_eq_row_masks<const CH: usize>(
 }
 
 
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline(always)]
+fn pack_byte_lsb(t: u64) -> u16 {
+    ((t & 1)
+        | ((t >> 7) & 2)
+        | ((t >> 14) & 4)
+        | ((t >> 21) & 8)
+        | ((t >> 28) & 16)
+        | ((t >> 35) & 32)
+        | ((t >> 42) & 64)
+        | ((t >> 49) & 128)) as u16
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn eq_mask4_split16<const ALPHA: bool>(
+    a: *const u16,
+    b: *const u16,
+    base_pixels: usize,
+) -> (u16, u16) {
+    let off = base_pixels * 4;
+    let pa = a.add(off);
+    let pb = b.add(off);
+    let mut mr = 0u16;
+    let mut ma = 0u16;
+    let mut h = 0usize;
+    while h < 2 {
+        let o = h * 32;
+        let a0 = _mm256_loadu_si256(pa.add(o) as *const __m256i);
+        let b0 = _mm256_loadu_si256(pb.add(o) as *const __m256i);
+        let a1 = _mm256_loadu_si256(pa.add(o + 16) as *const __m256i);
+        let b1 = _mm256_loadu_si256(pb.add(o + 16) as *const __m256i);
+        let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a0, b0)) as u32 as u64;
+        let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a1, b1)) as u32 as u64;
+        let mask = m0 | (m1 << 32);
+        let t = mask
+            & (mask >> 1)
+            & (mask >> 2)
+            & (mask >> 3)
+            & (mask >> 4)
+            & (mask >> 5);
+        mr |= pack_byte_lsb(t) << (h * 8);
+        if ALPHA {
+            let ta = (mask >> 6) & (mask >> 7);
+            ma |= pack_byte_lsb(ta) << (h * 8);
+        }
+        h += 1;
+    }
+    (mr, ma)
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn eq_mask4_channels16(
+    a: *const u16,
+    b: *const u16,
+    base_pixels: usize,
+) -> [u16; 4] {
+    let off = base_pixels * 4;
+    let pa = a.add(off);
+    let pb = b.add(off);
+    let mut ms = [0u16; 4];
+    let mut h = 0usize;
+    while h < 2 {
+        let o = h * 32;
+        let a0 = _mm256_loadu_si256(pa.add(o) as *const __m256i);
+        let b0 = _mm256_loadu_si256(pb.add(o) as *const __m256i);
+        let a1 = _mm256_loadu_si256(pa.add(o + 16) as *const __m256i);
+        let b1 = _mm256_loadu_si256(pb.add(o + 16) as *const __m256i);
+        let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a0, b0)) as u32 as u64;
+        let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a1, b1)) as u32 as u64;
+        let mask = m0 | (m1 << 32);
+        let sh = h * 8;
+        ms[0] |= pack_byte_lsb(mask & (mask >> 1)) << sh;
+        ms[1] |= pack_byte_lsb((mask >> 2) & (mask >> 3)) << sh;
+        ms[2] |= pack_byte_lsb((mask >> 4) & (mask >> 5)) << sh;
+        ms[3] |= pack_byte_lsb((mask >> 6) & (mask >> 7)) << sh;
+        h += 1;
+    }
+    ms
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn region_eq_row_masks4_split<const ALPHA: bool>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out_rgb: *mut u64,
+    out_alpha: *mut u64,
+    words: usize,
+    start_block: usize,
+) -> (u16, u16) {
+    let full = n / 16;
+    let tail = n & 15;
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc_rgb = 0u64;
+    let mut acc_alpha = 0u64;
+    let mut any_rgb = 0u16;
+    let mut any_alpha = 0u16;
+    let mut chunk = 0usize;
+    while chunk < full {
+        let (mr, ma) = eq_mask4_split16::<ALPHA>(a, b, chunk * 16);
+        any_rgb |= mr;
+        any_alpha |= ma;
+        acc_rgb |= (mr as u64) << shift;
+        if ALPHA {
+            acc_alpha |= (ma as u64) << shift;
+        }
+        shift += 16;
+        if shift == 64 {
+            *out_rgb.add(word_idx) = acc_rgb;
+            if ALPHA {
+                *out_alpha.add(word_idx) = acc_alpha;
+            }
+            word_idx += 1;
+            acc_rgb = 0;
+            acc_alpha = 0;
+            shift = 0;
+        }
+        chunk += 1;
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut mr = 0u16;
+        let mut ma = 0u16;
+        let mut j = 0usize;
+        while j < tail {
+            let off = (base + j) * 4;
+            let rgb = *a.add(off) == *b.add(off)
+                && *a.add(off + 1) == *b.add(off + 1)
+                && *a.add(off + 2) == *b.add(off + 2);
+            mr |= (rgb as u16) << j;
+            if ALPHA {
+                let alpha = *a.add(off + 3) == *b.add(off + 3);
+                ma |= (alpha as u16) << j;
+            }
+            j += 1;
+        }
+        any_rgb |= mr;
+        any_alpha |= ma;
+        acc_rgb |= (mr as u64) << shift;
+        if ALPHA {
+            acc_alpha |= (ma as u64) << shift;
+        }
+        shift += 16;
+        if shift == 64 {
+            *out_rgb.add(word_idx) = acc_rgb;
+            if ALPHA {
+                *out_alpha.add(word_idx) = acc_alpha;
+            }
+            word_idx += 1;
+            acc_rgb = 0;
+            acc_alpha = 0;
+        }
+    }
+    while word_idx < words {
+        *out_rgb.add(word_idx) = acc_rgb;
+        if ALPHA {
+            *out_alpha.add(word_idx) = acc_alpha;
+        }
+        word_idx += 1;
+        acc_rgb = 0;
+        acc_alpha = 0;
+    }
+    (any_rgb, any_alpha)
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn region_eq_row_masks4_channels(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out0: *mut u64,
+    out1: *mut u64,
+    out2: *mut u64,
+    out3: *mut u64,
+    words: usize,
+    start_block: usize,
+) -> [u16; 4] {
+    let full = n / 16;
+    let tail = n & 15;
+    let outs = [out0, out1, out2, out3];
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc = [0u64; 4];
+    let mut any = [0u16; 4];
+    let mut chunk = 0usize;
+    while chunk < full {
+        let ms = eq_mask4_channels16(a, b, chunk * 16);
+        let mut c = 0usize;
+        while c < 4 {
+            any[c] |= ms[c];
+            acc[c] |= (ms[c] as u64) << shift;
+            c += 1;
+        }
+        shift += 16;
+        if shift == 64 {
+            let mut c = 0usize;
+            while c < 4 {
+                *outs[c].add(word_idx) = acc[c];
+                acc[c] = 0;
+                c += 1;
+            }
+            word_idx += 1;
+            shift = 0;
+        }
+        chunk += 1;
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut ms = [0u16; 4];
+        let mut j = 0usize;
+        while j < tail {
+            let off = (base + j) * 4;
+            let mut c = 0usize;
+            while c < 4 {
+                if *a.add(off + c) == *b.add(off + c) {
+                    ms[c] |= 1u16 << j;
+                }
+                c += 1;
+            }
+            j += 1;
+        }
+        let mut c = 0usize;
+        while c < 4 {
+            any[c] |= ms[c];
+            acc[c] |= (ms[c] as u64) << shift;
+            c += 1;
+        }
+        shift += 16;
+        if shift == 64 {
+            let mut c = 0usize;
+            while c < 4 {
+                *outs[c].add(word_idx) = acc[c];
+                acc[c] = 0;
+                c += 1;
+            }
+            word_idx += 1;
+        }
+    }
+    while word_idx < words {
+        let mut c = 0usize;
+        while c < 4 {
+            *outs[c].add(word_idx) = acc[c];
+            acc[c] = 0;
+            c += 1;
+        }
+        word_idx += 1;
+    }
+    any
+}
+
+
 /// Cached RM interval endpoints and wrap values for one byte. Only the first
 /// 8 lanes are used by the small profile; the large profile uses all 16.
 #[repr(C)]
