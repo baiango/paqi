@@ -12510,10 +12510,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
         if !SMALL && !FUSED && !CACHED {
-            self.mixer.sel = sel;
+            let skip_unused_sel = CACHE_RM && !EXT && cfg!(target_arch = "aarch64");
+            if !skip_unused_sel {
+                self.mixer.sel = sel;
+                unsafe { self.mixer3.as_mut().unwrap_unchecked().sel = sel3; }
+            }
             unsafe {
                 self.mixer_pred.as_mut().unwrap_unchecked().sel = sel2;
-                self.mixer3.as_mut().unwrap_unchecked().sel = sel3;
                 self.mixer_out.as_mut().unwrap_unchecked().sel = out_sel;
             }
         }
@@ -12826,7 +12829,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             };
             #[cfg(target_arch = "aarch64")]
-            let store_m1 = !FUSED;
+            let store_m1 = !FUSED && !(CACHE_RM && !SMALL && !EXT);
             #[cfg(not(target_arch = "aarch64"))]
             let store_m1 = true;
             if !CACHED && store_m1 && (BP == 0 || BP >= 8) {
@@ -15295,7 +15298,6 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     self.prefetch_flat_group::<false, EXTRA, EXT>(group << 5, &ptrs);
                 }
             }
-            self.bitpos = bitpos;
             let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, AVX, true, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
@@ -15525,7 +15527,6 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             if !cache_rm {
                 rm_cache = self.load_flat_rm_r0_only();
             }
-            self.bitpos = bitpos;
             let bit = ((byte >> (7 - k)) & 1) as u32;
             let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, false, true, true>(
                 bit, prefix, 0, tblp, tbl, squash_tbl,
