@@ -4787,6 +4787,179 @@ fn tile14_chol_solve<const NF: usize>(
         }
     }
 }
+/// NEON column-blocked matrix-vector product for the PCG tile solver.
+///
+/// The matrix is symmetric, so output lane `i` accumulates
+/// `A[k][i] * x[k]` in increasing `k` order -- bit-identical to the scalar
+/// row dot `sum_k A[i][k] * x[k]`, with separate multiply and add rounding.
+/// Four output rows advance together in each vector lane, and the rank-1
+/// products are stored for the sequential `pap`/`rz_new` reductions.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_pcg_matvec_neon<const NF: usize>(
+    ap: *const f32,
+    x: *const f32,
+    out: *mut f32,
+    prod: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    const S: usize = 36;
+    let nv = (NF + 3) / 4;
+    let mut a0 = vdupq_n_f32(0.0);
+    let mut a1 = vdupq_n_f32(0.0);
+    let mut a2 = vdupq_n_f32(0.0);
+    let mut a3 = vdupq_n_f32(0.0);
+    let mut a4 = vdupq_n_f32(0.0);
+    let mut a5 = vdupq_n_f32(0.0);
+    let mut a6 = vdupq_n_f32(0.0);
+    let mut a7 = vdupq_n_f32(0.0);
+    let mut a8 = vdupq_n_f32(0.0);
+    macro_rules! mv_step {
+        ($k:expr) => {{
+            let k = $k;
+            let xk = vdupq_n_f32(*x.add(k));
+            let row = ap.add(k * S);
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(row), xk));
+            if nv > 1 {
+                a1 = vaddq_f32(a1, vmulq_f32(vld1q_f32(row.add(4)), xk));
+            }
+            if nv > 2 {
+                a2 = vaddq_f32(a2, vmulq_f32(vld1q_f32(row.add(8)), xk));
+            }
+            if nv > 3 {
+                a3 = vaddq_f32(a3, vmulq_f32(vld1q_f32(row.add(12)), xk));
+            }
+            if nv > 4 {
+                a4 = vaddq_f32(a4, vmulq_f32(vld1q_f32(row.add(16)), xk));
+            }
+            if nv > 5 {
+                a5 = vaddq_f32(a5, vmulq_f32(vld1q_f32(row.add(20)), xk));
+            }
+            if nv > 6 {
+                a6 = vaddq_f32(a6, vmulq_f32(vld1q_f32(row.add(24)), xk));
+            }
+            if nv > 7 {
+                a7 = vaddq_f32(a7, vmulq_f32(vld1q_f32(row.add(28)), xk));
+            }
+            if nv > 8 {
+                a8 = vaddq_f32(a8, vmulq_f32(vld1q_f32(row.add(32)), xk));
+            }
+        }};
+    }
+    let mut k = 0usize;
+    while k + 4 <= NF {
+        mv_step!(k);
+        mv_step!(k + 1);
+        mv_step!(k + 2);
+        mv_step!(k + 3);
+        k += 4;
+    }
+    while k < NF {
+        mv_step!(k);
+        k += 1;
+    }
+    macro_rules! store_pair {
+        ($off:literal, $acc:ident) => {{
+            vst1q_f32(out.add($off), $acc);
+            vst1q_f32(
+                prod.add($off),
+                vmulq_f32(vld1q_f32(x.add($off)), $acc),
+            );
+        }};
+    }
+    store_pair!(0, a0);
+    if nv > 1 {
+        store_pair!(4, a1);
+    }
+    if nv > 2 {
+        store_pair!(8, a2);
+    }
+    if nv > 3 {
+        store_pair!(12, a3);
+    }
+    if nv > 4 {
+        store_pair!(16, a4);
+    }
+    if nv > 5 {
+        store_pair!(20, a5);
+    }
+    if nv > 6 {
+        store_pair!(24, a6);
+    }
+    if nv > 7 {
+        store_pair!(28, a7);
+    }
+    if nv > 8 {
+        store_pair!(32, a8);
+    }
+}
+
+/// NEON PCG x/r/z update with lane-wise rounding identical to the scalar
+/// loop, also producing the rank-1 products for the sequential `rz_new` sum.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_pcg_update_neon<const NF: usize>(
+    xp: *mut f32,
+    rp: *mut f32,
+    zp: *mut f32,
+    pp: *const f32,
+    app: *const f32,
+    dp: *const f32,
+    alpha: f32,
+    prod: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let va = vdupq_n_f32(alpha);
+    let mut i = 0usize;
+    while i + 4 <= NF {
+        let x = vld1q_f32(xp.add(i));
+        let p = vld1q_f32(pp.add(i));
+        let r = vld1q_f32(rp.add(i));
+        let a = vld1q_f32(app.add(i));
+        let d = vld1q_f32(dp.add(i));
+        let nx = vaddq_f32(x, vmulq_f32(va, p));
+        let nr = vsubq_f32(r, vmulq_f32(va, a));
+        let nz = vmulq_f32(nr, d);
+        vst1q_f32(xp.add(i), nx);
+        vst1q_f32(rp.add(i), nr);
+        vst1q_f32(zp.add(i), nz);
+        vst1q_f32(prod.add(i), vmulq_f32(nr, nz));
+        i += 4;
+    }
+    while i < NF {
+        *xp.add(i) += alpha * *pp.add(i);
+        *rp.add(i) -= alpha * *app.add(i);
+        let nr = *rp.add(i);
+        let nz = nr * *dp.add(i);
+        *zp.add(i) = nz;
+        *prod.add(i) = nr * nz;
+        i += 1;
+    }
+}
+
+/// NEON PCG search-direction update `p = z + beta * p`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn tile14_pcg_update_p_neon<const NF: usize>(
+    pp: *mut f32,
+    zp: *const f32,
+    beta: f32,
+) {
+    use std::arch::aarch64::*;
+    let vb = vdupq_n_f32(beta);
+    let mut i = 0usize;
+    while i + 4 <= NF {
+        let p = vld1q_f32(pp.add(i));
+        let z = vld1q_f32(zp.add(i));
+        vst1q_f32(pp.add(i), vaddq_f32(z, vmulq_f32(vb, p)));
+        i += 4;
+    }
+    while i < NF {
+        *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
+        i += 1;
+    }
+}
+
 /// Vectorized preconditioned conjugate-gradient solver for the causal tile
 /// predictor's normal equations. Warm-starts from the previous weights and
 /// falls back to the integer Cholesky solver if a CG step becomes invalid.
@@ -4869,7 +5042,7 @@ fn tile14_pcg_solve<const NF: usize>(
             }
             sum
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[inline(always)]
         unsafe fn rowsum(row: *const f32, n: usize) -> f32 {
             let mut sum = 0.0f32;
@@ -4971,6 +5144,12 @@ fn tile14_pcg_solve<const NF: usize>(
             *o.add(7) = s7;
         }
         let matvec = |x: *const f32, out: *mut f32| unsafe {
+            #[cfg(target_arch = "aarch64")]
+            {
+                tile14_pcg_matvec_neon::<NF>(ap, x, out, prodp);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
                 crate::x86simd::tile14_pcg_matvec::<NF>(ap, x, out, prodp);
@@ -5022,6 +5201,7 @@ fn tile14_pcg_solve<const NF: usize>(
             if i < NF {
                 *out.add(i) = rowdot(ap.add(i * S), x, np);
             }
+            }
         };
         matvec(xp, app);
         for i in 0..np {
@@ -5046,7 +5226,14 @@ fn tile14_pcg_solve<const NF: usize>(
                         rowdot(pp, app, np)
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    rowsum(prodp, np)
+                }
+                #[cfg(all(
+                    not(target_arch = "x86_64"),
+                    not(target_arch = "aarch64")
+                ))]
                 {
                     rowdot(pp, app, np)
                 }
@@ -5066,7 +5253,14 @@ fn tile14_pcg_solve<const NF: usize>(
                     *zp.add(i) = *rp.add(i) * *dp.add(i);
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            tile14_pcg_update_neon::<NF>(
+                xp, rp, zp, pp as *const f32, app, dp, alpha, prodp,
+            );
+            #[cfg(all(
+                not(target_arch = "x86_64"),
+                not(target_arch = "aarch64")
+            ))]
             for i in 0..np {
                 *xp.add(i) += alpha * *pp.add(i);
                 *rp.add(i) -= alpha * *app.add(i);
@@ -5081,7 +5275,14 @@ fn tile14_pcg_solve<const NF: usize>(
                         rowdot(rp, zp, np)
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    rowsum(prodp, np)
+                }
+                #[cfg(all(
+                    not(target_arch = "x86_64"),
+                    not(target_arch = "aarch64")
+                ))]
                 {
                     rowdot(rp, zp, np)
                 }
@@ -5097,7 +5298,12 @@ fn tile14_pcg_solve<const NF: usize>(
                     *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            tile14_pcg_update_p_neon::<NF>(pp, zp, beta);
+            #[cfg(all(
+                not(target_arch = "x86_64"),
+                not(target_arch = "aarch64")
+            ))]
             for i in 0..np {
                 *pp.add(i) = *zp.add(i) + beta * *pp.add(i);
             }
@@ -15232,6 +15438,129 @@ mod tests {
                 assert_eq!(actual, expected, "len={len} small={small}");
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tile14_pcg_neon_kernels_match_scalar_exact() {
+        fn bits(v: &[f32]) -> Vec<u32> {
+            v.iter().map(|x| x.to_bits()).collect()
+        }
+        fn check<const NF: usize>(seed0: u32) {
+            const S: usize = 36;
+            let np_pad = (NF + 3) & !3;
+            let mut seed = seed0;
+            let mut next_i32 = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 9) as i32) - ((1 << 22))
+            };
+            let mut ap = [0f32; S * S];
+            for i in 0..NF {
+                for j in i..NF {
+                    let v = next_i32() as f32;
+                    ap[i * S + j] = v;
+                    ap[j * S + i] = v;
+                }
+            }
+            let mut x = [0f32; S];
+            for i in 0..NF {
+                x[i] = (next_i32() as f32) / 1024.0;
+            }
+            let mut out_ref = [0f32; S];
+            let mut prod_ref = [0f32; S];
+            for i in 0..np_pad {
+                if i < NF {
+                    let mut sum = 0.0f32;
+                    for k in 0..NF {
+                        sum += ap[i * S + k] * x[k];
+                    }
+                    out_ref[i] = sum;
+                    prod_ref[i] = x[i] * sum;
+                }
+            }
+            let mut out = [0f32; S];
+            let mut prod = [0f32; S];
+            unsafe {
+                tile14_pcg_matvec_neon::<NF>(
+                    ap.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    prod.as_mut_ptr(),
+                );
+            }
+            assert_eq!(bits(&out), bits(&out_ref), "matvec out NF={NF}");
+            assert_eq!(bits(&prod), bits(&prod_ref), "matvec prod NF={NF}");
+
+            let mut xr = [0f32; S];
+            let mut rr = [0f32; S];
+            let mut zr = [0f32; S];
+            let mut pr = [0f32; S];
+            let mut ar = [0f32; S];
+            let mut dr = [0f32; S];
+            for i in 0..S {
+                if i < NF {
+                    xr[i] = (next_i32() as f32) / 311.0;
+                    rr[i] = (next_i32() as f32) / 197.0;
+                    zr[i] = (next_i32() as f32) / 173.0;
+                    pr[i] = (next_i32() as f32) / 149.0;
+                    ar[i] = (next_i32() as f32) / 131.0;
+                    dr[i] = (next_i32() as f32) / 127.0;
+                } else {
+                    xr[i] = f32::from_bits(0x7fc0_1234 + i as u32);
+                    rr[i] = xr[i];
+                    zr[i] = xr[i];
+                }
+            }
+            let alpha = (next_i32() as f32) / 65536.0;
+            let beta = (next_i32() as f32) / 65536.0;
+            let mut x_s = xr;
+            let mut r_s = rr;
+            let mut z_s = zr;
+            let mut p_s = pr;
+            let mut prod_s = [0f32; S];
+            let mut x_n = xr;
+            let mut r_n = rr;
+            let mut z_n = zr;
+            let mut p_n = pr;
+            let mut prod_n = [0f32; S];
+            for i in 0..NF {
+                x_s[i] += alpha * p_s[i];
+                r_s[i] -= alpha * ar[i];
+                z_s[i] = r_s[i] * dr[i];
+                prod_s[i] = r_s[i] * z_s[i];
+            }
+            unsafe {
+                tile14_pcg_update_neon::<NF>(
+                    x_n.as_mut_ptr(),
+                    r_n.as_mut_ptr(),
+                    z_n.as_mut_ptr(),
+                    p_n.as_ptr(),
+                    ar.as_ptr(),
+                    dr.as_ptr(),
+                    alpha,
+                    prod_n.as_mut_ptr(),
+                );
+            }
+            assert_eq!(bits(&x_n), bits(&x_s), "update x NF={NF}");
+            assert_eq!(bits(&r_n), bits(&r_s), "update r NF={NF}");
+            assert_eq!(bits(&z_n), bits(&z_s), "update z NF={NF}");
+            assert_eq!(bits(&prod_n), bits(&prod_s), "update prod NF={NF}");
+            for i in 0..NF {
+                p_s[i] = z_s[i] + beta * p_s[i];
+            }
+            unsafe {
+                tile14_pcg_update_p_neon::<NF>(
+                    p_n.as_mut_ptr(),
+                    z_n.as_ptr(),
+                    beta,
+                );
+            }
+            assert_eq!(bits(&p_n), bits(&p_s), "update_p NF={NF}");
+        }
+        check::<24>(0x1111_2222);
+        check::<26>(0x3333_4444);
+        check::<32>(0x5555_6666);
+        check::<35>(0x7777_8888);
     }
 
     #[test]
