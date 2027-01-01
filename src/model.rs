@@ -6670,7 +6670,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let raw_ur = self.src_cache.ur;
                 let ur1 = (raw_ur >> 8) & 255;
                 let ur2 = ((raw_ur >> 16) & 255).wrapping_sub(ur1) & 255;
-                let key = ((ur1 >> 2) << 16) | ((ur2 >> 2) << 8) | (ur >> 1);
+                let key = (((ur1 + 2) >> 2) << 16)
+                    | (((ur2 + 2) >> 2) << 8)
+                    | ur;
                 h8 = mix_salt_first!(1, 0xDDDD_EEEE, key);
             }
         }
@@ -6736,7 +6738,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             h5 = mix_salt_first!(
                 4,
                 0x1000_005F,
-                (((gl >> 1) << 7) | (bgl >> 1)) as u32,
+                ((((gl + 1) >> 1) << 7) | ((bgl + 1) >> 1)) as u32,
             );
             if c == 0 {
                 // Quantised source-domain colour neighbourhoods of the up
@@ -6747,7 +6749,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0x2222_0003,
                     ((gu >> 2) << 16) | ((bgu >> 2) << 8) | (u >> 1),
                 );
-                let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1);
+                let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | l;
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
                 h4 = mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l);
@@ -6835,6 +6837,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 ((l as u32) << 24)
                     | ((u as u32) << 16)
+                    | (((ul as u32) >> 4) << 8)
                     | ur as u32
             };
             h13 = mix_salt_first!(0, 0, key13);
