@@ -5464,9 +5464,10 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
         }
         return RegionMapFormat::FixedFull(masks[0]);
     }
-    if nmasks == 2 && region_pair_index(masks[0], masks[1]).is_some() {
-        if has_full {
-            return RegionMapFormat::FixedPair(masks[0], masks[1]);
+    if nmasks == 2 {
+        if let Some(idx) = region_pair_index(masks[0], masks[1]) {
+            let (a, b) = REGION_PAIR_MASKS[idx as usize];
+            return RegionMapFormat::FixedPair(a, b);
         }
     }
     if nmasks == 3 {
@@ -8805,6 +8806,21 @@ mod tests {
             decode_region_map_with_format(&map, cols, rows, format).unwrap(),
             odd
         );
+        let mut reversed = vec![0u8; cols * rows];
+        for ty in 1..rows {
+            for tx in 1..cols {
+                let dir = ((tx + ty) & 1) as u8;
+                let mask = if (tx + ty) & 1 == 0 { 0x0c } else { 0x0e };
+                reversed[ty * cols + tx] = region_partial_mode(mask, dir);
+            }
+        }
+        let format = region_map_format(&reversed, 4);
+        assert_eq!(format, RegionMapFormat::FixedPair(0x0c, 0x0e));
+        let map = encode_region_map_with_format(&reversed, cols, rows, format);
+        assert_eq!(
+            decode_region_map_with_format(&map, cols, rows, format).unwrap(),
+            reversed
+        );
         let mut triple = vec![0u8; cols * rows];
         for ty in 1..rows {
             for tx in 1..cols {
@@ -8872,7 +8888,7 @@ mod tests {
                                 b3
                             },
                         ),
-                        _ => (
+                        2 => (
                             if (128..256).contains(&y) {
                                 (b0 + tilex as i32 * 13 + tiley as i32 * 19) & 255
                             } else if (256..384).contains(&y) {
@@ -8894,6 +8910,22 @@ mod tests {
                             } else {
                                 b2
                             },
+                            b3,
+                        ),
+                        _ => (
+                            if (128..256).contains(&y) {
+                                (b0 + tilex as i32 * 17 + tiley as i32 * 11) & 255
+                            } else if y >= 256 {
+                                (b0 + tilex as i32 * 13 + tiley as i32 * 19) & 255
+                            } else {
+                                b0
+                            },
+                            if y >= 256 {
+                                (b1 + tilex as i32 * 29 + tiley as i32 * 31) & 255
+                            } else {
+                                b1
+                            },
+                            b2,
                             b3,
                         ),
                     };
