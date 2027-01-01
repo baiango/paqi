@@ -5470,17 +5470,20 @@ fn flat_rm_cdf_add<const SMALL: bool>(row: &mut [u16], len: usize) {
             let r0p = ptr.add(FLAT_RM_R0_OFF);
             *r0p = (*r0p).wrapping_add(1);
         }
-        if len <= 8 || len >= 248 {
-            let is_suf = (len > 128) as usize;
-            let m = 0usize.wrapping_sub(is_suf);
-            let offset = 248 & m;
-            let idx = (len & !m) | (len.wrapping_sub(248).wrapping_add(9) & m);
+        if len <= 8 {
+            let mask = vld1q_u16(CDF_DELTA_MASK17.get_unchecked(len).as_ptr());
+            let v = vld1q_u16(ptr);
+            vst1q_u16(ptr, vaddq_u16(v, mask));
+            return;
+        }
+        if len >= 248 {
+            let idx = len - 248 + 9;
             let mask = vld1q_u16(CDF_DELTA_MASK17.get_unchecked(idx).as_ptr());
-            let p = ptr.add(offset);
+            let p = ptr.add(248);
             let v = vld1q_u16(p);
             vst1q_u16(p, vaddq_u16(v, mask));
             let basep = ptr.add(FLAT_RM_BASE_OFF);
-            *basep = (*basep).wrapping_add(is_suf as u16);
+            *basep = (*basep).wrapping_add(1);
             return;
         }
         if len <= 128 {
