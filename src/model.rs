@@ -10968,6 +10968,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else if !RGB3 && C == 0 {
                 (((self.flat_tile_pred >> 3) as usize) << 2 | (plateau as usize)) as u8
+            } else if RGB3 && S2 {
+                (((self.flat_tile_pred >> 2) as usize) << 1 | ((plateau >= 3) as usize)) as u8
             } else {
                 tq as u8
             };
