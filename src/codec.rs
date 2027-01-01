@@ -8256,7 +8256,7 @@ mod tests {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0xc0a4_0216_7ca9_ec09);
+        assert_eq!(hash, 0x2c2f_9ae1_c1b9_70d2);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 

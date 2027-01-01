@@ -9136,8 +9136,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     mix_salt_first!(2, 0x1111_0003, l)
                 };
+                let pdh_idx = if !RGB3 { pdh & 0xff } else { pdh & 0xfe };
                 let pdh_mix = unsafe {
-                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xfe) as usize)
+                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add(pdh_idx as usize)
                 };
                 h4 = mix2(h4_l, pdh_mix);
             }
@@ -9149,8 +9150,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     mix_salt_first!(3, 0x1111_0006, ur)
                 };
+                let pdur_idx = if c == 2 {
+                    let q = (pdur & 0xff) as u8 as i8 as i32;
+                    let q = if q < 0 { -(((-q) + 1) >> 1) } else { (q + 1) >> 1 };
+                    (q as u32) & 0xff
+                } else {
+                    pdur & 0xff
+                };
                 let pdur_mix = unsafe {
-                    *self.mix_table_ptrs[MIX_TBL_PDUR_4567].add((pdur & 0xff) as usize)
+                    *self.mix_table_ptrs[MIX_TBL_PDUR_4567].add(pdur_idx as usize)
                 };
                 h7 = mix2(h7_ur, pdur_mix);
             }
@@ -9166,9 +9174,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 h4 = mix_salt_first!(
                     5,
                     0x2222_0003,
-                    ((gu >> 2) << 16) | ((bgu >> 2) << 8) | u,
+                    ((gu >> 2) << 16) | (((bgu + 2) >> 2) << 8) | u,
                 );
-                let key7 = ((gl >> 2) << 16)
+                let key7 = (((gl + 2) >> 2) << 16)
                     | ((bgl >> 2) << 8)
                     | l
                     | ((((ll + 4) >> 3) & 31) << 22);
@@ -9267,7 +9275,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 ((l as u32) << 24)
                     | ((u as u32) << 16)
-                    | (((ul as u32) >> 4) << 8)
+                    | ((((ul as u32) + 2) >> 2) << 8)
                     | ur as u32
             };
             h13 = mix_salt_first!(0, 0, key13);
