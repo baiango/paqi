@@ -926,28 +926,31 @@ impl Mixer {
             let wb4 = vld1q_s32(pb.add(16));
             let wc4 = vld1q_s32(pc.add(16));
             let x0lo = vget_low_s32(x0);
-            let mut da = vmull_s32(vget_low_s32(wa0), x0lo);
-            let mut db = vmull_s32(vget_low_s32(wb0), x0lo);
-            let mut dc = vmull_s32(vget_low_s32(wc0), x0lo);
-            da = vmlal_high_s32(da, wa0, x0);
-            db = vmlal_high_s32(db, wb0, x0);
-            dc = vmlal_high_s32(dc, wc0, x0);
+            let mut da_lo = vmull_s32(vget_low_s32(wa0), x0lo);
+            let mut da_hi = vmull_high_s32(wa0, x0);
+            let mut db_lo = vmull_s32(vget_low_s32(wb0), x0lo);
+            let mut db_hi = vmull_high_s32(wb0, x0);
+            let mut dc_lo = vmull_s32(vget_low_s32(wc0), x0lo);
+            let mut dc_hi = vmull_high_s32(wc0, x0);
             macro_rules! dot_step {
                 ($x:expr, $wa:expr, $wb:expr, $wc:expr) => {{
                     let x = $x;
                     let xlo = vget_low_s32(x);
-                    da = vmlal_s32(da, vget_low_s32($wa), xlo);
-                    da = vmlal_high_s32(da, $wa, x);
-                    db = vmlal_s32(db, vget_low_s32($wb), xlo);
-                    db = vmlal_high_s32(db, $wb, x);
-                    dc = vmlal_s32(dc, vget_low_s32($wc), xlo);
-                    dc = vmlal_high_s32(dc, $wc, x);
+                    da_lo = vmlal_s32(da_lo, vget_low_s32($wa), xlo);
+                    da_hi = vmlal_high_s32(da_hi, $wa, x);
+                    db_lo = vmlal_s32(db_lo, vget_low_s32($wb), xlo);
+                    db_hi = vmlal_high_s32(db_hi, $wb, x);
+                    dc_lo = vmlal_s32(dc_lo, vget_low_s32($wc), xlo);
+                    dc_hi = vmlal_high_s32(dc_hi, $wc, x);
                 }};
             }
             dot_step!(x1, wa1, wb1, wc1);
             dot_step!(x2, wa2, wb2, wc2);
             dot_step!(x3, wa3, wb3, wc3);
             dot_step!(x4, wa4, wb4, wc4);
+            let da = vaddq_s64(da_lo, da_hi);
+            let db = vaddq_s64(db_lo, db_hi);
+            let dc = vaddq_s64(dc_lo, dc_hi);
             // Pack all three 64-bit gate dots, narrow them together, and
             // clamp every index to signed 12 bits with one saturating shift
             // pair instead of loading vector min/max constants.

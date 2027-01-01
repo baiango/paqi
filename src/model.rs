@@ -8827,10 +8827,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let ext = EXT;
         let tblp = tblp;
         let tbl = tbl;
-        if CACHED && !SMALL {
+        if CACHED {
             if bitpos == 3 && prefix >= 8 && prefix < 15 {
                 let group = 1 + (prefix - 8);
-                self.prefetch_flat_group::<SMALL, EXTRA, EXT>(group << 5, ptrs);
+                let pred_group = 1 + ((self.flat_tile_pred >> 5) as u32);
+                if group != pred_group {
+                    self.prefetch_flat_group::<SMALL, EXTRA, EXT>(group << 5, ptrs);
+                }
             }
         }
         let prefix_byte = prefix & 255;
@@ -8848,13 +8851,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p0 = *ptrs.ct.get_unchecked(0);
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let raw0 = *p0.add(idx0);
-                let slot0 = if SMALL { if CACHED { raw0 as usize } else { (raw0 & 0x0fff) as usize } } else { raw0 as usize };
+                let slot0 = if SMALL || CACHED { (raw0 & 0x0fff) as usize } else { raw0 as usize };
                 let in0 = *tblp.add(slot0) as i32;
                 if SMALL {
                     let idx = *state.idx.get_unchecked(4) as usize;
                     let p = *ptrs.ct.get_unchecked(4);
                     let raw = *p.add(idx);
-                    let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                     let in1 = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(self.inputs.as_ptr(), "0", in0 as u32, in1 as u32);
@@ -8869,7 +8872,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let idx = *state.idx.get_unchecked($a) as usize;
                             let p = *ptrs.ct.get_unchecked($a);
                             let raw = *p.add(idx);
-                            let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                            let slot = if SMALL || CACHED { (raw & 0x0fff) as usize } else { raw as usize };
                             *tblp.add(slot) as i32
                         }};
                     }
@@ -8905,7 +8908,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let idx = *state.ext_idx.get_unchecked($e) as usize;
                         let p = *ptrs.ext.get_unchecked($e);
                         let raw = *p.add(idx);
-                        let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
+                        let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                         ext_logits[$e] = *tblp.add(slot) as i32;
                     }};
                 }
@@ -9796,7 +9799,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(0) as usize;
                     let p = *ptrs.extra.get_unchecked(0);
                     let raw = *p.add(idx);
-                    let slot = if SMALL && !CACHED { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                     let val = *tblp.add(slot) as i32;
                     #[cfg(target_arch = "aarch64")]
                     store_pair_w!(
@@ -9813,7 +9816,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(2) as usize;
                     let p = *ptrs.extra.get_unchecked(2);
                     let raw = *p.add(idx);
-                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL || CACHED { (raw & 0x0fff) as usize } else { raw as usize };
                     #[cfg(target_arch = "aarch64")]
                     {
                         deferred_extra = *tblp.add(slot) as i32;
@@ -9855,7 +9858,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.pd_idx_a = idx_a;
                 }
                 let raw_a = *ptrs.ctxa.add(idx_a);
-                let slot_a = if SMALL { (raw_a & 0x0fff) as usize } else { raw_a as usize };
+                let slot_a = if SMALL || CACHED { (raw_a & 0x0fff) as usize } else { raw_a as usize };
                 if SMALL {
                     *self.inputs.get_unchecked_mut(7) = *tblp.add(slot_a) as i32;
                 } else {
@@ -11634,7 +11637,7 @@ fn decode_flat_full_byte_impl<
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
         let mut prefix = 1u32;
-        let tblp: *const i16 = self.stretch_slot;
+        let tblp: *const i16 = self.stretch_tbl.as_ptr();
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;
@@ -11649,6 +11652,12 @@ fn decode_flat_full_byte_impl<
         let sel2_base = self.sel2_base;
         #[allow(unused_mut)]
         let mut ptrs = self.flat_table_ptrs::<SMALL>();
+        // The high three bits of the decoded byte select the dense-table
+        // salt group used from bit 5 onward. Predict them from the tile
+        // predictor so the group's cache lines arrive before the serial
+        // bit loop reaches them.
+        let pred_group = 1 + ((self.flat_tile_pred >> 5) as u32);
+        self.prefetch_flat_group::<SMALL, EXTRA, EXT>(pred_group << 5, &ptrs);
         #[cfg(target_arch = "aarch64")]
         if !SMALL {
             ptrs.ct[0] = unsafe { ptrs.ct[0].add(ptrs.direct_base as usize) };
