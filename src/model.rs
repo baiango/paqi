@@ -9441,9 +9441,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     ((gu >> 2) << 16) | (((bgu + 2) >> 2) << 8) | u,
                 );
                 let key7 = (((gl + 2) >> 2) << 16)
-                    | ((bgl >> 2) << 8)
+                    | (((bgl + 2) >> 2) << 8)
                     | l
-                    | ((((ll + 4) >> 3) & 31) << 22);
+                    | (((ll >> 2) & 63) << 22);
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
                 h4 = mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l);
@@ -9651,7 +9651,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.extra_hashes[2] = mix_salt_first!(
                         15,
                         0x3333_001E,
-                        ((pc_u & 0xFC) << 16) | ((pc_up & 0xFC) << 8) | (u & 0xFC),
+                        (pc_u << 16) | (pc_up << 8) | u,
                     ) & self.extra_masks[2];
                 }
             }
