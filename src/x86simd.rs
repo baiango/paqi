@@ -2310,7 +2310,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     left3: *const u8,
     ur3: *const u8,
     ur4: *const u8,
-    use_ur4: bool,
+    is_red: bool,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -2353,7 +2353,19 @@ pub(crate) unsafe fn rm_begin_avg_large(
         ),
         ur3a,
     );
-    let acc = if use_ur4 {
+    let feat = if is_red {
+        _mm256_srli_epi16::<1>(_mm256_sub_epi16(
+            _mm256_max_epu16(ula, ura),
+            _mm256_min_epu16(ula, ura),
+        ))
+    } else {
+        _mm256_sub_epi16(
+            _mm256_max_epu16(la, l2a),
+            _mm256_min_epu16(la, l2a),
+        )
+    };
+    let acc = _mm256_add_epi16(acc, feat);
+    let acc = if is_red {
         _mm256_add_epi16(acc, abs16!(ur4))
     } else {
         acc

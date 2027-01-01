@@ -6174,6 +6174,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let ur3_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
                     up_right3 as *const i8,
                 )));
+                let feat_abs = if c == 0 {
+                    vshrq_n_u8::<1>(vabdq_u8(ul_abs, ur_abs))
+                } else {
+                    vabdq_u8(l_abs, l2_abs)
+                };
                 let (ur4_lo, ur4_hi) = if c == 0 {
                     let ur4 = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
                         up_right4 as *const i8,
@@ -6208,6 +6213,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     acc0,
                     vmovl_u8(vget_low_u8(ur3_abs)),
                 );
+                let acc0 = vaddq_u16(acc0, vmovl_u8(vget_low_u8(feat_abs)));
                 let acc0 = if c == 0 {
                     vaddq_u16(acc0, ur4_lo)
                 } else {
@@ -6244,6 +6250,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     acc1,
                     vmovl_high_u8(ur3_abs),
                 );
+                let acc1 = vaddq_u16(acc1, vmovl_high_u8(feat_abs));
                 let acc1 = if c == 0 {
                     vaddq_u16(acc1, ur4_hi)
                 } else {
@@ -6303,6 +6310,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             0
                         };
+                        let gradv = if c == 0 {
+                            ulv.unsigned_abs()
+                                .abs_diff(urv.unsigned_abs())
+                                >> 1
+                        } else {
+                            lv.unsigned_abs().abs_diff(l2v.unsigned_abs())
+                        };
                         let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                         eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                             + 2 * (ulv.unsigned_abs()
@@ -6313,7 +6327,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             + p
                             + left3v.unsigned_abs()
                             + ur3v.unsigned_abs()
-                            + ur4v)
+                            + ur4v
+                            + gradv)
                             >> 3)
                             .min(255) as u8;
                         let p = p as usize;
@@ -6346,6 +6361,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         0
                     };
+                    let gradv = if c == 0 {
+                        ulv.unsigned_abs().abs_diff(urv.unsigned_abs()) >> 1
+                    } else {
+                        lv.unsigned_abs().abs_diff(l2v.unsigned_abs())
+                    };
                     let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                     eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                         + 2 * (ulv.unsigned_abs()
@@ -6356,7 +6376,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         + p
                         + left3v.unsigned_abs()
                         + ur3v.unsigned_abs()
-                        + ur4v)
+                        + ur4v
+                        + gradv)
                         >> 3)
                         .min(255) as u8;
                     let p = p as usize;
