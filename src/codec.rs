@@ -5227,6 +5227,19 @@ fn count_region_copy_phases_rgba_channels(
 }
 
 #[cfg(feature = "encoder")]
+fn region_phase_switch_margin(alpha_mask: u32) -> u64 {
+    // Non-opaque route streams use the alpha-channel lower bounds and can
+    // gain substantially from a shifted grid on offset alpha panels. Keep
+    // the larger margin for RGB/opaque streams to preserve canonical phase
+    // selection exactly.
+    if alpha_mask == 0x1e {
+        2 * 65536
+    } else {
+        32 * 65536
+    }
+}
+
+#[cfg(feature = "encoder")]
 fn choose_region_phase_channels(
     img: &ImageData,
     alpha_mask: u32,
@@ -5313,7 +5326,9 @@ fn choose_region_phase_channels(
     }
     if let Some((score, phase, modes, map)) = best_nonzero {
         let wins = match base_score {
-            Some(base) => score > base.saturating_add(32 * 65536),
+            Some(base) => {
+                score > base.saturating_add(region_phase_switch_margin(alpha_mask))
+            }
             None => true,
         };
         if wins {
@@ -5817,6 +5832,20 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
             phases.push(phase);
         }
     }
+    if is_rgba && alpha_mask == 0x1e {
+        // Include alpha-dominated phases even when full-RGB repetition at
+        // another phase dominates the weighted ranking.
+        let mut alpha_ranked: Vec<(u32, usize)> = (1..256usize)
+            .filter(|&p| alpha_counts[p] >= 67)
+            .map(|p| (alpha_counts[p], p))
+            .collect();
+        alpha_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, phase) in alpha_ranked.iter().take(4) {
+            if !phases.contains(&phase) {
+                phases.push(phase);
+            }
+        }
+    }
     if is_rgba {
         let mut base_sel = None;
         let mut best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> = None;
@@ -5856,7 +5885,10 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         }
         if let Some((score, phase, modes, map)) = best_nonzero {
             let wins = match full_base_score {
-                Some(base) => score > base.saturating_add(32 * 65536),
+                Some(base) => {
+                    score
+                        > base.saturating_add(region_phase_switch_margin(alpha_mask))
+                }
                 None => true,
             };
             if wins {
@@ -5920,7 +5952,10 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         }
         if let Some((score, phase, modes, map)) = partial_best_nonzero {
             let wins = match partial_base_score {
-                Some(base) => score > base.saturating_add(32 * 65536),
+                Some(base) => {
+                    score
+                        > base.saturating_add(region_phase_switch_margin(alpha_mask))
+                }
                 None => true,
             };
             if wins {
@@ -5969,7 +6004,9 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
     }
     if let Some((score, phase, modes, map)) = best_nonzero {
         let wins = match base_score {
-            Some(base) => score > base.saturating_add(32 * 65536),
+            Some(base) => {
+                score > base.saturating_add(region_phase_switch_margin(alpha_mask))
+            }
             None => true,
         };
         if wins {
@@ -10014,6 +10051,51 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x07);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_offset_panel_phase_selection_roundtrips() {
+        let (w, h) = (512usize, 512usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let (x0, y0) = (4usize, 7usize);
+        let mut seed = 0x1234_5678u32;
+        for y in 0..h {
+            for x in 0..w {
+                let dst = (y * w + x) * 4;
+                for c in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    samples[dst + c] = ((seed >> 24) & 0xff) as u16;
+                }
+                let inside = x >= x0
+                    && x < x0 + 24 * 16
+                    && y >= y0
+                    && y < y0 + 24 * 16;
+                let a = if inside {
+                    let tx = (x - x0) % 16;
+                    let ty = (y - y0) % 16;
+                    ((tx * 73 + ty * 151 + tx * ty * 37 + (tx ^ ty) * 89 + 17)
+                        & 0xff) as u32
+                } else {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 24) & 0xff) % 254 + 1
+                };
+                samples[dst + 3] = a as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0xC0 | 0x08);
+        assert_eq!(coded[HEADER_LEN + 2], 0x04 | (0x07 << 4));
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
