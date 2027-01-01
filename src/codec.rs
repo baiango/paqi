@@ -5512,8 +5512,11 @@ fn region_phase_evaluate_modes(
             varint_len += 1;
             v >>= 7;
         }
-        let overhead =
-            (map.len() as u64 + header_bytes + varint_len) * 65536 * 2;
+        let overhead = if format == RegionMapFormat::Legacy {
+            (map.len() as u64 + header_bytes + varint_len) * 65536 * 2
+        } else {
+            (map.len() as u64 + header_bytes) * 65536 * 2
+        };
         if guaranteed > overhead {
             Some((guaranteed - overhead, modes, map))
         } else {
@@ -6213,8 +6216,9 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
 }
 
 #[cfg(feature = "encoder")]
-fn encode_region_map_fixed(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
-    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+fn encode_region_map_fixed(modes: &[u8], cols: usize, rows: usize,
+    enc: &mut Encoder,
+) {
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     for ty in 0..rows {
@@ -6235,7 +6239,6 @@ fn encode_region_map_fixed(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
             }
         }
     }
-    enc.finish()
 }
 
 #[cfg(feature = "encoder")]
@@ -6244,9 +6247,9 @@ fn encode_region_map_fixed_full(
     cols: usize,
     rows: usize,
     mask: u8,
-) -> Vec<u8> {
+    enc: &mut Encoder,
+) {
     let _ = mask;
-    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6273,7 +6276,6 @@ fn encode_region_map_fixed_full(
             }
         }
     }
-    enc.finish()
 }
 
 #[cfg(feature = "encoder")]
@@ -6283,8 +6285,8 @@ fn encode_region_map_fixed_pair(
     rows: usize,
     mask_a: u8,
     mask_b: u8,
-) -> Vec<u8> {
-    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+    enc: &mut Encoder,
+) {
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6335,7 +6337,6 @@ fn encode_region_map_fixed_pair(
             }
         }
     }
-    enc.finish()
 }
 
 #[cfg(feature = "encoder")]
@@ -6344,8 +6345,8 @@ fn encode_region_map_fixed_triple(
     cols: usize,
     rows: usize,
     masks: (u8, u8, u8),
-) -> Vec<u8> {
-    let mut enc = Encoder::with_capacity(modes.len() / 3 + 16);
+    enc: &mut Encoder,
+) {
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6388,7 +6389,6 @@ fn encode_region_map_fixed_triple(
             }
         }
     }
-    enc.finish()
 }
 
 #[cfg(feature = "encoder")]
@@ -6397,7 +6397,8 @@ fn encode_region_map_fixed_palette(
     cols: usize,
     rows: usize,
     bits: u8,
-) -> Vec<u8> {
+    enc: &mut Encoder,
+) {
     let (palette, k) = region_palette_mask_list(bits);
     let levels = if k <= 2 {
         1usize
@@ -6406,7 +6407,6 @@ fn encode_region_map_fixed_palette(
     } else {
         3usize
     };
-    let mut enc = Encoder::with_capacity(modes.len() / 3 + 16);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6452,7 +6452,6 @@ fn encode_region_map_fixed_palette(
             }
         }
     }
-    enc.finish()
 }
 
 #[cfg(feature = "encoder")]
@@ -6635,7 +6634,7 @@ fn encode_region_map_selection(
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_fixed(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
     mask: u8,
@@ -6643,7 +6642,6 @@ fn decode_region_map_fixed(
     if mask == 0 || mask >= 0x0f {
         return Err("invalid fixed region channel mask".into());
     }
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut modes = vec![0u8; cols * rows];
@@ -6672,7 +6670,7 @@ fn decode_region_map_fixed(
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_fixed_full(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
     mask: u8,
@@ -6680,7 +6678,6 @@ fn decode_region_map_fixed_full(
     if mask == 0 || mask >= 0x0f {
         return Err("invalid fixed-full region channel mask".into());
     }
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6721,7 +6718,7 @@ fn decode_region_map_fixed_full(
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_fixed_pair(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
     mask_a: u8,
@@ -6735,7 +6732,6 @@ fn decode_region_map_fixed_pair(
     {
         return Err("invalid fixed-pair region channel masks".into());
     }
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6818,8 +6814,9 @@ fn encode_region_map_legacy(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
 }
 
 #[cfg(feature = "encoder")]
-fn encode_region_map_extended(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
-    let mut enc = Encoder::with_capacity(modes.len() / 3 + 16);
+fn encode_region_map_extended(modes: &[u8], cols: usize, rows: usize,
+    enc: &mut Encoder,
+) {
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6857,7 +6854,38 @@ fn encode_region_map_extended(modes: &[u8], cols: usize, rows: usize) -> Vec<u8>
             }
         }
     }
-    enc.finish()
+}
+
+#[cfg(feature = "encoder")]
+fn encode_region_map_into(
+    modes: &[u8],
+    cols: usize,
+    rows: usize,
+    format: RegionMapFormat,
+    enc: &mut Encoder,
+) {
+    match format {
+        RegionMapFormat::Legacy => {}
+        RegionMapFormat::General => {
+            encode_region_map_extended(modes, cols, rows, enc)
+        }
+        RegionMapFormat::Fixed(mask) => {
+            let _ = mask;
+            encode_region_map_fixed(modes, cols, rows, enc)
+        }
+        RegionMapFormat::FixedFull(mask) => {
+            encode_region_map_fixed_full(modes, cols, rows, mask, enc)
+        }
+        RegionMapFormat::FixedPair(a, b) => {
+            encode_region_map_fixed_pair(modes, cols, rows, a, b, enc)
+        }
+        RegionMapFormat::FixedTriple(a, b, c) => {
+            encode_region_map_fixed_triple(modes, cols, rows, (a, b, c), enc)
+        }
+        RegionMapFormat::FixedPalette(bits) => {
+            encode_region_map_fixed_palette(modes, cols, rows, bits, enc)
+        }
+    }
 }
 
 #[cfg(feature = "encoder")]
@@ -6867,31 +6895,17 @@ fn encode_region_map_with_format(
     rows: usize,
     format: RegionMapFormat,
 ) -> Vec<u8> {
-    match format {
-        RegionMapFormat::Legacy => encode_region_map_legacy(modes, cols, rows),
-        RegionMapFormat::General => encode_region_map_extended(modes, cols, rows),
-        RegionMapFormat::Fixed(mask) => {
-            let _ = mask;
-            encode_region_map_fixed(modes, cols, rows)
-        }
-        RegionMapFormat::FixedFull(mask) => {
-            encode_region_map_fixed_full(modes, cols, rows, mask)
-        }
-        RegionMapFormat::FixedPair(a, b) => {
-            encode_region_map_fixed_pair(modes, cols, rows, a, b)
-        }
-        RegionMapFormat::FixedTriple(a, b, c) => {
-            encode_region_map_fixed_triple(modes, cols, rows, (a, b, c))
-        }
-        RegionMapFormat::FixedPalette(bits) => {
-            encode_region_map_fixed_palette(modes, cols, rows, bits)
-        }
+    if format == RegionMapFormat::Legacy {
+        return encode_region_map_legacy(modes, cols, rows);
     }
+    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+    encode_region_map_into(modes, cols, rows, format, &mut enc);
+    enc.finish()
 }
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_fixed_triple(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
     masks: (u8, u8, u8),
@@ -6908,7 +6922,6 @@ fn decode_region_map_fixed_triple(
     {
         return Err("invalid fixed-triple region channel masks".into());
     }
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6966,7 +6979,7 @@ fn decode_region_map_fixed_triple(
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_fixed_palette(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
     bits: u8,
@@ -6982,7 +6995,6 @@ fn decode_region_map_fixed_palette(
     } else {
         3usize
     };
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -7072,11 +7084,10 @@ fn decode_region_map_legacy(
 
 #[cfg(feature = "decoder")]
 fn decode_region_map_extended(
-    data: &[u8],
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -7126,29 +7137,47 @@ fn decode_region_map_extended(
 }
 
 #[cfg(feature = "decoder")]
+fn decode_region_map_with_dec(
+    dec: &mut Decoder<'_>,
+    cols: usize,
+    rows: usize,
+    format: RegionMapFormat,
+) -> Result<Vec<u8>, String> {
+    match format {
+        RegionMapFormat::Legacy => {
+            Err("legacy region map requires a standalone map slice".into())
+        }
+        RegionMapFormat::General => decode_region_map_extended(dec, cols, rows),
+        RegionMapFormat::Fixed(mask) => {
+            decode_region_map_fixed(dec, cols, rows, mask)
+        }
+        RegionMapFormat::FixedFull(mask) => {
+            decode_region_map_fixed_full(dec, cols, rows, mask)
+        }
+        RegionMapFormat::FixedPair(a, b) => {
+            decode_region_map_fixed_pair(dec, cols, rows, a, b)
+        }
+        RegionMapFormat::FixedTriple(a, b, c) => {
+            decode_region_map_fixed_triple(dec, cols, rows, (a, b, c))
+        }
+        RegionMapFormat::FixedPalette(bits) => {
+            decode_region_map_fixed_palette(dec, cols, rows, bits)
+        }
+    }
+}
+
+#[cfg(feature = "decoder")]
 fn decode_region_map_with_format(
     data: &[u8],
     cols: usize,
     rows: usize,
     format: RegionMapFormat,
 ) -> Result<Vec<u8>, String> {
-    match format {
-        RegionMapFormat::Legacy => decode_region_map_legacy(data, cols, rows),
-        RegionMapFormat::General => decode_region_map_extended(data, cols, rows),
-        RegionMapFormat::Fixed(mask) => decode_region_map_fixed(data, cols, rows, mask),
-        RegionMapFormat::FixedFull(mask) => {
-            decode_region_map_fixed_full(data, cols, rows, mask)
-        }
-        RegionMapFormat::FixedPair(a, b) => {
-            decode_region_map_fixed_pair(data, cols, rows, a, b)
-        }
-        RegionMapFormat::FixedTriple(a, b, c) => {
-            decode_region_map_fixed_triple(data, cols, rows, (a, b, c))
-        }
-        RegionMapFormat::FixedPalette(bits) => {
-            decode_region_map_fixed_palette(data, cols, rows, bits)
-        }
+    if format == RegionMapFormat::Legacy {
+        return decode_region_map_legacy(data, cols, rows);
     }
+    let mut dec = Decoder::new(data);
+    decode_region_map_with_dec(&mut dec, cols, rows, format)
 }
 
 #[cfg(feature = "encoder")]
@@ -7749,6 +7778,22 @@ fn encode_stream(
     } else {
         None
     };
+    let map_format = match modes.as_deref() {
+        Some(modes) if ch == 4 => region_map_format(modes, ch),
+        _ => RegionMapFormat::Legacy,
+    };
+    let merged_map = modes.is_some()
+        && ch == 4
+        && map_format != RegionMapFormat::Legacy;
+    if merged_map {
+        encode_region_map_into(
+            modes.as_deref().unwrap(),
+            rcols,
+            rrows,
+            map_format,
+            &mut enc,
+        );
+    }
     if ch == 3 {
         let def = model.schedule_is_default();
         let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst | ColorMode::MixGR | ColorMode::DiffRCenter | ColorMode::DiffGFlipB);
@@ -7869,14 +7914,14 @@ fn encode_stream(
     }
     let coded = enc.finish();
     if let Some(modes) = modes.as_deref() {
-        let format = if ch == 4 {
-            region_map_format(modes, ch)
+        let format = map_format;
+        let map = if merged_map {
+            Vec::new()
         } else {
-            RegionMapFormat::Legacy
+            pre_map.unwrap_or_else(|| {
+                encode_region_map_with_format(modes, rcols, rrows, format)
+            })
         };
-        let map = pre_map.unwrap_or_else(|| {
-            encode_region_map_with_format(modes, rcols, rrows, format)
-        });
         let mut out = Vec::with_capacity(coded.len() + map.len() + 10);
         let phase_code = (rox as u8) | ((roy as u8) << 4);
         let mut palette_bits = None;
@@ -7920,19 +7965,21 @@ fn encode_stream(
                 out.push(phase_code);
             }
         }
-        let mut v = map.len() as u32;
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
+        if !merged_map {
+            let mut v = map.len() as u32;
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
             }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
+            out.extend_from_slice(&map);
         }
-        out.extend_from_slice(&map);
         out.extend_from_slice(&coded);
         return Ok(out);
     }
@@ -8485,6 +8532,7 @@ fn decode_stream(
     let region = feature_mask & REGION_COPY_FEATURE != 0;
     let mut modes = None;
     let mut region_phase = (0usize, 0usize);
+    let mut merged_map: Option<(RegionMapFormat, usize, usize)> = None;
     let mut coded = payload;
     if region {
         let mut pos = 0usize;
@@ -8514,6 +8562,8 @@ fn decode_stream(
                     let phase = payload[2] as usize;
                     region_phase = (phase & 15, (phase >> 4) & 15);
                     pos = 3;
+                } else {
+                    pos = 2;
                 }
                 if code == 63 {
                     if !has_phase {
@@ -8556,41 +8606,51 @@ fn decode_stream(
                     } else {
                         return Err("invalid extended region map submode".into());
                     };
-                    pos = if has_phase { 3 } else { 2 };
                 }
             }
         }
-        let mut len = 0usize;
-        let mut shift = 0u32;
-        loop {
-            if pos >= payload.len() || shift >= 32 {
-                return Err("truncated region map length".into());
+        if extended {
+            if ch != 4 {
+                return Err("extended region map requires RGBA input".into());
             }
-            let b = payload[pos];
-            pos += 1;
-            len |= ((b & 0x7f) as usize) << shift;
-            if b & 0x80 == 0 {
-                break;
+            let (cols, rows) =
+                region_dims(w, h, region_phase.0, region_phase.1);
+            merged_map = Some((region_format, cols, rows));
+            coded = &payload[pos..];
+        } else {
+            let mut len = 0usize;
+            let mut shift = 0u32;
+            loop {
+                if pos >= payload.len() || shift >= 32 {
+                    return Err("truncated region map length".into());
+                }
+                let b = payload[pos];
+                pos += 1;
+                len |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
             }
-            shift += 7;
+            if pos + len > payload.len() {
+                return Err("truncated region map".into());
+            }
+            let (cols, rows) =
+                region_dims(w, h, region_phase.0, region_phase.1);
+            let map = decode_region_map_with_format(
+                &payload[pos..pos + len],
+                cols,
+                rows,
+                region_format,
+            )?;
+            modes = Some(map);
+            coded = &payload[pos + len..];
         }
-        if pos + len > payload.len() {
-            return Err("truncated region map".into());
-        }
-        if extended && ch != 4 {
-            return Err("extended region map requires RGBA input".into());
-        }
-        let (cols, rows) = region_dims(w, h, region_phase.0, region_phase.1);
-        let map = decode_region_map_with_format(
-            &payload[pos..pos + len],
-            cols,
-            rows,
-            region_format,
-        )?;
-        modes = Some(map);
-        coded = &payload[pos + len..];
     }
     let mut dec = Decoder::new(coded);
+    if let Some((format, cols, rows)) = merged_map {
+        modes = Some(decode_region_map_with_dec(&mut dec, cols, rows, format)?);
+    }
     let mut alpha = if feature_mask & ALPHA_FEATURES_IMPLEMENTED != 0 {
         Some(AlphaRouteState::new(feature_mask))
     } else {
@@ -9914,6 +9974,47 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x07);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_palette_merged_header_roundtrips() {
+        let (w, h) = (512usize, 512usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let bands = [(0usize, 176usize, 0x08u8), (176, 352, 0x0a), (352, 512, 0x0c)];
+        for y in 0..h {
+            let ty = y % 16;
+            let tiley = y / 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let tilex = x / 16;
+                let dst = (y * w + x) * 4;
+                let bi = bands.iter().position(|&(y0, y1, _)| y >= y0 && y < y1).unwrap();
+                let (_, _, mask) = bands[bi];
+                for c in 0..4 {
+                    let base = (tx * 37 + ty * 53 + c * 71 + bi * 29 + tx * ty * 7) & 0xff;
+                    let val = if mask & (1 << c) != 0 {
+                        base
+                    } else {
+                        (base + tilex * 13 + tiley * 17 + 1) & 0xff
+                    };
+                    samples[dst + c] = val as u16;
+                }
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 55);
+        assert_eq!(coded[HEADER_LEN + 2], 0x38);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
