@@ -2267,19 +2267,31 @@ fn apply_medium_balanced_graphics(cfg: &mut FlatConfig) {
     cfg.solver_init = [1, 1, 1];
 }
 
-/// Dense high-activity RGBA graphics/UI (very low zero-residual fraction and
+/// Dense high-activity graphics/UI (very low zero-residual fraction and
 /// mid-to-high residual entropy) form a separate large-profile class from
 /// sparse screenshots, screen-like crops, photos and random noise.
 #[cfg(feature = "encoder")]
-fn is_dense_rgba_graphics(mean: f64, zero: f64) -> bool {
+fn is_dense_high_activity_graphics(mean: f64, zero: f64) -> bool {
     mean >= 1.5 && mean < 6.0 && zero < 0.05
 }
 
-/// Near-low-energy non-region RGB graphics/UI with balanced red/green
+/// Dense RGB graphics/UI with moderate mean and low blue-lane residual
+/// entropy prefer faster (not very-fast) counter adaptation; higher-activity
+/// and low-mean dense RGB patterns prefer very-fast counter adaptation.
+#[cfg(feature = "encoder")]
+fn dense_rgb_schedules(mean: f64, h: &[f64; 3]) -> [u8; 3] {
+    if mean >= 2.5 && mean < 4.0 && h[0] < 2.35 {
+        [1, 1, 1]
+    } else {
+        [2, 2, 2]
+    }
+}
+
+/// Near-low-energy non-region RGB/RGBA graphics/UI with balanced red/green
 /// residual entropy (higher zero fraction and lower mean than medium graphs,
 /// distinct from low-energy region-copy screens and high-contrast screenshots).
 #[cfg(feature = "encoder")]
-fn is_near_low_energy_rgb_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
+fn is_near_low_energy_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
     mean >= 1.25
         && mean < 1.75
         && zero > 0.82
@@ -2306,9 +2318,11 @@ fn is_near_low_energy_rgb_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
 /// 8-iteration variant. Low-energy screen-like graphics include the
 /// zero-fraction boundary subclass down to 0.88. Dense high-activity RGBA
 /// graphics/UI select fast red and very-fast green/blue schedules, unit own
-/// weights, a 16-row Gram window and zero-initialized predictors; near-low-
-/// energy non-region RGB graphics with balanced lane entropy select very-fast
-/// schedules and unit own weights.
+/// weights, a 16-row Gram window and zero-initialized predictors; dense RGB
+/// graphics select fast or very-fast schedules by blue-lane entropy structure
+/// with the same unit-weight, 16-row, zero-initialized solver menu; near-low-
+/// energy non-region RGB/RGBA graphics with balanced lane entropy select
+/// very-fast schedules and unit own weights.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -2462,7 +2476,7 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
             || is_green_dominant_rgb_graphics(mean, zero, &h))
     {
         apply_medium_balanced_graphics(&mut cfg);
-    } else if img.channels == 4 && is_dense_rgba_graphics(mean, zero) {
+    } else if img.channels == 4 && is_dense_high_activity_graphics(mean, zero) {
         // Dense high-activity RGBA graphics/UI: fast red and very-fast
         // green/blue schedules, unit own weights, 16-row candidate window and
         // zero-initialized predictors.
@@ -2470,11 +2484,19 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         cfg.neighbor_weight = [1, 1, 1];
         cfg.candidate = 3;
         cfg.solver_init = [1, 1, 1];
-    } else if img.channels == 3
+    } else if img.channels == 3 && is_dense_high_activity_graphics(mean, zero) {
+        // Dense high-activity RGB graphics/UI: entropy-tiered fast/very-fast
+        // schedules with unit own weights, 16-row candidate window and
+        // zero-initialized predictors.
+        cfg.schedules = dense_rgb_schedules(mean, &h);
+        cfg.neighbor_weight = [1, 1, 1];
+        cfg.candidate = 3;
+        cfg.solver_init = [1, 1, 1];
+    } else if (img.channels == 3 || img.channels == 4)
         && !region_active
-        && is_near_low_energy_rgb_graphics(mean, zero, &h)
+        && is_near_low_energy_graphics(mean, zero, &h)
     {
-        // Near-low-energy non-region RGB graphics/UI with balanced lane
+        // Near-low-energy non-region RGB/RGBA graphics/UI with balanced lane
         // entropy: very-fast schedules with unit neighbour weights.
         cfg.schedules = [2, 2, 2];
         cfg.neighbor_weight = [1, 1, 1];
@@ -8184,14 +8206,18 @@ mod tests {
         assert!(!is_balanced_rgb_graphics(2.93, 0.67, &[2.94, 3.00, 2.84]));
         assert!(is_green_dominant_rgb_graphics(3.23, 0.65, &[3.20, 3.31, 3.18]));
         assert!(!is_green_dominant_rgb_graphics(1.48, 0.84, &[1.35, 1.61, 1.47]));
-        assert!(is_dense_rgba_graphics(3.02, 0.00));
-        assert!(is_dense_rgba_graphics(5.33, 0.019));
-        assert!(!is_dense_rgba_graphics(1.48, 0.84));
-        assert!(!is_dense_rgba_graphics(7.99, 0.004));
-        assert!(is_near_low_energy_rgb_graphics(1.37, 0.876, &[1.33, 1.40, 1.38]));
-        assert!(is_near_low_energy_rgb_graphics(1.65, 0.842, &[1.61, 1.68, 1.66]));
-        assert!(!is_near_low_energy_rgb_graphics(1.48, 0.842, &[1.35, 1.61, 1.47]));
-        assert!(!is_near_low_energy_rgb_graphics(1.37, 0.876, &[1.20, 1.50, 1.40]));
+        assert!(is_dense_high_activity_graphics(3.02, 0.00));
+        assert!(is_dense_high_activity_graphics(5.33, 0.019));
+        assert!(!is_dense_high_activity_graphics(1.48, 0.84));
+        assert!(!is_dense_high_activity_graphics(7.99, 0.004));
+        assert_eq!(dense_rgb_schedules(3.18, &[2.55, 3.22, 3.78]), [2, 2, 2]);
+        assert_eq!(dense_rgb_schedules(2.84, &[2.25, 3.03, 3.25]), [1, 1, 1]);
+        assert_eq!(dense_rgb_schedules(5.06, &[4.19, 4.61, 6.39]), [2, 2, 2]);
+        assert_eq!(dense_rgb_schedules(2.36, &[1.56, 2.06, 3.46]), [2, 2, 2]);
+        assert!(is_near_low_energy_graphics(1.37, 0.876, &[1.33, 1.40, 1.38]));
+        assert!(is_near_low_energy_graphics(1.65, 0.842, &[1.61, 1.68, 1.66]));
+        assert!(!is_near_low_energy_graphics(1.48, 0.842, &[1.35, 1.61, 1.47]));
+        assert!(!is_near_low_energy_graphics(1.37, 0.876, &[1.20, 1.50, 1.40]));
     }
 
     #[test]
@@ -8263,13 +8289,13 @@ mod tests {
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
-        assert_eq!(coded.len(), 898);
+        assert_eq!(coded.len(), 823);
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for &b in &coded {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0x2c2f_9ae1_c1b9_70d2);
+        assert_eq!(hash, 0x54fd_50a3_17e2_fcee);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
