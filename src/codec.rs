@@ -1386,7 +1386,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
 /// DiffBR for low-spread synthetic graphics, route sparse low-energy alpha
-/// layers to RawBGR, and route dense mid-energy alpha-masked UI to DiffRBAlt.
+/// layers to RawBGR, route dense mid-energy alpha-masked UI to DiffRBAlt, and
+/// route dense low-red-residual natural images with high vertical green
+/// activity to the hybrid red-base layout.
 /// Large RGB streams keep the weighted fallback for correlated low-contrast
 /// mid-spread inputs, use the detailed red/blue-base gates for high-spread
 /// natural images (with sampled clipping and channel level-coverage gates
@@ -1422,7 +1424,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         };
     }
     let is_small = total_samples < SMALL_PROFILE_MAX;
-    let detailed = is_small || img.channels == 3;
+    // Detailed channel statistics are used by small profiles and by the
+    // large RGBA natural layout gate below.
+    let detailed = true;
     let mut skip_transparent = false;
     let mut alpha_zero = 0u32;
     let mut alpha_partial = 0u32;
@@ -2046,6 +2050,19 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && (!skip_transparent || alpha_partial == 0)
             {
                 return ColorMode::DiffRBAlt;
+            }
+            // Dense low-red-residual natural images with low red-channel
+            // variance, strongly negative base red/blue residual covariance
+            // and positive vertical green-directional activity compress better
+            // in the hybrid red-base layout than in plain green-base Diff.
+            if red_abs_std < 4.5
+                && std_r <= 46.5
+                && rb_rcov02 <= -2000.0
+                && max_occupancy >= 0.90
+                && dir_g_dy_std > 120.0
+                && dir_g_dy_mean > 0.5
+            {
+                return ColorMode::DiffRHybrid;
             }
             return ColorMode::Diff;
         }
