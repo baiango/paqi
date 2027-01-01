@@ -7799,7 +7799,7 @@ mod tests {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0x3b21_81fc_8280_8502);
+        assert_eq!(hash, 0xdb2f_ca70_352e_defb);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
