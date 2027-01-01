@@ -1124,11 +1124,21 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
     let target = bit as i32 * 4096;
     let p;
     if LO2 {
-        let dot = (*pout as i64) * (l0 as i64) + (*pout.add(1) as i64) * (l1 as i64);
+        let dual = !pout_pred.is_null();
+        let dot = if dual {
+            ((*pout + *pout_pred) as i64) * (l0 as i64)
+                + ((*pout.add(1) + *pout_pred.add(1)) as i64) * (l1 as i64)
+        } else {
+            (*pout as i64) * (l0 as i64) + (*pout.add(1) as i64) * (l1 as i64)
+        };
         p = squash_ptr(squash, (dot >> 16) as i32);
         let err = target - p;
         *pout += (err * l0) >> 13;
         *pout.add(1) += (err * l1) >> 13;
+        if dual {
+            *pout_pred += (err * l0 + (1 << 13)) >> 14;
+            *pout_pred.add(1) += (err * l1 + (1 << 13)) >> 14;
+        }
     } else {
         let e0 = *ext as i32;
         let e1 = *ext.add(1) as i32;
@@ -1203,12 +1213,22 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
         *pout.add(4) = w4v + (p4 >> 13);
         *pout_pred.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
     } else {
-        let dot = (*pout as i64) * (l0 as i64) + (*pout.add(1) as i64) * (l1 as i64);
+        let dual = !pout_pred.is_null();
+        let dot = if dual {
+            ((*pout + *pout_pred) as i64) * (l0 as i64)
+                + ((*pout.add(1) + *pout_pred.add(1)) as i64) * (l1 as i64)
+        } else {
+            (*pout as i64) * (l0 as i64) + (*pout.add(1) as i64) * (l1 as i64)
+        };
         let p = squash_ptr(squash, (dot >> 16) as i32);
         bit = (*dec).decode_raw(p as u32);
         let err = bit as i32 * 4096 - p;
         *pout += (err * l0) >> 13;
         *pout.add(1) += (err * l1) >> 13;
+        if dual {
+            *pout_pred += (err * l0 + (1 << 13)) >> 14;
+            *pout_pred.add(1) += (err * l1 + (1 << 13)) >> 14;
+        }
     }
     let target = bit as i32 * 4096;
     let va = _mm256_set1_epi32(target - pra);

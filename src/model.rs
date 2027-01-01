@@ -6541,6 +6541,7 @@ pub struct Model<
     pd_idx_a: usize,
     use_ext: bool,
     small28: bool,
+    small_rb_prefix_out: bool,
     flat_sched: [&'static [u8; 16]; 4],
     active_sched: &'static [u8; 16],
     sched_is_default: bool,
@@ -6944,6 +6945,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             pd_idx_a: 0,
             use_ext: false,
             small28,
+            small_rb_prefix_out: false,
             flat_sched,
             active_sched: flat_sched[0],
             sched_is_default,
@@ -12755,7 +12757,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
             if FUSED && AVX {
-                let p_pred = if bitpos >= 4 {
+                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
@@ -12801,7 +12803,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(feature = "decoder")]
                 {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
-                let p_pred = if bitpos >= 4 {
+                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
@@ -12917,18 +12919,26 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if FUSED {
                     let l0 = st!(pr_a);
                     let l1 = st!(pr_b);
-                    if bitpos >= 4 {
-                        let p_pred = if cached_ptrs {
+                    let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
+                        if cached_ptrs {
                             unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                         } else {
                             let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
                             unsafe {
                                 self.mixer_pred.as_mut().unwrap_unchecked().row_ptr_mut(prow, 8)
                             }
-                        };
+                        }
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    if bitpos >= 4 {
                         Mixer::predict_update_n5_dual_raw(
                             mout_row, p_pred, l0, l1, ext_logits[0], ext_logits[1],
                             ext_logits[2], enc_bit, squash,
+                        )
+                    } else if !p_pred.is_null() {
+                        Mixer::predict_update_n5_lo2_dual_raw(
+                            mout_row, p_pred, l0, l1, enc_bit, squash,
                         )
                     } else {
                         Mixer::predict_update_n5_lo2_raw(
@@ -12950,6 +12960,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let logits = std::slice::from_raw_parts(lp, 5);
                         self.mixer_out.as_mut().unwrap_unchecked()
                             .predict_n5_dual_at(mout_row, p_pred, logits, squash)
+                    }
+                } else if self.small_rb_prefix_out {
+                    unsafe {
+                        let lp = self.flat_logits.as_mut_ptr();
+                        *lp = st!(pr_a);
+                        *lp.add(1) = st!(pr_b);
+                        let prow = small_pred_base_row(self.mix_gate, self.src_cache.med) | (prefix as usize & 255);
+                        let p_pred = self.mixer_pred.as_mut().unwrap_unchecked()
+                            .row_ptr_mut(prow, 8);
+                        self.m2_row = p_pred;
+                        let logits = std::slice::from_raw_parts(lp, 2);
+                        self.mixer_out.as_mut().unwrap_unchecked()
+                            .predict_n5_lo2_dual_at(mout_row, p_pred, logits, squash)
                     }
                 } else {
                     unsafe {
@@ -14148,6 +14171,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
                     let wq = self.m2_row;
                     mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
+                } else if self.small_rb_prefix_out {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
+                    let wq = self.m2_row;
+                    mout.update_n5_lo2_dual_shift_at(wp, wq, bit, slice, sh);
                 } else {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
                     mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
@@ -16242,6 +16269,10 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
     #[inline(always)]
     pub fn is_small28(&self) -> bool {
         self.small28
+    }
+
+    pub fn set_small_rb_prefix_out(&mut self, v: bool) {
+        self.small_rb_prefix_out = v;
     }
 
     #[inline(always)]

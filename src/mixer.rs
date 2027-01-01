@@ -891,8 +891,14 @@ impl Mixer {
                 *pout_pred.add(4) = q4v + ((p4 + (1 << 13)) >> 14);
                 (p, bit, err)
             } else {
-                let dot = (*pout as i64) * (l0 as i64)
-                    + (*pout.add(1) as i64) * (l1 as i64);
+                let dual = !pout_pred.is_null();
+                let dot = if dual {
+                    ((*pout + *pout_pred) as i64) * (l0 as i64)
+                        + ((*pout.add(1) + *pout_pred.add(1)) as i64) * (l1 as i64)
+                } else {
+                    (*pout as i64) * (l0 as i64)
+                        + (*pout.add(1) as i64) * (l1 as i64)
+                };
                 let p = squash_centered(squash_ctr, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
@@ -904,6 +910,10 @@ impl Mixer {
                 let err = bit as i32 * 4096 - p;
                 *pout += (err * l0) >> 13;
                 *pout.add(1) += (err * l1) >> 13;
+                if dual {
+                    *pout_pred += (err * l0 + (1 << 13)) >> 14;
+                    *pout_pred.add(1) += (err * l1 + (1 << 13)) >> 14;
+                }
                 (p, bit, err)
             };
             let _ = (p, err);
@@ -959,8 +969,14 @@ impl Mixer {
                 }
                 (p, bit)
             } else {
-                let dot = (*pout as i64) * (l0 as i64)
-                    + (*pout.add(1) as i64) * (l1 as i64);
+                let dual = !pout_pred.is_null();
+                let dot = if dual {
+                    ((*pout + *pout_pred) as i64) * (l0 as i64)
+                        + ((*pout.add(1) + *pout_pred.add(1)) as i64) * (l1 as i64)
+                } else {
+                    (*pout as i64) * (l0 as i64)
+                        + (*pout.add(1) as i64) * (l1 as i64)
+                };
                 let p = squash_at(squash, (dot >> 16) as i32);
                 let bit = dec.decode_raw(p as u32);
                 #[cfg(target_arch = "aarch64")]
@@ -972,6 +988,10 @@ impl Mixer {
                 let err = bit as i32 * 4096 - p;
                 *pout += (err * l0) >> 13;
                 *pout.add(1) += (err * l1) >> 13;
+                if dual {
+                    *pout_pred += (err * l0 + (1 << 13)) >> 14;
+                    *pout_pred.add(1) += (err * l1 + (1 << 13)) >> 14;
+                }
                 (p, bit)
             };
             let _ = p;
@@ -1991,6 +2011,23 @@ impl Mixer {
     }
 
     #[inline(always)]
+    pub fn predict_n5_lo2_dual_at(
+        &mut self,
+        wp: *const i32,
+        wq: *const i32,
+        inputs: &[i32],
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        let dot = unsafe {
+            let xp = inputs.as_ptr();
+            ((*wp + *wq) as i64) * (*xp as i64)
+                + ((*wp.add(1) + *wq.add(1)) as i64) * (*xp.add(1) as i64)
+        };
+        self.pr = squash_at(squash, (dot >> 16) as i32);
+        self.pr
+    }
+
+    #[inline(always)]
     pub fn update_n5_shift_at(
         &mut self,
         wp: *mut i32,
@@ -2040,6 +2077,27 @@ impl Mixer {
             *wp.add(1) += (err * *xp.add(1)) >> lr_shift;
         }
     }
+    #[inline(always)]
+    pub fn update_n5_lo2_dual_shift_at(
+        &mut self,
+        wp: *mut i32,
+        wq: *mut i32,
+        bit: u32,
+        inputs: &[i32],
+        lr_shift: u32,
+    ) {
+        let err = (bit as i32) * 4096 - self.pr;
+        unsafe {
+            let xp = inputs.as_ptr();
+            let x0 = *xp;
+            let x1 = *xp.add(1);
+            *wp += (err * x0) >> lr_shift;
+            *wp.add(1) += (err * x1) >> lr_shift;
+            *wq += (err * x0 + (1 << 13)) >> 14;
+            *wq.add(1) += (err * x1 + (1 << 13)) >> 14;
+        }
+    }
+
 
     /// Fused prediction of three 12-input first-level mixers sharing the same
     /// input vector. Loads the input vector once instead of three times.
@@ -3633,6 +3691,42 @@ impl Mixer {
             let err = bit as i32 * 4096 - pr;
             *wp += (err * l0) >> 13;
             *wp.add(1) += (err * l1) >> 13;
+            pr
+        }
+    }
+
+    /// Fused low-2-bit width-5 output mixer with prefix companion row.
+    #[inline(always)]
+    pub fn predict_update_n5_lo2_dual_raw(
+        wp: *mut i32,
+        wq: *mut i32,
+        l0: i32,
+        l1: i32,
+        bit: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let dot = ((*wp + *wq) as i64) * (l0 as i64)
+                + ((*wp.add(1) + *wq.add(1)) as i64) * (l1 as i64);
+            let pr = squash_centered(squash.as_ptr().add(2048), (dot >> 16) as i32);
+            let err = (bit as i32) * 4096 - pr;
+            *wp += (err * l0) >> 13;
+            *wp.add(1) += (err * l1) >> 13;
+            *wq += (err * l0 + (1 << 13)) >> 14;
+            *wq.add(1) += (err * l1 + (1 << 13)) >> 14;
+            pr
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let dot = ((*wp + *wq) as i64) * (l0 as i64)
+                + ((*wp.add(1) + *wq.add(1)) as i64) * (l1 as i64);
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = (bit as i32) * 4096 - pr;
+            *wp += (err * l0) >> 13;
+            *wp.add(1) += (err * l1) >> 13;
+            *wq += (err * l0 + (1 << 13)) >> 14;
+            *wq.add(1) += (err * l1 + (1 << 13)) >> 14;
             pr
         }
     }

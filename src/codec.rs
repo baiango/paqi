@@ -7850,6 +7850,18 @@ fn encode_stream(
         flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
+    model.set_small_rb_prefix_out(
+        img.channels == 3
+            && model.is_small28()
+            && !matches!(
+                color,
+                ColorMode::Diff
+                    | ColorMode::DiffGFirst
+                    | ColorMode::MixGR
+                    | ColorMode::DiffRCenter
+                    | ColorMode::DiffGFlipB
+            ),
+    );
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     model.set_tile14_fine_activity(match color {
         ColorMode::RawBGR => 2,
@@ -8644,6 +8656,18 @@ fn decode_stream(
         flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
+    model.set_small_rb_prefix_out(
+        ch == 3
+            && model.is_small28()
+            && !matches!(
+                color,
+                ColorMode::Diff
+                    | ColorMode::DiffGFirst
+                    | ColorMode::MixGR
+                    | ColorMode::DiffRCenter
+                    | ColorMode::DiffGFlipB
+            ),
+    );
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     model.set_tile14_fine_activity(match color {
         ColorMode::RawBGR => 2,
