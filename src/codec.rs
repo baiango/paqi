@@ -218,6 +218,8 @@ fn validate_current_header(
                     | ColorMode::DiffRHybrid
                     | ColorMode::DiffRBFlipG
                     | ColorMode::DiffRBFlipR
+                    | ColorMode::MixGR
+                    | ColorMode::DiffRCenter
             ) || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires a supported RGB/RGBA colour layout".into());
@@ -1588,6 +1590,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let (
         mean_r,
         std_r,
+        g_std,
         mean_gr,
         rb_std1,
         gf_std2,
@@ -1597,6 +1600,8 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         let nf = n.max(1) as f64;
         let mean_r = sum_r / nf;
         let std_r = (sum_r2 / nf - mean_r * mean_r).max(0.0).sqrt();
+        let mean_g = sum_g / nf;
+        let g_std = (sum_g2 / nf - mean_g * mean_g).max(0.0).sqrt();
         let mean_gr = sum_gr / nf;
         let mean_dgb = sum_dgb / nf;
         let rb_std1 = (sum_dgb2 / nf - mean_dgb * mean_dgb).max(0.0).sqrt();
@@ -1606,18 +1611,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         let red_abs_std =
             (sum_red_abs2 / nf - mean_red_abs * mean_red_abs).max(0.0).sqrt();
         let r_zero = hist_raw[2][0] as f64 / nf;
-        (mean_r, std_r, mean_gr, rb_std1, gf_std2, red_abs_std, r_zero)
+        (
+            mean_r, std_r, g_std, mean_gr, rb_std1, gf_std2, red_abs_std, r_zero,
+        )
     } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
     if base_sum < 2.0 {
         return ColorMode::DiffGFirst;
     }
     if base_sum < 6.0 {
         return if base_spread > 0.7 {
-            ColorMode::DiffGFirst
+            ColorMode::MixGR
         } else {
-            ColorMode::Diff
+            ColorMode::DiffRCenter
         };
     }
     if total_samples < SMALL_PROFILE_MAX {
@@ -1636,6 +1643,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 || mean_r >= 155.0
                 || (red_abs_std > 14.0 && gf_std2 > 90.5)
             {
+                if g_std > 91.0 {
+                    return ColorMode::DiffAlt;
+                }
                 return ColorMode::DiffRHybrid;
             }
             if rb_std1 <= 12.0 {

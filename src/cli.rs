@@ -725,6 +725,8 @@ fn color_name(mode: ColorMode) -> &'static str {
         ColorMode::DiffRHybrid => "R-B / G-R / R",
         ColorMode::DiffRBFlipG => "R-B / B-G / B",
         ColorMode::DiffRBFlipR => "B-R / G-B / B",
+        ColorMode::MixGR => "G / R / B-G",
+        ColorMode::DiffRCenter => "G-R / R / B-R",
     }
 }
 

@@ -57,6 +57,10 @@ pub enum ColorMode {
     DiffRBFlipG,
     /// Store B-R, G-B, B.
     DiffRBFlipR,
+    /// Store G, R, B-G.
+    MixGR,
+    /// Store G-R, R, B-R.
+    DiffRCenter,
 }
 
 impl ColorMode {
@@ -76,6 +80,8 @@ impl ColorMode {
             ColorMode::DiffRHybrid => 11,
             ColorMode::DiffRBFlipG => 12,
             ColorMode::DiffRBFlipR => 13,
+            ColorMode::MixGR => 14,
+            ColorMode::DiffRCenter => 15,
         }
     }
 
@@ -94,6 +100,8 @@ impl ColorMode {
             11 => ColorMode::DiffRHybrid,
             12 => ColorMode::DiffRBFlipG,
             13 => ColorMode::DiffRBFlipR,
+            14 => ColorMode::MixGR,
+            15 => ColorMode::DiffRCenter,
             _ => return Err(format!("invalid colour transform {v}")),
         })
     }
@@ -235,6 +243,26 @@ pub fn color_forward(img: &mut ImageData, mode: ColorMode) {
                 px[2] = b as u16;
             }
         }
+        ColorMode::MixGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let g = px[1] as i32;
+                let r = px[0];
+                let b = px[2] as i32;
+                px[0] = g as u16;
+                px[1] = r;
+                px[2] = ((b - g) & mask) as u16;
+            }
+        }
+        ColorMode::DiffRCenter => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let r = px[0] as i32;
+                let g = px[1] as i32;
+                let b = px[2] as i32;
+                px[0] = ((g - r) & mask) as u16;
+                px[1] = r as u16;
+                px[2] = ((b - r) & mask) as u16;
+            }
+        }
         _ => {}
     }
 }
@@ -365,6 +393,26 @@ pub fn color_inverse(img: &mut ImageData, mode: ColorMode) {
                 px[0] = r as u16;
                 px[1] = g as u16;
                 px[2] = b as u16;
+            }
+        }
+        ColorMode::MixGR => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let g = px[0] as i32;
+                let r = px[1];
+                let bg = px[2] as i32;
+                px[0] = r;
+                px[1] = g as u16;
+                px[2] = ((bg + g) & mask) as u16;
+            }
+        }
+        ColorMode::DiffRCenter => {
+            for px in img.samples.chunks_exact_mut(ch) {
+                let gr = px[0] as i32;
+                let r = px[1] as i32;
+                let br = px[2] as i32;
+                px[0] = r as u16;
+                px[1] = ((gr + r) & mask) as u16;
+                px[2] = ((br + r) & mask) as u16;
             }
         }
         _ => {}

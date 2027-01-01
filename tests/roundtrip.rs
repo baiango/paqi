@@ -85,6 +85,8 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::DiffRHybrid
             | ColorMode::DiffRBFlipG
             | ColorMode::DiffRBFlipR
+            | ColorMode::MixGR
+            | ColorMode::DiffRCenter
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -201,6 +203,55 @@ fn current_format_rejects_legacy_and_unsupported_inputs() {
 }
 
 #[test]
+fn low_energy_and_override_layouts_roundtrip() {
+    let centered = make_image(400, 300, 3, |x, y, c| {
+        let v = match c {
+            0 => (x * 3 + y * 2) / 8,
+            1 => (x * y) / 100,
+            _ => (x * x + y * y) / 300,
+        };
+        (v & 255) as u16
+    });
+    let coded = codec::encode(&centered, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(
+        codec::read_header(&coded).unwrap().color,
+        ColorMode::DiffRCenter
+    );
+    assert_eq!(codec::decode(&coded).unwrap().0, centered);
+
+    let mixed = make_image(400, 300, 3, |x, y, c| {
+        let v = match c {
+            0 => (x * x + y * y) / 300 + x * 3 + y * 2,
+            1 => x * 255 / 400,
+            _ => y * 255 / 300,
+        };
+        (v & 255) as u16
+    });
+    let coded = codec::encode(&mixed, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(
+        codec::read_header(&coded).unwrap().color,
+        ColorMode::MixGR
+    );
+    assert_eq!(codec::decode(&coded).unwrap().0, mixed);
+
+    let override_alt = make_image(400, 300, 3, |x, y, c| {
+        let g: u64 = if ((x + y) / 3) % 2 == 0 { 0 } else { 255 };
+        let v = match c {
+            0 => 200 + color_pattern_hash(x, y, 17, 31, 7) % 56,
+            1 => g,
+            _ => (g + x as u64 * 60 / 400) & 255,
+        };
+        v as u16
+    });
+    let coded = codec::encode(&override_alt, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(
+        codec::read_header(&coded).unwrap().color,
+        ColorMode::DiffAlt
+    );
+    assert_eq!(codec::decode(&coded).unwrap().0, override_alt);
+}
+
+#[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
     for mode in [
@@ -217,6 +268,8 @@ fn colour_transforms_are_reversible() {
         ColorMode::DiffRHybrid,
         ColorMode::DiffRBFlipG,
         ColorMode::DiffRBFlipR,
+        ColorMode::MixGR,
+        ColorMode::DiffRCenter,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
