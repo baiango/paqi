@@ -1385,11 +1385,12 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, and
 /// choose DiffBR for low-spread synthetic graphics. Large RGB streams keep
 /// the weighted fallback for correlated low-contrast mid-spread inputs, use
-/// the detailed red/blue-base gates for high-spread natural images, prefer
-/// raw channel order for raw-dominant smooth graphics and high-contrast
-/// mid-spread natural inputs, default other low-spread natural images to
-/// Diff (portrait inputs retain the weighted fallback), and choose DiffBR
-/// for low-spread low-correlation graphics.
+/// the detailed red/blue-base gates for high-spread natural images (with
+/// sampled clipping and channel level-coverage gates routing contrast-
+/// stretched images back to Diff), prefer raw channel order for raw-dominant
+/// smooth graphics and high-contrast mid-spread natural inputs, default other
+/// low-spread natural images to Diff (portrait inputs retain the weighted
+/// fallback), and choose DiffBR for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -1503,6 +1504,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let mut sum_base_r0 = 0.0f64;
     let mut sum_base_r2 = 0.0f64;
     let mut sum_base_r02 = 0.0f64;
+    let mut clip_dark = 0u32;
+    let mut clip_bright = 0u32;
+    let mut used_levels = [[0u64; 4]; 3];
     let step = 8usize;
     let mut n = 0u32;
     let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
@@ -1527,6 +1531,16 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 continue;
             }
             let (r, g, b) = get(x, y);
+            let (ru, gu, bu) = (r as usize, g as usize, b as usize);
+            used_levels[0][ru >> 6] |= 1u64 << (ru & 63);
+            used_levels[1][gu >> 6] |= 1u64 << (gu & 63);
+            used_levels[2][bu >> 6] |= 1u64 << (bu & 63);
+            if r == 0 || g == 0 || b == 0 {
+                clip_dark += 1;
+            }
+            if r == 255 || g == 255 || b == 255 {
+                clip_bright += 1;
+            }
             let cur = map_cur(r, g, b);
             let alt = map_alt(r, g, b);
             let raw = map_raw(r, g, b);
@@ -1727,6 +1741,27 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let raw_hr = ent(&hist_raw[2]) * inv_n;
     let raw_sum = raw_hb + raw_hg + raw_hr;
     let raw_range = (raw_hb.max(raw_hg).max(raw_hr) - raw_hb.min(raw_hg).min(raw_hr)).abs();
+    let dark_clip = clip_dark as f64 * inv_n;
+    let bright_clip = clip_bright as f64 * inv_n;
+    let channel_occupancy = |bits: &[u64; 4]| -> f64 {
+        let mut unique = 0u32;
+        let mut lo = 256usize;
+        let mut hi = 0usize;
+        for (word_idx, &word) in bits.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            unique += word.count_ones();
+            let base = word_idx * 64;
+            lo = lo.min(base + word.trailing_zeros() as usize);
+            hi = hi.max(base + 63 - word.leading_zeros() as usize);
+        }
+        let span = hi.saturating_sub(lo) + 1;
+        unique as f64 / span as f64
+    };
+    let max_occupancy = channel_occupancy(&used_levels[0])
+        .max(channel_occupancy(&used_levels[1]))
+        .max(channel_occupancy(&used_levels[2]));
     let (blue_mean, blue_madv, corr_gb, blue_med_h) = if detailed {
         let nf = n.max(1) as f64;
         let mean_b = sum_b / nf;
@@ -2078,6 +2113,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
     if base_spread >= 1.0 {
         if let Some(mode) = detailed_gate(true) {
+            // Tonal contrast stretching expands channel ranges and leaves
+            // histogram gaps in every channel, while saturation clipping
+            // keeps dense level coverage. The signed-difference layouts
+            // selected by the high-spread gates lose to plain green-base
+            // Diff on the tonal-clipped class.
+            if matches!(
+                mode,
+                ColorMode::DiffRHybrid | ColorMode::DiffRBFlipR | ColorMode::DiffRB
+            ) && max_occupancy <= 0.95
+                && dark_clip > 0.006
+                && (dark_clip > 0.02 || bright_clip > 0.006)
+            {
+                return ColorMode::Diff;
+            }
             return mode;
         }
         return ColorMode::Diff;
