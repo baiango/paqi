@@ -7854,7 +7854,8 @@ fn encode_stream(
     model.set_tile14_fine_activity(match color {
         ColorMode::RawBGR => 2,
         ColorMode::Diff => 1,
-        _ => 0,
+        ColorMode::None | ColorMode::Auto => 0,
+        _ => 3,
     });
     let (w, h, ch) = (
         img.width as usize,
@@ -8647,7 +8648,8 @@ fn decode_stream(
     model.set_tile14_fine_activity(match color {
         ColorMode::RawBGR => 2,
         ColorMode::Diff => 1,
-        _ => 0,
+        ColorMode::None | ColorMode::Auto => 0,
+        _ => 3,
     });
     let region = feature_mask & REGION_COPY_FEATURE != 0;
     let mut modes = None;
