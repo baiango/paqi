@@ -2879,28 +2879,35 @@ fn region_alpha_pixel_guaranteed_units(
     x: usize,
     y: usize,
 ) -> u64 {
-    // Mirrors the deterministic branch conditions of code_alpha_byte for
-    // the active 0x1e alpha route. A route bin costs at least one coded bit
-    // (> 2 units); a pixel that falls through to the model costs at least a
-    // full model-coded byte (> 23 units). Copying a repeated alpha lane
-    // avoids that coding entirely.
+    // Mirrors the deterministic branch conditions and actual-value targets of
+    // code_alpha_byte for the active 0x1e alpha route. A route hit costs one
+    // bin (> 2 units); a route miss requests a residual costing at least two
+    // more bins (> 6 units total); a pixel that falls through to the model
+    // costs at least a full model-coded byte (> 23 units). Copying a repeated
+    // alpha lane avoids that coding entirely.
     if x == 0 || y == 0 {
         return 23;
     }
     let px = (y * w + x) * 4 + 3;
+    let a = samples[px] as u8;
     let l = samples[px - 4] as u8;
     let u = samples[px - w * 4] as u8;
     let ul = samples[px - w * 4 - 4] as u8;
-    if (l == 255 && l == u && u == ul)
-        || (l == u && u == ul && l != 255)
-        || (l != u && (ul == l || ul == u))
-    {
-        return 2;
+    if l == 255 && l == u && u == ul {
+        return if a == 255 { 2 } else { 6 };
+    }
+    if l == u && u == ul {
+        return if a == l { 2 } else { 6 };
+    }
+    if l != u && (ul == l || ul == u) {
+        let t = if ul == l { u } else { l };
+        return if a == t { 2 } else { 6 };
     }
     let dl = (l as i32 - u as i32).abs();
     let du = (u as i32 - ul as i32).abs();
     if dl.max(du) <= 2 {
-        return 2;
+        let t = crate::model::med_predict(l as u32, u as u32, ul as u32) as u8;
+        return if a == t { 2 } else { 6 };
     }
     23
 }
@@ -5394,16 +5401,26 @@ fn region_phase_evaluate_modes(
         } else {
             RegionMapFormat::Legacy
         };
-        let framing = match format {
-            RegionMapFormat::Legacy => region_legacy_header_bytes(ox, oy) + 5,
-            RegionMapFormat::FixedPalette(_) => region_ext_header_bytes(ox, oy) + 6,
-            _ => region_ext_header_bytes(ox, oy) + 5,
+        let header_bytes = match format {
+            RegionMapFormat::Legacy => region_legacy_header_bytes(ox, oy),
+            RegionMapFormat::FixedPalette(_) => {
+                region_ext_header_bytes(ox, oy) + 1
+            }
+            _ => region_ext_header_bytes(ox, oy),
         };
+        let framing = header_bytes + 5;
         if guaranteed <= (4 + framing) * 65536 * 2 {
             return None;
         }
         let map = encode_region_map_with_format(&modes, cols, rows, format);
-        let overhead = (map.len() as u64 + framing) * 65536 * 2;
+        let mut varint_len = 1u64;
+        let mut v = (map.len() as u32) >> 7;
+        while v != 0 {
+            varint_len += 1;
+            v >>= 7;
+        }
+        let overhead =
+            (map.len() as u64 + header_bytes + varint_len) * 65536 * 2;
         if guaranteed > overhead {
             Some((guaranteed - overhead, modes, map))
         } else {
@@ -9676,6 +9693,41 @@ mod tests {
                     samples[dst + c] = ((seed >> 24) & 0xff) as u16;
                 }
                 samples[dst + 3] = ((tx * 37 + ty * 53 + tx * ty * 11 + 1) % 250 + 1) as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x08);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_alpha_only_near_gate_adopts_and_roundtrips() {
+        let (w, h) = (320usize, 320usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let mut seed = 0x2468_ace1u32;
+        let mut pat = [0u16; 16 * 16];
+        for v in pat.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = (((seed >> 24) & 0xff) % 250 + 1) as u16;
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let dst = (y * w + x) * 4;
+                for c in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    samples[dst + c] = ((seed >> 24) & 0xff) as u16;
+                }
+                samples[dst + 3] = pat[(y % 16) * 16 + (x % 16)];
             }
         }
         let img = ImageData {
