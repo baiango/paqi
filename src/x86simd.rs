@@ -2067,40 +2067,12 @@ mod rm_tests {
 }
 
 #[cfg(target_arch = "x86_64")]
-const TILE14_SHUF_TBL: [[i8; 32]; 4] = {
-    let mut t = [[-128i8; 32]; 4];
-    let mut smp = 0usize;
-    while smp < 4 {
-        let mut p = 0usize;
-        while p < 4 {
-            t[smp][p] = (smp + 4 * p) as i8;
-            t[smp][16 + p] = (smp + 4 * p) as i8;
-            p += 1;
-        }
-        smp += 1;
-    }
-    t
-};
-
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn tile14_feat16(feat: *const i8, smp: usize) -> __m256i {
-    let mask = _mm256_loadu_si256(
-        TILE14_SHUF_TBL.as_ptr().add(smp) as *const __m256i,
-    );
-    let a = _mm256_loadu_si256(feat as *const __m256i);
-    let b = _mm256_loadu_si256(feat.add(32) as *const __m256i);
-    let sa = _mm256_shuffle_epi8(a, mask);
-    let sb = _mm256_shuffle_epi8(b, mask);
-    let alo = _mm256_castsi256_si128(sa);
-    let ahi = _mm256_extracti128_si256::<1>(sa);
-    let blo = _mm256_castsi256_si128(sb);
-    let bhi = _mm256_extracti128_si256::<1>(sb);
-    let x0 = _mm_unpacklo_epi32(alo, ahi);
-    let x1 = _mm_unpacklo_epi32(blo, bhi);
-    let bytes = _mm_unpacklo_epi64(x0, x1);
-    _mm256_cvtepi8_epi16(bytes)
+unsafe fn tile14_feat16(feat: *const i8) -> __m256i {
+    let a = _mm_loadu_si128(feat as *const __m128i);
+    _mm256_cvtepi8_epi16(a)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2118,13 +2090,9 @@ unsafe fn hsum_epi32_256(v: __m256i) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn tile14_tail4(w: *const i16, feat: *const i8, smp: usize) -> i32 {
-    let mask = _mm_loadu_si128(
-        TILE14_SHUF_TBL.as_ptr().add(smp) as *const __m128i,
-    );
-    let a = _mm_loadu_si128(feat as *const __m128i);
-    let sa = _mm_shuffle_epi8(a, mask);
-    let f = _mm_cvtepi8_epi16(sa);
+unsafe fn tile14_tail4(w: *const i16, feat: *const i8) -> i32 {
+    let bytes = _mm_cvtsi32_si128((feat as *const i32).read_unaligned());
+    let f = _mm_cvtepi8_epi16(bytes);
     let wv = _mm_loadl_epi64(w as *const __m128i);
     let p = _mm_madd_epi16(f, wv);
     _mm_cvtsi128_si32(p) + _mm_extract_epi32::<1>(p)
@@ -2136,14 +2104,13 @@ unsafe fn tile14_tail4(w: *const i16, feat: *const i8, smp: usize) -> i32 {
 pub(crate) unsafe fn tile14_dot<const NF: usize>(
     w: *const i16,
     feat: *const i8,
-    smp: usize,
 ) -> i32 {
     let mut acc = _mm256_setzero_si256();
     let chunks = NF / 16;
     let mut off = 0usize;
     let mut c = 0usize;
     while c < chunks {
-        let f = tile14_feat16(feat.add(off * 4), smp);
+        let f = tile14_feat16(feat.add(off));
         let wv = _mm256_loadu_si256(w.add(off) as *const __m256i);
         acc = _mm256_add_epi32(acc, _mm256_madd_epi16(f, wv));
         off += 16;
@@ -2152,38 +2119,20 @@ pub(crate) unsafe fn tile14_dot<const NF: usize>(
     let mut sum = hsum_epi32_256(acc);
     let rem = NF - chunks * 16;
     if rem > 8 {
-        // Pad to 16 features; weights and features beyond NF are zero in a
-        // 36-feature tile block.
-        let f = tile14_feat16(feat.add(off * 4), smp);
+        let f = tile14_feat16(feat.add(off));
         let wv = _mm256_loadu_si256(w.add(off) as *const __m256i);
         sum += hsum_epi32_256(_mm256_madd_epi16(f, wv));
     } else if rem > 4 {
-        // 8 features fit in the low half of a 16-byte lane pair.
-        let f = tile14_feat16_8(feat.add(off * 4), smp);
+        let f = _mm_cvtepi8_epi16(_mm_loadl_epi64(feat.add(off) as *const __m128i));
         let wv = _mm_loadu_si128(w.add(off) as *const __m128i);
         let p = _mm_madd_epi16(f, wv);
         let s = _mm_add_epi32(p, _mm_srli_si128::<8>(p));
         let s = _mm_add_epi32(s, _mm_srli_si128::<4>(s));
         sum += _mm_cvtsi128_si32(s);
     } else if rem > 0 {
-        sum += tile14_tail4(w.add(off), feat.add(off * 4), smp);
+        sum += tile14_tail4(w.add(off), feat.add(off));
     }
     sum
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn tile14_feat16_8(feat: *const i8, smp: usize) -> __m128i {
-    let mask = _mm_loadu_si128(
-        TILE14_SHUF_TBL.as_ptr().add(smp) as *const __m128i,
-    );
-    let a = _mm_loadu_si128(feat as *const __m128i);
-    let b = _mm_loadu_si128(feat.add(16) as *const __m128i);
-    let sa = _mm_shuffle_epi8(a, mask);
-    let sb = _mm_shuffle_epi8(b, mask);
-    let bytes = _mm_unpacklo_epi32(sa, sb);
-    _mm_cvtepi8_epi16(bytes)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2192,7 +2141,6 @@ unsafe fn tile14_feat16_8(feat: *const i8, smp: usize) -> __m128i {
 pub(crate) unsafe fn tile14_dot4<const NF: usize>(
     w0: *const i16,
     feat: *const i8,
-    smp: usize,
 ) -> [i32; 4] {
     let step = 3 * 36usize;
     let wp = [
@@ -2211,7 +2159,7 @@ pub(crate) unsafe fn tile14_dot4<const NF: usize>(
     let mut off = 0usize;
     let mut c = 0usize;
     while c < chunks {
-        let f = tile14_feat16(feat.add(off * 4), smp);
+        let f = tile14_feat16(feat.add(off));
         let mut r = 0usize;
         while r < 4 {
             let wv = _mm256_loadu_si256(wp[r].add(off) as *const __m256i);
@@ -2229,7 +2177,7 @@ pub(crate) unsafe fn tile14_dot4<const NF: usize>(
     ];
     let rem = NF - chunks * 16;
     if rem > 8 {
-        let f = tile14_feat16(feat.add(off * 4), smp);
+        let f = tile14_feat16(feat.add(off));
         let mut r = 0usize;
         while r < 4 {
             let wv = _mm256_loadu_si256(wp[r].add(off) as *const __m256i);
@@ -2237,7 +2185,7 @@ pub(crate) unsafe fn tile14_dot4<const NF: usize>(
             r += 1;
         }
     } else if rem > 4 {
-        let f = tile14_feat16_8(feat.add(off * 4), smp);
+        let f = _mm_cvtepi8_epi16(_mm_loadl_epi64(feat.add(off) as *const __m128i));
         let mut r = 0usize;
         while r < 4 {
             let wv = _mm_loadu_si128(wp[r].add(off) as *const __m128i);
@@ -2250,8 +2198,8 @@ pub(crate) unsafe fn tile14_dot4<const NF: usize>(
     } else if rem > 0 {
         let mut r = 0usize;
         while r < 4 {
-            out[r] += tile14_tail4(wp[r].add(off), feat.add(off * 4), smp);
-        r += 1;
+            out[r] += tile14_tail4(wp[r].add(off), feat.add(off));
+            r += 1;
         }
     }
     out
@@ -2274,17 +2222,9 @@ mod tile14_dot_tests {
             seed
         };
         for &nf in &[24usize, 26, 32, 35] {
-            let mut feat = vec![0i8; 8 * 36 * 4 + 64];
+            let mut feat = vec![0i8; 48];
             for (idx, v) in feat.iter_mut().enumerate() {
-                if (idx % 36) / 1 < 36 {
-                    *v = (next() >> 24) as i8;
-                }
-            }
-            for g in 0..8 {
-                for j in nf..36 {
-                    feat[g * 36 * 4 + j * 4..g * 36 * 4 + j * 4 + 4]
-                        .fill(0);
-                }
+                *v = if idx < nf { (next() >> 24) as i8 } else { 0 };
             }
             let mut w = vec![0i16; 16 * 3 * 36];
             for rr in 0..48 {
@@ -2292,39 +2232,35 @@ mod tile14_dot_tests {
                     w[rr * 36 + j] = ((next() >> 20) as i16) / 4;
                 }
             }
-            for smp in 0..4 {
-                let scalar = |row: usize| -> i32 {
-                    let mut d = 0i32;
-                    for k in 0..nf {
-                        d += w[row * 36 + k] as i32
-                            * feat[k * 4 + smp] as i32;
-                    }
-                    d
-                };
-                let got = match nf {
-                    24 => unsafe { tile14_dot::<24>(w.as_ptr(), feat.as_ptr(), smp) },
-                    26 => unsafe { tile14_dot::<26>(w.as_ptr(), feat.as_ptr(), smp) },
-                    32 => unsafe { tile14_dot::<32>(w.as_ptr(), feat.as_ptr(), smp) },
-                    _ => unsafe { tile14_dot::<35>(w.as_ptr(), feat.as_ptr(), smp) },
-                };
-                assert_eq!(got, scalar(0), "dot nf={nf} smp={smp}");
-                let got4 = match nf {
-                    24 => unsafe { tile14_dot4::<24>(w.as_ptr(), feat.as_ptr(), smp) },
-                    26 => unsafe { tile14_dot4::<26>(w.as_ptr(), feat.as_ptr(), smp) },
-                    _ => unsafe { tile14_dot4::<35>(w.as_ptr(), feat.as_ptr(), smp) },
-                };
-                let exp4 = [
-                    scalar(3),
-                    scalar(2 * 3),
-                    scalar(3 * 3),
-                    scalar(4 * 3),
-                ];
-                assert_eq!(got4, exp4, "dot4 nf={nf} smp={smp}");
-            }
+            let scalar = |row: usize| -> i32 {
+                let mut d = 0i32;
+                for k in 0..nf {
+                    d += w[row * 36 + k] as i32 * feat[k] as i32;
+                }
+                d
+            };
+            let got = match nf {
+                24 => unsafe { tile14_dot::<24>(w.as_ptr(), feat.as_ptr()) },
+                26 => unsafe { tile14_dot::<26>(w.as_ptr(), feat.as_ptr()) },
+                32 => unsafe { tile14_dot::<32>(w.as_ptr(), feat.as_ptr()) },
+                _ => unsafe { tile14_dot::<35>(w.as_ptr(), feat.as_ptr()) },
+            };
+            assert_eq!(got, scalar(0), "dot nf={nf}");
+            let got4 = match nf {
+                24 => unsafe { tile14_dot4::<24>(w.as_ptr(), feat.as_ptr()) },
+                26 => unsafe { tile14_dot4::<26>(w.as_ptr(), feat.as_ptr()) },
+                _ => unsafe { tile14_dot4::<35>(w.as_ptr(), feat.as_ptr()) },
+            };
+            let exp4 = [
+                scalar(3),
+                scalar(2 * 3),
+                scalar(3 * 3),
+                scalar(4 * 3),
+            ];
+            assert_eq!(got4, exp4, "dot4 nf={nf}");
         }
     }
 }
-
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
