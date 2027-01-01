@@ -2409,6 +2409,19 @@ fn is_dense_small_rgba(occ: &[f64; 3]) -> bool {
     occ[0] + occ[1] + occ[2] > 0.45
 }
 
+/// Small-profile low-energy RGB graphics/UI with unbalanced lane residual
+/// entropy (gradients, posterized or UI-like content). Balanced smooth or
+/// screen-crop content stays on the default schedule.
+#[cfg(feature = "encoder")]
+fn is_small_low_energy_rgb_graphics(mean: f64, h: &[f64; 3]) -> bool {
+    if mean >= 1.25 {
+        return false;
+    }
+    let hi = h[0].max(h[1]).max(h[2]);
+    let lo = h[0].min(h[1]).min(h[2]);
+    hi - lo > 0.08
+}
+
 /// Medium-energy non-region graphics (red-dominant residual lanes with
 /// moderate zero fraction) form a distinct cost-gated class from low-energy
 /// screen/crop graphics and from photo/plasma streams.
@@ -2521,7 +2534,8 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
 /// from lane residual entropy/zero statistics; dense small RGBA images use
 /// wider tables and faster blue-lane cadence gated by residual-histogram
-/// occupancy; blue switches to every-row
+/// occupancy; low-energy small RGB graphics/UI with unbalanced lane entropy
+/// select very-fast schedules; blue switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
 /// larger RGB images keep the sampled-residual BGR schedule classifier, and
@@ -2603,6 +2617,12 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
                         cfg.cadence = [0, 0, 3];
                         cfg.solver_iters = [2, 2, 2];
                     }
+                }
+            }
+            if let Some((h, _zeros, _zero, _occ)) = sampled_lane_entropies(img) {
+                let mean = (h[0] + h[1] + h[2]) / 3.0;
+                if is_small_low_energy_rgb_graphics(mean, &h) {
+                    cfg.schedules = [2, 2, 2];
                 }
             }
         }
@@ -9164,6 +9184,11 @@ mod tests {
         assert!(is_dense_small_rgba(&[0.30, 0.35, 0.40]));
         assert!(!is_dense_small_rgba(&[0.03, 0.14, 0.14]));
         assert!(is_dense_small_rgba(&[0.08, 0.40, 0.64]));
+        assert!(is_small_low_energy_rgb_graphics(0.95, &[0.85, 0.92, 1.07]));
+        assert!(!is_small_low_energy_rgb_graphics(0.78, &[0.77, 0.75, 0.82]));
+        assert!(!is_small_low_energy_rgb_graphics(0.80, &[0.80, 0.80, 0.80]));
+        assert!(!is_small_low_energy_rgb_graphics(1.17, &[1.15, 1.16, 1.20]));
+        assert!(!is_small_low_energy_rgb_graphics(1.37, &[1.40, 1.30, 1.20]));
     }
 
     #[test]
