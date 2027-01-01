@@ -2273,6 +2273,7 @@ pub(crate) unsafe fn rm_begin_avg_small(
     u2: *const u8,
     ur2: *const u8,
     ur3: *const u8,
+    ul2: *const u8,
     prev_ch: *const u8,
     has_prev: bool,
     is_blue: bool,
@@ -2287,6 +2288,7 @@ pub(crate) unsafe fn rm_begin_avg_small(
     let u2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(u2 as *const __m128i));
     let ur2v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur2 as *const __m128i));
     let pv = _mm_cvtepu8_epi16(_mm_loadl_epi64(prev_ch as *const __m128i));
+    let lul_grad = _mm_sub_epi16(_mm_max_epu16(l, ulp), _mm_min_epu16(l, ulp));
     let acc = if is_blue {
         let part_a = _mm_slli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(l, u), pv));
         let part_b = _mm_slli_epi16::<1>(_mm_add_epi16(
@@ -2295,7 +2297,13 @@ pub(crate) unsafe fn rm_begin_avg_small(
         ));
         let part_c = _mm_add_epi16(urp, _mm_slli_epi16::<1>(urp));
         let ur3v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur3 as *const __m128i));
-        _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c), ur3v)
+        let ul2h = _mm_srli_epi16::<1>(_mm_cvtepu8_epi16(_mm_loadl_epi64(
+            ul2 as *const __m128i,
+        )));
+        let mut acc = _mm_add_epi16(_mm_add_epi16(part_a, part_b), part_c);
+        acc = _mm_add_epi16(acc, ur3v);
+        acc = _mm_add_epi16(acc, lul_grad);
+        _mm_add_epi16(acc, ul2h)
     } else {
         let mut acc = _mm_slli_epi16::<1>(_mm_add_epi16(l, u));
         acc = _mm_add_epi16(acc, _mm_add_epi16(ulp, urp));
@@ -2303,7 +2311,8 @@ pub(crate) unsafe fn rm_begin_avg_small(
         acc = _mm_add_epi16(acc, pv);
         acc = _mm_add_epi16(acc, ur2v);
         let grad = _mm_sub_epi16(_mm_max_epu16(l, u), _mm_min_epu16(l, u));
-        _mm_add_epi16(acc, grad)
+        acc = _mm_add_epi16(acc, grad);
+        _mm_add_epi16(acc, lul_grad)
     };
     let eavg = _mm_min_epi16(
         _mm_srli_epi16::<3>(acc),
@@ -2336,6 +2345,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     u2: *const u8,
     ur2: *const u8,
     left3: *const u8,
+    ur3: *const u8,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -2355,6 +2365,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     let u2a = abs16!(u2);
     let ur2a = abs16!(ur2);
     let left3a = abs16!(left3);
+    let ur3a = abs16!(ur3);
     let pv = _mm256_cvtepu8_epi16(_mm_abs_epi8(_mm_loadu_si128(
         prev_ch as *const __m128i,
     )));
@@ -2362,17 +2373,20 @@ pub(crate) unsafe fn rm_begin_avg_large(
         _mm256_add_epi16(
             _mm256_add_epi16(
                 _mm256_add_epi16(
-                    _mm256_slli_epi16::<2>(_mm256_add_epi16(la, ua)),
-                    _mm256_slli_epi16::<1>(_mm256_add_epi16(
-                        _mm256_add_epi16(ula, l2a),
-                        _mm256_add_epi16(u2a, ur2a),
-                    )),
+                    _mm256_add_epi16(
+                        _mm256_slli_epi16::<2>(_mm256_add_epi16(la, ua)),
+                        _mm256_slli_epi16::<1>(_mm256_add_epi16(
+                            _mm256_add_epi16(ula, l2a),
+                            _mm256_add_epi16(u2a, ur2a),
+                        )),
+                    ),
+                    _mm256_add_epi16(ura, _mm256_slli_epi16::<1>(ura)),
                 ),
-                _mm256_add_epi16(ura, _mm256_slli_epi16::<1>(ura)),
+                pv,
             ),
-            pv,
+            left3a,
         ),
-        left3a,
+        ur3a,
     );
     let eavg = _mm256_min_epi16(
         _mm256_srli_epi16::<3>(acc),

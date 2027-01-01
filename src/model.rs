@@ -5590,6 +5590,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 zero
             };
+            let up_left2 = if INT || (y > 0 && x > 1) {
+                prev.add(idx - 2 * step)
+            } else {
+                zero
+            };
             let prev_ch = if c > 0 { cur.add(idx - K) } else { zero };
             let bases_p = self as *mut Self as *mut usize;
             let masses_p = self.flat_rm_mass.as_mut_ptr();
@@ -5607,11 +5612,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let l2 = vld1_u8(left2);
                 let u2 = vld1_u8(up2);
                 let ur2 = vmovl_u8(vld1_u8(up_right2));
+                let lul_grad = vmovl_u8(vsub_u8(vmax_u8(l, ul), vmin_u8(l, ul)));
                 let pv = vmovl_u8(vld1_u8(prev_ch));
                 let eavgv = if c == 2 {
-                    // Oriented error activity plus previous-channel and
-                    // extended up-right error terms for blue:
-                    // (4(l+u+prev) + 2(ul+l2+u2+ur2) + 3ur + ur3) >> 3.
+                    // Oriented error activity plus previous-channel,
+                    // extended up-right, left-up-left gradient and half
+                    // up-left2 terms for blue:
+                    // (4(l+u+prev) + 2(ul+l2+u2+ur2) + 3ur + ur3
+                    //  + |l-ul| + (up_left2 >> 1)) >> 3.
                     let part_a = vshlq_n_u16::<2>(vaddq_u16(vaddl_u8(l, u), pv));
                     let part_b = vshlq_n_u16::<1>(vaddq_u16(
                         vaddq_u16(vaddl_u8(ul, l2), vmovl_u8(u2)),
@@ -5620,14 +5628,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let urw = vmovl_u8(ur);
                     let part_c = vaddq_u16(urw, vshlq_n_u16::<1>(urw));
                     let ur3 = vmovl_u8(vld1_u8(up_right3));
+                    let ul2h = vshrq_n_u16::<1>(vmovl_u8(vld1_u8(up_left2)));
                     let acc = vaddq_u16(
-                        vaddq_u16(vaddq_u16(part_a, part_b), part_c),
-                        ur3,
+                        vaddq_u16(
+                            vaddq_u16(
+                                vaddq_u16(vaddq_u16(part_a, part_b), part_c),
+                                ur3,
+                            ),
+                            lul_grad,
+                        ),
+                        ul2h,
                     );
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
                 } else {
-                    // Green/red add the local left-up magnitude gradient and
-                    // extended up-right error to the symmetric average.
+                    // Green/red add the local left-up and left-up-left
+                    // magnitude gradients plus extended up-right error.
                     let grad = vmovl_u8(vsub_u8(vmax_u8(l, u), vmin_u8(l, u)));
                     let mut acc = vshlq_n_u16::<1>(vaddl_u8(l, u));
                     acc = vaddq_u16(acc, vaddl_u8(ul, ur));
@@ -5635,6 +5650,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     acc = vaddq_u16(acc, pv);
                     acc = vaddq_u16(acc, ur2);
                     acc = vaddq_u16(acc, grad);
+                    acc = vaddq_u16(acc, lul_grad);
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
                 };
                 vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(eavgv));
@@ -5661,6 +5677,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         up2,
                         up_right2,
                         up_right3,
+                        up_left2,
                         prev_ch,
                         c != 0,
                         c == 2,
@@ -5677,15 +5694,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let u2v = *up2.add(a) as u32;
                         let ur2v = *up_right2.add(a) as u32;
                         let ur3v = *up_right3.add(a) as u32;
+                        let ul2v = *up_left2.add(a) as u32;
                         let p = *prev_ch.add(a) as usize;
+                        let lul = lv.abs_diff(ulv);
                         let acc = if c == 2 {
                             4 * (lv + uv + p as u32)
                                 + 2 * (ulv + l2v + u2v + ur2v)
                                 + 3 * urv
                                 + ur3v
+                                + lul
+                                + (ul2v >> 1)
                         } else {
                             2 * (lv + uv) + ulv + urv + l2v + u2v
-                                + p as u32 + ur2v + lv.abs_diff(uv)
+                                + p as u32 + ur2v + lv.abs_diff(uv) + lul
                         };
                         let e = (acc >> 3).min(255) as u8;
                         eavgs[a] = e;
@@ -5706,15 +5727,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let u2v = *up2.add(a) as u32;
                     let ur2v = *up_right2.add(a) as u32;
                     let ur3v = *up_right3.add(a) as u32;
+                    let ul2v = *up_left2.add(a) as u32;
                     let p = *prev_ch.add(a) as usize;
+                    let lul = lv.abs_diff(ulv);
                     let acc = if c == 2 {
                         4 * (lv + uv + p as u32)
                             + 2 * (ulv + l2v + u2v + ur2v)
                             + 3 * urv
                             + ur3v
+                            + lul
+                            + (ul2v >> 1)
                     } else {
                         2 * (lv + uv) + ulv + urv + l2v + u2v
-                            + p as u32 + ur2v + lv.abs_diff(uv)
+                            + p as u32 + ur2v + lv.abs_diff(uv) + lul
                     };
                     let e = (acc >> 3).min(255) as u8;
                     eavgs[a] = e;
@@ -5935,6 +5960,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 zero
             };
+            let up_right3 = if c != 0 && (INT || y > 0) && x + 3 < width {
+                prev.add(idx + 3 * step)
+            } else {
+                zero
+            };
             let prev_ch = if c > 0 { cur.add(idx - MAPS) } else { zero };
             let bases_p = self as *mut Self as *mut usize;
             let masses_p = self.flat_rm_mass.as_mut_ptr();
@@ -5999,6 +6029,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let left3_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
                     left3 as *const i8,
                 )));
+                let ur3_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
+                    up_right3 as *const i8,
+                )));
                 let ur0 = vmovl_u8(vget_low_u8(ur_abs));
                 let acc0 = vaddq_u16(
                     vaddq_u16(
@@ -6020,6 +6053,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let acc0 = vaddq_u16(
                     acc0,
                     vmovl_u8(vget_low_u8(left3_abs)),
+                );
+                let acc0 = vaddq_u16(
+                    acc0,
+                    vmovl_u8(vget_low_u8(ur3_abs)),
                 );
                 let sum0 = vaddq_s16(
                     vshlq_n_s16::<1>(vaddl_s8(
@@ -6047,6 +6084,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let acc1 = vaddq_u16(
                     acc1,
                     vmovl_high_u8(left3_abs),
+                );
+                let acc1 = vaddq_u16(
+                    acc1,
+                    vmovl_high_u8(ur3_abs),
                 );
                 let sum1 = vaddq_s16(
                     vshlq_n_s16::<1>(vaddl_high_s8(l16, u16v)),
@@ -6078,6 +6119,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         up2,
                         up_right2,
                         left3,
+                        up_right3,
                         prev_ch,
                         self.flat_res_pbyte,
                         eavgs.as_mut_ptr(),
@@ -6093,6 +6135,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let u2v = *up2.add(a) as i8 as i32;
                         let ur2v = *up_right2.add(a) as i8 as i32;
                         let left3v = *left3.add(a) as i8 as i32;
+                        let ur3v = *up_right3.add(a) as i8 as i32;
                         let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                         eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                             + 2 * (ulv.unsigned_abs()
@@ -6101,7 +6144,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 + ur2v.unsigned_abs())
                             + 3 * urv.unsigned_abs()
                             + p
-                            + left3v.unsigned_abs())
+                            + left3v.unsigned_abs()
+                            + ur3v.unsigned_abs())
                             >> 3)
                             .min(255) as u8;
                         let p = p as usize;
@@ -6128,6 +6172,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let u2v = *up2.add(a) as i8 as i32;
                     let ur2v = *up_right2.add(a) as i8 as i32;
                     let left3v = *left3.add(a) as i8 as i32;
+                    let ur3v = *up_right3.add(a) as i8 as i32;
                     let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                     eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                         + 2 * (ulv.unsigned_abs()
@@ -6136,7 +6181,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             + ur2v.unsigned_abs())
                         + 3 * urv.unsigned_abs()
                         + p
-                        + left3v.unsigned_abs())
+                        + left3v.unsigned_abs()
+                        + ur3v.unsigned_abs())
                         >> 3)
                         .min(255) as u8;
                     let p = p as usize;
