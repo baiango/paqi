@@ -404,7 +404,7 @@ const fn flat_s(v: i32) -> i32 {
 
 #[inline(always)]
 fn src_ch0(p: u32) -> u32 {
-    ((p & 0xff).wrapping_sub((p >> 8) & 0xff)) & 0xff
+    (p.wrapping_sub(p >> 8)) & 0xff
 }
 
 #[inline(always)]
@@ -625,11 +625,14 @@ unsafe fn tile14_feat_copy_u32(dst: *mut i8, src: *const i8) {
 /// counts and cached neighbours stale.
 #[cold]
 #[inline(never)]
-unsafe fn tile14_large_green_partial(
+unsafe fn tile14_large_green_partial<const INT: bool, const FEAT: bool>(
     fp: *mut i8,
     img: &ImageData,
     x: usize,
     y: usize,
+    base_row: *const u16,
+    stride: isize,
+    chn: isize,
     l32: i32,
     uur: u32,
     uul: u32,
@@ -639,22 +642,26 @@ unsafe fn tile14_large_green_partial(
     sc_u: u32,
     sc_ul: u32,
     sc_ur: u32,
-    int: bool,
 ) {
     let f = Frame::new(img);
     let xi = x as isize;
     let yi = y as isize;
     let get = |dx: isize, dy: isize, cc: usize| -> i32 {
-        f.get(xi + dx, yi + dy, cc) as i32
+        if FEAT {
+            let off = dy * stride + dx * chn + cc as isize;
+            unsafe { (*base_row.offset(off) & 0xff) as i32 }
+        } else {
+            f.get(xi + dx, yi + dy, cc) as i32
+        }
     };
-    let pc_up = if int { src_ch0(sc_u) as i32 } else { get(0, -1, 0) };
-    let pc_ul = if int {
+    let pc_up = if INT { src_ch0(sc_u) as i32 } else { get(0, -1, 0) };
+    let pc_ul = if INT {
         src_ch0(sc_ul) as i32
     } else {
         get(-1, -1, 0)
     };
     let pc_uu = get(0, -2, 0);
-    let pc_ur = if int {
+    let pc_ur = if INT {
         src_ch0(sc_ur) as i32
     } else {
         get(1, -1, 0)
@@ -668,10 +675,10 @@ unsafe fn tile14_large_green_partial(
     { *fp.add(14) = flat_s(get(4, -1, 1) - l32) as i8; }
     { *fp.add(15) = flat_s(get(9, -1, 1) - l32) as i8; }
     { *fp.add(16) = flat_s(pc_up - pc_uu) as i8; }
-    let c2l = ((((sc_l >> 16) & 255).wrapping_sub((sc_l >> 8) & 255)) as i32) & 255;
-    let c2u = ((((sc_u >> 16) & 255).wrapping_sub((sc_u >> 8) & 255)) as i32) & 255;
-    let c2ul = ((((sc_ul >> 16) & 255).wrapping_sub((sc_ul >> 8) & 255)) as i32) & 255;
-    let c2ur = ((((sc_ur >> 16) & 255).wrapping_sub((sc_ur >> 8) & 255)) as i32) & 255;
+    let c2l = ((sc_l >> 16).wrapping_sub(sc_l >> 8)) as i32;
+    let c2u = ((sc_u >> 16).wrapping_sub(sc_u >> 8)) as i32;
+    let c2ul = ((sc_ul >> 16).wrapping_sub(sc_ul >> 8)) as i32;
+    let c2ur = ((sc_ur >> 16).wrapping_sub(sc_ur >> 8)) as i32;
     { *fp.add(17) = flat_s(c2l - c2u) as i8; }
     { *fp.add(18) = flat_s(c2ul - c2l) as i8; }
     { *fp.add(19) = flat_s(c2ur - c2l) as i8; }
@@ -688,11 +695,14 @@ unsafe fn tile14_large_green_partial(
 /// even when cached upper neighbours or source feature rows are stale.
 #[cold]
 #[inline(never)]
-unsafe fn tile14_large_blue_partial(
+unsafe fn tile14_large_blue_partial<const INT: bool, const FEAT: bool>(
     fp: *mut i8,
     img: &ImageData,
     x: usize,
     y: usize,
+    base_row: *const u16,
+    stride: isize,
+    chn: isize,
     l32: i32,
     uul: u32,
     uur: u32,
@@ -704,16 +714,20 @@ unsafe fn tile14_large_blue_partial(
     sc_u: u32,
     sc_ul: u32,
     sc_ur: u32,
-    int: bool,
 ) {
     let f = Frame::new(img);
     let xi = x as isize;
     let yi = y as isize;
     let get = |dx: isize, dy: isize, cc: usize| -> i32 {
-        f.get(xi + dx, yi + dy, cc) as i32
+        if FEAT {
+            let off = dy * stride + dx * chn + cc as isize;
+            unsafe { (*base_row.offset(off) & 0xff) as i32 }
+        } else {
+            f.get(xi + dx, yi + dy, cc) as i32
+        }
     };
     let up_prev = |pch: usize| -> i32 {
-        if int {
+        if INT {
             if pch == 0 {
                 src_ch0(sc_u) as i32
             } else if pch == 1 {
@@ -726,7 +740,7 @@ unsafe fn tile14_large_blue_partial(
         }
     };
     let pc_up = up_prev(1);
-    let pc_ul = if int {
+    let pc_ul = if INT {
         src_ch1(sc_ul) as i32
     } else {
         get(-1, -1, 1)
@@ -734,31 +748,31 @@ unsafe fn tile14_large_blue_partial(
     let pc_ll = get(-2, 0, 1);
     let raw_guu = get(0, -2, 1);
     let pc2_up = up_prev(0);
-    let p2_ul = if int {
+    let p2_ul = if INT {
         src_ch0(sc_ul) as i32
     } else {
         get(-1, -1, 0)
     };
     let p2_up = pc2_up;
-    let raw_gu = ((sc_u >> 8) & 255) as i32;
-    let raw_gl = ((sc_l >> 8) & 255) as i32;
-    let raw_gul = ((sc_ul >> 8) & 255) as i32;
-    let raw_gur = ((sc_ur >> 8) & 255) as i32;
+    let raw_gu = (sc_u >> 8) as i32;
+    let raw_gl = (sc_l >> 8) as i32;
+    let raw_gul = (sc_ul >> 8) as i32;
+    let raw_gur = (sc_ur >> 8) as i32;
     let p2_ll = get(-2, 0, 0);
     let p2_uu = get(0, -2, 0);
-    let g_l = if int {
+    let g_l = if INT {
         src_ch1(sc_l) as i32
     } else {
         get(-1, 0, 1)
     };
     let g_lll = get(-3, 0, 1);
-    let rmin_g_l = if int {
+    let rmin_g_l = if INT {
         src_ch0(sc_l) as i32
     } else {
         get(-1, 0, 0)
     };
     let rmin_g_lul = get(-2, -1, 0);
-    let rmin_g_ur = if int {
+    let rmin_g_ur = if INT {
         src_ch0(sc_ur) as i32
     } else {
         get(1, -1, 0)
@@ -5103,6 +5117,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     /// Configure raster/tile/context layout state for the current model.
+    /// Mark a region-copy stream in the first reserved alignment-pad byte so
+    /// large RGB green feature generation uses the cache-fresh cross-channel
+    /// reuse path only on normal full-raster streams without shifting Model
+    /// field offsets.
+    #[inline]
+    pub(crate) fn set_tile14_region(&mut self, region: bool) {
+        self._flat_pred_pad[0] = region as u8;
+    }
+
     pub fn configure_layout(&mut self, width: usize, channels: usize, _channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
@@ -8138,17 +8161,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     { let v = (flat_s(lul as i32 - l32)); *fp.add(9) = v as i8; }
                     match ch_t {
                         0 => {
-                            let raw_gu = ((self.src_cache.u >> 8) & 255) as i32;
-                            let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
-                            let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
-                            let c2l = ((((self.src_cache.l >> 16) & 255)
-                                .wrapping_sub((self.src_cache.l >> 8) & 255)) as i32) & 255;
-                            let c2u = ((((self.src_cache.u >> 16) & 255)
-                                .wrapping_sub((self.src_cache.u >> 8) & 255)) as i32) & 255;
-                            let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                                .wrapping_sub((self.src_cache.ul >> 8) & 255)) as i32) & 255;
-                            let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                                .wrapping_sub((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                            let raw_gu = (self.src_cache.u >> 8) as i32;
+                            let raw_gl = (self.src_cache.l >> 8) as i32;
+                            let raw_gul = (self.src_cache.ul >> 8) as i32;
+                            let c2l = ((self.src_cache.l >> 16).wrapping_sub(self.src_cache.l >> 8)) as i32;
+                            let c2u = ((self.src_cache.u >> 16).wrapping_sub(self.src_cache.u >> 8)) as i32;
+                            let c2ul = ((self.src_cache.ul >> 16).wrapping_sub(self.src_cache.ul >> 8)) as i32;
+                            let c2ur = ((self.src_cache.ur >> 16).wrapping_sub(self.src_cache.ur >> 8)) as i32;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
@@ -8171,105 +8190,131 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             nfe = 24;
                         }
                         1 => {
+                            macro_rules! green_fast {
+                                () => {{
+                                    let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                    let g10 = flat_s(pc_cur as i32 - pc_left as i32);
+                                    let (g12, g13, g22) = if RGB3 && self._flat_pred_pad[0] == 0 {
+                                        (
+                                            flat_s(g10 - *red_row.add(0) as i32),
+                                            (*red_row.add(1)).wrapping_neg(),
+                                            *red_row.add(2),
+                                        )
+                                    } else {
+                                        let pc_up = up_prev(0);
+                                        let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                                        let pc_ur = if INT {
+                                            src_ch0(self.src_cache.ur) as i32
+                                        } else if y > 0 && x + 1 < img.width as usize {
+                                            getw(1, -1, 0) as i32
+                                        } else { 0 };
+                                        (
+                                            flat_s(pc_cur as i32 - pc_up),
+                                            flat_s(pc_left as i32 - pc_ul) as i8,
+                                            flat_s(pc_ur as i32 - pc_left as i32) as i8,
+                                        )
+                                    };
+                                    { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
+                                    *fp.add(10) = g10 as i8;
+                                    { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
+                                    *fp.add(12) = g12 as i8;
+                                    *fp.add(13) = g13;
+                                    { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *fp.add(14) = v as i8; }
+                                    { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *fp.add(15) = v as i8; }
+                                    { let v = flat_s(g10 - g12 - *red_row.add(4) as i32); *fp.add(16) = v as i8; }
+                                    tile14_feat_copy_u32(fp.add(17), red_row.add(14));
+                                    { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *fp.add(20) = v as i8; }
+                                    { let v = (flat_s(uul as i32 - l32)); *fp.add(21) = v as i8; }
+                                    *fp.add(22) = g22;
+                                    *fp.add(23) = *red_row.add(9);
+                                    *fp.add(25) = *red_row.add(6);
+                                    { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *fp.add(24) = v as i8; }
+                                }};
+                            }
                             if PARTIAL {
-                                tile14_large_green_partial(
-                                    fp, img, x, y, l32, uur, uul,
-                                    pc_cur, pc_left,
+                                tile14_large_green_partial::<INT, FEAT>(
+                                    fp, img, x, y, base_row, stride as isize, chn,
+                                    l32, uur, uul, pc_cur, pc_left,
                                     self.src_cache.l, self.src_cache.u,
                                     self.src_cache.ul, self.src_cache.ur,
-                                    INT,
                                 );
                             } else {
-                                let pc_up = up_prev(0);
-                                let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
-                                let pc_ur = if INT {
-                                    src_ch0(self.src_cache.ur) as i32
-                                } else if y > 0 && x + 1 < img.width as usize {
-                                    getw(1, -1, 0) as i32
-                                } else { 0 };
-                                let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
-                                let g10 = flat_s(pc_cur as i32 - pc_left as i32);
-                                let g12 = flat_s(pc_cur as i32 - pc_up);
-                                { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
-                                *fp.add(10) = g10 as i8;
-                                { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
-                                *fp.add(12) = g12 as i8;
-                                { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(13) = v as i8; }
-                                { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *fp.add(14) = v as i8; }
-                                { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *fp.add(15) = v as i8; }
-                                { let v = flat_s(g10 - g12 - *red_row.add(4) as i32); *fp.add(16) = v as i8; }
-                                tile14_feat_copy_u32(fp.add(17), red_row.add(14));
-                                { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *fp.add(20) = v as i8; }
-                                { let v = (flat_s(uul as i32 - l32)); *fp.add(21) = v as i8; }
-                                { let v = (flat_s(pc_ur as i32 - pc_left as i32)); *fp.add(22) = v as i8; }
-                                *fp.add(23) = *red_row.add(9);
-                                *fp.add(25) = *red_row.add(6);
-                                { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *fp.add(24) = v as i8; }
+                                green_fast!();
                             }
                             nfe = 26;
                         }
                         _ => {
                             if C == 2 {
+                                macro_rules! blue_fast {
+                                    () => {{
+                                        let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
+                                        let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                        // Precompute bytes reused across several blue features so
+                                        // feature-row stores cannot force repeated alias loads.
+                                        let r10 = *red_row.add(10);
+                                        let r11 = *red_row.add(11);
+                                        let g4 = *green_row.add(4);
+                                        let g10 = *green_row.add(10);
+                                        let g12 = *green_row.add(12);
+                                        let g13 = *green_row.add(13);
+                                        let raw_gl = (self.src_cache.l >> 8) as i32;
+                                        let raw_gur = (self.src_cache.ur >> 8) as i32;
+                                        let b18 = flat_s(raw_gur - raw_gl) as i8;
+                                        let g_diff = flat_s(pc_cur as i32 - pc_left as i32);
+                                        { let v = (flat_s(g_diff - g10 as i32)); *fp.add(5) = v as i8; }
+                                        { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
+                                        *fp.add(10) = g_diff as i8;
+                                        { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
+                                        if INT {
+                                            { let v = (flat_s(g_diff - r10 as i32)); *fp.add(12) = v as i8; }
+                                        } else {
+                                            let pc_up = up_prev(1);
+                                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12) = v as i8; }
+                                        }
+                                        *fp.add(13) = g10;
+                                        { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14) = v as i8; }
+                                        *fp.add(15) = g12;
+                                        tile14_feat_copy_u16(fp.add(16), red_row.add(10));
+                                        *fp.add(18) = b18;
+                                        *fp.add(19) = g4;
+                                        if INT {
+                                            *fp.add(20) = r11.wrapping_neg();
+                                            *fp.add(21) = r10.wrapping_sub(r11);
+                                            *fp.add(23) = r10.wrapping_sub(g4);
+                                        } else {
+                                            let pc_up = up_prev(1);
+                                            let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
+                                            *fp.add(20) = flat_s(pc_left as i32 - pc_ul) as i8;
+                                            *fp.add(21) = flat_s(pc_up - pc_ul) as i8;
+                                            let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                                            *fp.add(23) = flat_s(pc_up - raw_guu) as i8;
+                                        }
+                                        *fp.add(22) = (*green_row.add(3)).wrapping_neg();
+                                        *fp.add(24) = g13;
+                                        *fp.add(25) = g10.wrapping_sub(g12).wrapping_add(g13);
+                                        *fp.add(26) = (*red_row.add(3)).wrapping_neg();
+                                        *fp.add(27) = *green_row.add(16);
+                                        *fp.add(28) = *green_row.add(6);
+                                        let swapped = core::ptr::read_unaligned(
+                                            green_row.add(22) as *const u16,
+                                        ).swap_bytes();
+                                        core::ptr::write_unaligned(fp.add(29) as *mut u16, swapped);
+                                        { let v = (flat_s(uul as i32 - l32)); *fp.add(31) = v as i8; }
+                                        *fp.add(32) = *red_row.add(4);
+                                        *fp.add(33) = *green_row.add(9);
+                                        *fp.add(34) = *green_row.add(25);
+                                    }};
+                                }
                                 if PARTIAL {
-                                    tile14_large_blue_partial(
-                                        fp, img, x, y, l32, uul, uur,
+                                    tile14_large_blue_partial::<INT, FEAT>(
+                                        fp, img, x, y, base_row, stride as isize, chn,
+                                        l32, uul, uur,
                                         pc_cur, pc_left, pc2_cur, pc2_left,
                                         self.src_cache.l, self.src_cache.u,
                                         self.src_cache.ul, self.src_cache.ur,
-                                        INT,
                                     );
                                 } else {
-                                    let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
-                                    let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
-                                    let g_diff = flat_s(pc_cur as i32 - pc_left as i32);
-                                    { let v = (flat_s(g_diff - *green_row.add(10) as i32)); *fp.add(5) = v as i8; }
-                                    { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
-                                    *fp.add(10) = g_diff as i8;
-                                    { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
-                                    if INT {
-                                        { let v = (flat_s(g_diff - *red_row.add(10) as i32)); *fp.add(12) = v as i8; }
-                                    } else {
-                                        let pc_up = up_prev(1);
-                                        { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12) = v as i8; }
-                                    }
-                                    *fp.add(13) = *green_row.add(10);
-                                    { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14) = v as i8; }
-                                    *fp.add(15) = *green_row.add(12);
-                                    tile14_feat_copy_u16(fp.add(16), red_row.add(10));
-                                    {
-                                        let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
-                                        let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
-                                        { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18) = v as i8; }
-                                    }
-                                    *fp.add(19) = *green_row.add(4);
-                                    if INT {
-                                        *fp.add(20) = (*red_row.add(11)).wrapping_neg();
-                                        *fp.add(21) = (*red_row.add(10)).wrapping_sub(*red_row.add(11));
-                                        *fp.add(23) = (*red_row.add(10)).wrapping_sub(*green_row.add(4));
-                                    } else {
-                                        let pc_up = up_prev(1);
-                                        let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
-                                        *fp.add(20) = flat_s(pc_left as i32 - pc_ul) as i8;
-                                        *fp.add(21) = flat_s(pc_up - pc_ul) as i8;
-                                        let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
-                                        *fp.add(23) = flat_s(pc_up - raw_guu) as i8;
-                                    }
-                                    *fp.add(22) = (*green_row.add(3)).wrapping_neg();
-                                    *fp.add(24) = *green_row.add(13);
-                                    *fp.add(25) = (*green_row.add(10))
-                                        .wrapping_sub(*green_row.add(12))
-                                        .wrapping_add(*green_row.add(13));
-                                    *fp.add(26) = (*red_row.add(3)).wrapping_neg();
-                                    *fp.add(27) = *green_row.add(16);
-                                    *fp.add(28) = *green_row.add(6);
-                                    let swapped = core::ptr::read_unaligned(
-                                        green_row.add(22) as *const u16,
-                                    ).swap_bytes();
-                                    core::ptr::write_unaligned(fp.add(29) as *mut u16, swapped);
-                                    { let v = (flat_s(uul as i32 - l32)); *fp.add(31) = v as i8; }
-                                    *fp.add(32) = *red_row.add(4);
-                                    *fp.add(33) = *green_row.add(9);
-                                    *fp.add(34) = *green_row.add(25);
+                                    blue_fast!();
                                 }
                             } else {
                             let pc_up = up_prev(1);
@@ -8895,11 +8940,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.start_byte_flat_full_c_dispatch(img, x, y, c, aux);
     }
 
-    /// Partial-RGB RGBA region streams can skip green/blue channels while
-    /// keeping red, desynchronising the per-channel feature rows during
-    /// prediction. Route only those two channels through a baseline feature
-    /// generation instantiation so normal streams keep the branch-free reuse
-    /// path.
+    /// Non-prefix partial-RGB RGBA region maps can skip a source channel while
+    /// coding a later channel, desynchronising per-channel feature rows during
+    /// prediction. Route only green/blue through a baseline feature generation
+    /// instantiation so normal and suffix-mask streams keep the branch-free
+    /// reuse path.
     pub(crate) fn start_byte_partial_channel(
         &mut self,
         img: &ImageData,

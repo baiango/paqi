@@ -2408,8 +2408,10 @@ fn first_region_model_x(
     }
 }
 
-/// True when a region map copies some but not all RGB channels in a tile,
-/// which makes per-channel feature-row counts diverge on RGBA streams.
+/// True when a region map copies a non-prefix RGB channel subset. Suffix
+/// masks (blue, green+blue, alpha combinations) still code red before green
+/// before blue whenever a channel is model-coded, keeping cross-channel
+/// feature rows aligned; other masks need the baseline PARTIAL path.
 fn region_has_partial_rgb(modes: &[u8], channels: usize) -> bool {
     channels >= 4
         && modes.iter().any(|&mode| {
@@ -2417,7 +2419,7 @@ fn region_has_partial_rgb(modes: &[u8], channels: usize) -> bool {
                 return false;
             }
             let rgb = region_copied_channels(mode, channels) & 0x07;
-            rgb != 0 && rgb != 0x07
+            !matches!(rgb, 0 | 4 | 6 | 7)
         })
 }
 
@@ -6466,6 +6468,7 @@ fn encode_stream(
         flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
+    model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
@@ -7145,6 +7148,7 @@ fn decode_stream(
         flat_config,
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
+    model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     let region = feature_mask & REGION_COPY_FEATURE != 0;
     let mut modes = None;
     let mut region_phase = (0usize, 0usize);
