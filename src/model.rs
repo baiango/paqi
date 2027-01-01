@@ -15037,6 +15037,37 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     rm_upd_ext_row!(b8, 7);
                 }
             } else {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let _ = (upd_maps, byte_i, do_update);
+                    let err = vsubq_u8(vdupq_n_u8(byte), vld1q_u8(preds8));
+                    let mag = vabsq_s8(vreinterpretq_s8_u8(err));
+                    vst1_u8(dst, vget_low_u8(vreinterpretq_u8_s8(mag)));
+                    let (b0, b1) = load_row_pair!(bases, "256");
+                    let (b2, b3) = load_row_pair!(bases, "272");
+                    let (b4, b5) = load_row_pair!(bases, "288");
+                    let (b6, b7) = load_row_pair!(bases, "304");
+                    macro_rules! rm_upd_plain_row {
+                        ($row:expr, $lane:literal) => {{
+                            let r = vgetq_lane_u8::<$lane>(err) as usize;
+                            let row = std::slice::from_raw_parts_mut(
+                                $row as *mut u16, FLAT_RM_ROW,
+                            );
+                            flat_rm_cdf_add::<false>(row, r + 1);
+                        }};
+                    }
+                    rm_upd_plain_row!(b0, 0);
+                    rm_upd_plain_row!(b1, 1);
+                    rm_upd_plain_row!(b2, 2);
+                    rm_upd_plain_row!(b3, 3);
+                    rm_upd_plain_row!(b4, 4);
+                    rm_upd_plain_row!(b5, 5);
+                    rm_upd_plain_row!(b6, 6);
+                    rm_upd_plain_row!(b7, 7);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
                 #[cfg(target_arch = "x86_64")]
                 let use_avx_plain = !SMALL && self.avx2;
                 #[cfg(not(target_arch = "x86_64"))]
@@ -15065,6 +15096,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                                 flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                         }
                     }
+                }
                 }
             }
             self.flat_rm_bytes = self.flat_rm_bytes.wrapping_add(1);
