@@ -5383,8 +5383,10 @@ fn region_phase_evaluate_modes(
             .iter()
             .any(|&m| m >= 3 && region_copied_channels(m, 4) & 1 != 0);
     let has_full_mode = modes.iter().any(|&m| m > 0 && m < 3);
+    let has_partial_mode = modes.iter().any(|&m| m >= 3);
     let compact_gate_ok = !uses_odd_partial
-        && (alpha_mask == 0x1e || (alpha_mask == 1 && !has_full_mode));
+        && (alpha_mask == 0x1e
+            || (alpha_mask == 1 && (!has_full_mode || has_partial_mode)));
     if !compact_gate_ok {
         let selection_format = region_selection_map_format(&modes, ch);
         let selection_framing = match selection_format {
@@ -9722,6 +9724,47 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x08);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_opaque_mixed_partial_gate_adopts_and_roundtrips() {
+        let (w, h) = (320usize, 320usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let bands = [(0usize, 64usize, 0x07u8), (64, 224, 0x06), (224, 320, 0x04)];
+        for y in 0..h {
+            let ty = y % 16;
+            let tiley = y / 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let tilex = x / 16;
+                let dst = (y * w + x) * 4;
+                for c in 0..3 {
+                    let bi = bands.iter().position(|&(y0, y1, _)| y >= y0 && y < y1).unwrap();
+                    let (_, _, mask) = bands[bi];
+                    let base = (tx * 37 + ty * 53 + c * 71 + bi * 29 + tx * ty * 7) & 0xff;
+                    let val = if mask & (1 << c) != 0 {
+                        base
+                    } else {
+                        (base + tilex * 13 + tiley * 17 + 1) & 0xff
+                    };
+                    samples[dst + c] = val as u16;
+                }
+                samples[dst + 3] = 255;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | (15 + 0x06));
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
