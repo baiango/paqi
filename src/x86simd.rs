@@ -3227,6 +3227,13 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
                 );
                 acc = _mm_add_epi16(acc, urp);
             }
+            if red_or_green && !is_red {
+                let ur3v = _mm_cvtepu8_epi16(_mm_loadl_epi64(ur3 as *const __m128i));
+                acc = _mm_add_epi16(
+                    acc,
+                    _mm_sub_epi16(_mm_max_epu16(urp, ur3v), _mm_min_epu16(urp, ur3v)),
+                );
+            }
             acc
         } else {
             acc
