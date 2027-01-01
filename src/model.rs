@@ -13161,7 +13161,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     macro_rules! pf_slot {
                         ($p:expr, $idx:expr) => {{
-                            if !CACHED && !FUSED {
+                            if !CACHED
+                                && !FUSED
+                                && !(CACHE_RM
+                                    && !SMALL
+                                    && !EXT
+                                    && cfg!(target_arch = "aarch64"))
+                            {
                                 let ptr = ($p as *const u16).add($idx) as *const u32;
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }
@@ -13386,6 +13392,42 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         );
                     }
                 }
+            } else if extra_on {
+                // Fold the extra context into the same seven-lane compact
+                // update instead of running a second single-lane update.
+                unsafe {
+                    let extra = *ptrs.extra.get_unchecked(2);
+                    let idxe = *state.extra_idx.get_unchecked(2) as usize;
+                    #[cfg(target_arch = "x86_64")]
+                    if AVX {
+                        crate::x86simd::compact_update_seven_ptrs(
+                            ptrs.ct.as_ptr(),
+                            extra,
+                            idx,
+                            idxe,
+                            target12,
+                            sched.as_ptr(),
+                        );
+                    } else {
+                        Compact16::update_alt2_seven_ptrs::<CACHED>(
+                            ptrs.ct.as_ptr(),
+                            extra,
+                            idx,
+                            idxe,
+                            target12,
+                            sched,
+                        );
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    Compact16::update_alt2_seven_ptrs::<CACHED>(
+                        ptrs.ct.as_ptr(),
+                        extra,
+                        idx,
+                        idxe,
+                        target12,
+                        sched,
+                    );
+                }
             } else {
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
@@ -13603,16 +13645,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if !SMALL && extra_on && !ext {
-            unsafe {
-                Compact16::update_alt2_one_ptr(
-                    *ptrs.extra.get_unchecked(2),
-                    *state.extra_idx.get_unchecked(2) as usize,
-                    (bit * 4095) as u16,
-                    sched,
-                );
-            }
-        }
         if CACHED && !SMALL {
             if bitpos < 7 {
                 let pb = next_prefix & 255;
@@ -13623,7 +13655,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 unsafe {
                     macro_rules! pf_slot {
                         ($p:expr, $idx:expr) => {{
-                            if !CACHED && !FUSED {
+                            if !CACHED
+                                && !FUSED
+                                && !(CACHE_RM
+                                    && !SMALL
+                                    && !EXT
+                                    && cfg!(target_arch = "aarch64"))
+                            {
                                 let ptr = ($p as *const u16).add($idx) as *const u32;
                                 crate::tables::prefetch_l1_ptr_nomem(ptr);
                             }
@@ -15147,12 +15185,26 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         } else {
             FlatRmCache::zero()
         };
+        // Large generic decode uses the same salt-group cache-line prefetch
+        // scheme as the cached RGB path instead of prefetching every next
+        // prefix slot through the model fields.
+        if cache_rm {
+            let pred_group = 1 + ((self.flat_tile_pred >> 5) as u32);
+            self.prefetch_flat_group::<false, EXTRA, EXT>(pred_group << 5, &ptrs);
+        }
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
         let mut byte = 0u8;
         for _ in 0..8 {
             if !cache_rm {
                 rm_cache = self.load_flat_rm_r0_only();
+            }
+            if cache_rm && bitpos == 3 && prefix >= 8 && prefix < 15 {
+                let group = 1 + (prefix - 8);
+                let pred_group = 1 + ((self.flat_tile_pred >> 5) as u32);
+                if group != pred_group {
+                    self.prefetch_flat_group::<false, EXTRA, EXT>(group << 5, &ptrs);
+                }
             }
             self.bitpos = bitpos;
             let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, AVX, true>(
