@@ -7,8 +7,8 @@ result with a binary arithmetic coder.
 
 **Discussion:** [PAQI Lossless 32-bit RGBA compressor on encode.su](https://encode.su/threads/4648-PAQI-Lossless-32-bit-RGBA-compressor)
 
-* Strong ratios: typically **35–55 % smaller than PNG** on photographs, and
-  several times smaller on screenshots / UI graphics.
+* Focused on **screenshots, UI graphics, and other synthetic content**, where
+  it is typically several times smaller than PNG.
 * **Flat-top5 default profile:** 21 context models and five byte predictors
   feed width-specialized logistic mixers, with compact 16-bit counters,
   adaptive residual/CDF banks, and a causal per-tile linear predictor. Two
@@ -51,25 +51,25 @@ cargo build --release --no-default-features --features encoder --bin paqi-encode
 cargo build --release --no-default-features --features decoder --bin paqi-decode
 
 # combined CLI: compress (the .paq file is self-describing)
-./target/release/paqi compress photo.png -o photo.paq --compare-png --verify
-./target/release/paqi decompress photo.paq -o photo.out.png
+./target/release/paqi compress screenshot.png -o screenshot.paq --compare-png --verify
+./target/release/paqi decompress screenshot.paq -o screenshot.out.png
 
 # standalone separate encoder and decoder
-./target/release/paqi-encode photo.png -o photo.paq
-./target/release/paqi-decode photo.paq -o photo.out.png
+./target/release/paqi-encode screenshot.png -o screenshot.paq
+./target/release/paqi-decode screenshot.paq -o screenshot.out.png
 
 # JPEG: lossless DCT-coefficient transcode by default
-./target/release/paqi compress photo.jpg -o photo.paq
-./target/release/paqi decompress photo.paq -o photo.out.jpg   # byte-identical
+./target/release/paqi compress input.jpg -o input.paq
+./target/release/paqi decompress input.paq -o input.out.jpg   # byte-identical
 
 # force the 2D pixel model for a JPEG instead
-./target/release/paqi compress photo.jpg -o photo.paq --pixels
+./target/release/paqi compress input.jpg -o input.paq --pixels
 
 # flat-top5 is the default image profile
 ./target/release/paqi compress flat_render.png -o flat_render.paq --verify
 
 # inspect a file
-./target/release/paqi info photo.paq
+./target/release/paqi info screenshot.paq
 
 # AV2/AVM OBU profile: transcode an unmodified avmenc OBU and verify via patched dav2d
 ./target/release/paqi compress stream.obu --config av2 \
@@ -502,7 +502,8 @@ cargo run --release --example jpeg_test -- tests/data/photo_420.jpg
 * Very small images are dominated by the fixed 47-byte header and table
   initialisation.
 * Like every compressor it cannot beat PNG on absolutely every input, but it
-  is consistently far ahead on photographs and graphics.
+  is consistently far ahead on screenshots, UI graphics, and other synthetic
+  content.
 
 ## Licence
 
