@@ -142,9 +142,18 @@ fn squash_at(tbl: &'static [i16; 4096], x: i32) -> i32 {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn sat12(x: i32) -> i32 {
-    use std::arch::aarch64::*;
-    let narrowed = vshr_n_s32::<20>(vqshl_n_s32::<20>(vdup_n_s32(x)));
-    vget_lane_s32::<0>(narrowed)
+    let mut y = x;
+    core::arch::asm!(
+        "cmp {y:w}, #2047",
+        "csel {y:w}, {y:w}, {hi:w}, lt",
+        "cmn {y:w}, #2048",
+        "csel {y:w}, {y:w}, {lo:w}, gt",
+        y = inout(reg) y,
+        lo = in(reg) -2048i32,
+        hi = in(reg) 2047i32,
+        options(pure, nomem, nostack)
+    );
+    y
 }
 
 #[cfg(target_arch = "aarch64")]
