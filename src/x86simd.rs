@@ -3154,6 +3154,13 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
                     acc,
                     _mm_sub_epi16(_mm_max_epu16(ulp, urp), _mm_min_epu16(ulp, urp)),
                 );
+                acc = _mm_add_epi16(
+                    acc,
+                    _mm_and_si128(
+                        _mm_add_epi16(_mm_min_epu16(l, u), _mm_min_epu16(ulp, urp)),
+                        _mm_set1_epi16(255),
+                    ),
+                );
             }
             acc
         } else {
