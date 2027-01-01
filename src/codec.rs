@@ -7254,6 +7254,9 @@ fn encode_rgba_region_stream(
                     }
                     model.bypass_byte(rec);
                 } else {
+                    #[cfg(target_arch = "aarch64")]
+                    model.encode_generic_byte(enc, byte);
+                    #[cfg(not(target_arch = "aarch64"))]
                     for k in 0..8 {
                         let bit = ((byte >> (7 - k)) & 1) as u32;
                         let p = model.predict() as u32;
@@ -7305,6 +7308,9 @@ fn encode_non_rgb_stream(
                     }
                     model.bypass_byte(rec);
                 } else {
+                    #[cfg(target_arch = "aarch64")]
+                    model.encode_generic_byte(enc, byte);
+                    #[cfg(not(target_arch = "aarch64"))]
                     for k in 0..8 {
                         let bit = ((byte >> (7 - k)) & 1) as u32;
                         let p = model.predict() as u32;
