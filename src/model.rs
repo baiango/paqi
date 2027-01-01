@@ -14989,7 +14989,30 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 Mixer::update_three_n24_large_shift_cached_a(
                     &mut mix_cache.pa, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
                 );
-                #[cfg(not(target_arch = "aarch64"))]
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let p1 = self.m1_row;
+                    if AVX {
+                        unsafe {
+                            crate::x86simd::mixer_update_three_n24_large_shift_raw(
+                                p1,
+                                p2,
+                                p3,
+                                pr_a,
+                                pr_b,
+                                pr_c,
+                                bit,
+                                view.as_ptr(),
+                                s2,
+                            );
+                        }
+                    } else {
+                        Mixer::update_three_n24_large_shift_raw(
+                            p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+                        );
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 {
                     let p1 = self.m1_row;
                     Mixer::update_three_n24_large_shift_raw(
