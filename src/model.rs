@@ -4410,6 +4410,9 @@ pub struct Model<
     tile14_ring_nz: Vec<u8>,
     tile14_nz_rows: Vec<u8>,
     tile14_track_nz: bool,
+    // Large non-EXT RM wrap values (row[0] + row[256]) cached at byte start
+    // on x86 for the generic AVX2 RM prediction path.
+    flat_rm_wrap: [u32; 16],
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -4697,6 +4700,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_ring_nz: Vec::new(),
             tile14_nz_rows: Vec::new(),
             tile14_track_nz: false,
+            flat_rm_wrap: [0; 16],
             tile14_cur_t: 0,
             tile14_cur_slot: 0,
             tile14_cur_nf: 0,
@@ -6032,6 +6036,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
+                #[cfg(target_arch = "x86_64")]
+                let wraps_p = self.flat_rm_wrap.as_mut_ptr();
                 macro_rules! rm_setup {
                     ($new:expr, $a:expr) => {{
                         let (r, m, p) = rm_calc!($new, $a);
@@ -6040,6 +6046,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         *preds_p.add($new) = p;
                         if !SMALL {
                             *preds8_p.add($a) = p as u8;
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                *wraps_p.add($new) = m;
+                            }
                         }
                     }};
                 }
@@ -9800,8 +9810,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         tbl.as_ptr(),
                                     );
                                 }
+                            } else if !FUSED && !CACHED && !EXT {
+                                crate::x86simd::rm_predict_large_wrap(
+                                    rows,
+                                    self.flat_rm_preds8.as_ptr(),
+                                    self.flat_rm_wrap.as_ptr(),
+                                    mass_ptr,
+                                    upper_ptr,
+                                    mid,
+                                    half,
+                                    self.inputs.as_mut_ptr(),
+                                    tbl.as_ptr(),
+                                );
                             } else {
-                                crate::x86simd::rm_predict_large::<EXT>(
+                                crate::x86simd::rm_predict_large_row_wrap::<EXT>(
                                     rows,
                                     self.flat_rm_preds8.as_ptr(),
                                     mass_ptr,
@@ -9823,8 +9845,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 self.inputs.as_mut_ptr(),
                                 tbl.as_ptr(),
                             );
+                        } else if !FUSED && !CACHED && !EXT {
+                            crate::x86simd::rm_predict_large_wrap(
+                                rows,
+                                self.flat_rm_preds8.as_ptr(),
+                                self.flat_rm_wrap.as_ptr(),
+                                mass_ptr,
+                                upper_ptr,
+                                mid,
+                                half,
+                                self.inputs.as_mut_ptr(),
+                                tbl.as_ptr(),
+                            );
                         } else {
-                            crate::x86simd::rm_predict_large::<EXT>(
+                            crate::x86simd::rm_predict_large_row_wrap::<EXT>(
                                 rows,
                                 self.flat_rm_preds8.as_ptr(),
                                 mass_ptr,

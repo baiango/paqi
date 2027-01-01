@@ -1990,7 +1990,45 @@ pub(crate) unsafe fn rm_predict_small(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn rm_predict_large<const EXT: bool>(
+pub(crate) unsafe fn rm_predict_large_wrap(
+    rows: *const usize,
+    preds: *const u8,
+    wraps: *const u32,
+    mass: *mut u32,
+    upper_out: *mut u16,
+    mid: i32,
+    half: usize,
+    inputs: *mut i32,
+    stretch: *const i16,
+) {
+    let half = half as u32;
+    let mut up = [0u32; 8];
+    for a in 0..8usize {
+        let start = ((mid - *preds.add(a) as i32) as u32) & 255;
+        let row = *rows.add(a) as *const u16;
+        let end = start + half;
+        let s = *row.add(start as usize) as u32;
+        let e = *row.add((end & 255) as usize) as u32;
+        let wrap = *wraps.add(a);
+        let end_mask = 0u32.wrapping_sub(end >> 8);
+        up[a] = s.wrapping_sub(e).wrapping_add(wrap & end_mask) & 0xffff;
+    }
+    for a in 0..8usize {
+        *upper_out.add(a) = up[a] as u16;
+    }
+    let uvec = _mm256_setr_epi32(
+        up[0] as i32, up[1] as i32, up[2] as i32, up[3] as i32,
+        up[4] as i32, up[5] as i32, up[6] as i32, up[7] as i32,
+    );
+    let mvec = _mm256_loadu_si256(mass as *const __m256i);
+    let p = rm_pval_vec(uvec, mvec);
+    rm_emit_large_pvals(p, inputs, stretch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_predict_large_row_wrap<const EXT: bool>(
     rows: *const usize,
     preds: *const u8,
     mass: *mut u32,
@@ -2000,6 +2038,7 @@ pub(crate) unsafe fn rm_predict_large<const EXT: bool>(
     inputs: *mut i32,
     stretch: *const i16,
 ) {
+    let half = half as u32;
     let mut up = [0u32; 8];
     for a in 0..8usize {
         let (row_idx, pred) = if EXT && a == 6 {
@@ -2009,13 +2048,13 @@ pub(crate) unsafe fn rm_predict_large<const EXT: bool>(
         } else {
             (a, a)
         };
-        let start = ((mid - *preds.add(pred) as i32) as usize) & 255;
+        let start = ((mid - *preds.add(pred) as i32) as u32) & 255;
         let row = *rows.add(row_idx) as *const u16;
         let end = start + half;
-        let s = *row.add(start) as u32;
-        let e = *row.add(end & 255) as u32;
+        let s = *row.add(start as usize) as u32;
+        let e = *row.add((end & 255) as usize) as u32;
         let wrap = (*row as u32).wrapping_add(*row.add(256) as u32);
-        let end_mask = 0u32.wrapping_sub((end >> 8) as u32);
+        let end_mask = 0u32.wrapping_sub(end >> 8);
         up[a] = s.wrapping_sub(e).wrapping_add(wrap & end_mask) & 0xffff;
     }
     for a in 0..8usize {
@@ -2236,6 +2275,10 @@ mod rm_tests {
         let mass0: [u32; 16] = [
             50000, 49152, 40000, 100, 33333, 60000, 700, 800, 900, 1000, 1100, 0, 0, 0, 0, 0,
         ];
+        let mut wrap_plain = [0u32; 16];
+        for a in 0..8usize {
+            wrap_plain[a] = rows[a][0].wrapping_add(rows[a][256]) as u32;
+        }
         let preds_i32: [i32; 16] =
             [12, 45, 78, 90, 123, 200, 0, 250, 33, 44, 55, 0, 0, 0, 0, 0];
         let preds8: [u8; 16] =
@@ -2270,7 +2313,7 @@ mod rm_tests {
                 let mut upper_l = [0u16; 16];
                 let mut inputs_l = [0i32; 20];
                 unsafe {
-                    rm_predict_large::<true>(
+                    rm_predict_large_row_wrap::<true>(
                         ptrs.as_ptr(),
                         preds8.as_ptr(),
                         mass_l.as_mut_ptr(),
@@ -2309,9 +2352,10 @@ mod rm_tests {
                 let mut upper_n = [0u16; 16];
                 let mut inputs_n = [0i32; 20];
                 unsafe {
-                    rm_predict_large::<false>(
+                    rm_predict_large_wrap(
                         ptrs.as_ptr(),
                         preds8.as_ptr(),
+                        wrap_plain.as_ptr(),
                         mass_n.as_mut_ptr(),
                         upper_n.as_mut_ptr(),
                         mid,
@@ -2346,6 +2390,31 @@ mod rm_tests {
                 );
                 assert_eq!(inputs_n[15], 0);
                 assert_eq!(inputs_n[17], 0);
+                let mut mass_r = mass0;
+                let mut upper_r = [0u16; 16];
+                let mut inputs_r = [0i32; 20];
+                unsafe {
+                    rm_predict_large_row_wrap::<false>(
+                        ptrs.as_ptr(),
+                        preds8.as_ptr(),
+                        mass_r.as_mut_ptr(),
+                        upper_r.as_mut_ptr(),
+                        mid,
+                        half,
+                        inputs_r.as_mut_ptr(),
+                        stretch.as_ptr(),
+                    );
+                }
+                assert_eq!(&upper_r[..8], &upper_n[..8]);
+                for a in 0..5 {
+                    assert_eq!(
+                        inputs_r[9 + a],
+                        stretch[pval_scalar(up_n[a], mass0[a])] as i32
+                    );
+                }
+                assert_eq!(inputs_r[6], stretch[pval_scalar(up_n[5], mass0[5])] as i32);
+                assert_eq!(inputs_r[14], stretch[pval_scalar(up_n[7], mass0[7])] as i32);
+                assert_eq!(inputs_r[16], stretch[pval_scalar(up_n[6], mass0[6])] as i32);
                 for bit in [0u32, 1] {
                     for n in [6usize, 8, 11] {
                         let upper = [100u16, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100];
