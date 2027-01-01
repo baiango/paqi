@@ -2912,11 +2912,41 @@ fn region_partial_mask(
             }
         }
     }
-    // The model advances its source cache and residual histories in channel
-    // order. Keep the legacy RGB-copy/alpha-coded mask 0x07, and for partial
-    // copies allow only suffix masks so every model-coded sample still belongs
-    // to the normal channel prefix: alpha, B+alpha, G+B+alpha on alpha
-    // streams; B or G+B on implicit-opaque streams where alpha is bypassed.
+    if partial_kind == 4 {
+        // Previous suffix-only mask policy, retained as a conservative
+        // candidate alongside the extended even-mask policy.
+        if eq == 0x07 {
+            return 0x07;
+        }
+        if !include_alpha {
+            let mut safe = 0u8;
+            if eq & 4 != 0 {
+                safe = 4;
+                if eq & 2 != 0 {
+                    safe |= 2;
+                }
+            }
+            return safe;
+        }
+        let mut safe = 0u8;
+        if eq & 8 != 0 {
+            safe = 8;
+            if eq & 4 != 0 {
+                safe |= 4;
+                if eq & 2 != 0 {
+                    safe |= 2;
+                }
+            }
+        }
+        if safe == 0x08 {
+            return unsafe { region_alpha_only_mask(samples, off, src, row_stride) };
+        }
+        return safe;
+    }
+    // Keep the legacy RGB-copy/alpha-coded mask 0x07. All even channel masks
+    // keep channel 0 in the normal coded prefix; skipped middle RGB channels
+    // use the partial-RGB model path, and alpha-only copies keep the tile
+    // variation filter. Odd masks (channel 0 copied) remain restricted.
     if eq == 0x07 {
         return 0x07;
     }
@@ -2930,20 +2960,22 @@ fn region_partial_mask(
         }
         return safe;
     }
-    let mut safe = 0u8;
-    if eq & 8 != 0 {
-        safe = 8;
-        if eq & 4 != 0 {
-            safe |= 4;
-            if eq & 2 != 0 {
-                safe |= 2;
-            }
+    if eq & 1 != 0 {
+        eq &= !1;
+        if eq == 0 {
+            return 0;
         }
     }
-    if safe == 0x08 {
+    if eq == 0x08 {
         return unsafe { region_alpha_only_mask(samples, off, src, row_stride) };
     }
-    safe
+    // Without the alpha lane, only the established blue/green+blue suffix
+    // masks (and mask 0x07 above) are adopted; other non-alpha subsets can
+    // disrupt the remaining channel coding more than they save.
+    if eq & 8 == 0 {
+        return 0;
+    }
+    eq
 }
 
 #[cfg(feature = "encoder")]
@@ -5182,15 +5214,36 @@ fn region_phase_partial(
         }
     }
     let modes_all = build_region_copy_map(img, ox, oy, alpha_mask, 3, Some(base));
+    let has_extended_mask = modes_all.iter().any(|&m| {
+        m >= 3
+            && !matches!(
+                region_copied_channels(m, 4),
+                0x07 | 0x08 | 0x0c | 0x0e
+            )
+    });
     if modes_all.iter().any(|&m| m >= 3) && modes_all != tried_modes {
         consider(region_phase_evaluate(
             img,
             ox,
             oy,
             alpha_mask,
-            modes_all,
+            modes_all.clone(),
             false,
         ));
+    }
+    if alpha_mask == 0x1e && has_extended_mask {
+        let modes_suffix =
+            build_region_copy_map(img, ox, oy, alpha_mask, 4, Some(base));
+        if modes_suffix.iter().any(|&m| m >= 3) && modes_suffix != tried_modes {
+            consider(region_phase_evaluate(
+                img,
+                ox,
+                oy,
+                alpha_mask,
+                modes_suffix,
+                false,
+            ));
+        }
     }
     best
 }
@@ -5553,11 +5606,51 @@ enum RegionMapFormat {
     FixedPair(u8, u8),
     /// Three safe suffix partial masks mixed with legacy full-copy tiles.
     FixedTriple(u8, u8, u8),
+    /// Arbitrary palette of safe partial masks selected by a 7-bit mask.
+    FixedPalette(u8),
 }
 
 const REGION_SUFFIX_TRIPLE: (u8, u8, u8) = (0x08, 0x0c, 0x0e);
 
-const REGION_PAIR_MASKS: [(u8, u8); 15] = [
+const REGION_PALETTE_MASKS: [u8; 7] = [0x04, 0x06, 0x07, 0x08, 0x0a, 0x0c, 0x0e];
+
+fn region_palette_mask_list(bits: u8) -> ([u8; 7], usize) {
+    let mut out = [0u8; 7];
+    let mut count = 0usize;
+    for (i, &mask) in REGION_PALETTE_MASKS.iter().enumerate() {
+        if bits & (1 << i) != 0 {
+            out[count] = mask;
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
+#[inline(always)]
+fn region_palette_tree_ctx(
+    modes: &[u8],
+    cols: usize,
+    ty: usize,
+    tx: usize,
+    dir: usize,
+    palette: &[u8; 7],
+    k: usize,
+) -> usize {
+    let i = ty * cols + tx;
+    let idx = |m: u8| -> usize {
+        if m < 3 {
+            7
+        } else {
+            let cm = region_copied_channels(m, 4);
+            palette[..k].iter().position(|&x| x == cm).unwrap_or(7)
+        }
+    };
+    let left = if tx > 0 { idx(modes[i - 1]) } else { 7 };
+    let up = if ty > 0 { idx(modes[i - cols]) } else { 7 };
+    dir | (left << 1) | (up << 4)
+}
+
+const REGION_PAIR_MASKS: [(u8, u8); 21] = [
     (0x04, 0x06),
     (0x04, 0x07),
     (0x04, 0x08),
@@ -5573,7 +5666,21 @@ const REGION_PAIR_MASKS: [(u8, u8); 15] = [
     (0x08, 0x0c),
     (0x08, 0x0e),
     (0x0c, 0x0e),
+    (0x04, 0x0a),
+    (0x06, 0x0a),
+    (0x07, 0x0a),
+    (0x08, 0x0a),
+    (0x0a, 0x0c),
+    (0x0a, 0x0e),
 ];
+
+fn region_pair_code(idx: u8) -> u8 {
+    if idx < 15 {
+        32 + idx
+    } else {
+        64 + (idx - 15)
+    }
+}
 
 #[cfg(feature = "encoder")]
 fn region_pair_index(a: u8, b: u8) -> Option<u8> {
@@ -5587,10 +5694,12 @@ fn region_pair_index(a: u8, b: u8) -> Option<u8> {
 
 #[cfg(feature = "encoder")]
 fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
-    let mut masks = [0u8; 4];
+    let mut masks = [0u8; 16];
     let mut nmasks = 0usize;
     let mut has_full = false;
     let mut has_partial = false;
+    let mut palette_bits = 0u8;
+    let mut palette_ok = true;
     for &m in modes {
         if m == 0 {
             continue;
@@ -5602,12 +5711,13 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
         has_partial = true;
         let cm = region_copied_channels(m, channels);
         if !masks[..nmasks].contains(&cm) {
-            if nmasks == masks.len() {
-                nmasks += 1;
-                break;
-            }
             masks[nmasks] = cm;
             nmasks += 1;
+        }
+        if let Some(idx) = REGION_PALETTE_MASKS.iter().position(|&x| x == cm) {
+            palette_bits |= 1 << idx;
+        } else {
+            palette_ok = false;
         }
     }
     if !has_partial {
@@ -5641,6 +5751,9 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
                 REGION_SUFFIX_TRIPLE.2,
             );
         }
+    }
+    if palette_ok && palette_bits.count_ones() >= 2 {
+        return RegionMapFormat::FixedPalette(palette_bits);
     }
     RegionMapFormat::General
 }
@@ -5816,6 +5929,70 @@ fn encode_region_map_fixed_triple(
                         let p = is_b_ctrs[qctx].p();
                         enc.encode(is_b, p);
                         is_b_ctrs[qctx].observe(is_b);
+                    }
+                }
+            }
+        }
+    }
+    enc.finish()
+}
+
+#[cfg(feature = "encoder")]
+fn encode_region_map_fixed_palette(
+    modes: &[u8],
+    cols: usize,
+    rows: usize,
+    bits: u8,
+) -> Vec<u8> {
+    let (palette, k) = region_palette_mask_list(bits);
+    let levels = if k <= 2 {
+        1usize
+    } else if k <= 4 {
+        2usize
+    } else {
+        3usize
+    };
+    let mut enc = Encoder::with_capacity(modes.len() / 3 + 16);
+    let mut copy_ctrs = [BinCounter::new(); 144];
+    let mut dir_ctrs = [BinCounter::new(); 36];
+    let mut part_ctrs = [BinCounter::new(); 16];
+    let mut tree_ctrs = vec![BinCounter::new(); 1024];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let i = ty * cols + tx;
+            let mode = modes[i];
+            let dir = if mode == 0 { 0 } else { region_mode_dir(mode) as usize };
+            let (cctx, dctx, pctx) =
+                region_partial_ctxs(modes, cols, ty, tx, dir);
+            let bit = (mode != 0) as u32;
+            let p = copy_ctrs[cctx].p();
+            enc.encode(bit, p);
+            copy_ctrs[cctx].observe(bit);
+            if bit != 0 {
+                let dbit = dir as u32;
+                let p = dir_ctrs[dctx].p();
+                enc.encode(dbit, p);
+                dir_ctrs[dctx].observe(dbit);
+                let partial = (mode >= 3) as u32;
+                let p = part_ctrs[pctx].p();
+                enc.encode(partial, p);
+                part_ctrs[pctx].observe(partial);
+                if partial != 0 {
+                    let mask = region_copied_channels(mode, 4);
+                    let idx = palette[..k]
+                        .iter()
+                        .position(|&x| x == mask)
+                        .unwrap_or(0);
+                    let tctx =
+                        region_palette_tree_ctx(modes, cols, ty, tx, dir, &palette, k);
+                    let base = tctx * 8;
+                    let mut node = 1usize;
+                    for shift in (0..levels).rev() {
+                        let b = ((idx >> shift) & 1) as u32;
+                        let p = tree_ctrs[base + node].p();
+                        enc.encode(b, p);
+                        tree_ctrs[base + node].observe(b);
+                        node = node * 2 + b as usize;
                     }
                 }
             }
@@ -6252,6 +6429,9 @@ fn encode_region_map_with_format(
         RegionMapFormat::FixedTriple(a, b, c) => {
             encode_region_map_fixed_triple(modes, cols, rows, (a, b, c))
         }
+        RegionMapFormat::FixedPalette(bits) => {
+            encode_region_map_fixed_palette(modes, cols, rows, bits)
+        }
     }
 }
 
@@ -6311,6 +6491,79 @@ fn decode_region_map_fixed_triple(
                         }
                     };
                     region_partial_mode(mask, dbit as u8)
+                } else if dbit == 0 {
+                    1
+                } else {
+                    2
+                };
+                let idir = region_mode_dir(mode);
+                if idir == 0 && ty == 0 {
+                    return Err("invalid region copy-up on first tile row".into());
+                }
+                if idir == 1 && tx == 0 {
+                    return Err("invalid region copy-left on first tile column".into());
+                }
+                modes[i] = mode;
+            }
+        }
+    }
+    Ok(modes)
+}
+
+#[cfg(feature = "decoder")]
+fn decode_region_map_fixed_palette(
+    data: &[u8],
+    cols: usize,
+    rows: usize,
+    bits: u8,
+) -> Result<Vec<u8>, String> {
+    let (palette, k) = region_palette_mask_list(bits);
+    if k < 2 || bits & !0x7f != 0 {
+        return Err("invalid fixed-palette region masks".into());
+    }
+    let levels = if k <= 2 {
+        1usize
+    } else if k <= 4 {
+        2usize
+    } else {
+        3usize
+    };
+    let mut dec = Decoder::new(data);
+    let mut copy_ctrs = [BinCounter::new(); 144];
+    let mut dir_ctrs = [BinCounter::new(); 36];
+    let mut part_ctrs = [BinCounter::new(); 16];
+    let mut tree_ctrs = vec![BinCounter::new(); 1024];
+    let mut modes = vec![0u8; cols * rows];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let i = ty * cols + tx;
+            let (cctx, dctx, _) = region_partial_ctxs(&modes, cols, ty, tx, 0);
+            let bit = dec.decode(copy_ctrs[cctx].p());
+            copy_ctrs[cctx].observe(bit);
+            if bit != 0 {
+                let dbit = dec.decode(dir_ctrs[dctx].p());
+                dir_ctrs[dctx].observe(dbit);
+                let dir = dbit as usize;
+                let (_, _, pctx) =
+                    region_partial_ctxs(&modes, cols, ty, tx, dir);
+                let partial = dec.decode(part_ctrs[pctx].p());
+                part_ctrs[pctx].observe(partial);
+                let mode = if partial != 0 {
+                    let tctx =
+                        region_palette_tree_ctx(&modes, cols, ty, tx, dir, &palette, k);
+                    let base = tctx * 8;
+                    let mut node = 1usize;
+                    let mut idx = 0usize;
+                    for _ in 0..levels {
+                        let b = dec.decode(tree_ctrs[base + node].p());
+                        tree_ctrs[base + node].observe(b);
+                        idx = (idx << 1) | b as usize;
+                        node = node * 2 + b as usize;
+                    }
+                    if idx >= k {
+                        return Err("invalid region palette index".into());
+                    }
+                    region_partial_mode(palette[idx], dbit as u8)
                 } else if dbit == 0 {
                     1
                 } else {
@@ -6437,6 +6690,9 @@ fn decode_region_map_with_format(
         }
         RegionMapFormat::FixedTriple(a, b, c) => {
             decode_region_map_fixed_triple(data, cols, rows, (a, b, c))
+        }
+        RegionMapFormat::FixedPalette(bits) => {
+            decode_region_map_fixed_palette(data, cols, rows, bits)
         }
     }
 }
@@ -7162,13 +7418,19 @@ fn encode_stream(
                 out.push(0);
                 out.push((rox as u8) | ((roy as u8) << 4));
                 let idx = region_pair_index(a, b).unwrap_or(0);
-                out.push(32 + idx);
+                out.push(region_pair_code(idx));
             }
             RegionMapFormat::FixedTriple(_, _, _) => {
                 out.push(0);
                 out.push(0);
                 out.push((rox as u8) | ((roy as u8) << 4));
                 out.push(48);
+            }
+            RegionMapFormat::FixedPalette(bits) => {
+                out.push(0);
+                out.push(0);
+                out.push((rox as u8) | ((roy as u8) << 4));
+                out.push(128 + bits);
             }
         }
         let mut v = map.len() as u32;
@@ -7686,12 +7948,22 @@ fn decode_stream(
                 } else if (32..=46).contains(&mask_code) {
                     let (a, b) = REGION_PAIR_MASKS[(mask_code - 32) as usize];
                     RegionMapFormat::FixedPair(a, b)
+                } else if (64..=69).contains(&mask_code) {
+                    let idx = 15 + (mask_code - 64) as usize;
+                    let (a, b) = REGION_PAIR_MASKS[idx];
+                    RegionMapFormat::FixedPair(a, b)
                 } else if mask_code == 48 {
                     RegionMapFormat::FixedTriple(
                         REGION_SUFFIX_TRIPLE.0,
                         REGION_SUFFIX_TRIPLE.1,
                         REGION_SUFFIX_TRIPLE.2,
                     )
+                } else if mask_code >= 128 {
+                    let bits = mask_code - 128;
+                    if bits.count_ones() < 2 {
+                        return Err("invalid fixed-palette region map submode".into());
+                    }
+                    RegionMapFormat::FixedPalette(bits)
                 } else {
                     return Err("invalid extended region map submode".into());
                 };
@@ -8994,6 +9266,26 @@ mod tests {
             decode_region_map_with_format(&map, cols, rows, format).unwrap(),
             reversed
         );
+        let mut palette = vec![0u8; cols * rows];
+        for ty in 1..rows {
+            for tx in 1..cols {
+                let dir = ((tx + ty) & 1) as u8;
+                palette[ty * cols + tx] = match (tx + ty) % 5 {
+                    0 => 1,
+                    1 => region_partial_mode(0x08, dir),
+                    2 => region_partial_mode(0x0a, dir),
+                    3 => region_partial_mode(0x0c, dir),
+                    _ => region_partial_mode(0x0e, dir),
+                };
+            }
+        }
+        let format = region_map_format(&palette, 4);
+        assert_eq!(format, RegionMapFormat::FixedPalette(120));
+        let map = encode_region_map_with_format(&palette, cols, rows, format);
+        assert_eq!(
+            decode_region_map_with_format(&map, cols, rows, format).unwrap(),
+            palette
+        );
         let mut triple = vec![0u8; cols * rows];
         for ty in 1..rows {
             for tx in 1..cols {
@@ -9090,6 +9382,12 @@ mod tests {
                             },
                             b3,
                         ),
+                        4 => (
+                            (b0 + tilex as i32 * 13 + tiley as i32 * 19) & 255,
+                            b1,
+                            (b2 + tilex as i32 * 23 + tiley as i32 * 13) & 255,
+                            b3,
+                        ),
                         _ => (
                             if y < half {
                                 (b0 + tilex as i32 * 13 + tiley as i32 * 19) & 255
@@ -9120,7 +9418,9 @@ mod tests {
                 samples,
             }
         };
-        for (kind, expected_code) in [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48), (3, 32)] {
+        for (kind, expected_code) in
+            [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48), (3, 32), (4, 10)]
+        {
             let img = make(kind);
             let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
             let header = read_header(&coded).unwrap();
