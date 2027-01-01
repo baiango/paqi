@@ -8141,7 +8141,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         if c == 1 {
                             let ur3 = vld1_u8(up_right3);
-                            acc = vaddq_u16(acc, vmovl_u8(vabd_u8(ur, ur3)));
+                            let act4 = vmax_u8(vmax_u8(l, u), vmax_u8(ul, ur));
+                            let term = vand_u8(
+                                vabd_u8(ur, ur3),
+                                vcgt_u8(vdup_n_u8(16), act4),
+                            );
+                            acc = vaddq_u16(acc, vmovl_u8(term));
                         }
                     }
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
@@ -8209,7 +8214,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     0
                                 }
                                 + if !SMALL && c == 0 { uv.abs_diff(urv) + urv } else { 0 }
-                                + if !SMALL && c == 1 { urv.abs_diff(ur3v) } else { 0 }
+                                + if !SMALL && c == 1 && lv.max(uv).max(ulv).max(urv) < 16 {
+                                    urv.abs_diff(ur3v)
+                                } else {
+                                    0
+                                }
                         };
                         let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                         let e = (acc >> 3).min(255) as u8;
@@ -8251,7 +8260,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 0
                             }
                             + if !SMALL && c == 0 { uv.abs_diff(urv) + urv } else { 0 }
-                            + if !SMALL && c == 1 { urv.abs_diff(ur3v) } else { 0 }
+                            + if !SMALL && c == 1 && lv.max(uv).max(ulv).max(urv) < 16 {
+                                urv.abs_diff(ur3v)
+                            } else {
+                                0
+                            }
                     };
                     let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
                     let e = (acc >> 3).min(255) as u8;
