@@ -1681,10 +1681,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
 }
 
-/// Sample every eighth pixel and return the per-lane median-residual
-/// entropy (bits per sampled pixel) in transformed image lane order.
+/// Sample every eighth pixel and return per-lane median-residual entropy
+/// (bits per sampled pixel), per-lane zero-residual fractions, and the
+/// overall zero-residual fraction in transformed image lane order.
 #[cfg(feature = "encoder")]
-fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], f64)> {
+fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> {
     if img.channels != 3 || img.bits != 8 {
         return None;
     }
@@ -1732,14 +1733,20 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], f64)> {
         }
         (total * libm::log2(total) - sum) / total
     };
+    let zeros = [
+        hist[0][0] as f64 / n as f64,
+        hist[1][0] as f64 / n as f64,
+        hist[2][0] as f64 / n as f64,
+    ];
     let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
-    Some(([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])], zero))
+    Some(([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])], zeros, zero))
 }
 
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for non-flat images,
-/// select the tuned blue refit cadence and 12-iteration small solver menu;
-/// larger images keep the sampled-residual BGR schedule classifier.
+/// select per-lane refit cadence and solver iteration menu codes from lane
+/// residual entropy/zero statistics; larger images keep the sampled-residual
+/// BGR schedule classifier.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -1749,12 +1756,24 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
     if img.samples.len() < 2_000_000 {
         if img.samples.len() >= 262_144 {
             cfg.wide_tables = true;
-            if let Some((h, zero)) = sampled_lane_entropies(work) {
+            if let Some((h, zeros, zero)) = sampled_lane_entropies(work) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
                 if mean >= 1.0 {
                     if mean >= 2.5 && zero < 0.42 {
                         cfg.cadence = [1, 1, 1];
-                        cfg.solver_iters = [4, 4, 4];
+                        cfg.solver_iters = [
+                            if h[0] >= 2.9 && h[0] < 5.5 && zeros[0] >= 0.24 {
+                                5
+                            } else {
+                                4
+                            },
+                            if h[1] >= 2.7 && h[1] < 3.6 { 5 } else { 4 },
+                            if zeros[2] >= 0.185 && zeros[2] < 0.30 {
+                                5
+                            } else {
+                                4
+                            },
+                        ];
                     } else {
                         cfg.cadence = [0, 0, 3];
                         cfg.solver_iters = [2, 2, 2];
