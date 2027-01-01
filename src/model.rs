@@ -4891,9 +4891,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         // bytes. A row's channel residue (cq) is fixed, so it can receive at
         // most ceil(H / channels) updates per cycle. After a halve its mass is
         // at most 32767, so cap H at 32768 * channels to keep mass <= 65535.
-        self.flat_rm_half = self
-            .flat_rm_half
-            .min(32768u32.saturating_mul(channels.max(1) as u32));
+        let row_cap = if !self.small28 && channels != 3 {
+            // Generic non-RGB large streams can route all channels to the
+            // same RM row; halve before a single row can reach u16 saturation.
+            32768u32
+        } else {
+            32768u32.saturating_mul(channels.max(1) as u32)
+        };
+        self.flat_rm_half = self.flat_rm_half.min(row_cap);
         self.use_ext = !self.small28 && channels == 3;
         if self.raw_prev.len() != width {
             self.raw_prev.resize(width, 0);
@@ -5940,7 +5945,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     *bases_p.add(32 + $new) = r;
                     *masses_p.add($new) = m;
                     *preds_p.add($new) = p;
-                    if SMALL && $store8 {
+                    if $store8 {
                         *preds8_p.add($a) = p as u8;
                     }
                 }};
@@ -7674,10 +7679,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(raw_gul - raw_gl)); *fp.add(11) = v as i8; }
                             { let v = (flat_s(raw_gur - raw_gl)); *fp.add(12) = v as i8; }
                             { let v = (flat_s(raw_guu - raw_gl)); *fp.add(13) = v as i8; }
-                            let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
-                            let c2u = ((((sc.u >> 16) & 255) - ((sc.u >> 8) & 255)) as i32) & 255;
-                            let c2ul = ((((sc.ul >> 16) & 255) - ((sc.ul >> 8) & 255)) as i32) & 255;
-                            let c2ur = ((((sc.ur >> 16) & 255) - ((sc.ur >> 8) & 255)) as i32) & 255;
+                            let c2l = ((((sc.l >> 16) & 255).wrapping_sub((sc.l >> 8) & 255)) as i32) & 255;
+                            let c2u = ((((sc.u >> 16) & 255).wrapping_sub((sc.u >> 8) & 255)) as i32) & 255;
+                            let c2ul = ((((sc.ul >> 16) & 255).wrapping_sub((sc.ul >> 8) & 255)) as i32) & 255;
+                            let c2ur = ((((sc.ur >> 16) & 255).wrapping_sub((sc.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                             { let v = (flat_s(c2l - c2u)); *fp.add(14) = v as i8; }
                             { let v = (flat_s(c2ul - c2l)); *fp.add(15) = v as i8; }
@@ -7715,7 +7720,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 *fp.add(20) = *red_row.add(17);
                             } else {
                                 let sc = self.src_cache;
-                                let c2l = ((((sc.l >> 16) & 255) - ((sc.l >> 8) & 255)) as i32) & 255;
+                                let c2l = ((((sc.l >> 16) & 255).wrapping_sub((sc.l >> 8) & 255)) as i32) & 255;
                                 let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                                 { let v = (flat_s(c2ll - c2l)); *fp.add(20) = v as i8; }
                             }
@@ -7847,13 +7852,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
                             let raw_gul = ((self.src_cache.ul >> 8) & 255) as i32;
                             let c2l = ((((self.src_cache.l >> 16) & 255)
-                                - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                                .wrapping_sub((self.src_cache.l >> 8) & 255)) as i32) & 255;
                             let c2u = ((((self.src_cache.u >> 16) & 255)
-                                - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                                .wrapping_sub((self.src_cache.u >> 8) & 255)) as i32) & 255;
                             let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                                - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                                .wrapping_sub((self.src_cache.ul >> 8) & 255)) as i32) & 255;
                             let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                                - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                                .wrapping_sub((self.src_cache.ur >> 8) & 255)) as i32) & 255;
                             let c2ll = if (INT || x >= 2) { getw(-2, 0, 2) as i32 } else { 0 };
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
@@ -7901,13 +7906,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 tile14_feat_copy_u32(fp.add(17), red_row.add(14));
                             } else {
                                 let c2l = ((((self.src_cache.l >> 16) & 255)
-                                    - ((self.src_cache.l >> 8) & 255)) as i32) & 255;
+                                    .wrapping_sub((self.src_cache.l >> 8) & 255)) as i32) & 255;
                                 let c2u = ((((self.src_cache.u >> 16) & 255)
-                                    - ((self.src_cache.u >> 8) & 255)) as i32) & 255;
+                                    .wrapping_sub((self.src_cache.u >> 8) & 255)) as i32) & 255;
                                 let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                                    - ((self.src_cache.ul >> 8) & 255)) as i32) & 255;
+                                    .wrapping_sub((self.src_cache.ul >> 8) & 255)) as i32) & 255;
                                 let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                                    - ((self.src_cache.ur >> 8) & 255)) as i32) & 255;
+                                    .wrapping_sub((self.src_cache.ur >> 8) & 255)) as i32) & 255;
                                 { let v = (flat_s(c2l - c2u)); *fp.add(17) = v as i8; }
                                 { let v = (flat_s(c2ul - c2l)); *fp.add(18) = v as i8; }
                                 { let v = (flat_s(c2ur - c2l)); *fp.add(19) = v as i8; }
@@ -9495,18 +9500,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 for a in 0..5usize {
                                     *self.inputs.get_unchecked_mut(9 + a) = st!(pvals[a]);
                                 }
-                                if ext {
-                                    *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
-                                    *self.inputs.get_unchecked_mut(16) = st!(pvals[6]);
-                                    *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
-                                    *self.inputs.get_unchecked_mut(15) = 0;
-                                    *self.inputs.get_unchecked_mut(17) = 0;
-                                } else {
-                                    *self.inputs.get_unchecked_mut(14) = 0;
-                                    *self.inputs.get_unchecked_mut(16) = 0;
-                                    *self.inputs.get_unchecked_mut(17) = 0;
-                                    *self.inputs.get_unchecked_mut(15) = 0;
-                                }
+                                *self.inputs.get_unchecked_mut(14) = st!(pvals[7]);
+                                *self.inputs.get_unchecked_mut(16) = st!(pvals[6]);
+                                *self.inputs.get_unchecked_mut(6) = st!(pvals[5]);
+                                *self.inputs.get_unchecked_mut(15) = 0;
+                                *self.inputs.get_unchecked_mut(17) = 0;
                             }
                         }
                     }};
@@ -9709,7 +9707,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // lane 7). Keep this in the generic RM block so AVX2 and
                 // scalar x86 paths feed identical values to the mixer.
                 unsafe {
-                if !SMALL && ext {
+                if !SMALL {
                     let (f_right, f_raw) = if bitpos >= 4 {
                         let base = (bitpos as usize) << 9;
                         let feat_tbl = RESID_FEAT_TBL.as_ptr();
@@ -9866,14 +9864,19 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     out_sel = mout.backoff_sel_small(fine, coarse);
                 }
             } else {
-                sel3 = self.ch * (256 * 9) + left_hi * 256 + (prefix as usize);
+                // Large mixers allocate three colour lanes; RGBA alpha shares
+                // the blue mixer rows rather than indexing past the tables.
+                sel3 = self.ch.min(2) * (256 * 9) + left_hi * 256 + (prefix as usize);
                 out_sel = ch_shift + tile_q * 256 + (prefix as usize);
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
-        if !SMALL {
-            if !FUSED && !CACHED {
-                unsafe { self.mixer_pred.as_mut().unwrap_unchecked() }.sel = sel2;
+        if !SMALL && !FUSED && !CACHED {
+            self.mixer.sel = sel;
+            unsafe {
+                self.mixer_pred.as_mut().unwrap_unchecked().sel = sel2;
+                self.mixer3.as_mut().unwrap_unchecked().sel = sel3;
+                self.mixer_out.as_mut().unwrap_unchecked().sel = out_sel;
             }
         }
         if SMALL {
@@ -11213,8 +11216,9 @@ pub fn flat_full_fast(&self) -> bool {
             use std::arch::aarch64::*;
             let p = self.mixer.row_ptr(self.mix_gate, 20);
             let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
-            let ch_shift_m3 = self.ch * (256 * 9);
-            let ch_shift_out = self.ch << 15;
+            let mix_ch = self.ch.min(2);
+            let ch_shift_m3 = mix_ch * (256 * 9);
+            let ch_shift_out = mix_ch << 15;
             let left_hi = self.sel3_base;
             let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
@@ -11240,8 +11244,9 @@ pub fn flat_full_fast(&self) -> bool {
         }
         #[cfg(not(target_arch = "aarch64"))]
         unsafe {
-            let ch_shift_m3 = self.ch * (256 * 9);
-            let ch_shift_out = self.ch << 15;
+            let mix_ch = self.ch.min(2);
+            let ch_shift_m3 = mix_ch * (256 * 9);
+            let ch_shift_out = mix_ch << 15;
             let left_hi = self.sel3_base;
             let tile_q = (self.flat_tile_pred as usize) >> 1;
             FlatMixerCache {
@@ -11306,8 +11311,9 @@ fn load_flat_decode_mixer_cache<const SMALL: bool>(&mut self) -> FlatMixerCache 
                     let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
                     cache.pa = [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))];
                 }
-                let ch_shift_m3 = self.ch * (256 * 9);
-                let ch_shift_out = self.ch << 15;
+                let mix_ch = self.ch.min(2);
+                let ch_shift_m3 = mix_ch * (256 * 9);
+                let ch_shift_out = mix_ch << 15;
                 let left_hi = self.sel3_base;
                 let tile_q = (self.flat_tile_pred as usize) >> 1;
                 cache.m3_base = self
@@ -11579,7 +11585,7 @@ fn decode_flat_full_byte_impl<
         let res_slots = unsafe { self.res_slots_ptr.add(res_base) };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 15;
+        let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
@@ -11769,7 +11775,7 @@ fn encode_flat_full_byte_fast_impl<
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 15;
+        let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
@@ -11868,7 +11874,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 15;
+        let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;
@@ -12310,7 +12316,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let res_slots = self.res_slots_ptr;
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
-        let ch_shift = self.ch << 15;
+        let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
         let tile_q = (self.flat_tile_pred as usize) >> 1;
         let sel2_base = self.sel2_base;

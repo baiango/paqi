@@ -298,8 +298,30 @@ fn diff_alt_flip_layout_roundtrips() {
 }
 
 #[test]
+fn large_rgba_roundtrips_and_preserves_alpha() {
+    for opaque in [true, false] {
+        let img = make_image(720, 700, 4, |x, y, c| match c {
+            0 => ((x * 37 + (x / 8) * y * 13 + y * 17) & 255) as u16,
+            1 => ((x * 91 + y * 53 + x * y / 16) & 255) as u16,
+            2 => ((x * 13 + y * 29 + (x / 4) * (y / 4)) & 255) as u16,
+            _ if opaque => 255,
+            _ => ((x * 5 + y * 7 + x * y / 32) & 255) as u16,
+        });
+        let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = codec::read_header(&coded).unwrap();
+        assert_eq!(header.kind, 8);
+        assert_eq!(header.channels, 4);
+        assert_eq!(codec::decode(&coded).unwrap().0, img);
+    }
+}
+
+#[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
+    let rgba = make_image(31, 17, 4, |x, y, c| match c {
+        3 => ((x * 11 + y * 5) & 255) as u16,
+        _ => ((x * 7 + y * 3 + c * 89) % 256) as u16,
+    });
     for mode in [
         ColorMode::None,
         ColorMode::Diff,
@@ -323,5 +345,12 @@ fn colour_transforms_are_reversible() {
         color_forward(&mut t, mode);
         color_inverse(&mut t, mode);
         assert_eq!(t, img, "mode {mode:?}");
+        let mut r = rgba.clone();
+        color_forward(&mut r, mode);
+        for (src, dst) in rgba.samples.chunks_exact(4).zip(r.samples.chunks_exact(4)) {
+            assert_eq!(dst[3], src[3], "alpha changed by mode {mode:?}");
+        }
+        color_inverse(&mut r, mode);
+        assert_eq!(r, rgba, "rgba mode {mode:?}");
     }
 }

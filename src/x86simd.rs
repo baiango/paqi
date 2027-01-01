@@ -1674,64 +1674,27 @@ pub(crate) unsafe fn rm_predict_large<const EXT: bool>(
     inputs: *mut i32,
     stretch: *const i16,
 ) {
-    if EXT {
-        let mut up = [0u32; 8];
-        up[0] = rm_upper_one(rows, 0, *preds.add(0) as i32, mid, half);
-        up[1] = rm_upper_one(rows, 1, *preds.add(1) as i32, mid, half);
-        up[2] = rm_upper_one(rows, 2, *preds.add(2) as i32, mid, half);
-        up[3] = rm_upper_one(rows, 3, *preds.add(3) as i32, mid, half);
-        up[4] = rm_upper_one(rows, 4, *preds.add(4) as i32, mid, half);
-        up[5] = rm_upper_one(rows, 5, *preds.add(5) as i32, mid, half);
-        // Collapsed layout: lane 6 is map 9 (left, slot 39) and lane 7
-        // is map 7 (tile, slot 40).
-        up[6] = rm_upper_one(rows, 7, *preds.add(6) as i32, mid, half);
-        up[7] = rm_upper_one(rows, 8, *preds.add(7) as i32, mid, half);
-        for a in 0..8usize {
-            *upper_out.add(a) = up[a] as u16;
-        }
-        let uvec = _mm256_setr_epi32(
-            up[0] as i32, up[1] as i32, up[2] as i32, up[3] as i32,
-            up[4] as i32, up[5] as i32, up[6] as i32, up[7] as i32,
-        );
-        let mvec = _mm256_loadu_si256(mass as *const __m256i);
-        let p = rm_pval_vec(uvec, mvec);
-        rm_emit_large_pvals(p, inputs, stretch);
-        return;
+    let mut up = [0u32; 8];
+    for a in 0..8usize {
+        let (row, pred) = if EXT && a == 6 {
+            (7usize, 6usize)
+        } else if EXT && a == 7 {
+            (8usize, 7usize)
+        } else {
+            (a, a)
+        };
+        up[a] = rm_upper_one(rows, row, *preds.add(pred) as i32, mid, half);
     }
-    let mut up = [0u32; 16];
-    up[0] = rm_upper_one(rows, 0, *preds.add(0) as i32, mid, half);
-    up[1] = rm_upper_one(rows, 1, *preds.add(1) as i32, mid, half);
-    up[2] = rm_upper_one(rows, 2, *preds.add(2) as i32, mid, half);
-    up[3] = rm_upper_one(rows, 3, *preds.add(3) as i32, mid, half);
-    up[4] = rm_upper_one(rows, 4, *preds.add(4) as i32, mid, half);
-    up[5] = rm_upper_one(rows, 5, *preds.add(5) as i32, mid, half);
-    up[6] = rm_upper_one(rows, 6, *preds.add(6) as i32, mid, half);
-    up[7] = rm_upper_one(rows, 7, *preds.add(7) as i32, mid, half);
     for a in 0..8usize {
         *upper_out.add(a) = up[a] as u16;
     }
-    let ulo = _mm256_setr_epi32(
+    let uvec = _mm256_setr_epi32(
         up[0] as i32, up[1] as i32, up[2] as i32, up[3] as i32,
-        up[4] as i32, up[5] as i32, 0, up[7] as i32,
+        up[4] as i32, up[5] as i32, up[6] as i32, up[7] as i32,
     );
-    let mlo = _mm256_loadu_si256(mass as *const __m256i);
-    let plo = rm_pval_vec(ulo, mlo);
-    let l0 = _mm256_extract_epi32::<0>(plo) as usize;
-    let l1 = _mm256_extract_epi32::<1>(plo) as usize;
-    let l2 = _mm256_extract_epi32::<2>(plo) as usize;
-    let l3 = _mm256_extract_epi32::<3>(plo) as usize;
-    let l4 = _mm256_extract_epi32::<4>(plo) as usize;
-    let l5 = _mm256_extract_epi32::<5>(plo) as usize;
-    *inputs.add(9) = *stretch.add(l0) as i32;
-    *inputs.add(10) = *stretch.add(l1) as i32;
-    *inputs.add(11) = *stretch.add(l2) as i32;
-    *inputs.add(12) = *stretch.add(l3) as i32;
-    *inputs.add(13) = *stretch.add(l4) as i32;
-    *inputs.add(6) = *stretch.add(l5) as i32;
-    *inputs.add(14) = 0;
-    *inputs.add(16) = 0;
-    *inputs.add(17) = 0;
-    *inputs.add(15) = 0;
+    let mvec = _mm256_loadu_si256(mass as *const __m256i);
+    let p = rm_pval_vec(uvec, mvec);
+    rm_emit_large_pvals(p, inputs, stretch);
 }
 
 #[cfg(target_arch = "x86_64")]
