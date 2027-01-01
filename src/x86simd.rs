@@ -2359,25 +2359,82 @@ pub(crate) unsafe fn rm_predict_large_wrap(
     inputs: *mut i32,
     stretch: *const i16,
 ) {
-    let half = half as u32;
-    let mut up = [0u32; 8];
-    for a in 0..8usize {
-        let start = ((mid - *preds.add(a) as i32) as u32) & 255;
-        let row = *rows.add(a) as *const u16;
-        let end = start + half;
-        let s = *row.add(start as usize) as u32;
-        let e = *row.add((end & 255) as usize) as u32;
-        let wrap = *wraps.add(a);
-        let end_mask = 0u32.wrapping_sub(end >> 8);
-        up[a] = s.wrapping_sub(e).wrapping_add(wrap & end_mask) & 0xffff;
-    }
-    for a in 0..8usize {
-        *upper_out.add(a) = up[a] as u16;
-    }
-    let uvec = _mm256_setr_epi32(
-        up[0] as i32, up[1] as i32, up[2] as i32, up[3] as i32,
-        up[4] as i32, up[5] as i32, up[6] as i32, up[7] as i32,
+    // Keep the sixteen row lookups scalar so their L1/L2 misses overlap,
+    // but compute the lane indices, wrap masks and final differences in
+    // 128-bit lanes. Inserting the loaded u16 values directly with vpinsrw
+    // avoids the scalar index-extraction/packing sequence around the AVX2
+    // probability step.
+    let half16 = _mm_set1_epi16(half as i16);
+    let pred8 = _mm_loadl_epi64(preds as *const __m128i);
+    let start8 = _mm_sub_epi8(_mm_set1_epi8(mid as i8), pred8);
+    let start16 = _mm_cvtepu8_epi16(start8);
+    let end16 = _mm_add_epi16(start16, half16);
+    let end_idx16 = _mm_and_si128(end16, _mm_set1_epi16(255));
+    let end_mask16 = _mm_sub_epi16(
+        _mm_setzero_si128(),
+        _mm_srli_epi16::<8>(end16),
     );
+    macro_rules! lane_idx {
+        ($v:expr, $i:literal) => {
+            _mm_extract_epi16::<$i>($v) as usize
+        };
+    }
+    let s0 = lane_idx!(start16, 0);
+    let s1 = lane_idx!(start16, 1);
+    let s2 = lane_idx!(start16, 2);
+    let s3 = lane_idx!(start16, 3);
+    let s4 = lane_idx!(start16, 4);
+    let s5 = lane_idx!(start16, 5);
+    let s6 = lane_idx!(start16, 6);
+    let s7 = lane_idx!(start16, 7);
+    let e0 = lane_idx!(end_idx16, 0);
+    let e1 = lane_idx!(end_idx16, 1);
+    let e2 = lane_idx!(end_idx16, 2);
+    let e3 = lane_idx!(end_idx16, 3);
+    let e4 = lane_idx!(end_idx16, 4);
+    let e5 = lane_idx!(end_idx16, 5);
+    let e6 = lane_idx!(end_idx16, 6);
+    let e7 = lane_idx!(end_idx16, 7);
+    let r0 = *rows.add(0) as *const u16;
+    let r1 = *rows.add(1) as *const u16;
+    let r2 = *rows.add(2) as *const u16;
+    let r3 = *rows.add(3) as *const u16;
+    let r4 = *rows.add(4) as *const u16;
+    let r5 = *rows.add(5) as *const u16;
+    let r6 = *rows.add(6) as *const u16;
+    let r7 = *rows.add(7) as *const u16;
+    let sv = _mm_setr_epi16(
+        *r0.add(s0) as i16,
+        *r1.add(s1) as i16,
+        *r2.add(s2) as i16,
+        *r3.add(s3) as i16,
+        *r4.add(s4) as i16,
+        *r5.add(s5) as i16,
+        *r6.add(s6) as i16,
+        *r7.add(s7) as i16,
+    );
+    let ev = _mm_setr_epi16(
+        *r0.add(e0) as i16,
+        *r1.add(e1) as i16,
+        *r2.add(e2) as i16,
+        *r3.add(e3) as i16,
+        *r4.add(e4) as i16,
+        *r5.add(e5) as i16,
+        *r6.add(e6) as i16,
+        *r7.add(e7) as i16,
+    );
+    // Wrap values are u16 masses widened at byte start; pack their low
+    // halves back to eight lanes before masking with the wrap flags.
+    let wr32 = _mm256_loadu_si256(wraps as *const __m256i);
+    let wr16 = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(
+        _mm256_packus_epi32(wr32, wr32),
+    ));
+    let up16 = _mm_add_epi16(
+        _mm_sub_epi16(sv, ev),
+        _mm_and_si128(wr16, end_mask16),
+    );
+    _mm_storeu_si128(upper_out as *mut __m128i, up16);
+    let uvec = _mm256_cvtepu16_epi32(up16);
     let mvec = _mm256_loadu_si256(mass as *const __m256i);
     let p = rm_pval_vec(uvec, mvec);
     rm_emit_large_pvals(p, inputs, stretch);
