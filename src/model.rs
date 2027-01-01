@@ -15621,6 +15621,187 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         }
     }
 
+    /// Encode one whole byte through the generic (non-RGB/RGBA) x86 path.
+    /// Keeps table pointers, bit state, RM cache and encoder state in locals
+    /// across the eight bits and dispatches AVX2 once per byte.
+    #[inline]
+    #[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+    pub fn encode_generic_byte(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        if self.avx2 {
+            unsafe { self.encode_generic_byte_avx2(enc, byte) };
+        } else {
+            for k in 0..8 {
+                let bit = ((byte >> (7 - k)) & 1) as u32;
+                let p = self.predict() as u32;
+                enc.encode(bit, p);
+                self.update(bit);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_generic_byte_avx2(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        if self.small28 {
+            if self.extra_on {
+                self.encode_generic_byte_body::<true, true, false>(enc, byte)
+            } else {
+                self.encode_generic_byte_body::<true, false, false>(enc, byte)
+            }
+        } else if self.use_ext {
+            if self.extra_on {
+                self.encode_generic_byte_body::<false, true, true>(enc, byte)
+            } else {
+                self.encode_generic_byte_body::<false, false, true>(enc, byte)
+            }
+        } else if self.extra_on {
+            self.encode_generic_byte_body::<false, true, false>(enc, byte)
+        } else {
+            self.encode_generic_byte_body::<false, false, false>(enc, byte)
+        }
+    }
+
+    #[inline(always)]
+    #[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+    fn encode_generic_byte_body<
+        const SMALL: bool,
+        const EXTRA: bool,
+        const EXT: bool,
+    >(
+        &mut self,
+        enc: &mut crate::arith::Encoder,
+        byte: u8,
+    ) {
+        let prefix0 = self.prefix;
+        let bitpos0 = self.bitpos;
+        let tblp: *const i16 = if SMALL {
+            self.stretch_tbl.as_ptr()
+        } else {
+            self.stretch_slot
+        };
+        let tbl = self.stretch_tbl;
+        let squash_tbl = self.mixer.squash_table();
+        let res_pbyte = self.flat_res_pbyte;
+        let res_bin = self.flat_bin_table;
+        let res_base = self.flat_res_base;
+        let res_slots = self.res_slots_ptr;
+        let res_upd = self.res_update_row;
+        let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
+        let ch_shift = self.ch.min(2) << 15;
+        let left_hi = self.sel3_base;
+        let tile_q = self.flat_out_q as usize;
+        let sel2_base = self.sel2_base;
+        let ptrs = if SMALL {
+            self.flat_table_ptrs::<true>()
+        } else {
+            self.flat_table_ptrs::<false>()
+        };
+        let sched = self.active_sched;
+        let mut state = self.flat_bit_state();
+        let mut mix_cache = FlatMixerCache::zero();
+        let mut rm_cache = FlatRmCache::zero();
+        let mut prefix = prefix0;
+        let mut bitpos = bitpos0;
+        for k in 0..8u32 {
+            self.bitpos = bitpos;
+            let bit = ((byte >> (7 - k)) & 1) as u32;
+            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, true, false, false>(
+                0, prefix, 0, tblp, tbl, squash_tbl,
+                res_pbyte, res_bin, res_base, res_slots, res_upd,
+                pd_base, ch_shift, left_hi, tile_q, sel2_base,
+                &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+            ) as u32;
+            enc.encode(bit, p);
+            let next_prefix = (prefix << 1) | bit;
+            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false>(
+                bit,
+                bitpos,
+                next_prefix,
+                self.flat_res_idx,
+                0,
+                self.pd_idx_a,
+                self.res_slots_ptr,
+                self.res_update_row,
+                &mut state,
+                &ptrs,
+                &mut rm_cache,
+                sched,
+            );
+            let n_mix = if SMALL { 8usize } else { 20usize };
+            let view = unsafe { self.inputs.get_unchecked(..n_mix) };
+            let m1 = &mut self.mixer;
+            if SMALL {
+                let p1 = self.m1_row;
+                let p3 = self.m3_row;
+                let pr_a = m1.pr;
+                let pr_b = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+                let s1 = m1.bump_use_count_lr_exp_small();
+                let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
+                let s3 = m3.bump_use_count_lr_exp_small();
+                Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
+            } else {
+                let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
+                let s2 = m2.bump_use_count_lr_large();
+                let pr_a = m1.pr;
+                let pr_b = m2.pr;
+                let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
+                let p1 = self.m1_row;
+                let p2 = self.m2_row;
+                let p3 = self.m3_row;
+                unsafe {
+                    crate::x86simd::mixer_update_three_n24_large_shift_raw(
+                        p1,
+                        p2,
+                        p3,
+                        pr_a,
+                        pr_b,
+                        pr_c,
+                        bit,
+                        view.as_ptr(),
+                        s2,
+                    );
+                }
+            }
+            let logits = self.flat_logits.as_ptr();
+            let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
+            let sh = if SMALL {
+                let uses = mout.bump_use_count_sel();
+                if uses <= 2048 { 12 } else { 13 }
+            } else {
+                13
+            };
+            if SMALL {
+                let wp = self.mout_row;
+                if bitpos >= 4 {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
+                    let wq = self.m2_row;
+                    mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
+                } else {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
+                    mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
+                }
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
+                let wp = self.mout_row;
+                mout.update_n4_shift_at(wp, bit, slice, sh);
+            }
+            prefix = next_prefix;
+            bitpos += 1;
+            self.bitpos = bitpos;
+        }
+        self.prefix = prefix;
+        self.store_flat_bit_state(&state);
+    }
+
     #[inline]
     pub fn update(&mut self, bit: u32) {
         #[cfg(target_arch = "x86_64")]
