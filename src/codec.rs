@@ -2295,20 +2295,24 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
 }
 
 /// Sample every eighth pixel and return per-lane median-residual entropy
-/// (bits per sampled pixel), per-lane zero-residual fractions, and the
-/// overall zero-residual fraction in transformed image lane order.
+/// (bits per sampled pixel), per-lane zero-residual fractions, the overall
+/// zero-residual fraction, and per-lane residual-histogram occupancy in
+/// transformed image lane order (RGB or RGBA, ignoring alpha).
 #[cfg(feature = "encoder")]
-fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> {
-    if img.channels != 3 || img.bits != 8 {
+fn sampled_lane_entropies(
+    img: &ImageData,
+) -> Option<([f64; 3], [f64; 3], f64, [f64; 3])> {
+    if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
         return None;
     }
+    let ch = img.channels as usize;
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 2 || h < 2 {
         return None;
     }
     let get = |x: usize, y: usize| -> [i32; 3] {
-        let i = (y * w + x) * 3;
+        let i = (y * w + x) * ch;
         let s = &img.samples[i..i + 3];
         [s[0] as i32, s[1] as i32, s[2] as i32]
     };
@@ -2352,7 +2356,25 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
         hist[2][0] as f64 / n as f64,
     ];
     let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
-    Some(([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])], zeros, zero))
+    let occ = [
+        hist[0].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+        hist[1].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+        hist[2].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+    ];
+    Some((
+        [ent(&hist[0]), ent(&hist[1]), ent(&hist[2])],
+        zeros,
+        zero,
+        occ,
+    ))
+}
+
+/// Dense-occupancy small-profile RGBA graphics/UI: combined residual-histogram
+/// occupancy above 0.45 distinguishes structured RGB/alpha content from sparse
+/// or synthetic mask imagery where wide tables and faster blue refits regress.
+#[cfg(feature = "encoder")]
+fn is_dense_small_rgba(occ: &[f64; 3]) -> bool {
+    occ[0] + occ[1] + occ[2] > 0.45
 }
 
 /// Medium-energy non-region graphics (red-dominant residual lanes with
@@ -2465,7 +2487,9 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for high-activity
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
-/// from lane residual entropy/zero statistics; blue switches to every-row
+/// from lane residual entropy/zero statistics; dense small RGBA images use
+/// wider tables and faster blue-lane cadence gated by residual-histogram
+/// occupancy; blue switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
 /// larger RGB images keep the sampled-residual BGR schedule classifier, and
@@ -2499,12 +2523,23 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         return cfg;
     }
     if img.samples.len() < 2_000_000 {
+        if img.channels == 4 {
+            if img.samples.len() >= 262_144 {
+                if let Some((_h, _zeros, _zero, occ)) = sampled_lane_entropies(img) {
+                    if is_dense_small_rgba(&occ) {
+                        cfg.wide_tables = true;
+                        cfg.cadence = [3, 3, 3];
+                    }
+                }
+            }
+            return cfg;
+        }
         if img.channels != 3 {
             return cfg;
         }
         if img.samples.len() >= 262_144 {
             cfg.wide_tables = true;
-            if let Some((h, zeros, _zero)) = sampled_lane_entropies(work) {
+            if let Some((h, zeros, _zero, _occ)) = sampled_lane_entropies(work) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
                 if mean >= 1.0 {
                     if mean >= 2.5 {
@@ -8992,6 +9027,51 @@ mod tests {
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
+
+        let mut rsamples = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            let mut px = [0u16; 4];
+            for v in px[..3].iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((seed >> 24) & 0xff) as u16;
+            }
+            px[3] = 255;
+            rsamples.extend_from_slice(&px);
+        }
+        let rgba = ImageData {
+            width: w,
+            height: h,
+            channels: 4,
+            bits: 8,
+            samples: rsamples,
+        };
+        let coded = encode(&rgba, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.kind, KIND_FLAT_V2);
+        assert!(header.flat_config.wide_tables);
+        assert_eq!(header.flat_config.schedules, [0, 0, 0]);
+        assert_eq!(header.flat_config.cadence, [3, 3, 3]);
+        assert_eq!(header.flat_config.solver_iters, [0, 0, 0]);
+        assert_eq!(header.flat_config.neighbor_weight, [0, 0, 0]);
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, rgba);
+        assert_eq!(decoded_header.flat_config, header.flat_config);
+
+        let solid_rgba = ImageData {
+            width: 360,
+            height: 320,
+            channels: 4,
+            bits: 8,
+            samples: [10u16, 20, 30, 255].repeat(360 * 320),
+        };
+        assert_eq!(
+            choose_flat_config(&solid_rgba, &solid_rgba, false),
+            FlatConfig::default()
+        );
+        assert!(!is_dense_small_rgba(&[0.04, 0.05, 0.03]));
+        assert!(is_dense_small_rgba(&[0.30, 0.35, 0.40]));
+        assert!(!is_dense_small_rgba(&[0.03, 0.14, 0.14]));
+        assert!(is_dense_small_rgba(&[0.08, 0.40, 0.64]));
     }
 
     #[test]
