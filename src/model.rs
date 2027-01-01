@@ -4126,7 +4126,9 @@ pub(crate) unsafe fn flat_rm_large_advance(
 /// 0..2 hold the high bit of the 3-bit per-channel iteration-menu
 /// selections. Byte 4 holds three 2-bit per-channel large-profile
 /// neighbour-weight selections in bits 0..5 and a 2-bit large-profile
-/// solver-candidate selection in bits 6..7. Remaining bytes are reserved
+/// solver-candidate selection in bits 6..7. Byte 5 bits 0..5 hold three
+/// 2-bit large-profile initial-weight menu selections (0 default,
+/// 1 zeroed, 2 halved, 3 negated); bits 6..7 and bytes 6..9 are reserved
 /// zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlatConfig {
@@ -4136,6 +4138,7 @@ pub struct FlatConfig {
     pub solver_iters: [u8; 3],
     pub neighbor_weight: [u8; 3],
     pub candidate: u8,
+    pub solver_init: [u8; 3],
 }
 
 impl FlatConfig {
@@ -4166,17 +4169,19 @@ impl FlatConfig {
             | ((self.neighbor_weight[1] & 3) << 2)
             | ((self.neighbor_weight[2] & 3) << 4)
             | ((self.candidate & 3) << 6);
+        out[5] = pack(self.solver_init);
         out
     }
 
     pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Result<Self, String> {
-        if bytes[5..].iter().any(|&v| v != 0) {
+        if bytes[6..].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in flat config".into());
         }
         if bytes[0] & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0
             || bytes[1] & 0xc0 != 0
             || bytes[2] & 0xc0 != 0
             || bytes[3] & !0x07 != 0
+            || bytes[5] & 0xc0 != 0
         {
             return Err("invalid flat configuration bits".into());
         }
@@ -4198,6 +4203,7 @@ impl FlatConfig {
                 (bytes[4] >> 4) & 3,
             ],
             candidate: (bytes[4] >> 6) & 3,
+            solver_init: unpack(bytes[5]),
         })
     }
 }
@@ -4379,6 +4385,7 @@ pub struct Model<
     solve_mask: [u32; 3],
     solver_iters: [usize; 3],
     solver_pc: [i32; 3],
+    solver_init: [u8; 3],
     large_cadence_default: bool,
     large_blue_start: usize,
     left_red_bin_ptr: *const u8,
@@ -4441,6 +4448,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             14
         } else {
             LARGE_FIT_MENU[(config.candidate & 3) as usize]
+        };
+        let solver_init = if small28 {
+            [0; 3]
+        } else {
+            [
+                config.solver_init[0] & 3,
+                config.solver_init[1] & 3,
+                config.solver_init[2] & 3,
+            ]
         };
         let default_sched: &'static [u8; 16] = if small28 {
             &crate::compact::SCHED_SMALL
@@ -4765,6 +4781,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             solve_mask,
             solver_iters,
             solver_pc,
+            solver_init,
             large_cadence_default,
             large_blue_start,
             left_red_bin_ptr: LEFT_RED_BIN.as_ptr(),
@@ -5443,14 +5460,23 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             self.tile14_ring_nz.fill(0);
             self.tile14_nz_rows.fill(0);
             self.tile14_track_nz = false;
+            let solver_init = self.solver_init;
             for slot in 0..slots {
                 let ci = slot % 3;
                 let (nf, list) = Self::tile14_nf(ci);
                 let base = slot * TILE14_B_LEN;
                 let sh = self.t17_shift[ci];
+                let init_code = if SMALL { 0 } else { solver_init[ci] };
                 for k in 0..nf {
                     let id = list[k] as usize;
-                    let dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
+                    let mut dv = if id < 8 { TILE14_DEFAULT[id] } else { 0 };
+                    if init_code == 1 {
+                        dv = 0;
+                    } else if init_code == 2 {
+                        dv /= 2;
+                    } else if init_code == 3 {
+                        dv = -dv;
+                    }
                     self.tile14_w[base + k] =
                         (dv << (sh - 8)).clamp(-TILE14_CLAMP, TILE14_CLAMP)
                             as i16;
@@ -12543,11 +12569,13 @@ mod tests {
             solver_iters: [4, 2, 7],
             neighbor_weight: [1, 2, 3],
             candidate: 2,
+            solver_init: [1, 2, 3],
         };
         let bytes = cfg.to_bytes();
         assert_eq!(bytes[0], 0x40 | 1 | (2 << 2) | (3 << 4));
         assert_eq!(bytes[3], 1 | (0 << 1) | (1 << 2));
         assert_eq!(bytes[4], 1 | (2 << 2) | (3 << 4) | (2 << 6));
+        assert_eq!(bytes[5], 1 | (2 << 2) | (3 << 4));
         assert_eq!(FlatConfig::from_bytes(&bytes).unwrap(), cfg);
         let mut bad = bytes;
         bad[0] |= 0x80;
@@ -12559,7 +12587,10 @@ mod tests {
         bad[3] |= 0x08;
         assert!(FlatConfig::from_bytes(&bad).is_err());
         let mut bad = bytes;
-        bad[5] = 1;
+        bad[5] |= 0x40;
+        assert!(FlatConfig::from_bytes(&bad).is_err());
+        let mut bad = bytes;
+        bad[6] = 1;
         assert!(FlatConfig::from_bytes(&bad).is_err());
         assert_eq!(
             FlatConfig::from_bytes(&[0u8; FlatConfig::BYTES]).unwrap(),
@@ -12572,9 +12603,11 @@ mod tests {
             solver_iters: [2, 1, 3],
             neighbor_weight: [0; 3],
             candidate: 0,
+            solver_init: [0; 3],
         };
         assert_eq!(low.to_bytes()[3], 0);
         assert_eq!(low.to_bytes()[4], 0);
+        assert_eq!(low.to_bytes()[5], 0);
     }
 
     #[test]
@@ -12689,6 +12722,7 @@ mod tests {
         assert_eq!(large.fit_rows, 12);
         assert_eq!(large.solver_pc, [20, 17, 9]);
         assert_eq!(large.solver_iters, [8, 8, 8]);
+        assert_eq!(large.solver_init, [0, 0, 0]);
         assert_eq!(large.solve_mask, [0, 0, 1]);
         assert!(large.large_cadence_default);
         assert_eq!(large.large_blue_start, 20);
@@ -12696,15 +12730,17 @@ mod tests {
         let tuned = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
             2_000_000,
             FlatConfig {
-                solver_iters: [1, 0, 0],
-                neighbor_weight: [1, 2, 2],
+                solver_iters: [1, 5, 5],
+                neighbor_weight: [1, 1, 1],
                 candidate: 1,
+                solver_init: [1, 1, 1],
                 ..Default::default()
             },
         );
         assert_eq!(tuned.fit_rows, 5);
-        assert_eq!(tuned.solver_iters, [0, 8, 8]);
-        assert_eq!(tuned.solver_pc, [1, 2, 2]);
+        assert_eq!(tuned.solver_iters, [0, 6, 6]);
+        assert_eq!(tuned.solver_pc, [1, 1, 1]);
+        assert_eq!(tuned.solver_init, [1, 1, 1]);
         let cadence = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
             2_000_000,
             FlatConfig {

@@ -236,7 +236,9 @@ fn validate_current_header(
                 return Err("wide flat tables require the small profile".into());
             }
             if total < 2_000_000
-                && (flat_config.neighbor_weight != [0; 3] || flat_config.candidate != 0)
+                && (flat_config.neighbor_weight != [0; 3]
+                    || flat_config.candidate != 0
+                    || flat_config.solver_init != [0; 3])
             {
                 return Err("large solver config requires the large profile".into());
             }
@@ -1876,8 +1878,8 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
 /// larger images keep the sampled-residual BGR schedule classifier, and
-/// low-energy region-copy graphics opt into the large-profile dense/frozen
-/// red solver, neighbour-weight and shorter-window candidate menu.
+/// low-energy region-copy graphics opt into the large-profile zero-initial/
+/// frozen red solver, neighbour-weight and shorter-window candidate menu.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -1979,12 +1981,14 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     };
     cfg.schedules = [code; 3];
     if region_active && mean < 1.25 && zero > 0.90 {
-        // Large-profile low-energy region-copy graphics: freeze the red tile
-        // predictor, strengthen green/blue neighbour pooling, and shorten the
-        // sliding Gram window to the candidate-1 length.
-        cfg.solver_iters = [1, 0, 0];
-        cfg.neighbor_weight = [1, 2, 2];
+        // Large-profile low-energy region-copy graphics: zero-initialize all
+        // lane predictors, freeze red and run green/blue at 6 iterations,
+        // pool each lane with unit own weight, and select the 5-row Gram
+        // window.
+        cfg.solver_iters = [1, 5, 5];
+        cfg.neighbor_weight = [1, 1, 1];
         cfg.candidate = 1;
+        cfg.solver_init = [1, 1, 1];
     }
     cfg
 }
@@ -5573,11 +5577,14 @@ mod tests {
         bad_mask[31] ^= 1;
         assert!(decode(&bad_mask).is_err());
         let mut bad_reserved = coded.clone();
-        bad_reserved[41] = 1;
+        bad_reserved[42] = 1;
         assert!(decode(&bad_reserved).is_err());
         let mut bad_large_menu = coded.clone();
         bad_large_menu[40] = 1;
         assert!(decode(&bad_large_menu).is_err());
+        let mut bad_large_init = coded.clone();
+        bad_large_init[41] = 1;
+        assert!(decode(&bad_large_init).is_err());
         let mut bad_config = coded.clone();
         bad_config[36] = 0x80;
         assert!(decode(&bad_config).is_err());
@@ -5615,6 +5622,7 @@ mod tests {
         assert!(header.flat_config.wide_tables);
         assert_eq!(header.flat_config.cadence, [1, 1, 1]);
         assert_eq!(header.flat_config.solver_iters, [4, 4, 4]);
+        assert_eq!(header.flat_config.solver_init, [0, 0, 0]);
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
