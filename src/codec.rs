@@ -2015,6 +2015,14 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
     Some(([ent(&hist[0]), ent(&hist[1]), ent(&hist[2])], zeros, zero))
 }
 
+/// Medium-energy non-region RGBA graphics (red-dominant residual lanes with
+/// moderate zero fraction) form a distinct cost-gated class from low-energy
+/// screen/crop graphics and from photo/plasma streams.
+#[cfg(feature = "encoder")]
+fn is_medium_rgba_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
+    mean >= 2.5 && mean < 4.2 && zero > 0.55 && zero < 0.72 && h[0] > h[1] + 0.10
+}
+
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for high-activity
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
@@ -2026,6 +2034,8 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
 /// zero-initial/frozen red solver, neighbour-weight and shorter-window
 /// candidate menu. Screen-like region-copy graphics additionally select the
 /// faster red schedule when red residual entropy is not below green.
+/// Medium-energy non-region RGBA graphics select their own fast red schedule,
+/// red freeze, green/blue weight and 16-row candidate menu.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -2151,6 +2161,15 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         cfg.solver_iters = [1, 5, 5];
         cfg.neighbor_weight = [1, 1, 1];
         cfg.candidate = 1;
+        cfg.solver_init = [1, 1, 1];
+    } else if img.channels == 4 && is_medium_rgba_graphics(mean, zero, &h) {
+        // Medium-energy non-region RGBA graphics: fast red schedule, frozen
+        // red, default 8-iteration green/blue, own weight 1/2/2, 16-row
+        // candidate window and zero-initialized predictors.
+        cfg.schedules = [1, 2, 2];
+        cfg.solver_iters = [1, 0, 0];
+        cfg.neighbor_weight = [1, 2, 2];
+        cfg.candidate = 3;
         cfg.solver_init = [1, 1, 1];
     }
     cfg
@@ -7101,6 +7120,10 @@ mod tests {
         assert_eq!(cfg.candidate, 1);
         assert_eq!(cfg.solver_init, [1, 1, 1]);
         assert_eq!(choose_flat_config(&rgba, &rgba, false), FlatConfig::default());
+        assert!(is_medium_rgba_graphics(3.47, 0.61, &[3.65, 3.46, 3.31]));
+        assert!(!is_medium_rgba_graphics(3.47, 0.33, &[3.65, 3.46, 3.31]));
+        assert!(!is_medium_rgba_graphics(1.43, 0.66, &[1.14, 1.33, 1.82]));
+        assert!(!is_medium_rgba_graphics(3.47, 0.61, &[3.31, 3.46, 3.65]));
     }
 
     #[test]
