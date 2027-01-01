@@ -5030,15 +5030,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if fast {
             let idx = (y * w + x - 1) * ch;
             let ptr = f.img.samples.as_ptr();
-            let l = unsafe {
+            let (l, s0, s1, s2) = unsafe {
                 let s0 = l_stored & 0xff;
                 let s1 = *ptr.add(idx + 1) as u32;
                 let s2 = *ptr.add(idx + 2) as u32;
                 let a = if ch >= 4 { *ptr.add(idx + 3) as u32 } else { 0 };
-                ((s0.wrapping_add(s1)) & 0xff)
-                    | ((s1 & 0xff) << 8)
-                    | (((s2.wrapping_add(s1)) & 0xff) << 16)
-                    | ((a & 0xff) << 24)
+                (
+                    ((s0.wrapping_add(s1)) & 0xff)
+                        | ((s1 & 0xff) << 8)
+                        | (((s2.wrapping_add(s1)) & 0xff) << 16)
+                        | ((a & 0xff) << 24),
+                    s0,
+                    s1,
+                    s2,
+                )
             };
             // Callers of the fast window satisfy x >= 5 and x + 2 < w,
             // and the vectors were resized to w above.
@@ -5054,6 +5059,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             let raw_high = raw_activity_high(l, u, ul);
             let med = med_packed(l, u, ul, ch);
+            self._flat_pred_pad[1] = s0 as u8;
+            self._flat_pred_pad[2] = s1 as u8;
+            self._flat_pred_pad[3] = s2 as u8;
             self.src_cache = SourceCache {
                 l,
                 u,
@@ -5106,6 +5114,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         };
         let raw_high = ch >= 3 && raw_activity_high(l, u, ul);
         let med = med_packed(l, u, ul, ch);
+        self._flat_pred_pad[1] = src_ch0(l) as u8;
+        self._flat_pred_pad[2] = ((l >> 8) & 0xff) as u8;
+        self._flat_pred_pad[3] = (l >> 16).wrapping_sub(l >> 8) as u8;
         self.src_cache = SourceCache {
             l,
             u,
@@ -7031,8 +7042,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let (pc_cur, pc_left) = if c > 0 {
             let cur = getw(0, 0, c - 1);
             let left = if INT {
-                let sl = self.src_cache.l;
-                if c == 1 { src_ch0(sl) } else { src_ch1(sl) }
+                if c == 1 {
+                    self._flat_pred_pad[1] as u32
+                } else {
+                    self._flat_pred_pad[2] as u32
+                }
             } else {
                 getw(-1, 0, c - 1)
             };
@@ -7048,7 +7062,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let (pc2_cur, pc2_left) = if c > 1 {
             let cur = getw(0, 0, c - 2);
             let left = if INT {
-                src_ch0(self.src_cache.l)
+                self._flat_pred_pad[1] as u32
             } else {
                 getw(-1, 0, c - 2)
             };
@@ -8163,9 +8177,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     match ch_t {
                         0 => {
                             let raw_gu = (self.src_cache.u >> 8) as i32;
-                            let raw_gl = (self.src_cache.l >> 8) as i32;
+                            let raw_gl = self._flat_pred_pad[2] as i32;
                             let raw_gul = (self.src_cache.ul >> 8) as i32;
-                            let c2l = ((self.src_cache.l >> 16).wrapping_sub(self.src_cache.l >> 8)) as i32;
+                            let c2l = self._flat_pred_pad[3] as i32;
                             let c2u = ((self.src_cache.u >> 16).wrapping_sub(self.src_cache.u >> 8)) as i32;
                             let c2ul = ((self.src_cache.ul >> 16).wrapping_sub(self.src_cache.ul >> 8)) as i32;
                             let c2ur = ((self.src_cache.ur >> 16).wrapping_sub(self.src_cache.ur >> 8)) as i32;
@@ -8258,7 +8272,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                         let g10 = *green_row.add(10);
                                         let g12 = *green_row.add(12);
                                         let g13 = *green_row.add(13);
-                                        let raw_gl = (self.src_cache.l >> 8) as i32;
+                                        let raw_gl = self._flat_pred_pad[2] as i32;
                                         let raw_gur = (self.src_cache.ur >> 8) as i32;
                                         let b18 = flat_s(raw_gur - raw_gl) as i8;
                                         let g_diff = flat_s(pc_cur as i32 - pc_left as i32);
