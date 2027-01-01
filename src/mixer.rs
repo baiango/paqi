@@ -648,6 +648,54 @@ unsafe fn load_pair_s32_32(
     (a, b)
 }
 
+/// Five-chunk width-20 gate dot product with independent low/high 64-bit
+/// accumulators. The asm block prevents LLVM from collapsing the two halves
+/// into a single serial multiply-accumulate chain on the decode critical path.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gate_dot5(
+    x0: std::arch::aarch64::int32x4_t,
+    x1: std::arch::aarch64::int32x4_t,
+    x2: std::arch::aarch64::int32x4_t,
+    x3: std::arch::aarch64::int32x4_t,
+    x4: std::arch::aarch64::int32x4_t,
+    w0: std::arch::aarch64::int32x4_t,
+    w1: std::arch::aarch64::int32x4_t,
+    w2: std::arch::aarch64::int32x4_t,
+    w3: std::arch::aarch64::int32x4_t,
+    w4: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int64x2_t {
+    let lo: std::arch::aarch64::int64x2_t;
+    let hi: std::arch::aarch64::int64x2_t;
+    core::arch::asm!(
+        "smull {lo:v}.2d, {w0:v}.2s, {x0:v}.2s",
+        "smull2 {hi:v}.2d, {w0:v}.4s, {x0:v}.4s",
+        "smlal {lo:v}.2d, {w1:v}.2s, {x1:v}.2s",
+        "smlal2 {hi:v}.2d, {w1:v}.4s, {x1:v}.4s",
+        "smlal {lo:v}.2d, {w2:v}.2s, {x2:v}.2s",
+        "smlal2 {hi:v}.2d, {w2:v}.4s, {x2:v}.4s",
+        "smlal {lo:v}.2d, {w3:v}.2s, {x3:v}.2s",
+        "smlal2 {hi:v}.2d, {w3:v}.4s, {x3:v}.4s",
+        "smlal {lo:v}.2d, {w4:v}.2s, {x4:v}.2s",
+        "smlal2 {hi:v}.2d, {w4:v}.4s, {x4:v}.4s",
+        "add {lo:v}.2d, {lo:v}.2d, {hi:v}.2d",
+        lo = out(vreg) lo,
+        hi = out(vreg) hi,
+        w0 = in(vreg) w0,
+        w1 = in(vreg) w1,
+        w2 = in(vreg) w2,
+        w3 = in(vreg) w3,
+        w4 = in(vreg) w4,
+        x0 = in(vreg) x0,
+        x1 = in(vreg) x1,
+        x2 = in(vreg) x2,
+        x3 = in(vreg) x3,
+        x4 = in(vreg) x4,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    lo
+}
+
 /// Duplicate the horizontal pairwise sum of a two-lane i64 vector back into
 /// both lanes with one ADDP.
 #[cfg(target_arch = "aarch64")]
@@ -934,32 +982,9 @@ impl Mixer {
             let wa4 = pa_cache[4];
             let wb4 = vld1q_s32(pb.add(16));
             let wc4 = vld1q_s32(pc.add(16));
-            let x0lo = vget_low_s32(x0);
-            let mut da_lo = vmull_s32(vget_low_s32(wa0), x0lo);
-            let mut da_hi = vmull_high_s32(wa0, x0);
-            let mut db_lo = vmull_s32(vget_low_s32(wb0), x0lo);
-            let mut db_hi = vmull_high_s32(wb0, x0);
-            let mut dc_lo = vmull_s32(vget_low_s32(wc0), x0lo);
-            let mut dc_hi = vmull_high_s32(wc0, x0);
-            macro_rules! dot_step {
-                ($x:expr, $wa:expr, $wb:expr, $wc:expr) => {{
-                    let x = $x;
-                    let xlo = vget_low_s32(x);
-                    da_lo = vmlal_s32(da_lo, vget_low_s32($wa), xlo);
-                    da_hi = vmlal_high_s32(da_hi, $wa, x);
-                    db_lo = vmlal_s32(db_lo, vget_low_s32($wb), xlo);
-                    db_hi = vmlal_high_s32(db_hi, $wb, x);
-                    dc_lo = vmlal_s32(dc_lo, vget_low_s32($wc), xlo);
-                    dc_hi = vmlal_high_s32(dc_hi, $wc, x);
-                }};
-            }
-            dot_step!(x1, wa1, wb1, wc1);
-            dot_step!(x2, wa2, wb2, wc2);
-            dot_step!(x3, wa3, wb3, wc3);
-            dot_step!(x4, wa4, wb4, wc4);
-            let da = vaddq_s64(da_lo, da_hi);
-            let db = vaddq_s64(db_lo, db_hi);
-            let dc = vaddq_s64(dc_lo, dc_hi);
+            let da = gate_dot5(x0, x1, x2, x3, x4, wa0, wa1, wa2, wa3, wa4);
+            let db = gate_dot5(x0, x1, x2, x3, x4, wb0, wb1, wb2, wb3, wb4);
+            let dc = gate_dot5(x0, x1, x2, x3, x4, wc0, wc1, wc2, wc3, wc4);
             // Pack all three 64-bit gate dots, narrow them together, and
             // clamp every index to signed 12 bits with one saturating shift
             // pair instead of loading vector min/max constants.
