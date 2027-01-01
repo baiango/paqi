@@ -7858,7 +7858,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let md = self.src_cache.med as usize;
                 let red_band = (md >> 6) & 3;
                 let green_band = (md >> 14) & 3;
-                self.out_fine_base = ((((ch * 4 + green_band) * 4 + act_u) * 4
+                // Reallocate the activity slot on the first and third planes
+                // to lower source-median colour bands; keep activity on the
+                // middle plane (and any extra planes).
+                let plane_slot = if c == 0 {
+                    (md >> 11) & 3
+                } else if c == 2 {
+                    (md >> 4) & 3
+                } else {
+                    act_u
+                };
+                self.out_fine_base = ((((ch * 4 + green_band) * 4 + plane_slot)
+                    * 4
                     + red_band)
                     * 4
                     + pst)
