@@ -2432,6 +2432,22 @@ fn is_small_low_energy_rgb_graphics(mean: f64, h: &[f64; 3]) -> bool {
     hi - lo > 0.08
 }
 
+/// Small-profile mid-energy RGB graphics/UI with low combined residual
+/// occupancy and no blue-lane entropy dominance (plasma-like, quantized,
+/// smooth-UI or dark small images). Dense or balanced mid-energy natural
+/// images remain on the default schedule.
+#[cfg(feature = "encoder")]
+fn is_small_mid_energy_rgb_graphics(
+    mean: f64,
+    h: &[f64; 3],
+    occ: &[f64; 3],
+) -> bool {
+    mean >= 1.25
+        && mean < 1.70
+        && occ[0] + occ[1] + occ[2] < 1.50
+        && h[2] <= h[1] + 0.08
+}
+
 /// Medium-energy non-region graphics (red-dominant residual lanes with
 /// moderate zero fraction) form a distinct cost-gated class from low-energy
 /// screen/crop graphics and from photo/plasma streams.
@@ -2545,7 +2561,8 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// from lane residual entropy/zero statistics; dense small RGBA images use
 /// wider tables and faster blue-lane cadence gated by residual-histogram
 /// occupancy; low-energy small RGB graphics/UI with unbalanced lane entropy
-/// select very-fast schedules; blue switches to every-row
+/// and sparse mid-energy RGB graphics/UI select very-fast schedules; blue
+/// switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
 /// larger RGB images keep the sampled-residual BGR schedule classifier, and
@@ -2629,9 +2646,11 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
                     }
                 }
             }
-            if let Some((h, _zeros, _zero, _occ)) = sampled_lane_entropies(img) {
+            if let Some((h, _zeros, _zero, occ)) = sampled_lane_entropies(img) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
-                if is_small_low_energy_rgb_graphics(mean, &h) {
+                if is_small_low_energy_rgb_graphics(mean, &h)
+                    || is_small_mid_energy_rgb_graphics(mean, &h, &occ)
+                {
                     cfg.schedules = [2, 2, 2];
                 }
             }
@@ -9243,6 +9262,31 @@ mod tests {
         assert!(!is_small_low_energy_rgb_graphics(0.80, &[0.80, 0.80, 0.80]));
         assert!(!is_small_low_energy_rgb_graphics(1.17, &[1.15, 1.16, 1.20]));
         assert!(!is_small_low_energy_rgb_graphics(1.37, &[1.40, 1.30, 1.20]));
+        assert!(is_small_mid_energy_rgb_graphics(
+            1.37,
+            &[1.38, 1.41, 1.31],
+            &[0.43, 0.51, 0.51]
+        ));
+        assert!(is_small_mid_energy_rgb_graphics(
+            1.52,
+            &[1.98, 1.38, 1.19],
+            &[0.02, 0.02, 0.16]
+        ));
+        assert!(!is_small_mid_energy_rgb_graphics(
+            1.41,
+            &[1.35, 1.32, 1.55],
+            &[0.05, 0.04, 0.05]
+        ));
+        assert!(!is_small_mid_energy_rgb_graphics(
+            1.37,
+            &[1.39, 1.41, 1.32],
+            &[0.45, 0.55, 0.53]
+        ));
+        assert!(!is_small_mid_energy_rgb_graphics(
+            1.73,
+            &[2.15, 1.62, 1.41],
+            &[0.02, 0.02, 0.03]
+        ));
     }
 
     #[test]
