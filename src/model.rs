@@ -2339,20 +2339,24 @@ fn tile14_energy_isqrt(e: i32) -> i32 {
     res as i32
 }
 
+/// Tighter green/blue activity scales for the RawBGR source-lane profile.
+const TILE14_RAW_BGR_SCALE: [i32; 3] = [640, 496, 448];
+
 /// Per-row activity weight for tile normal-equation history.
 ///
 /// Rows with low target-residual energy are upweighted and high-energy rows
 /// are downweighted. The quantized weights are powers of two around unit
 /// weight 4, matched by scaling the solver ridge by 4. On the small-profile
-/// red/blue channels and on large default-schedule non-region tiles, a finer
-/// inverse-square-root weighting is used instead.
+/// red/blue channels a finer inverse-square-root weighting is used instead;
+/// selected large non-region tile rows use a bounded inverse-square-root
+/// weighting, with a tighter green/blue scale for profile 2 (RawBGR lanes).
 #[inline(always)]
 pub(crate) unsafe fn tile14_activity_weight(
     ts: *const i8,
     n: usize,
     small: bool,
     ci: usize,
-    inv_sqrt: bool,
+    activity_profile: u8,
 ) -> i32 {
     let (t, step) = if small { (11i32, 2i32) } else { (14i32, 4i32) };
     let mut e = 0i32;
@@ -2362,9 +2366,14 @@ pub(crate) unsafe fn tile14_activity_weight(
         e += v * v;
         q += 1;
     }
-    if inv_sqrt {
+    if activity_profile != 0 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
-        return ((640 + s / 2) / s).clamp(1, 16);
+        let scale = if activity_profile == 2 {
+            TILE14_RAW_BGR_SCALE[ci]
+        } else {
+            640
+        };
+        return ((scale + s / 2) / s).clamp(1, 16);
     }
     if small && ci != 1 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
@@ -7199,11 +7208,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     /// Select the inverse-square-root activity weighting profile for large
-    /// non-region tile rows (default-fast/very-fast RGB source colour layouts
-    /// and larger RGBA layouts whose transformed lanes benefit from it).
+    /// non-region tile rows: 0 off, 1 the base profile, 2 the tighter RawBGR
+    /// profile. The value is set identically on encode and decode.
     #[inline]
-    pub(crate) fn set_tile14_fine_activity(&mut self, enabled: bool) {
-        self._flat_pred_pad[4] = enabled as u8;
+    pub(crate) fn set_tile14_fine_activity(&mut self, profile: u8) {
+        self._flat_pred_pad[4] = profile;
     }
 
     pub fn configure_layout(&mut self, width: usize, channels: usize, _channel_planar: bool) {
@@ -7798,9 +7807,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let very_fast_sched_all = core::ptr::eq(self.flat_sched[0], &crate::compact::SCHED_VERY_FAST)
             && core::ptr::eq(self.flat_sched[1], &crate::compact::SCHED_VERY_FAST)
             && core::ptr::eq(self.flat_sched[2], &crate::compact::SCHED_VERY_FAST);
-        let inv_activity = nonregion_large
+        let inv_activity = if nonregion_large
             && ((self._flat_pred_pad[4] != 0 && (fast_sched_all || very_fast_sched_all))
-                || self.layout_channels == 4);
+                || self.layout_channels == 4)
+        {
+            if self._flat_pred_pad[4] == 2 { 2 } else { 1 }
+        } else {
+            0
+        };
         let mut track_nz = self.tile14_track_nz;
         let mut feat_work = [0i8; TILE14_STRIDE * TILE14_B_LEN];
         let (ring_base_a, ring_base_b) = unsafe {
