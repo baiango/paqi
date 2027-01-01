@@ -1393,10 +1393,11 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// continuous-tone low-spread gradients) and high-contrast mid-spread natural
 /// inputs, route medium-energy UI screenshot variants to raw B/R/G or dense
 /// color-enhanced UI to green-flipped layouts, route saturated dark
-/// red-dominant natural images to the flipped green-first layout, default
-/// other low-spread natural images to Diff (portrait inputs retain the
-/// weighted fallback), and choose DiffBR for low-spread low-correlation
-/// graphics.
+/// red-dominant natural images to the flipped green-first layout, route dense
+/// high-occupancy saturated natural images with strong blue activity or low
+/// red conditional spread to the flipped blue-base layout, default other
+/// low-spread natural images to Diff (portrait inputs retain the weighted
+/// fallback), and choose DiffBR for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -1953,6 +1954,8 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             ColorMode::RawBGR
         }
     };
+    let dense_rflip_gate =
+        max_occupancy >= 0.97 && (blue_madv > 40.0 || ra_cstd1 < 108.0);
     if img.channels == 4 {
         if !is_small {
             if base_sum < 2.0 {
@@ -2194,7 +2197,13 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             {
                 return ColorMode::Diff;
             }
+            if mode == ColorMode::Diff && dense_rflip_gate {
+                return ColorMode::DiffRBFlipR;
+            }
             return mode;
+        }
+        if dense_rflip_gate {
+            return ColorMode::DiffRBFlipR;
         }
         return ColorMode::Diff;
     }
@@ -2262,6 +2271,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         && cur_sum > raw_sum
     {
         return ColorMode::RawBRG;
+    }
+    // Dense high-occupancy natural images with strong blue activity or low
+    // red conditional residual spread favor the flipped blue-base layout
+    // over plain green-base Diff.
+    if dense_rflip_gate {
+        return ColorMode::DiffRBFlipR;
     }
     ColorMode::Diff
 }
