@@ -6580,16 +6580,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ($k:expr, $cv:expr) => {{
                 if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
                     if SMALL || x + 9 < img.width as usize {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false, false, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false, false, false, false>(
                             img, x, y, $cv, aux,
                         )
                     } else {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false, false, false, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false, false, false, false, false>(
                             img, x, y, $cv, aux,
                         )
                     }
                 } else {
-                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false, false, false, false>(
+                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false, false, false, false, false>(
                         img, x, y, $cv, aux,
                     )
                 }
@@ -6613,16 +6613,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
             if SMALL || x + 9 < img.width as usize {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, false>(
                     img, x, y, C, 0,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, false>(
                     img, x, y, C, 0,
                 )
             }
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, false>(
                 img, x, y, C, 0,
             )
         }
@@ -6635,6 +6635,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const EXT: bool,
         const GFIRST: bool,
         const LGFX: bool,
+        const S2: bool,
     >(
         &mut self,
         img: &ImageData,
@@ -6647,29 +6648,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if interior {
             if feat {
                 if use_gfirst {
-                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, true, LGFX>(
+                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, true, LGFX, S2>(
                         img, x, y, C, 0,
                     )
                 } else {
-                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false>(
+                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, S2>(
                         img, x, y, C, 0,
                     )
                 }
             } else if use_gfirst {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, true, LGFX>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, true, LGFX, S2>(
                     img, x, y, C, 0,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, S2>(
                     img, x, y, C, 0,
                 )
             }
         } else if use_gfirst {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, true, LGFX>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, true, LGFX, S2>(
                 img, x, y, C, 0,
             )
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, S2>(
                 img, x, y, C, 0,
             )
         }
@@ -6705,6 +6706,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const AUX0: bool,
         const GFIRST: bool,
         const LGFX: bool,
+        const S2: bool,
     >(
         &mut self,
         img: &ImageData,
@@ -8394,7 +8396,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let tp = self.flat_tile_pred as usize;
                 let b = left_red_byte!(tp) as usize;
                 let tile_q = (b + 2) / 4;
-                let sel2_q = tile_q;
+                let sel2_q = if S2 {
+                    if all_eq {
+                        3
+                    } else if dep0 != 0 {
+                        4
+                    } else {
+                        tile_q
+                    }
+                } else {
+                    tile_q
+                };
                 let raw_l = (self.src_cache.l & 255) as usize;
                 let gidx = if raw_l == 0 { 0 } else if raw_l >= 128 { 1 } else { 2 };
                 let group = if c == 0 { gidx } else { 2 + c.min(2) };

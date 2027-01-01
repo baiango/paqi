@@ -4835,7 +4835,7 @@ fn code_alpha_byte<IO: BitIo>(
 
 #[inline(always)]
 #[cfg(feature = "encoder")]
-fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool>(
+fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool, const S2: bool>(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     enc: &mut Encoder,
@@ -4853,13 +4853,13 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             let y = $y;
             let px = $px;
             let byte = unsafe { *samples.add(px) as u8 };
-            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             model.encode_flat_full_byte_fast::<SMALL, EXT, false, DEFAULT_SCHED>(enc, byte);
             model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
             let byte = unsafe { *samples.add(px + 1) as u8 };
-            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             // The small profile spends its mixer lanes on five residual
@@ -4871,7 +4871,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             }
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             let byte = unsafe { *samples.add(px + 2) as u8 };
-            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             // The small profile spends its mixer lanes on five residual
@@ -4929,7 +4929,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
 
 #[cfg(feature = "encoder")]
 #[inline(never)]
-fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool>(
+fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool, const S2: bool>(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     enc: &mut Encoder,
@@ -4951,7 +4951,7 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
             let y = $y;
             let px = $px;
             let byte = unsafe { *samples.add(px) as u8 };
-            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             if SMALL {
@@ -5044,88 +5044,101 @@ fn encode_stream(
         let def = model.schedule_is_default();
         let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst | ColorMode::MixGR | ColorMode::DiffRCenter | ColorMode::DiffGFlipB);
         let lgfx = matches!(color, ColorMode::DiffGFlipB | ColorMode::DiffGFirst | ColorMode::DiffRCenter);
+        let s2 = gfirst || matches!(color, ColorMode::RawBGR | ColorMode::MixBGR);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
                     if gfirst {
-                        encode_rgb_region_stream::<true, false, true, true, false>(
+                        encode_rgb_region_stream::<true, false, true, true, false, false>(
                             img, &mut model, &mut enc, w, h, modes, (rox, roy),
                         )?;
                     } else {
-                        encode_rgb_region_stream::<true, false, true, false, false>(
+                        encode_rgb_region_stream::<true, false, true, false, false, false>(
                             img, &mut model, &mut enc, w, h, modes, (rox, roy),
                         )?;
                     }
                 } else if gfirst {
-                    encode_rgb_region_stream::<true, false, false, true, false>(
+                    encode_rgb_region_stream::<true, false, false, true, false, false>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 } else {
-                    encode_rgb_region_stream::<true, false, false, false, false>(
+                    encode_rgb_region_stream::<true, false, false, false, false, false>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 }
             } else if def {
                 if gfirst {
                     if lgfx {
-                        encode_rgb_region_stream::<false, true, true, true, true>(
+                        encode_rgb_region_stream::<false, true, true, true, true, true>(
                             img, &mut model, &mut enc, w, h, modes, (rox, roy),
                         )?;
                     } else {
-                        encode_rgb_region_stream::<false, true, true, true, false>(
+                        encode_rgb_region_stream::<false, true, true, true, false, true>(
                             img, &mut model, &mut enc, w, h, modes, (rox, roy),
                         )?;
                     }
+                } else if s2 {
+                    encode_rgb_region_stream::<false, true, true, false, false, true>(
+                        img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                    )?;
                 } else {
-                    encode_rgb_region_stream::<false, true, true, false, false>(
+                    encode_rgb_region_stream::<false, true, true, false, false, false>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 }
             } else if gfirst {
                 if lgfx {
-                    encode_rgb_region_stream::<false, true, false, true, true>(
+                    encode_rgb_region_stream::<false, true, false, true, true, true>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 } else {
-                    encode_rgb_region_stream::<false, true, false, true, false>(
+                    encode_rgb_region_stream::<false, true, false, true, false, true>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 }
+            } else if s2 {
+                encode_rgb_region_stream::<false, true, false, false, false, true>(
+                    img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                )?;
             } else {
-                encode_rgb_region_stream::<false, true, false, false, false>(
+                encode_rgb_region_stream::<false, true, false, false, false, false>(
                     img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             }
         } else if model.is_small28() {
             if def {
                 if gfirst {
-                    encode_rgb_flat_stream::<true, false, true, true, false>(img, &mut model, &mut enc, w, h)?;
+                    encode_rgb_flat_stream::<true, false, true, true, false, false>(img, &mut model, &mut enc, w, h)?;
                 } else {
-                    encode_rgb_flat_stream::<true, false, true, false, false>(img, &mut model, &mut enc, w, h)?;
+                    encode_rgb_flat_stream::<true, false, true, false, false, false>(img, &mut model, &mut enc, w, h)?;
                 }
             } else if gfirst {
-                encode_rgb_flat_stream::<true, false, false, true, false>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<true, false, false, true, false, false>(img, &mut model, &mut enc, w, h)?;
             } else {
-                encode_rgb_flat_stream::<true, false, false, false, false>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<true, false, false, false, false, false>(img, &mut model, &mut enc, w, h)?;
             }
         } else if def {
             if gfirst {
                 if lgfx {
-                    encode_rgb_flat_stream::<false, true, true, true, true>(img, &mut model, &mut enc, w, h)?;
+                    encode_rgb_flat_stream::<false, true, true, true, true, true>(img, &mut model, &mut enc, w, h)?;
                 } else {
-                    encode_rgb_flat_stream::<false, true, true, true, false>(img, &mut model, &mut enc, w, h)?;
+                    encode_rgb_flat_stream::<false, true, true, true, false, true>(img, &mut model, &mut enc, w, h)?;
                 }
+            } else if s2 {
+                encode_rgb_flat_stream::<false, true, true, false, false, true>(img, &mut model, &mut enc, w, h)?;
             } else {
-                encode_rgb_flat_stream::<false, true, true, false, false>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<false, true, true, false, false, false>(img, &mut model, &mut enc, w, h)?;
             }
         } else if gfirst {
             if lgfx {
-                encode_rgb_flat_stream::<false, true, false, true, true>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<false, true, false, true, true, true>(img, &mut model, &mut enc, w, h)?;
             } else {
-                encode_rgb_flat_stream::<false, true, false, true, false>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<false, true, false, true, false, true>(img, &mut model, &mut enc, w, h)?;
             }
+        } else if s2 {
+            encode_rgb_flat_stream::<false, true, false, false, false, true>(img, &mut model, &mut enc, w, h)?;
         } else {
-            encode_rgb_flat_stream::<false, true, false, false, false>(img, &mut model, &mut enc, w, h)?;
+            encode_rgb_flat_stream::<false, true, false, false, false, false>(img, &mut model, &mut enc, w, h)?;
         }
     } else if ch == 4 {
         if let Some(modes) = modes.as_deref() {
@@ -5427,7 +5440,7 @@ fn decode_payload(
 
 #[inline(always)]
 #[cfg(feature = "decoder")]
-fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool>(
+fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool, const S2: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
@@ -5444,7 +5457,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             let x = $x;
             let y = $y;
             let px = $px;
-            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, false, DEFAULT_SCHED>(dec);
@@ -5452,7 +5465,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             unsafe {
                 *samples.add(px) = byte as u16;
             }
-            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             // Mirrors the encoder's small-profile lane layout.
@@ -5465,7 +5478,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             unsafe {
                 *samples.add(px + 1) = byte as u16;
             }
-            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             // Mirrors the encoder's small-profile lane layout.
@@ -5529,12 +5542,12 @@ fn decode_rgb_flat_small_stream<const DEFAULT_SCHED: bool, const GFIRST: bool>(
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
 ) -> Result<(), String> {
-    decode_rgb_flat_stream::<true, false, DEFAULT_SCHED, GFIRST, false>(img, model, dec)
+    decode_rgb_flat_stream::<true, false, DEFAULT_SCHED, GFIRST, false, false>(img, model, dec)
 }
 
 #[cfg(feature = "decoder")]
 #[inline(never)]
-fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool>(
+fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool, const LGFX: bool, const S2: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
@@ -5555,7 +5568,7 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
             let x = $x;
             let y = $y;
             let px = $px;
-            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST, LGFX>(
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
             let byte = if SMALL {
@@ -5710,55 +5723,64 @@ fn decode_stream(
         let def = model.schedule_is_default();
         let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst | ColorMode::MixGR | ColorMode::DiffRCenter | ColorMode::DiffGFlipB);
         let lgfx = matches!(color, ColorMode::DiffGFlipB | ColorMode::DiffGFirst | ColorMode::DiffRCenter);
+        let s2 = gfirst || matches!(color, ColorMode::RawBGR | ColorMode::MixBGR);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
                     if gfirst {
-                        decode_rgb_region_stream::<true, false, true, true, false>(
+                        decode_rgb_region_stream::<true, false, true, true, false, false>(
                             img, &mut model, &mut dec, w, h, modes, region_phase,
                         )?;
                     } else {
-                        decode_rgb_region_stream::<true, false, true, false, false>(
+                        decode_rgb_region_stream::<true, false, true, false, false, false>(
                             img, &mut model, &mut dec, w, h, modes, region_phase,
                         )?;
                     }
                 } else if gfirst {
-                    decode_rgb_region_stream::<true, false, false, true, false>(
+                    decode_rgb_region_stream::<true, false, false, true, false, false>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 } else {
-                    decode_rgb_region_stream::<true, false, false, false, false>(
+                    decode_rgb_region_stream::<true, false, false, false, false, false>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 }
             } else if def {
                 if gfirst {
                     if lgfx {
-                        decode_rgb_region_stream::<false, true, true, true, true>(
+                        decode_rgb_region_stream::<false, true, true, true, true, true>(
                             img, &mut model, &mut dec, w, h, modes, region_phase,
                         )?;
                     } else {
-                        decode_rgb_region_stream::<false, true, true, true, false>(
+                        decode_rgb_region_stream::<false, true, true, true, false, true>(
                             img, &mut model, &mut dec, w, h, modes, region_phase,
                         )?;
                     }
+                } else if s2 {
+                    decode_rgb_region_stream::<false, true, true, false, false, true>(
+                        img, &mut model, &mut dec, w, h, modes, region_phase,
+                    )?;
                 } else {
-                    decode_rgb_region_stream::<false, true, true, false, false>(
+                    decode_rgb_region_stream::<false, true, true, false, false, false>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 }
             } else if gfirst {
                 if lgfx {
-                    decode_rgb_region_stream::<false, true, false, true, true>(
+                    decode_rgb_region_stream::<false, true, false, true, true, true>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 } else {
-                    decode_rgb_region_stream::<false, true, false, true, false>(
+                    decode_rgb_region_stream::<false, true, false, true, false, true>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 }
+            } else if s2 {
+                decode_rgb_region_stream::<false, true, false, false, false, true>(
+                    img, &mut model, &mut dec, w, h, modes, region_phase,
+                )?;
             } else {
-                decode_rgb_region_stream::<false, true, false, false, false>(
+                decode_rgb_region_stream::<false, true, false, false, false, false>(
                     img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             }
@@ -5777,21 +5799,25 @@ fn decode_stream(
         } else if def {
             if gfirst {
                 if lgfx {
-                    decode_rgb_flat_stream::<false, true, true, true, true>(img, &mut model, &mut dec)?;
+                    decode_rgb_flat_stream::<false, true, true, true, true, true>(img, &mut model, &mut dec)?;
                 } else {
-                    decode_rgb_flat_stream::<false, true, true, true, false>(img, &mut model, &mut dec)?;
+                    decode_rgb_flat_stream::<false, true, true, true, false, true>(img, &mut model, &mut dec)?;
                 }
+            } else if s2 {
+                decode_rgb_flat_stream::<false, true, true, false, false, true>(img, &mut model, &mut dec)?;
             } else {
-                decode_rgb_flat_stream::<false, true, true, false, false>(img, &mut model, &mut dec)?;
+                decode_rgb_flat_stream::<false, true, true, false, false, false>(img, &mut model, &mut dec)?;
             }
         } else if gfirst {
             if lgfx {
-                decode_rgb_flat_stream::<false, true, false, true, true>(img, &mut model, &mut dec)?;
+                decode_rgb_flat_stream::<false, true, false, true, true, true>(img, &mut model, &mut dec)?;
             } else {
-                decode_rgb_flat_stream::<false, true, false, true, false>(img, &mut model, &mut dec)?;
+                decode_rgb_flat_stream::<false, true, false, true, false, true>(img, &mut model, &mut dec)?;
             }
+        } else if s2 {
+            decode_rgb_flat_stream::<false, true, false, false, false, true>(img, &mut model, &mut dec)?;
         } else {
-            decode_rgb_flat_stream::<false, true, false, false, false>(img, &mut model, &mut dec)?;
+            decode_rgb_flat_stream::<false, true, false, false, false, false>(img, &mut model, &mut dec)?;
         }
     } else if ch == 4 {
         if let Some(modes) = modes.as_deref() {
@@ -6232,7 +6258,7 @@ mod tests {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0xacc7_a5fd_6dfc_86e6);
+        assert_eq!(hash, 0xf40c_42c7_28ec_98f6);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
