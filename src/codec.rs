@@ -2365,6 +2365,23 @@ fn apply_medium_balanced_graphics(cfg: &mut FlatConfig) {
     cfg.solver_init = [1, 1, 1];
 }
 
+/// Dense medium-energy RGB graphics/UI (high zero fraction and high residual
+/// occupancy across all three lanes) share the balanced fast-refit menu rather
+/// than the sparse graph low-mean menu.
+#[cfg(feature = "encoder")]
+fn is_dense_medium_rgb_graphics(
+    mean: f64,
+    zero: f64,
+    h: &[f64; 3],
+    occ: &[f64; 3],
+) -> bool {
+    is_medium_graphics(mean, zero, h)
+        && zero > 0.635
+        && occ[0] > 0.90
+        && occ[1] > 0.90
+        && occ[2] > 0.90
+}
+
 /// Dense high-activity graphics/UI (very low zero-residual fraction and
 /// mid-to-high residual entropy) form a separate large-profile class from
 /// sparse screenshots, screen-like crops, photos and random noise.
@@ -2424,7 +2441,8 @@ fn is_near_low_energy_rgba_ui(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
 /// and solver menus: RGB graph-like inputs use all-fast schedule, red-freeze,
 /// blue 10-iteration and 5-row candidate; RGBA inputs and RGB balanced/saturated
 /// graph subclasses share the fast-red schedule, 16-row candidate and
-/// zero-initialized menu; high-mean RGB graphs select a 16-row green/blue
+/// zero-initialized menu; dense high-occupancy medium RGB graphics share that
+/// balanced menu, while sparse high-mean RGB graphs select a 16-row green/blue
 /// 8-iteration variant. Low-energy screen-like graphics include the
 /// zero-fraction boundary subclass down to 0.88. Dense high-activity RGBA
 /// graphics/UI select fast red and very-fast green/blue schedules, unit own
@@ -2532,6 +2550,11 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     let mean = (ent(&hist[0]) + ent(&hist[1]) + ent(&hist[2])) / (3.0 * n as f64);
     let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
     let h = [ent(&hist[0]) / n as f64, ent(&hist[1]) / n as f64, ent(&hist[2]) / n as f64];
+    let occ = [
+        hist[0].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+        hist[1].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+        hist[2].iter().filter(|&&count| count != 0).count() as f64 / 256.0,
+    ];
     if img.channels == 3 {
         let code = if mean < 1.25 {
             2
@@ -2564,6 +2587,9 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     } else if is_medium_graphics(mean, zero, &h) {
         if img.channels == 4 {
             // Medium-energy non-region RGBA graphics.
+            apply_medium_balanced_graphics(&mut cfg);
+        } else if is_dense_medium_rgb_graphics(mean, zero, &h, &occ) {
+            // Dense high-occupancy medium-energy RGB graphics/UI.
             apply_medium_balanced_graphics(&mut cfg);
         } else if mean >= 3.4 {
             // High-mean medium-energy RGB graphics: all-fast schedules,
@@ -8725,6 +8751,24 @@ mod tests {
         assert!(!is_near_low_energy_rgba_ui(1.41, 0.67, &[1.12, 1.30, 1.80]));
         assert!(!is_near_low_energy_rgba_ui(2.20, 0.84, &[1.35, 1.61, 1.47]));
         assert!(!is_near_low_energy_rgba_ui(1.60, 0.82, &[1.70, 1.60, 1.50]));
+        assert!(is_dense_medium_rgb_graphics(
+            3.25,
+            0.65,
+            &[3.38, 3.25, 3.11],
+            &[0.99, 0.97, 0.95]
+        ));
+        assert!(!is_dense_medium_rgb_graphics(
+            3.29,
+            0.62,
+            &[3.49, 3.25, 3.13],
+            &[0.99, 0.97, 0.95]
+        ));
+        assert!(!is_dense_medium_rgb_graphics(
+            3.25,
+            0.65,
+            &[3.38, 3.25, 3.11],
+            &[0.60, 0.97, 0.95]
+        ));
     }
 
     #[test]
