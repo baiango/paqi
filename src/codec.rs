@@ -1384,7 +1384,8 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// RGB natural images use the flipped blue-base layout. RGBA streams select
 /// colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
-/// keeping alpha untouched; their default is Diff.
+/// including dense low-mean-red and low-blue natural gates, keeping alpha
+/// untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
@@ -2097,6 +2098,22 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         let dh1 = cur_lane[1] - base_lane[1];
         let dh2 = cur_lane[2] - base_lane[2];
         if dh1 <= 1.0 && dh2 >= -1.0 && cur_sum < base_sum - 0.05 {
+            if mean_r <= 65.0
+                && max_occupancy >= 0.90
+                && blue_madv >= 35.0
+                && blue_madv <= 50.0
+                && corr_gb >= 0.5
+                && base_spread <= 0.55
+                && base_sum >= 9.5
+            {
+                return ColorMode::DiffRHybrid;
+            }
+            if blue_madv >= 22.0
+                && blue_madv <= 25.5
+                && max_occupancy >= 0.90
+            {
+                return ColorMode::DiffRBFlipR;
+            }
             return ColorMode::Diff;
         }
         if (blue_madv > 39.75 && blue_med_h < 5.8)
