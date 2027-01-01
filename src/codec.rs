@@ -1865,10 +1865,12 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
 }
 
 /// Choose the self-describing flat-top5 configuration. Small-profile images
-/// reinvest table space in wider counter tables and, for non-flat images,
-/// select per-lane refit cadence and solver iteration menu codes from lane
-/// residual entropy/zero statistics; larger images keep the sampled-residual
-/// BGR schedule classifier.
+/// reinvest table space in wider counter tables and, for high-activity
+/// images, select per-lane fast-refit cadence and solver iteration menu codes
+/// from lane residual entropy/zero statistics; blue switches to every-row
+/// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
+/// Lower-activity non-flat images keep the fallback cadence/iteration menu;
+/// larger images keep the sampled-residual BGR schedule classifier.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -1878,11 +1880,15 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
     if img.samples.len() < 2_000_000 {
         if img.samples.len() >= 262_144 {
             cfg.wide_tables = true;
-            if let Some((h, zeros, zero)) = sampled_lane_entropies(work) {
+            if let Some((h, zeros, _zero)) = sampled_lane_entropies(work) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
                 if mean >= 1.0 {
-                    if mean >= 2.5 && zero < 0.42 {
+                    if mean >= 2.5 {
                         cfg.cadence = [1, 1, 1];
+                        let blue_dense = h[2] > 5.3 && h[2] < 6.0 && zeros[2] > 0.11;
+                        if blue_dense {
+                            cfg.cadence[2] = 2;
+                        }
                         cfg.solver_iters = [
                             if h[0] >= 2.9 && h[0] < 5.5 && zeros[0] >= 0.24 {
                                 6
@@ -1896,9 +1902,7 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
                             } else {
                                 4
                             },
-                            if h[2] > 5.3 && h[2] < 6.0 && zeros[2] > 0.11 {
-                                7
-                            } else if zeros[2] >= 0.185 && zeros[2] < 0.30 {
+                            if !blue_dense && zeros[2] >= 0.185 && zeros[2] < 0.30 {
                                 5
                             } else {
                                 4
