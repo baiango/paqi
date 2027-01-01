@@ -11949,6 +11949,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     )
                 } else if CACHED || (FUSED && SMALL) {
                     (rm_cache.mass[0], rm_cache.mass[1])
+                } else if FUSED && !SMALL {
+                    // Large fused bytes keep the row masses in FlatRmCache
+                    // across the eight bits, matching the small/cached paths.
+                    (rm_cache.mass[0], rm_cache.mass[1])
                 } else {
                     (
                         vld1q_u32(self.flat_rm_mass.as_ptr()),
@@ -12096,12 +12100,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let n0b = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
                     let n1b = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
                     #[cfg(target_arch = "aarch64")]
-                    if SMALL {
+                    {
                         rm_cache.mass[0] = n0b;
                         rm_cache.mass[1] = n1b;
-                    } else {
-                        vst1q_u32(self.flat_rm_mass.as_mut_ptr(), n0b);
-                        vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), n1b);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     {
@@ -14228,7 +14229,7 @@ fn load_flat_large_encoded_mixer_cache(&mut self) -> FlatMixerCache {
             let m1 = vld1q_u32(self.flat_rm_mass.as_ptr().add(4));
             let m2 = vld1q_u32(self.flat_rm_mass.as_ptr().add(8));
             FlatRmCache {
-                mass: [z; 3],
+                mass: [m0, m1, m2],
                 mass_lo: vdupq_n_u16(0),
                 preds: [z; 3],
                 r0v_lo: vcombine_u16(vmovn_u32(m0), vmovn_u32(m1)),
@@ -14616,6 +14617,12 @@ fn encode_flat_full_byte_fast_impl<
         bit_step!(7);
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr(), rm_cache.mass[0]);
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), rm_cache.mass[1]);
+            }
         }
         enc.encode_byte_probs(byte, &probs);
     }
@@ -14711,6 +14718,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         bit_step!(7);
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr(), rm_cache.mass[0]);
+                vst1q_u32(self.flat_rm_mass.as_mut_ptr().add(4), rm_cache.mass[1]);
+            }
         }
     }
 
