@@ -235,6 +235,11 @@ fn validate_current_header(
             if flat_config.wide_tables && total >= 2_000_000 {
                 return Err("wide flat tables require the small profile".into());
             }
+            if total < 2_000_000
+                && (flat_config.neighbor_weight != [0; 3] || flat_config.candidate != 0)
+            {
+                return Err("large solver config requires the large profile".into());
+            }
             let alpha = feature_mask & ALPHA_FEATURES_IMPLEMENTED;
             let region = feature_mask & REGION_COPY_FEATURE;
             let orient = feature_mask & FLAT_ORIENT_FEATURE;
@@ -1232,7 +1237,6 @@ fn encode_flat_top5_profile(
     let color = choose_color_mode(source);
     let mut work = source.clone();
     color_forward(&mut work, color);
-    let config = choose_flat_config(source, &work);
     if orient != 0 {
         feature_mask |= FLAT_ORIENT_FEATURE;
     }
@@ -1246,6 +1250,7 @@ fn encode_flat_top5_profile(
             region_sel = Some(sel);
         }
     }
+    let config = choose_flat_config(source, &work, region_sel.is_some());
     encode_current_stream(
         img,
         &work,
@@ -1870,9 +1875,11 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
 /// from lane residual entropy/zero statistics; blue switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
-/// larger images keep the sampled-residual BGR schedule classifier.
+/// larger images keep the sampled-residual BGR schedule classifier, and
+/// low-energy region-copy graphics opt into the large-profile dense/frozen
+/// red solver, neighbour-weight and shorter-window candidate menu.
 #[cfg(feature = "encoder")]
-fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
+fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
     if img.channels != 3 || img.bits != 8 {
         return cfg;
@@ -1962,6 +1969,7 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
         total * libm::log2(total) - sum
     };
     let mean = (ent(&hist[0]) + ent(&hist[1]) + ent(&hist[2])) / (3.0 * n as f64);
+    let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
     let code = if mean < 1.25 {
         2
     } else if mean < 3.18 {
@@ -1970,6 +1978,14 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
         0
     };
     cfg.schedules = [code; 3];
+    if region_active && mean < 1.25 && zero > 0.90 {
+        // Large-profile low-energy region-copy graphics: freeze the red tile
+        // predictor, strengthen green/blue neighbour pooling, and shorten the
+        // sliding Gram window to the candidate-1 length.
+        cfg.solver_iters = [1, 0, 0];
+        cfg.neighbor_weight = [1, 2, 2];
+        cfg.candidate = 1;
+    }
     cfg
 }
 
@@ -5515,8 +5531,11 @@ mod tests {
         bad_mask[31] ^= 1;
         assert!(decode(&bad_mask).is_err());
         let mut bad_reserved = coded.clone();
-        bad_reserved[40] = 1;
+        bad_reserved[41] = 1;
         assert!(decode(&bad_reserved).is_err());
+        let mut bad_large_menu = coded.clone();
+        bad_large_menu[40] = 1;
+        assert!(decode(&bad_large_menu).is_err());
         let mut bad_config = coded.clone();
         bad_config[36] = 0x80;
         assert!(decode(&bad_config).is_err());
