@@ -9249,13 +9249,13 @@ mod tests {
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
-        assert_eq!(coded.len(), 824);
+        assert_eq!(coded.len(), 818);
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for &b in &coded {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0x1a3c_e6b5_8539_f323);
+        assert_eq!(hash, 0x7d5a_6552_420b_d11a);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 

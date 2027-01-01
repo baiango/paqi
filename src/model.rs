@@ -11451,7 +11451,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let p0 = *ptrs.ct.get_unchecked(0);
                 let idx0 = *state.idx.get_unchecked(0) as usize;
                 let raw0 = *p0.add(idx0);
-                let slot0 = if SMALL || CACHED { (raw0 & 0x0fff) as usize } else { raw0 as usize };
+                let slot0 = if SMALL { (raw0 & 0x0fff) as usize } else { raw0 as usize };
                 let in0 = *tblp.add(slot0) as i32;
                 if SMALL {
                     let idx = *state.idx.get_unchecked(4) as usize;
@@ -11472,7 +11472,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let idx = *state.idx.get_unchecked($a) as usize;
                             let p = *ptrs.ct.get_unchecked($a);
                             let raw = *p.add(idx);
-                            let slot = if SMALL || CACHED { (raw & 0x0fff) as usize } else { raw as usize };
+                            let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                             *tblp.add(slot) as i32
                         }};
                     }
@@ -12453,7 +12453,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let idx = *state.extra_idx.get_unchecked(2) as usize;
                     let p = *ptrs.extra.get_unchecked(2);
                     let raw = *p.add(idx);
-                    let slot = if SMALL || CACHED { (raw & 0x0fff) as usize } else { raw as usize };
+                    let slot = if SMALL { (raw & 0x0fff) as usize } else { raw as usize };
                     #[cfg(target_arch = "aarch64")]
                     {
                         deferred_extra = *tblp.add(slot) as i32;
@@ -12495,7 +12495,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.pd_idx_a = idx_a;
                 }
                 let raw_a = *ptrs.ctxa.add(idx_a);
-                let slot_a = if SMALL || CACHED { (raw_a & 0x0fff) as usize } else { raw_a as usize };
+                let slot_a = if SMALL { (raw_a & 0x0fff) as usize } else { raw_a as usize };
                 if SMALL {
                     *self.inputs.get_unchecked_mut(7) = *tblp.add(slot_a) as i32;
                 } else {
@@ -14414,7 +14414,7 @@ fn decode_flat_full_byte_impl<
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
         let mut prefix = 1u32;
-        let tblp: *const i16 = self.stretch_tbl.as_ptr();
+        let tblp: *const i16 = if SMALL { self.stretch_tbl.as_ptr() } else { self.stretch_slot };
         let tbl = self.stretch_tbl;
         let squash_tbl = self.mixer.squash_table();
         let res_pbyte = self.flat_res_pbyte;
