@@ -1376,10 +1376,12 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// sign-flipped blue-base layouts. Large ultraflat images with substantial
 /// sampled R-G spread use the G / R-G / G-B layout instead of DiffGFirst.
 /// Small-profile gates also use sampled directional R/G gradients (signed
-/// mean and spread), conditional residual spread and lane-residual covariance.
-/// RGBA streams select colour layouts for their RGB lanes from sampled
-/// residual entropy, raw-channel entropy, raw-red residual spread and the
-/// small-profile gates, keeping alpha untouched; their default is Diff.
+/// mean and spread), conditional residual spread and lane-residual covariance;
+/// tonal/saturation-clipped small RGB images returned as hybrid or blue-base
+/// difference layouts fall back to plain green-base Diff. RGBA streams select
+/// colour layouts for their RGB lanes from sampled residual entropy,
+/// raw-channel entropy, raw-red residual spread and the small-profile gates,
+/// keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
@@ -1956,6 +1958,18 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     };
     let dense_rflip_gate =
         max_occupancy >= 0.97 && (blue_madv > 40.0 || ra_cstd1 < 108.0);
+    // Tonal contrast stretching expands channel ranges and leaves histogram
+    // gaps in every channel, while saturation clipping keeps dense level
+    // coverage. The signed-difference layouts selected by the activity gates
+    // lose to plain green-base Diff on this clipped class.
+    let tonal_clipped_diff = |mode: ColorMode| -> bool {
+        matches!(
+            mode,
+            ColorMode::DiffRHybrid | ColorMode::DiffRBFlipR | ColorMode::DiffRB
+        ) && max_occupancy <= 0.95
+            && dark_clip > 0.006
+            && (dark_clip > 0.02 || bright_clip > 0.006)
+    };
     if img.channels == 4 {
         if !is_small {
             if base_sum < 2.0 {
@@ -2140,6 +2154,16 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
     if total_samples < SMALL_PROFILE_MAX {
         if let Some(mode) = detailed_gate(false) {
+            // Limit the small-profile tonal-clipping fallback to the
+            // activity-gated blue-base/hybrid layouts; the zero-residual
+            // red-flip path and steep positive vertical red activity keep
+            // their signed-difference layouts.
+            if tonal_clipped_diff(mode)
+                && matches!(mode, ColorMode::DiffRHybrid | ColorMode::DiffRB)
+                && dir_r_dy_mean < 1.6
+            {
+                return ColorMode::Diff;
+            }
             return mode;
         }
         return ColorMode::DiffRB;
@@ -2183,18 +2207,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             return ColorMode::DiffGFlipB;
         }
         if let Some(mode) = detailed_gate(true) {
-            // Tonal contrast stretching expands channel ranges and leaves
-            // histogram gaps in every channel, while saturation clipping
-            // keeps dense level coverage. The signed-difference layouts
-            // selected by the high-spread gates lose to plain green-base
-            // Diff on the tonal-clipped class.
-            if matches!(
-                mode,
-                ColorMode::DiffRHybrid | ColorMode::DiffRBFlipR | ColorMode::DiffRB
-            ) && max_occupancy <= 0.95
-                && dark_clip > 0.006
-                && (dark_clip > 0.02 || bright_clip > 0.006)
-            {
+            if tonal_clipped_diff(mode) {
                 return ColorMode::Diff;
             }
             if mode == ColorMode::Diff && dense_rflip_gate {
