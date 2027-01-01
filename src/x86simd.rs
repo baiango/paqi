@@ -1060,6 +1060,96 @@ pub(crate) unsafe fn mixer_large_decode_update<const HI: bool>(
     bit
 }
 
+/// Generic non-fused large-mixer prediction: three width-20 gates sharing
+/// the same 20 inputs. Matches the scalar `dot_i64` sums bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn mixer_predict_three_n24_raw(
+    pa: *const i32,
+    pb: *const i32,
+    pc: *const i32,
+    inputs: *const i32,
+    squash: *const i16,
+) -> (i32, i32, i32) {
+    let x0 = _mm256_loadu_si256(inputs as *const __m256i);
+    let x0s = _mm256_shuffle_epi32::<0xF5>(x0);
+    let x1 = _mm256_loadu_si256(inputs.add(8) as *const __m256i);
+    let x1s = _mm256_shuffle_epi32::<0xF5>(x1);
+    let x2 = _mm256_zextsi128_si256(_mm_loadu_si128(
+        inputs.add(16) as *const __m128i,
+    ));
+    let x2s = _mm256_shuffle_epi32::<0xF5>(x2);
+    let dota = dot20_from_x(pa, x0, x0s, x1, x1s, x2, x2s);
+    let dotb = dot20_from_x(pb, x0, x0s, x1, x1s, x2, x2s);
+    let dotc = dot20_from_x(pc, x0, x0s, x1, x1s, x2, x2s);
+    let pra = squash_ptr(squash, (dota >> 16) as i32);
+    let prb = squash_ptr(squash, (dotb >> 16) as i32);
+    let prc = squash_ptr(squash, (dotc >> 16) as i32);
+    (pra, prb, prc)
+}
+
+/// Generic non-fused large-mixer weight update. Uses AVX2 32-bit multiply,
+/// arithmetic shift and add for all 20 lanes; the final 4-lane chunk stays in
+/// 128-bit form so it never writes beyond the width-20 row.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn mixer_update_three_n24_large_shift_raw(
+    pa: *mut i32,
+    pb: *mut i32,
+    pc: *mut i32,
+    pr_a: i32,
+    pr_b: i32,
+    pr_c: i32,
+    bit: u32,
+    inputs: *const i32,
+    sb: u32,
+) {
+    let target = bit as i32 * 4096;
+    let va = _mm256_set1_epi32(target - pr_a);
+    let vb = _mm256_set1_epi32(target - pr_b);
+    let vc = _mm256_set1_epi32(target - pr_c);
+    let x0 = _mm256_loadu_si256(inputs as *const __m256i);
+    let x1 = _mm256_loadu_si256(inputs.add(8) as *const __m256i);
+    let x2 = _mm256_loadu_si256(inputs.add(16) as *const __m256i);
+    let sbv = _mm256_set1_epi32(sb as i32);
+    let shift = |v: __m256i| _mm256_srav_epi32(v, sbv);
+    macro_rules! upd_const {
+        ($wp:expr, $x:expr, $verr:expr, $sh:literal) => {{
+            let w = _mm256_loadu_si256($wp as *const __m256i);
+            let d = _mm256_srai_epi32::<$sh>(_mm256_mullo_epi32($verr, $x));
+            _mm256_storeu_si256($wp as *mut __m256i, _mm256_add_epi32(w, d));
+        }};
+    }
+    macro_rules! upd_var {
+        ($wp:expr, $x:expr, $verr:expr) => {{
+            let w = _mm256_loadu_si256($wp as *const __m256i);
+            let d = shift(_mm256_mullo_epi32($verr, $x));
+            _mm256_storeu_si256($wp as *mut __m256i, _mm256_add_epi32(w, d));
+        }};
+    }
+    upd_const!(pa, x0, va, 11);
+    upd_const!(pa.add(8), x1, va, 11);
+    upd_var!(pb, x0, vb);
+    upd_var!(pb.add(8), x1, vb);
+    upd_const!(pc, x0, vc, 12);
+    upd_const!(pc.add(8), x1, vc, 12);
+    let x2_128 = _mm256_castsi256_si128(x2);
+    let va2 = _mm256_castsi256_si128(va);
+    let vb2 = _mm256_castsi256_si128(vb);
+    let vc2 = _mm256_castsi256_si128(vc);
+    let pa2 = _mm_loadu_si128(pa.add(16) as *const __m128i);
+    let pb2 = _mm_loadu_si128(pb.add(16) as *const __m128i);
+    let pc2 = _mm_loadu_si128(pc.add(16) as *const __m128i);
+    let da2 = _mm_srai_epi32::<11>(_mm_mullo_epi32(va2, x2_128));
+    let db2 = _mm_srav_epi32(_mm_mullo_epi32(vb2, x2_128), _mm_set1_epi32(sb as i32));
+    let dc2 = _mm_srai_epi32::<12>(_mm_mullo_epi32(vc2, x2_128));
+    _mm_storeu_si128(pa.add(16) as *mut __m128i, _mm_add_epi32(pa2, da2));
+    _mm_storeu_si128(pb.add(16) as *mut __m128i, _mm_add_epi32(pb2, db2));
+    _mm_storeu_si128(pc.add(16) as *mut __m128i, _mm_add_epi32(pc2, dc2));
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod mixer_tests {
     use super::*;
@@ -1302,6 +1392,82 @@ mod mixer_tests {
                 // Re-sync scalar path with the shared weights for the next step.
                 db = crate::arith::Decoder::new(&data);
                 break;
+            }
+        }
+    }
+
+    #[test]
+    fn raw_large_mixer_kernels_match_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
+        let mut seed = 0x1357_9bdfu32;
+        for _ in 0..200 {
+            let mut rows = [[0i32; 24]; 3];
+            for row in rows.iter_mut() {
+                for v in row[..20].iter_mut() {
+                    *v = rng(&mut seed) / 2048;
+                }
+                for v in row[20..].iter_mut() {
+                    *v = 0x1234_5678;
+                }
+            }
+            let mut inputs = [0i32; 20];
+            for v in inputs.iter_mut() {
+                *v = rng(&mut seed) / 2048;
+            }
+            let mut exp = (0i32, 0i32, 0i32);
+            let exp_arr = [&mut exp.0, &mut exp.1, &mut exp.2];
+            for (row, out) in rows.iter().zip(exp_arr) {
+                let mut dot = 0i64;
+                for i in 0..20 {
+                    dot += (row[i] as i64) * (inputs[i] as i64);
+                }
+                *out = squash_scalar(squash, (dot >> 16) as i32);
+            }
+            let got = unsafe {
+                mixer_predict_three_n24_raw(
+                    rows[0].as_ptr(),
+                    rows[1].as_ptr(),
+                    rows[2].as_ptr(),
+                    inputs.as_ptr(),
+                    squash.as_ptr(),
+                )
+            };
+            assert_eq!(got, exp);
+            let mut before = rows;
+            let bit = (rng(&mut seed) as u32) & 1;
+            for sb in [11u32, 12, 13, 10, 14] {
+                rows = before;
+                let mut scalar = rows;
+                let target = bit as i32 * 4096;
+                for r in 0..3 {
+                    let err = target - [exp.0, exp.1, exp.2][r];
+                    let sh = [11u32, sb, 12][r];
+                    for i in 0..20 {
+                        scalar[r][i] += (err * inputs[i]) >> sh;
+                    }
+                }
+                unsafe {
+                    mixer_update_three_n24_large_shift_raw(
+                        rows[0].as_mut_ptr(),
+                        rows[1].as_mut_ptr(),
+                        rows[2].as_mut_ptr(),
+                        exp.0,
+                        exp.1,
+                        exp.2,
+                        bit,
+                        inputs.as_ptr(),
+                        sb,
+                    );
+                }
+                assert_eq!(rows, scalar, "sb={sb}");
+                for r in 0..3 {
+                    assert_eq!(&rows[r][20..], &[0x1234_5678; 4]);
+                }
+                before = scalar;
+                let _ = &mut exp;
             }
         }
     }
@@ -1836,14 +2002,21 @@ pub(crate) unsafe fn rm_predict_large<const EXT: bool>(
 ) {
     let mut up = [0u32; 8];
     for a in 0..8usize {
-        let (row, pred) = if EXT && a == 6 {
+        let (row_idx, pred) = if EXT && a == 6 {
             (7usize, 6usize)
         } else if EXT && a == 7 {
             (8usize, 7usize)
         } else {
             (a, a)
         };
-        up[a] = rm_upper_one(rows, row, *preds.add(pred) as i32, mid, half);
+        let start = ((mid - *preds.add(pred) as i32) as usize) & 255;
+        let row = *rows.add(row_idx) as *const u16;
+        let end = start + half;
+        let s = *row.add(start) as u32;
+        let e = *row.add(end & 255) as u32;
+        let wrap = (*row as u32).wrapping_add(*row.add(256) as u32);
+        let end_mask = 0u32.wrapping_sub((end >> 8) as u32);
+        up[a] = s.wrapping_sub(e).wrapping_add(wrap & end_mask) & 0xffff;
     }
     for a in 0..8usize {
         *upper_out.add(a) = up[a] as u16;
@@ -2147,9 +2320,11 @@ mod rm_tests {
                         stretch.as_ptr(),
                     );
                 }
+                let mut up_n = [0u32; 8];
                 for a in 0..8 {
                     let up = upper_scalar(rows[a].as_ptr(), preds8[a] as i32, mid, half);
                     assert_eq!(upper_n[a] as u32, up);
+                    up_n[a] = up;
                     if a < 5 {
                         assert_eq!(
                             inputs_n[9 + a],
@@ -2157,7 +2332,20 @@ mod rm_tests {
                         );
                     }
                 }
-                assert_eq!(inputs_n[14..18], [0, 0, 0, 0]);
+                assert_eq!(
+                    inputs_n[6],
+                    stretch[pval_scalar(up_n[5], mass0[5])] as i32
+                );
+                assert_eq!(
+                    inputs_n[14],
+                    stretch[pval_scalar(up_n[7], mass0[7])] as i32
+                );
+                assert_eq!(
+                    inputs_n[16],
+                    stretch[pval_scalar(up_n[6], mass0[6])] as i32
+                );
+                assert_eq!(inputs_n[15], 0);
+                assert_eq!(inputs_n[17], 0);
                 for bit in [0u32, 1] {
                     for n in [6usize, 8, 11] {
                         let upper = [100u16, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100];

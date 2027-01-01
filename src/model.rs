@@ -10482,7 +10482,40 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             squash,
                         )
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let r = if AVX {
+                            unsafe {
+                                crate::x86simd::mixer_predict_three_n24_raw(
+                                    p1,
+                                    p2,
+                                    p3,
+                                    view.as_ptr(),
+                                    squash.as_ptr(),
+                                )
+                            }
+                        } else {
+                            let _ = &mix_cache;
+                            Mixer::predict_three_n24_raw(
+                                &mut self.mixer,
+                                mixer_pred,
+                                mixer3,
+                                p1,
+                                p2,
+                                p3,
+                                view,
+                                squash,
+                            )
+                        };
+                        self.mixer.pr = r.0;
+                        mixer_pred.pr = r.1;
+                        mixer3.pr = r.2;
+                        r
+                    }
+                    #[cfg(all(
+                        not(target_arch = "aarch64"),
+                        not(target_arch = "x86_64")
+                    ))]
                     {
                         let _ = &mix_cache;
                         Mixer::predict_three_n24_raw(
@@ -11216,6 +11249,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let p1 = self.m1_row;
             let p2 = self.m2_row;
             let p3 = self.m3_row;
+            #[cfg(target_arch = "x86_64")]
+            if AVX {
+                unsafe {
+                    crate::x86simd::mixer_update_three_n24_large_shift_raw(
+                        p1,
+                        p2,
+                        p3,
+                        pr_a,
+                        pr_b,
+                        pr_c,
+                        bit,
+                        view.as_ptr(),
+                        s2,
+                    );
+                }
+            } else {
+                Mixer::update_three_n24_large_shift_raw(
+                    p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             Mixer::update_three_n24_large_shift_raw(
                 p1, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
             );
