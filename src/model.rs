@@ -11657,13 +11657,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
                             );
                         }
-                        #[cfg(target_arch = "aarch64")]
-                        if CACHE_RM && !SMALL && !EXT && BP >= 8 {
-                            use std::arch::aarch64::*;
-                            let total = vgetq_lane_u16::<$a>(rm_cache.r0v_lo);
-                            let mask = ((end >= 256) as u16).wrapping_neg();
-                            upper = upper.wrapping_add(total & mask);
-                        } else if BP >= 8 && end >= 256 {
+                        if BP >= 8 && end >= 256 {
                             upper = upper.wrapping_add(
                                 (*row).wrapping_add(*row.add(FLAT_RM_BASE_OFF)),
                             );
@@ -11692,6 +11686,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             );
                         }
                         rm_upper_put_small!($put, upper);
+                    }};
+                }
+                #[cfg(target_arch = "aarch64")]
+                macro_rules! rm_upper_from_start_r0 {
+                    ($a:expr, $start:expr, $wrap:expr) => {{
+                        let start = $start;
+                        let row = *rm_base_l.add(32 + $a) as *const u16;
+                        let end = start + half;
+                        let s = *row.add(start);
+                        let e = *row.add(end & 255);
+                        use std::arch::aarch64::*;
+                        let total = vgetq_lane_u16::<$a>($wrap);
+                        let upper = s.wrapping_sub(e).wrapping_add(total);
+                        rm_upper_put_small!($a, upper);
                     }};
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -11919,15 +11927,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         use std::arch::aarch64::*;
                         let pv = vld1q_u8(self.flat_rm_preds8.as_ptr());
                         let starts = vsubq_u8(vdupq_n_u8(mid as u8), pv);
-                        rm_upper_from_start!(0, vgetq_lane_u8::<0>(starts) as usize);
-                        rm_upper_from_start!(1, vgetq_lane_u8::<1>(starts) as usize);
-                        rm_upper_from_start!(2, vgetq_lane_u8::<2>(starts) as usize);
-                        rm_upper_from_start!(3, vgetq_lane_u8::<3>(starts) as usize);
-                        rm_upper_from_start!(4, vgetq_lane_u8::<4>(starts) as usize);
-                        rm_upper_from_start!(5, vgetq_lane_u8::<5>(starts) as usize);
-                        rm_upper_from_start!(6, vgetq_lane_u8::<6>(starts) as usize);
-                        rm_upper_from_start!(7, vgetq_lane_u8::<7>(starts) as usize);
-                        rm_apply_r0_large!(starts);
+                        // Mask the cached row totals for intervals that wrap
+                        // past 256, then add each lane's total as its row is
+                        // loaded instead of recomputing compare/mask per map.
+                        let thr = vdupq_n_u16((256usize - half) as u16);
+                        let mlo = vcgeq_u16(
+                            vmovl_u8(vget_low_u8(starts)), thr,
+                        );
+                        let wrap = vandq_u16(rm_cache.r0v_lo, mlo);
+                        rm_upper_from_start_r0!(0, vgetq_lane_u8::<0>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(1, vgetq_lane_u8::<1>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(2, vgetq_lane_u8::<2>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(3, vgetq_lane_u8::<3>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(4, vgetq_lane_u8::<4>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(5, vgetq_lane_u8::<5>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(6, vgetq_lane_u8::<6>(starts) as usize, wrap);
+                        rm_upper_from_start_r0!(7, vgetq_lane_u8::<7>(starts) as usize, wrap);
                     }
                     #[cfg(not(target_arch = "aarch64"))]
                     if !avx_rm {
