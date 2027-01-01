@@ -4996,43 +4996,62 @@ fn tile14_pcg_solve<const NF: usize>(
         let pp = p.as_mut_ptr();
         let app = apv.as_mut_ptr();
         let dp = invd.as_mut_ptr();
-        // Convert the packed upper triangle contiguously first, then mirror
-        // it into the lower triangle. This avoids interleaved scatter stores
-        // in the conversion loop without changing any stored f32 value.
-        for i in 0..NF {
-            let src = augp.add(*TILE14_GA_OFF.get_unchecked(i));
-            let dst = ap.add(i * S + i);
-            let len = NF - i;
-            let mut t = 0usize;
-            while t < len {
-                *dst.add(t) = *src.add(t) as f32;
-                t += 1;
-            }
-            *xp.add(i) = w_out[i] as f32 / scale;
-        }
-        for i in 1..NF {
-            let row = ap.add(i * S);
-            let mut j = 0usize;
-            while j < i {
-                *row.add(j) = *ap.add(j * S + i);
-                j += 1;
-            }
-        }
-        let np_pad = (NF + 3) & !3;
-        if np_pad > NF {
+        #[cfg(target_arch = "x86_64")]
+        let did_avx_init = if use_avx2 {
+            crate::x86simd::tile14_pcg_init::<NF>(
+                augp,
+                w_out.as_ptr(),
+                scale,
+                ap,
+                xp,
+                zp,
+                dp,
+            );
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let did_avx_init = false;
+        if !did_avx_init {
+            // Convert the packed upper triangle contiguously first, then mirror
+            // it into the lower triangle. This avoids interleaved scatter stores
+            // in the conversion loop without changing any stored f32 value.
             for i in 0..NF {
+                let src = augp.add(*TILE14_GA_OFF.get_unchecked(i));
+                let dst = ap.add(i * S + i);
+                let len = NF - i;
+                let mut t = 0usize;
+                while t < len {
+                    *dst.add(t) = *src.add(t) as f32;
+                    t += 1;
+                }
+                *xp.add(i) = w_out[i] as f32 / scale;
+            }
+            for i in 1..NF {
                 let row = ap.add(i * S);
-                let mut j = NF;
-                while j < np_pad {
-                    *row.add(j) = 0.0;
+                let mut j = 0usize;
+                while j < i {
+                    *row.add(j) = *ap.add(j * S + i);
                     j += 1;
                 }
             }
-        }
-        for i in 0..np {
-            let d = if i < NF { *ap.add(i * S + i) } else { 1.0 };
-            *zp.add(i) = if d > 1.0 { d } else { 1.0 };
-            *dp.add(i) = 1.0 / *zp.add(i);
+            let np_pad = (NF + 3) & !3;
+            if np_pad > NF {
+                for i in 0..NF {
+                    let row = ap.add(i * S);
+                    let mut j = NF;
+                    while j < np_pad {
+                        *row.add(j) = 0.0;
+                        j += 1;
+                    }
+                }
+            }
+            for i in 0..np {
+                let d = if i < NF { *ap.add(i * S + i) } else { 1.0 };
+                *zp.add(i) = if d > 1.0 { d } else { 1.0 };
+                *dp.add(i) = 1.0 / *zp.add(i);
+            }
         }
         #[inline(always)]
         unsafe fn rowdot(row: *const f32, x: *const f32, n: usize) -> f32 {

@@ -4594,6 +4594,205 @@ pub(crate) unsafe fn tile14_solve_build<const NF: usize, const SMALL: bool>(
     let _ = vz;
 }
 
+/// AVX2 setup for the tile PCG normal equations: convert the packed upper
+/// triangle to f32, mirror it into the lower triangle with 4x4 block
+/// transposes, zero vector padding, and initialize the warm start and diagonal
+/// preconditioner. Scalar remainders preserve the exact f32 values and
+/// rounding of the generic setup path.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn tile14_pcg_init<const NF: usize>(
+    augp: *const i32,
+    wp: *const i16,
+    scale: f32,
+    ap: *mut f32,
+    xp: *mut f32,
+    zp: *mut f32,
+    dp: *mut f32,
+) {
+    const S: usize = 36;
+    let ga_off = crate::model::TILE14_GA_OFF.as_ptr();
+    let np_pad = (NF + 3) & !3;
+    let pad = np_pad - NF;
+    macro_rules! conv_row {
+        ($i:literal) => {{
+            if $i < NF {
+                let src = augp.add(*ga_off.add($i));
+                let dst = ap.add($i * S + $i);
+                let len = NF - $i;
+                let mut t = 0usize;
+                while t + 8 <= len {
+                    let v = _mm256_loadu_si256(src.add(t) as *const __m256i);
+                    _mm256_storeu_ps(dst.add(t), _mm256_cvtepi32_ps(v));
+                    t += 8;
+                }
+                if t + 4 <= len {
+                    let v = _mm_loadu_si128(src.add(t) as *const __m128i);
+                    _mm_storeu_ps(dst.add(t), _mm_cvtepi32_ps(v));
+                    t += 4;
+                }
+                while t < len {
+                    *dst.add(t) = *src.add(t) as f32;
+                    t += 1;
+                }
+                if pad != 0 {
+                    let prow = ap.add($i * S + NF);
+                    match pad {
+                        1 => *prow = 0.0,
+                        2 => std::ptr::write_unaligned(prow as *mut u64, 0),
+                        _ => {
+                            std::ptr::write_unaligned(prow as *mut u64, 0);
+                            *prow.add(2) = 0.0;
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    conv_row!(0);
+    conv_row!(1);
+    conv_row!(2);
+    conv_row!(3);
+    conv_row!(4);
+    conv_row!(5);
+    conv_row!(6);
+    conv_row!(7);
+    conv_row!(8);
+    conv_row!(9);
+    conv_row!(10);
+    conv_row!(11);
+    conv_row!(12);
+    conv_row!(13);
+    conv_row!(14);
+    conv_row!(15);
+    conv_row!(16);
+    conv_row!(17);
+    conv_row!(18);
+    conv_row!(19);
+    conv_row!(20);
+    conv_row!(21);
+    conv_row!(22);
+    conv_row!(23);
+    conv_row!(24);
+    conv_row!(25);
+    conv_row!(26);
+    conv_row!(27);
+    conv_row!(28);
+    conv_row!(29);
+    conv_row!(30);
+    conv_row!(31);
+    conv_row!(32);
+    conv_row!(33);
+    conv_row!(34);
+    // Off-diagonal 4x4 blocks: transpose the upper block into the lower one.
+    let nblocks = (NF + 3) >> 2;
+    let mut ib = 1usize;
+    while ib < nblocks {
+        let i0 = ib * 4;
+        let mut jb = 0usize;
+        while jb < ib {
+            let j0 = jb * 4;
+            let r0 = _mm_loadu_ps(ap.add(j0 * S + i0) as *const f32);
+            let r1 = _mm_loadu_ps(ap.add((j0 + 1) * S + i0) as *const f32);
+            let r2 = _mm_loadu_ps(ap.add((j0 + 2) * S + i0) as *const f32);
+            let r3 = _mm_loadu_ps(ap.add((j0 + 3) * S + i0) as *const f32);
+            let t0 = _mm_unpacklo_ps(r0, r1);
+            let t2 = _mm_unpacklo_ps(r2, r3);
+            let t1 = _mm_unpackhi_ps(r0, r1);
+            let t3 = _mm_unpackhi_ps(r2, r3);
+            let c0 = _mm_movelh_ps(t0, t2);
+            let c1 = _mm_movehl_ps(t2, t0);
+            let c2 = _mm_movelh_ps(t1, t3);
+            let c3 = _mm_movehl_ps(t3, t1);
+            _mm_storeu_ps(ap.add(i0 * S + j0) as *mut f32, c0);
+            _mm_storeu_ps(ap.add((i0 + 1) * S + j0) as *mut f32, c1);
+            _mm_storeu_ps(ap.add((i0 + 2) * S + j0) as *mut f32, c2);
+            _mm_storeu_ps(ap.add((i0 + 3) * S + j0) as *mut f32, c3);
+            jb += 1;
+        }
+        ib += 1;
+    }
+    // Diagonal 4x4 blocks hold only six upper-triangle entries each.
+    let full = NF & !3;
+    let mut b = 0usize;
+    while b < full {
+        let r0 = ap.add(b * S + b);
+        let v01 = *r0.add(1);
+        let v02 = *r0.add(2);
+        let v03 = *r0.add(3);
+        let r1 = ap.add((b + 1) * S + b + 1);
+        let v12 = *r1.add(1);
+        let v13 = *r1.add(2);
+        let v23 = *ap.add((b + 2) * S + b + 3);
+        *ap.add((b + 1) * S + b) = v01;
+        *ap.add((b + 2) * S + b) = v02;
+        *ap.add((b + 2) * S + b + 1) = v12;
+        *ap.add((b + 3) * S + b) = v03;
+        *ap.add((b + 3) * S + b + 1) = v13;
+        *ap.add((b + 3) * S + b + 2) = v23;
+        b += 4;
+    }
+    let mut i = full + 1;
+    while i < NF {
+        let mut j = full;
+        while j < i {
+            *ap.add(i * S + j) = *ap.add(j * S + i);
+            j += 1;
+        }
+        i += 1;
+    }
+    // Warm start: x = weight / scale, clearing the padded lanes in the tail.
+    let sv = _mm256_set1_ps(scale);
+    let mut k = 0usize;
+    while k + 8 <= NF {
+        let w = _mm_loadu_si128(wp.add(k) as *const __m128i);
+        let wi = _mm256_cvtepi16_epi32(w);
+        _mm256_storeu_ps(xp.add(k), _mm256_div_ps(_mm256_cvtepi32_ps(wi), sv));
+        k += 8;
+    }
+    let rem = NF - k;
+    if rem != 0 {
+        let w = _mm_loadl_epi64(wp.add(k) as *const __m128i);
+        let wi = _mm_cvtepi16_epi32(w);
+        let wf = _mm_div_ps(_mm_cvtepi32_ps(wi), _mm_set1_ps(scale));
+        let mask = _mm_setr_epi32(
+            if rem > 0 { -1 } else { 0 },
+            if rem > 1 { -1 } else { 0 },
+            if rem > 2 { -1 } else { 0 },
+            if rem > 3 { -1 } else { 0 },
+        );
+        _mm_storeu_ps(xp.add(k), _mm_and_ps(wf, _mm_castsi128_ps(mask)));
+    }
+    // Diagonal preconditioner: z = max(diag, 1), d = 1 / z.
+    let one = _mm256_set1_ps(1.0);
+    let didx = _mm256_setr_epi32(
+        0,
+        (S + 1) as i32,
+        2 * (S + 1) as i32,
+        3 * (S + 1) as i32,
+        4 * (S + 1) as i32,
+        5 * (S + 1) as i32,
+        6 * (S + 1) as i32,
+        7 * (S + 1) as i32,
+    );
+    let mut d = 0usize;
+    while d + 8 <= NF {
+        let diag = _mm256_i32gather_ps::<4>(ap.add(d * S + d) as *const f32, didx);
+        let z = _mm256_max_ps(diag, one);
+        _mm256_storeu_ps(zp.add(d), z);
+        _mm256_storeu_ps(dp.add(d), _mm256_div_ps(one, z));
+        d += 8;
+    }
+    while d < NF {
+        let diag = *ap.add(d * S + d);
+        let z = if diag > 1.0 { diag } else { 1.0 };
+        *zp.add(d) = z;
+        *dp.add(d) = 1.0 / z;
+        d += 1;
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tile_pcg_tests {
     use super::*;
@@ -4725,6 +4924,89 @@ mod tile_pcg_tests {
         tile14_pcg_update_p::<NF>(pp.as_mut_ptr(), zp.as_ptr(), beta);
         for i in 0..np {
             assert_eq!(pp[i].to_bits(), sq[i].to_bits(), "update_p NF={NF} i={i}");
+        }
+    }
+
+    unsafe fn check_pcg_init<const NF: usize>(seed: &mut u32) {
+        const S: usize = 36;
+        let ga_off = crate::model::TILE14_GA_OFF.as_ptr();
+        let mut aug = [0i32; crate::model::TILE14_GA_LEN];
+        for v in aug.iter_mut() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = *seed as i32;
+        }
+        let mut w = [0i16; S];
+        for v in w.iter_mut() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (*seed >> 16) as i16;
+        }
+        let scale = 1024.0f32;
+        let mut a0 = [0f32; S * S];
+        let mut x0 = [0f32; S];
+        let mut z0 = [0f32; S];
+        let mut d0 = [0f32; S];
+        for i in 0..NF {
+            let src = aug.as_ptr().add(*ga_off.add(i));
+            let dst = a0.as_mut_ptr().add(i * S + i);
+            let len = NF - i;
+            for t in 0..len {
+                *dst.add(t) = *src.add(t) as f32;
+            }
+            x0[i] = w[i] as f32 / scale;
+        }
+        for i in 1..NF {
+            for j in 0..i {
+                a0[i * S + j] = a0[j * S + i];
+            }
+        }
+        let np_pad = (NF + 3) & !3;
+        for i in 0..NF {
+            for j in NF..np_pad {
+                a0[i * S + j] = 0.0;
+            }
+        }
+        for i in 0..NF {
+            let d = a0[i * S + i];
+            let z = if d > 1.0 { d } else { 1.0 };
+            z0[i] = z;
+            d0[i] = 1.0 / z;
+        }
+        let mut a1 = [0f32; S * S];
+        let mut x1 = [0f32; S];
+        let mut z1 = [0f32; S];
+        let mut d1 = [0f32; S];
+        tile14_pcg_init::<NF>(
+            aug.as_ptr(),
+            w.as_ptr(),
+            scale,
+            a1.as_mut_ptr(),
+            x1.as_mut_ptr(),
+            z1.as_mut_ptr(),
+            d1.as_mut_ptr(),
+        );
+        for i in 0..S * S {
+            assert_eq!(a0[i].to_bits(), a1[i].to_bits(), "init a NF={NF} i={i}");
+        }
+        for i in 0..S {
+            assert_eq!(x0[i].to_bits(), x1[i].to_bits(), "init x NF={NF} i={i}");
+            assert_eq!(z0[i].to_bits(), z1[i].to_bits(), "init z NF={NF} i={i}");
+            assert_eq!(d0[i].to_bits(), d1[i].to_bits(), "init d NF={NF} i={i}");
+        }
+    }
+
+    #[test]
+    fn pcg_init_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut seed = 0x2468_ace1u32;
+        for _ in 0..20 {
+            unsafe {
+                check_pcg_init::<24>(&mut seed);
+                check_pcg_init::<26>(&mut seed);
+                check_pcg_init::<32>(&mut seed);
+                check_pcg_init::<35>(&mut seed);
+            }
         }
     }
 
