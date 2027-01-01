@@ -3390,7 +3390,7 @@ fn encode_stream(
     };
     if ch == 3 {
         let def = model.schedule_is_default();
-        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst);
+        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst | ColorMode::MixGR | ColorMode::DiffRCenter | ColorMode::DiffGFlipB);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
@@ -3960,7 +3960,7 @@ fn decode_stream(
     };
     if ch == 3 {
         let def = model.schedule_is_default();
-        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst);
+        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst | ColorMode::MixGR | ColorMode::DiffRCenter | ColorMode::DiffGFlipB);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
