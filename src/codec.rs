@@ -5602,35 +5602,54 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         }
         let row_off = y * w * 3;
         let row_interior = img.bits <= 8 && y >= 4;
-        for x in 0..w {
-            let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
-            let px = row_off + x * 3;
-            if mode == 0 {
-                let interior = row_interior && x >= 5 && x + 2 < w;
-                let feat = interior && (SMALL || x + 9 < w);
-                dec_chan!(y, x, px, interior, feat, 0);
-                dec_chan!(y, x, px + 1, interior, feat, 1);
-                dec_chan!(y, x, px + 2, interior, feat, 2);
+        let grid_y = rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
+        let grid_end = ox + cols * REGION_TILE;
+        let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+        let mut x = 0usize;
+        while x < w {
+            let (mode, x_end) = if !grid_y {
+                (0u8, w)
+            } else if x < ox {
+                (0u8, ox)
+            } else if x >= grid_end {
+                (0u8, w)
             } else {
-                let src = if mode == 1 {
-                    let sy = y
-                        .checked_sub(REGION_TILE)
-                        .ok_or("region copy-up above image")?;
-                    (sy * w + x) * 3
-                } else if mode == 2 {
-                    let sx = x
-                        .checked_sub(REGION_TILE)
-                        .ok_or("region copy-left at image edge")?;
-                    (y * w + sx) * 3
-                } else {
-                    return Err("invalid region mode".into());
-                };
-                unsafe {
-                    *samples.add(px) = *samples.add(src);
-                    *samples.add(px + 1) = *samples.add(src + 1);
-                    *samples.add(px + 2) = *samples.add(src + 2);
+                let tx = (x - ox) / REGION_TILE;
+                (modes[ty * cols + tx], ox + (tx + 1) * REGION_TILE)
+            };
+            if mode == 0 {
+                for x in x..x_end {
+                    let px = row_off + x * 3;
+                    let interior = row_interior && x >= 5 && x + 2 < w;
+                    let feat = interior && (SMALL || x + 9 < w);
+                    dec_chan!(y, x, px, interior, feat, 0);
+                    dec_chan!(y, x, px + 1, interior, feat, 1);
+                    dec_chan!(y, x, px + 2, interior, feat, 2);
                 }
+            } else if mode == 1 {
+                let sy = y
+                    .checked_sub(REGION_TILE)
+                    .ok_or("region copy-up above image")?;
+                let src = (sy * w + x) * 3;
+                let dst = row_off + x * 3;
+                let count = x_end - x;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(samples.add(src), samples.add(dst), count * 3);
+                }
+            } else if mode == 2 {
+                let sx = x
+                    .checked_sub(REGION_TILE)
+                    .ok_or("region copy-left at image edge")?;
+                let src = (y * w + sx) * 3;
+                let dst = row_off + x * 3;
+                let count = x_end - x;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(samples.add(src), samples.add(dst), count * 3);
+                }
+            } else {
+                return Err("invalid region mode".into());
             }
+            x = x_end;
         }
     }
     Ok(())
@@ -5874,66 +5893,86 @@ fn decode_rgba_region_stream(
             }
         }
         let row_base = y * w * ch;
-        for x in 0..w {
-            let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
-            let mask = region_copied_channels(mode, ch);
-            let px = row_base + x * ch;
-            let src = if mode == 0 {
-                0
+        let grid_y = rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
+        let grid_end = ox + cols * REGION_TILE;
+        let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+        let mut x = 0usize;
+        while x < w {
+            let (mode, x_end) = if !grid_y {
+                (0u8, w)
+            } else if x < ox {
+                (0u8, ox)
+            } else if x >= grid_end {
+                (0u8, w)
             } else {
-                let dir = region_mode_dir(mode);
-                if dir == 0 {
+                let tx = (x - ox) / REGION_TILE;
+                (modes[ty * cols + tx], ox + (tx + 1) * REGION_TILE)
+            };
+            let mask = region_copied_channels(mode, ch);
+            let count = x_end - x;
+            let dst = row_base + x * ch;
+            let mut src = dst;
+            if mode != 0 {
+                if region_mode_dir(mode) == 0 {
                     let sy = y
                         .checked_sub(REGION_TILE)
                         .ok_or("region copy-up above image")?;
-                    (sy * w + x) * ch
+                    src = (sy * w + x) * ch;
                 } else {
                     let sx = x
                         .checked_sub(REGION_TILE)
                         .ok_or("region copy-left at image edge")?;
-                    (y * w + sx) * ch
+                    src = row_base + sx * ch;
                 }
-            };
-            if mode != 0 && mask == full_mask {
-                unsafe {
-                    for c in 0..ch {
-                        *samples.add(px + c) = *samples.add(src + c);
-                    }
-                }
-                continue;
-            }
-            for c in 0..ch {
-                if mask & (1 << c) != 0 {
+                if mask == full_mask {
                     unsafe {
-                        *samples.add(px + c) = *samples.add(src + c);
+                        std::ptr::copy_nonoverlapping(
+                            samples.add(src),
+                            samples.add(dst),
+                            count * ch,
+                        );
                     }
+                    x = x_end;
                     continue;
                 }
-                model.start_byte(&*img, x, y, c, 0);
-                if c == 0 {
-                    model.set_flat_route(0, 0);
-                }
-                let handled = if c == 3 {
-                    if let Some(st) = alpha.as_mut() {
-                        let mut io = DecIo { dec };
-                        code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
+            }
+            for x in x..x_end {
+                let px = row_base + x * ch;
+                for c in 0..ch {
+                    if mask & (1 << c) != 0 {
+                        unsafe {
+                            *samples.add(px + c) = *samples.add(src + c);
+                        }
+                        continue;
+                    }
+                    model.start_byte(&*img, x, y, c, 0);
+                    if c == 0 {
+                        model.set_flat_route(0, 0);
+                    }
+                    let handled = if c == 3 {
+                        if let Some(st) = alpha.as_mut() {
+                            let mut io = DecIo { dec };
+                            code_alpha_byte(&mut io, &*img, x, y, c, None, st)?
+                        } else {
+                            None
+                        }
                     } else {
                         None
+                    };
+                    let byte = if let Some(rec) = handled {
+                        model.bypass_byte(rec);
+                        rec
+                    } else {
+                        model.decode_generic_byte(dec)
+                    };
+                    model.end_byte(byte);
+                    unsafe {
+                        *samples.add(px + c) = byte as u16;
                     }
-                } else {
-                    None
-                };
-                let byte = if let Some(rec) = handled {
-                    model.bypass_byte(rec);
-                    rec
-                } else {
-                    model.decode_generic_byte(dec)
-                };
-                model.end_byte(byte);
-                unsafe {
-                    *samples.add(px + c) = byte as u16;
                 }
+                src += ch;
             }
+            x = x_end;
         }
     }
     Ok(())
