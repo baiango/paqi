@@ -5873,14 +5873,7 @@ fn decode_rgba_region_stream(
                     model.bypass_byte(rec);
                     rec
                 } else {
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
-                    byte
+                    model.decode_generic_byte(dec)
                 };
                 model.end_byte(byte);
                 unsafe {
@@ -5925,14 +5918,7 @@ fn decode_non_rgb_stream(
                     model.bypass_byte(rec);
                     rec
                 } else {
-                    let mut byte = 0u8;
-                    for _ in 0..8 {
-                        let p = model.predict() as u32;
-                        let bit = dec.decode(p);
-                        model.update(bit);
-                        byte = (byte << 1) | bit as u8;
-                    }
-                    byte
+                    model.decode_generic_byte(dec)
                 };
                 model.end_byte(byte);
                 img.samples[idx] = byte as u16;
