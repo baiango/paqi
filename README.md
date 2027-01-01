@@ -246,7 +246,9 @@ Measured at commit `c0ff958` on `Screenshot 2026-12-23 at 23.20.50.png`
 is constant 255, all codecs were compared on the same decoded RGB pixels
 (alpha removed), consistent with the other tables; the PNG row is Pillow
 `compress_level=6` of those RGB pixels. PAQI on the original RGBA input
-produces 503,683 B (4.80 s encode / 5.19 s decode), both pixel-exact.
+produced 503,683 B at `c0ff958` (4.80 s encode / 5.19 s decode), both
+pixel-exact. At current main (`9ecc88a`), the same RGB pixels encode to
+**438,885 B** and the original RGBA input to **478,549 B**, both pixel-exact.
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
