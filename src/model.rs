@@ -6557,6 +6557,10 @@ pub struct Model<
     flat_blue_route: u8,
     sel2_base: usize,
     sel3_base: usize,
+    #[cfg(target_arch = "x86_64")]
+    flat_sel3_large_base: usize,
+    #[cfg(target_arch = "x86_64")]
+    flat_out_base: usize,
     out_fine_base: usize,
     out_coarse_base: usize,
     flat_logits: [i32; 8],
@@ -6956,6 +6960,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             flat_blue_route: 0,
             sel2_base: 0,
             sel3_base: 0,
+            #[cfg(target_arch = "x86_64")]
+            flat_sel3_large_base: 0,
+            #[cfg(target_arch = "x86_64")]
+            flat_out_base: 0,
             out_fine_base: 0,
             out_coarse_base: 0,
             flat_logits: [0; 8],
@@ -12534,8 +12542,27 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 // Large mixers allocate three colour lanes; RGBA alpha shares
                 // the blue mixer rows rather than indexing past the tables.
-                sel3 = self.ch.min(2) * (256 * 9) + left_hi * 256 + (prefix as usize);
-                out_sel = ch_shift + tile_q * 256 + (prefix as usize);
+                // The generic encode byte loop hoists both large row bases
+                // per byte; the fused fast path and decode paths keep their
+                // existing arithmetic.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if AVX && !FUSED && !CACHED && !CACHE_RM {
+                        let _ = (left_hi, ch_shift, tile_q);
+                        sel3 = self.flat_sel3_large_base + (prefix as usize);
+                        out_sel = self.flat_out_base + (prefix as usize);
+                    } else {
+                        sel3 = self.ch.min(2) * (256 * 9)
+                            + left_hi * 256
+                            + (prefix as usize);
+                        out_sel = ch_shift + tile_q * 256 + (prefix as usize);
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    sel3 = self.ch.min(2) * (256 * 9) + left_hi * 256 + (prefix as usize);
+                    out_sel = ch_shift + tile_q * 256 + (prefix as usize);
+                }
             }
         }
         // SAFETY: flat-top5 models always allocate all three extra mixers.
@@ -15179,6 +15206,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         };
         let mut rm_cache = self.load_flat_rm_r0_only();
         let sched = self.active_sched;
+        #[cfg(target_arch = "x86_64")]
+        if AVX && !self.small28 {
+            self.flat_sel3_large_base =
+                (ch_shift >> 15) * (256 * 9) + left_hi * 256;
+            self.flat_out_base = ch_shift + tile_q * 256;
+        }
         if self.small28 {
             if self.extra_on {
                 self.predict_flat_top5::<true, true, 8, false, false, false, AVX, false, false>(
@@ -15782,6 +15815,13 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
         let flat_act0 = self.flat_act;
+        let mut probs = [0u16; 8];
+        #[cfg(target_arch = "x86_64")]
+        if !SMALL {
+            self.flat_sel3_large_base =
+                (ch_shift >> 15) * (256 * 9) + left_hi * 256;
+            self.flat_out_base = ch_shift + tile_q * 256;
+        }
         for k in 0..8u32 {
             self.bitpos = bitpos;
             let bit = ((byte >> (7 - k)) & 1) as u32;
@@ -15791,7 +15831,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             ) as u32;
-            enc.encode(bit, p);
+            probs[k as usize] = p as u16;
             let next_prefix = (prefix << 1) | bit;
             self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false>(
                 bit,
@@ -15876,6 +15916,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         }
         self.prefix = prefix;
         self.store_flat_bit_state(&state);
+        enc.encode_byte_probs(byte, &probs);
     }
 
     #[inline]
