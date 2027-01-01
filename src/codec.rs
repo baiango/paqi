@@ -1380,8 +1380,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// tonal/saturation-clipped small RGB images returned as hybrid or blue-base
 /// difference layouts fall back to plain green-base Diff, while dense
 /// low-mean-red small RGB natural images with moderate blue activity and low
-/// spread use the hybrid red-base layout. RGBA streams select colour layouts
-/// for their RGB lanes from sampled residual entropy,
+/// spread use the hybrid red-base layout, and dense low-blue-activity small
+/// RGB natural images use the flipped blue-base layout. RGBA streams select
+/// colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
 /// keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
@@ -2195,6 +2196,15 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && base_sum >= 9.5
             {
                 return ColorMode::DiffRHybrid;
+            }
+            // Dense small RGB natural images with low blue activity favor
+            // the flipped blue-base difference layout over plain Diff.
+            if mode == ColorMode::Diff
+                && blue_madv >= 22.0
+                && blue_madv <= 25.5
+                && max_occupancy >= 0.90
+            {
+                return ColorMode::DiffRBFlipR;
             }
             return mode;
         }
