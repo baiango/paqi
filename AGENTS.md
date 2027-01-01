@@ -65,7 +65,7 @@ Backward compatibility is **not required**.
 
 ## Subagent exploration tracks
 
-When running parallel architecture exploration, use eight distinct,
+When running parallel architecture exploration, use ten distinct,
 non-overlapping tracks in separate worktrees:
 
 1. **Predictor/solver architecture** — tile feature selection,
@@ -84,6 +84,12 @@ non-overlapping tracks in separate worktrees:
    safe fallback for natural images.
 8. **Counter/context state architecture** — adaptive counter update/state
    machines and causal local-error context estimators.
+9. **Decode-speed architecture** — decode-only state hoisting, cache/prefetch,
+   arithmetic-coder and mixer/RM dependency reductions with exact stream
+   parity.
+10. **AArch64 NEON/performance architecture** — ratio-neutral NEON kernel,
+    fused RM/update, and memory-layout speedups with cross-platform stream
+    parity.
 
 Each track must be timeboxed, screen candidates quickly, preserve deterministic
 cross-platform lossless behavior and strict feature builds, and commit only
