@@ -13039,39 +13039,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let l3 = st!(pr_c);
                 let l0 = st!(pr_a);
                 let l1 = st!(pr_b);
-                let l3_clamp = if bitpos >= 4 {
-                    self.flat_l3_448_center
-                } else {
-                    self.flat_l3_640_center
-                };
-                if bitpos >= 4 {
-                    if FUSED {
+                if FUSED {
+                    let l3_clamp = if bitpos >= 4 {
+                        self.flat_l3_448_center
+                    } else {
+                        self.flat_l3_640_center
+                    };
+                    if bitpos >= 4 {
                         Mixer::predict_update_n8_raw(
                             mout_row, l0, l1, l3, l3_clamp, enc_bit, squash,
                         )
                     } else {
-                        unsafe {
-                            let lp = self.flat_logits.as_mut_ptr();
-                            *lp = l0;
-                            *lp.add(1) = l1;
-                            *lp.add(2) = l3;
-                            *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-448, 448);
-                            let logits = std::slice::from_raw_parts(lp, 4);
-                            self.mixer_out.as_mut().unwrap_unchecked()
-                                .predict_n4_squash_at(mout_row, logits, squash)
-                        }
+                        Mixer::predict_update_n8_lo4_raw(
+                            mout_row, l0, l1, l3, l3_clamp, enc_bit, squash,
+                        )
                     }
-                } else if FUSED {
-                    Mixer::predict_update_n8_lo4_raw(
-                        mout_row, l0, l1, l3, l3_clamp, enc_bit, squash,
-                    )
                 } else {
+                    // Select the bit-position clamp without branching on the
+                    // outlined loop's runtime bit position.
+                    let limit = if bitpos >= 4 { 448 } else { 640 };
                     unsafe {
                         let lp = self.flat_logits.as_mut_ptr();
                         *lp = l0;
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
-                        *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-640, 640);
+                        *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-limit, limit);
                         let logits = std::slice::from_raw_parts(lp, 4);
                         self.mixer_out.as_mut().unwrap_unchecked()
                             .predict_n4_squash_at(mout_row, logits, squash)
