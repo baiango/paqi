@@ -7514,12 +7514,15 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         }
         let row_off = y * w * 3;
         let row_interior = img.bits <= 8 && y >= 4;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let grid_y =
                 rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
             let grid_end = ox + cols * REGION_TILE;
             let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+            #[cfg(target_arch = "aarch64")]
+            let mut x = first_x;
+            #[cfg(not(target_arch = "aarch64"))]
             let mut x = 0usize;
             while x < w {
                 let (mode, x_end) = if !grid_y {
@@ -7545,7 +7548,7 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
                 x = x_end;
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         for x in 0..w {
             if region_mode_at(modes, cols, rows, ox, oy, x, y) != 0 {
                 continue;
@@ -7832,12 +7835,15 @@ fn encode_rgba_region_stream(
             model.begin_region_row(y);
         }
         let row_base = y * w * ch;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let grid_y =
                 rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
             let grid_end = ox + cols * REGION_TILE;
             let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+            #[cfg(target_arch = "aarch64")]
+            let mut x = first_x;
+            #[cfg(not(target_arch = "aarch64"))]
             let mut x = 0usize;
             while x < w {
                 let (mode, x_end) = if !grid_y {
@@ -7901,7 +7907,7 @@ fn encode_rgba_region_stream(
                 x = x_end;
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         for x in 0..w {
             let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
             let mask = region_copied_channels(mode, ch);
