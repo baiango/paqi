@@ -1380,7 +1380,14 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// RGBA streams select colour layouts for their RGB lanes from sampled
 /// residual entropy, raw-channel entropy, raw-red residual spread and the
 /// small-profile gates, keeping alpha untouched; their default is Diff.
-/// Other larger RGB images retain the multi-way residual-entropy heuristic.
+/// Large RGBA streams sample only non-transparent pixels when fully
+/// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
+/// the weighted raw/mixed fallback for low-contrast mid-spread inputs, and
+/// choose DiffBR for low-spread synthetic graphics. Large RGB streams keep
+/// the weighted fallback for low-contrast mid-spread inputs, use the detailed
+/// red/blue-base gates for high-spread natural images, default low-spread
+/// natural images to Diff (portrait inputs retain the weighted fallback),
+/// and choose DiffBR for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -1403,6 +1410,57 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         };
     }
     let is_small = total_samples < SMALL_PROFILE_MAX;
+    let detailed = is_small || img.channels == 3;
+    let mut skip_transparent = false;
+    if ch == 4 && !is_small {
+        const CHECK_STEP: usize = 16;
+        let mut trans = 0u32;
+        let mut zero = 0u32;
+        let mut res_n = 0u32;
+        let mut res_abs = 0u64;
+        let mut yy = 0usize;
+        while yy < h {
+            let mut xx = 0usize;
+            while xx < w {
+                let i = (yy * w + xx) * ch;
+                if img.samples[i + 3] == 0 {
+                    trans += 1;
+                    let r = img.samples[i] as i32;
+                    let g = img.samples[i + 1] as i32;
+                    let b = img.samples[i + 2] as i32;
+                    if r == 0 && g == 0 && b == 0 {
+                        zero += 1;
+                    }
+                    if xx > 0 {
+                        let li = i - ch;
+                        let lr = img.samples[li] as i32;
+                        let lg = img.samples[li + 1] as i32;
+                        let lb = img.samples[li + 2] as i32;
+                        let ad = |a: i32, b: i32| -> u64 {
+                            let d = (a - b) & 255;
+                            d.min(256 - d) as u64
+                        };
+                        res_abs += ad(r, lr) + ad(g, lg) + ad(b, lb);
+                        res_n += 1;
+                    }
+                }
+                xx += CHECK_STEP;
+            }
+            yy += CHECK_STEP;
+        }
+        let grid_n = (((h + CHECK_STEP - 1) / CHECK_STEP)
+            * ((w + CHECK_STEP - 1) / CHECK_STEP)) as u32;
+        if trans >= 64 && trans * 200 >= grid_n && trans * 100 <= grid_n * 99 {
+            if zero * 100 >= trans * 98 {
+                skip_transparent = true;
+            } else if res_n >= 32 {
+                let mean = res_abs as f64 / (res_n as f64 * 3.0);
+                if mean > 45.0 {
+                    skip_transparent = true;
+                }
+            }
+        }
+    }
     let get = |x: usize, y: usize| -> (i32, i32, i32) {
         let i = (y * w + x) * ch;
         let s = &img.samples[i..i + 3];
@@ -1462,6 +1520,10 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     while y < h {
         let mut x = 0usize;
         while x < w {
+            if skip_transparent && img.samples[(y * w + x) * ch + 3] == 0 {
+                x += step;
+                continue;
+            }
             let (r, g, b) = get(x, y);
             let cur = map_cur(r, g, b);
             let alt = map_alt(r, g, b);
@@ -1536,7 +1598,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 hist_raw[c][((raw[c] - pr) & 255) as usize] += 1;
                 hist_new[c][((new[c] - pn) & 255) as usize] += 1;
                 hist_base[c][((base[c] - pb) & 255) as usize] += 1;
-                if is_small {
+                if detailed {
                     let ar = ((alt[c] - pa) & 255) as f64;
                     if c == 0 {
                         alt_r0 = ar;
@@ -1556,22 +1618,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 sum_rg += rg;
                 sum_rg2 += rg * rg;
             }
-            if is_small || img.channels == 4 {
-                let mx = l_red.max(u_red);
-                let mn = l_red.min(u_red);
-                let pred_red = if ul_red >= mx {
-                    mn
-                } else if ul_red <= mn {
-                    mx
-                } else {
-                    l_red + u_red - ul_red
-                };
-                let red_res = ((r - pred_red) & 255) as i32;
-                let red_abs = red_res.min(256 - red_res) as f64;
-                sum_red_abs += red_abs;
-                sum_red_abs2 += red_abs * red_abs;
-            }
-            if is_small {
+            let mx_red = l_red.max(u_red);
+            let mn_red = l_red.min(u_red);
+            let pred_red = if ul_red >= mx_red {
+                mn_red
+            } else if ul_red <= mn_red {
+                mx_red
+            } else {
+                l_red + u_red - ul_red
+            };
+            let red_res = ((r - pred_red) & 255) as i32;
+            let red_abs = red_res.min(256 - red_res) as f64;
+            sum_red_abs += red_abs;
+            sum_red_abs2 += red_abs * red_abs;
+            if detailed {
                 let mx = l_blue.max(u_blue);
                 let mn = l_blue.min(u_blue);
                 let pred_blue = if ul_blue >= mx {
@@ -1650,7 +1710,22 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let base_sum = base_lane[0] + base_lane[1] + base_lane[2];
     let base_spread = base_lane[0].max(base_lane[1]).max(base_lane[2])
         - base_lane[0].min(base_lane[1]).min(base_lane[2]);
-    let (blue_mean, blue_madv, corr_gb, blue_med_h) = if is_small {
+    let alt_lane = [
+        ent(&hist_alt[0]) * inv_n,
+        ent(&hist_alt[1]) * inv_n,
+        ent(&hist_alt[2]) * inv_n,
+    ];
+    let new_lane = [
+        ent(&hist_new[0]) * inv_n,
+        ent(&hist_new[1]) * inv_n,
+        ent(&hist_new[2]) * inv_n,
+    ];
+    let raw_hb = ent(&hist_raw[0]) * inv_n;
+    let raw_hg = ent(&hist_raw[1]) * inv_n;
+    let raw_hr = ent(&hist_raw[2]) * inv_n;
+    let raw_sum = raw_hb + raw_hg + raw_hr;
+    let raw_range = (raw_hb.max(raw_hg).max(raw_hr) - raw_hb.min(raw_hg).min(raw_hr)).abs();
+    let (blue_mean, blue_madv, corr_gb, blue_med_h) = if detailed {
         let nf = n.max(1) as f64;
         let mean_b = sum_b / nf;
         let mut abs_sum = 0.0f64;
@@ -1683,7 +1758,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         dir_r_dy_mean,
         ra_cstd1,
         rb_rcov02,
-    ) = if is_small {
+    ) = if detailed {
         let nf = n.max(1) as f64;
         let mean_r = sum_r / nf;
         let std_r = (sum_r2 / nf - mean_r * mean_r).max(0.0).sqrt();
@@ -1754,31 +1829,112 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             0.0,
         )
     };
+    let detailed_gate = |large: bool| -> Option<ColorMode> {
+        let dh1 = cur_lane[1] - base_lane[1];
+        let dh2 = cur_lane[2] - base_lane[2];
+        if dh1 <= 1.0 && dh2 >= -1.0 && cur_sum < base_sum - 0.05 {
+            return Some(ColorMode::Diff);
+        }
+        let blue_madv_gate = if large { 38.5 } else { 39.75 };
+        if (blue_madv > blue_madv_gate && blue_med_h < 5.8)
+            || (corr_gb < 0.75 && blue_med_h < 4.7 && blue_mean > 70.0)
+            || mean_gr <= 35.0
+            || mean_gr >= 196.0
+            || mean_r >= 155.0
+            || (red_abs_std > 14.0 && gf_std2 > 90.5)
+        {
+            if g_std > 91.0 {
+                return Some(ColorMode::DiffAlt);
+            }
+            if dir_r_dy_mean < -1.5 {
+                return Some(ColorMode::DiffAltFlipG);
+            }
+            if large && dir_r_dy_mean < -0.3 {
+                return Some(ColorMode::Diff);
+            }
+            if dir_g_dy_std <= 110.0 || dir_g_dy_mean > 1.9 {
+                return Some(ColorMode::DiffRB);
+            }
+            return Some(ColorMode::DiffRHybrid);
+        }
+        if rb_std1 <= 12.0 {
+            return Some(if large {
+                ColorMode::DiffRCenter
+            } else {
+                ColorMode::DiffRBFlipG
+            });
+        }
+        if ra_cstd1 <= 79.0 {
+            return Some(ColorMode::DiffRBFlipG);
+        }
+        if (r_zero > 0.21 && std_r <= 50.0)
+            || mean_r <= 88.0
+            || rb_rcov02 >= 520.0
+        {
+            return Some(ColorMode::DiffRBFlipR);
+        }
+        None
+    };
+    let weighted_large_fallback = || -> ColorMode {
+        let weights = [1.0f64, 1.8, 0.3];
+        let mut score_cur = 0.0;
+        let mut score_alt = 0.0;
+        let mut score_new = 0.0;
+        for c in 0..3 {
+            score_cur += weights[c] * cur_lane[c];
+            score_alt += weights[c] * alt_lane[c];
+            score_new += weights[c] * new_lane[c];
+        }
+        if score_alt >= score_cur {
+            if score_new < score_cur - 0.5 {
+                return ColorMode::DiffRBAlt;
+            }
+            return ColorMode::Diff;
+        }
+        if score_alt < score_cur - 0.8 {
+            return ColorMode::DiffAlt;
+        }
+        if raw_sum > 12.8 && raw_range < 0.7 {
+            ColorMode::MixBGR
+        } else if raw_sum > 9.5 && raw_sum < 10.5 && raw_range < 0.3 {
+            ColorMode::DiffBR
+        } else {
+            ColorMode::RawBGR
+        }
+    };
     if img.channels == 4 {
-        let hb = ent(&hist_raw[0]) * inv_n;
-        let hg = ent(&hist_raw[1]) * inv_n;
-        let hr = ent(&hist_raw[2]) * inv_n;
-        let raw_sum = hb + hg + hr;
-        let raw_range = (hb.max(hg).max(hr) - hb.min(hg).min(hr)).abs();
         if !is_small {
             if base_sum < 2.0 {
                 if raw_sum + 0.02 < base_sum {
                     return ColorMode::RawBRG;
                 }
+                let grayscale = skip_transparent
+                    && base_spread >= 0.75 * base_sum;
                 if base_sum < 0.55 {
-                    return ColorMode::Diff;
+                    return if grayscale {
+                        ColorMode::DiffGFirst
+                    } else if skip_transparent
+                        && red_abs_std > 7.5
+                        && base_spread < 0.015 * base_sum
+                    {
+                        ColorMode::RawBGR
+                    } else {
+                        ColorMode::Diff
+                    };
                 }
                 let nf = n.max(1) as f64;
                 let mean_rg = sum_rg / nf;
                 let df_l1_std = (sum_rg2 / nf - mean_rg * mean_rg).max(0.0).sqrt();
                 if df_l1_std > 15.0 {
-                    return if red_abs_std >= 7.5 {
+                    let flip_threshold = if skip_transparent { 10.0 } else { 7.5 };
+                    return if red_abs_std >= flip_threshold {
                         ColorMode::DiffGFlipB
                     } else {
                         ColorMode::Diff
                     };
                 }
-                if base_sum > 1.5 && red_abs_std < 12.0 {
+                let red_limit = if skip_transparent { 16.0 } else { 12.0 };
+                if base_sum > 1.5 && red_abs_std < red_limit {
                     return ColorMode::Diff;
                 }
                 return ColorMode::DiffGFirst;
@@ -1792,6 +1948,18 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 } else {
                     ColorMode::Diff
                 };
+            }
+            let rgba_vn_like = !skip_transparent
+                && raw_sum <= 1.10 * base_sum
+                && ((base_spread >= 0.70
+                    && base_spread <= 0.80
+                    && raw_range <= 0.65)
+                    || (base_spread >= 0.90 && raw_range > 0.80));
+            if rgba_vn_like {
+                return weighted_large_fallback();
+            }
+            if base_spread < 0.2 && raw_sum < base_sum {
+                return ColorMode::DiffBR;
             }
             return ColorMode::Diff;
         }
@@ -1882,76 +2050,31 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         return ColorMode::DiffRCenter;
     }
     if total_samples < SMALL_PROFILE_MAX {
-        if base_sum >= 6.0 {
-            let dh1 = cur_lane[1] - base_lane[1];
-            let dh2 = cur_lane[2] - base_lane[2];
-            if dh1 <= 1.0 && dh2 >= -1.0 && cur_sum < base_sum - 0.05 {
-                return ColorMode::Diff;
-            }
-            // Sampled small-profile gates: red-base hybrid stats first, then
-            // the two sign-flipped blue-base layouts.
-            if (blue_madv > 39.75 && blue_med_h < 5.8)
-                || (corr_gb < 0.75 && blue_med_h < 4.7 && blue_mean > 70.0)
-                || mean_gr <= 35.0
-                || mean_gr >= 196.0
-                || mean_r >= 155.0
-                || (red_abs_std > 14.0 && gf_std2 > 90.5)
-            {
-                if g_std > 91.0 {
-                    return ColorMode::DiffAlt;
-                }
-                if dir_r_dy_mean < -1.5 {
-                    return ColorMode::DiffAltFlipG;
-                }
-                if dir_g_dy_std <= 110.0 || dir_g_dy_mean > 1.9 {
-                    return ColorMode::DiffRB;
-                }
-                return ColorMode::DiffRHybrid;
-            }
-            if rb_std1 <= 12.0 || ra_cstd1 <= 79.0 {
-                return ColorMode::DiffRBFlipG;
-            }
-            if (r_zero > 0.21 && std_r <= 50.0)
-                || mean_r <= 88.0
-                || rb_rcov02 >= 520.0
-            {
-                return ColorMode::DiffRBFlipR;
-            }
+        if let Some(mode) = detailed_gate(false) {
+            return mode;
         }
         return ColorMode::DiffRB;
     }
-    let weights = [1.0f64, 1.8, 0.3];
-    let mut score_cur = 0.0;
-    let mut score_alt = 0.0;
-    let mut score_new = 0.0;
-    for c in 0..3 {
-        let scale = weights[c] / n.max(1) as f64;
-        score_cur += ent(&hist_cur[c]) * scale;
-        score_alt += ent(&hist_alt[c]) * scale;
-        score_new += ent(&hist_new[c]) * scale;
+    let vn_like = base_spread >= 0.65
+        && base_spread <= 0.95
+        && raw_range > 0.10
+        && raw_sum <= 1.10 * base_sum;
+    if vn_like {
+        return weighted_large_fallback();
     }
-    if score_alt >= score_cur {
-        if score_new < score_cur - 0.5 {
-            return ColorMode::DiffRBAlt;
+    if base_spread >= 1.0 {
+        if let Some(mode) = detailed_gate(true) {
+            return mode;
         }
         return ColorMode::Diff;
     }
-    if score_alt < score_cur - 0.8 {
-        return ColorMode::DiffAlt;
+    if w < h {
+        return weighted_large_fallback();
     }
-    let scale = 1.0 / n.max(1) as f64;
-    let hb = ent(&hist_raw[0]) * scale;
-    let hg = ent(&hist_raw[1]) * scale;
-    let hr = ent(&hist_raw[2]) * scale;
-    let sum = hb + hg + hr;
-    let range = (hb.max(hg).max(hr) - hb.min(hg).min(hr)).abs();
-    if sum > 12.8 && range < 0.7 {
-        ColorMode::MixBGR
-    } else if sum > 9.5 && sum < 10.5 && range < 0.3 {
-        ColorMode::DiffBR
-    } else {
-        ColorMode::RawBGR
+    if base_spread < 0.2 && corr_gb < 0.1 && raw_sum < base_sum {
+        return ColorMode::DiffBR;
     }
+    ColorMode::Diff
 }
 
 /// Sample every eighth pixel and return per-lane median-residual entropy
