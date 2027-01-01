@@ -8008,7 +8008,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         c: usize,
         pred_bytes: *const u8,
     ) {
-        let c = if C < 3 { C } else { c };
+        let c = if C < 4 { C } else { c };
         if !RGB3 && self.flat_rm_err_cur.is_empty() {
             return;
         }
@@ -8420,7 +8420,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         y: usize,
         c: usize,
     ) {
-        let c = if C < 3 { C } else { c };
+        let c = if C < 4 { C } else { c };
         if SMALL || !EXT {
             let pred_bytes = self.pred_bytes.as_ptr();
             self.flat_rm_begin_byte_small::<C, SMALL, RGB3, INT>(
@@ -8965,6 +8965,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             0 => call_c!(0, 0),
             1 => call_c!(1, 1),
             2 => call_c!(2, 2),
+            3 => call_c!(3, 3),
             _ => call_c!(255, c),
         }
     }
@@ -9082,7 +9083,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         c: usize,
         aux: u32,
     ) {
-        let c = if C < 3 { C } else { c };
+        let c = if C < 4 { C } else { c };
         // Use the cached left-red table pointer in the hot large interior
         // path; keep the static table elsewhere so cold variants keep their
         // smaller layout.
