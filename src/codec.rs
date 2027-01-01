@@ -1232,11 +1232,11 @@ fn encode_flat_top5_profile(
     if orient != 0 {
         feature_mask |= FLAT_ORIENT_FEATURE;
     }
-    let mut region_phase = (0usize, 0usize);
+    let mut region_sel = None;
     if region == 0 && source.channels == 3 && source.bits == 8 {
-        if let Some(phase) = choose_region_phase(&work) {
+        if let Some(sel) = choose_region_phase(&work) {
             feature_mask |= REGION_COPY_FEATURE;
-            region_phase = phase;
+            region_sel = Some(sel);
         }
     }
     encode_current_stream(
@@ -1248,7 +1248,7 @@ fn encode_flat_top5_profile(
         color,
         config,
         orient,
-        region_phase,
+        region_sel,
     )
 }
 
@@ -1958,84 +1958,380 @@ fn build_region_copy_map(img: &ImageData, ox: usize, oy: usize) -> Vec<u8> {
     modes
 }
 
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL_IDX0: [u8; 16] = [
+    0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL_IDX1: [u8; 16] = [
+    1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_TBL_IDX2: [u8; 16] = [
+    2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47,
+];
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+const EQ_BIT_WEIGHTS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Fill the row bitset with 16-pixel equality flags for `n` RGB pixels
+/// comparing `a` and `b`, starting at `start_block * 16` bits. Returns the
+/// OR of all produced 16-bit masks. Only valid for 8-bit images, whose u16
+/// samples have a zero high byte.
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+#[inline]
+unsafe fn eq_row_masks(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    use std::arch::aarch64::*;
+    let full = n / 16;
+    let tail = n & 15;
+    let words = out.len();
+    let idx0 = vld1q_u8(EQ_TBL_IDX0.as_ptr());
+    let idx1 = vld1q_u8(EQ_TBL_IDX1.as_ptr());
+    let idx2 = vld1q_u8(EQ_TBL_IDX2.as_ptr());
+    let weights = vld1_u8(EQ_BIT_WEIGHTS.as_ptr());
+    let mut pa = a as *const u8;
+    let mut pb = b as *const u8;
+    let mut any = 0u16;
+    macro_rules! next_mask {
+        () => {{
+            let av0 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let av1 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let av2 = vld2q_u8(pa).0;
+            pa = pa.add(32);
+            let bv0 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let bv1 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let bv2 = vld2q_u8(pb).0;
+            pb = pb.add(32);
+            let e0 = vceqq_u8(av0, bv0);
+            let e1 = vceqq_u8(av1, bv1);
+            let e2 = vceqq_u8(av2, bv2);
+            let tbl = uint8x16x3_t(e0, e1, e2);
+            let p0 = vqtbl3q_u8(tbl, idx0);
+            let p1 = vqtbl3q_u8(tbl, idx1);
+            let p2 = vqtbl3q_u8(tbl, idx2);
+            let p = vandq_u8(vandq_u8(p0, p1), p2);
+            let lo = vand_u8(vget_low_u8(p), weights);
+            let hi = vand_u8(vget_high_u8(p), weights);
+            let m = vaddv_u8(lo) as u16 | ((vaddv_u8(hi) as u16) << 8);
+            any |= m;
+            m
+        }};
+    }
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc = 0u64;
+    let mut done = 0usize;
+    let lead = if shift == 0 { 0 } else { 4 - (start_block & 3) };
+    for _ in 0..lead.min(full) {
+        let m = next_mask!();
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+        done += 1;
+    }
+    let groups = (full - done) / 4;
+    for _ in 0..groups {
+        let m0 = next_mask!() as u64;
+        let m1 = next_mask!() as u64;
+        let m2 = next_mask!() as u64;
+        let m3 = next_mask!() as u64;
+        *out.get_unchecked_mut(word_idx) = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+        word_idx += 1;
+        done += 4;
+    }
+    while done < full {
+        let m = next_mask!();
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+        done += 1;
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut m = 0u16;
+        for j in 0..tail {
+            let off = (base + j) * 3;
+            let eq = *a.add(off) == *b.add(off)
+                && *a.add(off + 1) == *b.add(off + 1)
+                && *a.add(off + 2) == *b.add(off + 2);
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+        }
+    }
+    while word_idx < words {
+        *out.get_unchecked_mut(word_idx) = acc;
+        word_idx += 1;
+        acc = 0;
+    }
+    any
+}
+
+#[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
+#[inline]
+unsafe fn eq_row_masks(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    let full = n / 16;
+    let tail = n & 15;
+    let words = out.len();
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc = 0u64;
+    let mut any = 0u16;
+    for chunk in 0..full {
+        let mut m = 0u16;
+        for j in 0..16 {
+            let off = (chunk * 16 + j) * 3;
+            let eq = *a.add(off) == *b.add(off)
+                && *a.add(off + 1) == *b.add(off + 1)
+                && *a.add(off + 2) == *b.add(off + 2);
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut m = 0u16;
+        for j in 0..tail {
+            let off = (base + j) * 3;
+            let eq = *a.add(off) == *b.add(off)
+                && *a.add(off + 1) == *b.add(off + 1)
+                && *a.add(off + 2) == *b.add(off + 2);
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.get_unchecked_mut(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+        }
+    }
+    while word_idx < words {
+        *out.get_unchecked_mut(word_idx) = acc;
+        word_idx += 1;
+        acc = 0;
+    }
+    any
+}
+
+/// Set bit x when `bits[x..x+16]` are all one. `bits` must have one extra
+/// trailing zero word beyond the `n` words written.
+#[cfg(feature = "encoder")]
+#[inline]
+fn run_mask16_into(bits: &[u64], n: usize, out: *mut u64, stride: usize) -> bool {
+    let bp = bits.as_ptr();
+    let mut any = 0u64;
+    for i in 0..n {
+        let (lo, hi) = unsafe { (*bp.add(i), *bp.add(i + 1)) };
+        let cur = lo as u128 | ((hi as u128) << 64);
+        let t = cur & (cur >> 1);
+        let t = t & (t >> 2);
+        let t = t & (t >> 4);
+        let t = t & (t >> 8);
+        let v = t as u64;
+        unsafe {
+            *out.add(i * stride) = v;
+        }
+        any |= v;
+    }
+    any != 0
+}
+
+#[cfg(feature = "encoder")]
+const fn make_phase_byte_counts() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut v = 0u64;
+        let mut k = 0usize;
+        while k < 8 {
+            if (b >> k) & 1 != 0 {
+                v |= 1u64 << (8 * k);
+            }
+            k += 1;
+        }
+        table[b] = v;
+        b += 1;
+    }
+    table
+}
+
+#[cfg(feature = "encoder")]
+static PHASE_BYTE_COUNTS: [u64; 256] = make_phase_byte_counts();
+
+#[cfg(all(feature = "encoder", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn and16_slots(ptr: *const u64) -> u64 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_u64(!0u64);
+    let mut p = ptr;
+    for _ in 0..8 {
+        acc = vandq_u64(acc, vld1q_u64(p));
+        p = p.add(2);
+    }
+    vgetq_lane_u64::<0>(acc) & vgetq_lane_u64::<1>(acc)
+}
+
+#[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn and16_slots(ptr: *const u64) -> u64 {
+    let mut acc = !0u64;
+    for i in 0..16 {
+        acc &= *ptr.add(i);
+    }
+    acc
+}
+
 #[cfg(feature = "encoder")]
 fn count_region_copy_phases(img: &ImageData) -> [u32; 256] {
     let w = img.width as usize;
     let h = img.height as usize;
     let mut counts = [0u32; 256];
-    if w < REGION_TILE || h < REGION_TILE || img.channels != 3 {
+    if w < REGION_TILE || h < REGION_TILE || img.channels != 3 || img.bits != 8 {
         return counts;
     }
     let samples = img.samples.as_ptr();
-    let aw = w - REGION_TILE + 1;
-    let mut u_col = vec![0u16; w];
-    let mut v_ring = vec![0u8; REGION_TILE * w];
-    let mut h_row = vec![0u8; w];
-    let mut row_l = vec![0u16; aw];
-    let mut l_ring = vec![0u16; REGION_TILE * aw];
-    let mut l_vert = vec![0u16; aw];
+    let words = (w + 63) / 64;
+    let mut vbits = vec![0u64; words + 1];
+    let mut hbits = vec![0u64; words + 1];
+    let mut vring = vec![0u64; 16 * words];
+    let mut hring = vec![0u64; 16 * words];
+    let mut vnz = [false; 16];
+    let mut hnz = [false; 16];
+    let mut v_active = 0u32;
+    let mut h_active = 0u32;
     for r in 0..h {
-        let slot = r & 15;
-        if r >= 16 {
-            let cur = unsafe { samples.add(r * w * 3) };
-            let prev = unsafe { samples.add((r - 16) * w * 3) };
-            let ring = unsafe { v_ring.as_mut_ptr().add(slot * w) };
-            for x in 0..w {
-                let a = x * 3;
-                let neq = (unsafe { *cur.add(a) } ^ unsafe { *prev.add(a) })
-                    | (unsafe { *cur.add(a + 1) } ^ unsafe { *prev.add(a + 1) })
-                    | (unsafe { *cur.add(a + 2) } ^ unsafe { *prev.add(a + 2) });
-                let new = (neq == 0) as u8;
-                let old = unsafe { *ring.add(x) };
-                unsafe { *ring.add(x) = new };
-                u_col[x] = u_col[x] - old as u16 + new as u16;
-            }
-            let row = unsafe { samples.add(r * w * 3) };
+        let row = unsafe { samples.add(r * w * 3) };
+        let h_any = if w > 16 {
+            unsafe { eq_row_masks(row.add(48), row, w - 16, &mut hbits[..words], 1) }
+        } else {
+            0
+        };
+        let v_any = if r >= 16 {
             unsafe {
-                for x in 0..16 {
-                    *h_row.get_unchecked_mut(x) = 0;
-                }
-                for x in 16..w {
-                    let a = x * 3;
-                    let neq = (*row.add(a) ^ *row.add(a - 48))
-                        | (*row.add(a + 1) ^ *row.add(a - 47))
-                        | (*row.add(a + 2) ^ *row.add(a - 46));
-                    *h_row.get_unchecked_mut(x) = (neq == 0) as u8;
-                }
+                eq_row_masks(
+                    row,
+                    samples.add((r - 16) * w * 3),
+                    w,
+                    &mut vbits[..words],
+                    0,
+                )
             }
         } else {
-            unsafe {
-                v_ring[slot * w..slot * w + w].fill(0);
-                h_row.fill(0);
-            }
+            0
+        };
+        let slot = r & 15;
+        let vn = v_any != 0
+            && run_mask16_into(
+                &vbits,
+                words,
+                unsafe { vring.as_mut_ptr().add(slot) },
+                16,
+            );
+        let hn = h_any != 0
+            && run_mask16_into(
+                &hbits,
+                words,
+                unsafe { hring.as_mut_ptr().add(slot) },
+                16,
+            );
+        if vnz[slot] {
+            v_active -= 1;
         }
-        let mut sum_l = 0u16;
-        for ax in 0..aw {
-            if ax > 0 {
-                sum_l -= h_row[ax - 1] as u16;
-                sum_l += h_row[ax + 15] as u16;
-            }
-            row_l[ax] = sum_l;
+        if vn {
+            v_active += 1;
         }
-        let old_off = slot * aw;
-        for ax in 0..aw {
-            let old = l_ring[old_off + ax];
-            let new = row_l[ax];
-            l_vert[ax] = l_vert[ax] - old + new;
-            l_ring[old_off + ax] = new;
+        vnz[slot] = vn;
+        if hnz[slot] {
+            h_active -= 1;
         }
+        if hn {
+            h_active += 1;
+        }
+        hnz[slot] = hn;
         if r >= 15 {
             let ay = r - 15;
-            let ty = ay >> 4;
-            let mut sum_u: u32 = u_col[..16].iter().map(|&v| v as u32).sum();
-            for ax in 0..aw {
-                if ax > 0 {
-                    sum_u = sum_u + u_col[ax + 15] as u32 - u_col[ax - 1] as u32;
+            let vy = ((ay & 15) << 4) as usize;
+            let va = v_active == 16;
+            let ha = h_active == 16;
+            if va || ha {
+                let vp = vring.as_ptr();
+                let hp = hring.as_ptr();
+                let mut row_low = 0u64;
+                let mut row_high = 0u64;
+                for wi in 0..words {
+                    let off = wi * 16;
+                    let m = match (va, ha) {
+                        (true, true) => unsafe {
+                            and16_slots(vp.add(off)) | and16_slots(hp.add(off))
+                        },
+                        (true, false) => unsafe { and16_slots(vp.add(off)) },
+                        _ => unsafe { and16_slots(hp.add(off)) },
+                    };
+                    if m != 0 {
+                        let x = m;
+                        row_low += PHASE_BYTE_COUNTS[(x & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 16) & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 32) & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 48) & 0xff) as usize];
+                        row_high += PHASE_BYTE_COUNTS[((x >> 8) & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 24) & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 40) & 0xff) as usize]
+                            + PHASE_BYTE_COUNTS[((x >> 56) & 0xff) as usize];
+                    }
                 }
-                let up_ok = ty > 0 && sum_u == 256;
-                let left_ok = (ax >> 4) > 0 && l_vert[ax] == 256;
-                if up_ok || left_ok {
-                    counts[(ax & 15) | ((ay & 15) << 4)] += 1;
+                if row_low != 0 || row_high != 0 {
+                    let row_counts = &mut counts[vy..vy + 16];
+                    let mut lo = row_low;
+                    let mut hi = row_high;
+                    for p in 0..8 {
+                        row_counts[p] += (lo & 0xff) as u32;
+                        lo >>= 8;
+                    }
+                    for p in 0..8 {
+                        row_counts[8 + p] += (hi & 0xff) as u32;
+                        hi >>= 8;
+                    }
                 }
             }
         }
@@ -2044,37 +2340,37 @@ fn count_region_copy_phases(img: &ImageData) -> [u32; 256] {
 }
 
 #[cfg(feature = "encoder")]
+struct RegionSelection {
+    phase: (usize, usize),
+    modes: Vec<u8>,
+    map: Vec<u8>,
+}
+
+#[cfg(feature = "encoder")]
 fn region_phase_score(
     img: &ImageData,
     ox: usize,
     oy: usize,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, Vec<u8>, Vec<u8>)> {
     let modes = build_region_copy_map(img, ox, oy);
     let selected = modes.iter().filter(|&&m| m != 0).count() as u64;
     if selected == 0 {
         return None;
     }
-    let (cols, rows) = region_dims(
-        img.width as usize,
-        img.height as usize,
-        ox,
-        oy,
-    );
+    let (cols, rows) = region_dims(img.width as usize, img.height as usize, ox, oy);
     let map = encode_region_map(&modes, cols, rows);
-    let guaranteed = selected.saturating_mul(
-        (REGION_TILE * REGION_TILE * 3 * 23) as u64,
-    );
+    let guaranteed = selected.saturating_mul((REGION_TILE * REGION_TILE * 3 * 23) as u64);
     let framing = if ox != 0 || oy != 0 { 7 } else { 5 };
     let overhead = (map.len() as u64 + framing) * 65536 * 2;
     if guaranteed > overhead {
-        Some((guaranteed - overhead, guaranteed))
+        Some((guaranteed - overhead, modes, map))
     } else {
         None
     }
 }
 
 #[cfg(feature = "encoder")]
-fn choose_region_phase(img: &ImageData) -> Option<(usize, usize)> {
+fn choose_region_phase(img: &ImageData) -> Option<RegionSelection> {
     if img.channels != 3 || img.bits != 8 {
         return None;
     }
@@ -2099,36 +2395,44 @@ fn choose_region_phase(img: &ImageData) -> Option<(usize, usize)> {
         }
     }
     let mut base_score = None;
-    let mut best: Option<(u64, usize)> = None;
+    let mut base_sel = None;
+    let mut best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> = None;
     for &phase in &phases {
         let ox = phase & 15;
         let oy = (phase >> 4) & 15;
-        if let Some((score, _)) = region_phase_score(img, ox, oy) {
+        if let Some((score, modes, map)) = region_phase_score(img, ox, oy) {
             if phase == 0 {
                 base_score = Some(score);
-            }
-            let replace = match best {
-                None => true,
-                Some((bs, bp)) => {
-                    score > bs || (score == bs && phase < bp)
-                }
-            };
-            if replace {
-                best = Some((score, phase));
-            }
-        }
-    }
-    if let Some((score, phase)) = best {
-        if phase != 0 {
-            if let Some(base) = base_score {
-                if score <= base.saturating_add(32 * 65536) {
-                    return Some((0, 0));
+                base_sel = Some(RegionSelection {
+                    phase: (0, 0),
+                    modes,
+                    map,
+                });
+            } else {
+                let replace = match best_nonzero {
+                    None => true,
+                    Some((bs, bp, _, _)) => score > bs || (score == bs && phase < bp),
+                };
+                if replace {
+                    best_nonzero = Some((score, phase, modes, map));
                 }
             }
         }
-        return Some((phase & 15, (phase >> 4) & 15));
     }
-    None
+    if let Some((score, phase, modes, map)) = best_nonzero {
+        let wins = match base_score {
+            Some(base) => score > base.saturating_add(32 * 65536),
+            None => true,
+        };
+        if wins {
+            return Some(RegionSelection {
+                phase: (phase & 15, (phase >> 4) & 15),
+                modes,
+                map,
+            });
+        }
+    }
+    base_sel
 }
 
 #[inline(always)]
@@ -2221,10 +2525,10 @@ fn encode_current_stream(
     color: ColorMode,
     flat_config: FlatConfig,
     orient: u8,
-    region_phase: (usize, usize),
+    region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config, region_phase)?;
+    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config, region_sel)?;
     if orient != 0 {
         let mut with_orient = Vec::with_capacity(payload.len() + 1);
         with_orient.push(orient);
@@ -2255,12 +2559,12 @@ fn encode_payload(
     feature_mask: u32,
     flat_mode: u8,
     flat_config: FlatConfig,
-    region_phase: (usize, usize),
+    region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    encode_stream(img, feature_mask, flat_mode, flat_config, region_phase)
+    encode_stream(img, feature_mask, flat_mode, flat_config, region_sel)
 }
 
 /// Adaptive binary counter for the Worker B route tests. Starts at (1,1),
@@ -2725,7 +3029,7 @@ fn encode_stream(
     feature_mask: u32,
     _flat_mode: u8,
     flat_config: FlatConfig,
-    region_phase: (usize, usize),
+    region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
     let mut model = Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::new_with_config(
         img.samples.len(),
@@ -2746,10 +3050,18 @@ fn encode_stream(
         None
     };
     let region = feature_mask & REGION_COPY_FEATURE != 0;
-    let (rox, roy) = if region { region_phase } else { (0, 0) };
+    let (rox, roy, pre_modes, pre_map) = match region_sel {
+        Some(sel) if region => (
+            sel.phase.0,
+            sel.phase.1,
+            Some(sel.modes),
+            Some(sel.map),
+        ),
+        _ => (0, 0, None, None),
+    };
     let (rcols, rrows) = region_dims(w, h, rox, roy);
     let modes = if region {
-        Some(build_region_copy_map(img, rox, roy))
+        Some(pre_modes.unwrap_or_else(|| build_region_copy_map(img, rox, roy)))
     } else {
         None
     };
@@ -2791,7 +3103,7 @@ fn encode_stream(
     }
     let coded = enc.finish();
     if let Some(modes) = modes.as_deref() {
-        let map = encode_region_map(modes, rcols, rrows);
+        let map = pre_map.unwrap_or_else(|| encode_region_map(modes, rcols, rrows));
         let mut out = Vec::with_capacity(coded.len() + map.len() + 6);
         if rox != 0 || roy != 0 {
             out.push(0);
@@ -3513,6 +3825,115 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    fn region_phase_counts_reference(img: &ImageData) -> [u32; 256] {
+        let w = img.width as usize;
+        let h = img.height as usize;
+        let mut counts = [0u32; 256];
+        if w < REGION_TILE || h < REGION_TILE {
+            return counts;
+        }
+        let s = &img.samples;
+        let row = w * 3;
+        let span = REGION_TILE * 3;
+        for ay in 0..=h - REGION_TILE {
+            for ax in 0..=w - REGION_TILE {
+                let mut ok = false;
+                if ay >= REGION_TILE {
+                    let mut eq = true;
+                    for r in 0..REGION_TILE {
+                        let a = ((ay + r) * w + ax) * 3;
+                        let b = a - REGION_TILE * row;
+                        if s[a..a + span] != s[b..b + span] {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    ok = eq;
+                }
+                if !ok && ax >= REGION_TILE {
+                    let mut eq = true;
+                    for r in 0..REGION_TILE {
+                        let a = ((ay + r) * w + ax) * 3;
+                        let b = a - span;
+                        if s[a..a + span] != s[b..b + span] {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    ok = eq;
+                }
+                if ok {
+                    counts[(ax & 15) | ((ay & 15) << 4)] += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn region_grid_phase_counts_match_reference() {
+        let (w, h) = (103usize, 71usize);
+        let mut samples = vec![0u16; w * h * 3];
+        let mut seed = 0x9e37_79b9u32;
+        for v in samples.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        // Horizontal region repeated at x offset 3 and vertical region at
+        // y offset 7, plus an overlapping copy to exercise mixed phases.
+        for y in 5..40 {
+            for x in 19..75 {
+                let src = (y * w + x - 16) * 3;
+                let dst = (y * w + x) * 3;
+                for ch in 0..3 {
+                    samples[dst + ch] = samples[src + ch];
+                }
+            }
+        }
+        for y in (37..67).rev() {
+            for x in 4..90 {
+                let src = ((y - 16) * w + x) * 3;
+                let dst = (y * w + x) * 3;
+                for ch in 0..3 {
+                    samples[dst + ch] = samples[src + ch];
+                }
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        assert_eq!(count_region_copy_phases(&img), region_phase_counts_reference(&img));
+
+        let (w, h) = (64usize, 64usize);
+        let mut samples = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let px = y * w + x;
+                for ch in 0..3 {
+                    samples[px * 3 + ch] = if x >= 5 && y >= 7 {
+                        let tx = (x - 5) % 16;
+                        let ty = (y - 7) % 16;
+                        ((tx * 37 + ty * 53 + ch * 71 + tx * ty * 3) & 0xff) as u16
+                    } else {
+                        ((x * 13 + y * 29 + ch * 7) & 0xff) as u16
+                    };
+                }
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        assert_eq!(count_region_copy_phases(&img), region_phase_counts_reference(&img));
     }
 
     #[test]
