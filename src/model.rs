@@ -11032,6 +11032,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             } else {
                 tq as u8
             };
+            if !EXT {
+                self.flat_act = (act == 0) as u8;
+            }
         }
         if !RGB3 {
             self.prefix = 1;
@@ -11365,6 +11368,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         dec: Option<&'a mut crate::arith::Decoder<'_>>,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
+        let flat_act0 = self.flat_act;
         let ext = EXT;
         let tblp = tblp;
         let tbl = tbl;
@@ -13041,7 +13045,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         if FUSE_MIX {
-                            let s2 = mixer_pred.bump_use_count_lr_large();
+                            let s2_base = mixer_pred.bump_use_count_lr_large();
+                            let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                                s2_base - 1
+                            } else {
+                                s2_base
+                            };
                             Mixer::predict_update_three_n24_floor_cached_a(
                                 &mut self.mixer,
                                 mixer_pred,
@@ -13846,6 +13855,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let n_mix = if SMALL { 8usize } else { 20usize };
         let view = unsafe { self.inputs.get_unchecked(..n_mix) };
+        let flat_act0 = self.flat_act;
         let m1 = &mut self.mixer;
         let _ = n_mix;
         if SMALL {
@@ -13864,7 +13874,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             let _s1 = 11;
             let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-            let s2 = m2.bump_use_count_lr_large();
+            let s2_base = m2.bump_use_count_lr_large();
+            let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                s2_base - 1
+            } else {
+                s2_base
+            };
             let pr_a = m1.pr;
             let pr_b = m2.pr;
             let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
@@ -15287,6 +15302,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
         let mut byte = 0u8;
+        let flat_act0 = self.flat_act;
         for _ in 0..8 {
             if !cache_rm {
                 rm_cache = self.load_flat_rm_r0_only();
@@ -15334,7 +15350,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             } else {
                 let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-                let s2 = m2.bump_use_count_lr_large();
+                let s2_base = m2.bump_use_count_lr_large();
+                let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                    s2_base - 1
+                } else {
+                    s2_base
+                };
                 let pr_a = m1.pr;
                 let pr_b = m2.pr;
                 let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
@@ -15722,6 +15743,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let mut rm_cache = FlatRmCache::zero();
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
+        let flat_act0 = self.flat_act;
         for k in 0..8u32 {
             self.bitpos = bitpos;
             let bit = ((byte >> (7 - k)) & 1) as u32;
@@ -15761,7 +15783,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             } else {
                 let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-                let s2 = m2.bump_use_count_lr_large();
+                let s2_base = m2.bump_use_count_lr_large();
+                let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                    s2_base - 1
+                } else {
+                    s2_base
+                };
                 let pr_a = m1.pr;
                 let pr_b = m2.pr;
                 let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
