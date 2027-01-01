@@ -87,6 +87,7 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::DiffRBFlipR
             | ColorMode::MixGR
             | ColorMode::DiffRCenter
+            | ColorMode::DiffGFlipB
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -252,6 +253,34 @@ fn low_energy_and_override_layouts_roundtrip() {
 }
 
 #[test]
+fn green_flip_layout_roundtrips() {
+    let img = make_image(1200, 600, 3, |x, y, c| {
+        let band = (x * 4 / 1200) % 4;
+        let mut v = match (band, c) {
+            (0, 0) => 240,
+            (0, 1) => 30,
+            (0, 2) => 120,
+            (1, 0) => 30,
+            (1, 1) => 240,
+            (1, 2) => 120,
+            (2, 0) | (2, 1) => 200,
+            (2, 2) => 120,
+            _ => 60,
+        };
+        if x == 0 && y == 100 && c == 0 {
+            v ^= 1;
+        }
+        v as u16
+    });
+    let coded = codec::encode(&img, EncodeOptions::default(), "png").unwrap();
+    assert_eq!(
+        codec::read_header(&coded).unwrap().color,
+        ColorMode::DiffGFlipB
+    );
+    assert_eq!(codec::decode(&coded).unwrap().0, img);
+}
+
+#[test]
 fn colour_transforms_are_reversible() {
     let img = make_image(31, 17, 3, |x, y, c| ((x * 7 + y * 3 + c * 89) % 256) as u16);
     for mode in [
@@ -270,6 +299,7 @@ fn colour_transforms_are_reversible() {
         ColorMode::DiffRBFlipR,
         ColorMode::MixGR,
         ColorMode::DiffRCenter,
+        ColorMode::DiffGFlipB,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);

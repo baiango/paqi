@@ -220,6 +220,7 @@ fn validate_current_header(
                     | ColorMode::DiffRBFlipR
                     | ColorMode::MixGR
                     | ColorMode::DiffRCenter
+                    | ColorMode::DiffGFlipB
             ) || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires a supported RGB/RGBA colour layout".into());
@@ -1355,8 +1356,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// images use the blue-base difference layout unless the green-base difference
 /// entropy trade-off is mild and strictly lower, or sampled channel activity,
 /// casts, zero-residual rates and G-B spread favour the hybrid red-base or
-/// sign-flipped blue-base layouts. Larger images retain the multi-way
-/// residual-entropy heuristic.
+/// sign-flipped blue-base layouts. Large ultraflat images with substantial
+/// sampled R-G spread use the G / R-G / G-B layout instead of DiffGFirst.
+/// Other larger images retain the multi-way residual-entropy heuristic.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if img.channels != 3 || img.bits != 8 {
@@ -1394,6 +1396,8 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let mut sum_r = 0.0f64;
     let mut sum_r2 = 0.0f64;
     let mut sum_gr = 0.0f64;
+    let mut sum_rg = 0.0f64;
+    let mut sum_rg2 = 0.0f64;
     let mut sum_dgb = 0.0f64;
     let mut sum_dgb2 = 0.0f64;
     let mut sum_dbg = 0.0f64;
@@ -1489,6 +1493,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 hist_raw[c][((raw[c] - pr) & 255) as usize] += 1;
                 hist_new[c][((new[c] - pn) & 255) as usize] += 1;
                 hist_base[c][((base[c] - pb) & 255) as usize] += 1;
+            }
+            if !is_small {
+                let rg = ((r - g) & 255) as f64;
+                sum_rg += rg;
+                sum_rg2 += rg * rg;
             }
             if is_small {
                 let mx = l_blue.max(u_blue);
@@ -1618,6 +1627,14 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
     if base_sum < 2.0 {
+        if !is_small {
+            let nf = n.max(1) as f64;
+            let mean_rg = sum_rg / nf;
+            let df_l1_std = (sum_rg2 / nf - mean_rg * mean_rg).max(0.0).sqrt();
+            if df_l1_std > 15.0 {
+                return ColorMode::DiffGFlipB;
+            }
+        }
         return ColorMode::DiffGFirst;
     }
     if base_sum < 6.0 {
