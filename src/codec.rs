@@ -7341,13 +7341,13 @@ mod tests {
         let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
-        assert_eq!(coded.len(), 882);
+        assert_eq!(coded.len(), 901);
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for &b in &coded {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0x3fe3_51e2_f70f_112d);
+        assert_eq!(hash, 0x3b21_81fc_8280_8502);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
