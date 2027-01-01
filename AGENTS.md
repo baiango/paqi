@@ -43,11 +43,22 @@ Backward compatibility is **not required**.
   correctness/generalization), so review any such contribution with extra
   skepticism and reject it if code is involved. Other coding agents and models
   may write code normally.
+- **Cross-target test compilation is required.** Before committing or
+  reporting an increment, do not stop at building libraries/binaries for other
+  targets—compile the test targets too. Alongside host `cargo test --release`,
+  run cross-target test-target checks such as
+  `cargo check --release --tests --target x86_64-pc-windows-gnu` and
+  `cargo check --release --tests --target x86_64-unknown-linux-gnu` (or the
+  equivalent `cargo test --no-run --target ...`), plus strict
+  encoder-only/decoder-only feature checks on the host and cross targets. This
+  catches `cfg`-gated test mismatches and API drift that library/bin checks
+  miss.
 - Before committing, run `cargo test --release`, verify exact roundtrips on the
   relevant VN/Kodak inputs, check `git diff --check`, and leave the worktree
   clean of temporary files. Use the configured Git identity (no author or
   committer overrides).
-- Report exact benchmark sizes, speed/instruction counts, tests, and tradeoffs;
+- Report exact benchmark sizes, speed/instruction counts, host tests,
+  cross-target test compilation status, strict feature checks, and tradeoffs;
   record the source commit alongside commit-specific benchmark numbers.
 - Public commit messages and docs must not include absolute `/Users/` or
   `/private/var/` paths or temporary harness paths.
