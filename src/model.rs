@@ -6921,7 +6921,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let h_i: u32 = if c >= 2 {
                 let h_l = mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H4_L_C2], l);
                 let pdh_m = unsafe {
-                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xff) as usize)
+                    *self.mix_table_ptrs[MIX_TBL_PDH_1234].add((pdh & 0xfe) as usize)
                 };
                 mix2(h_l, pdh_m)
             } else if c == 1 {
@@ -6934,11 +6934,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             };
             let h_j: u32 = if c == 0 {
-                let keyj = ((gl >> 2) << 16)
-                    | ((bgl >> 2) << 8)
-                    | (l >> 1)
-                    | ((((ll + 4) >> 3) & 31) << 22);
-                mix_salt_first!(6, 0x2222_0006, keyj)
+                mix_salt_first!(
+                    6,
+                    0x2222_0006,
+                    ((gl >> 2) << 16) | ((bgl >> 2) << 8) | (l >> 1),
+                )
             } else {
                 let h_ur = if c == 1 {
                     mix_lut_ptr(self.mix_table_ptrs[MIX_TBL_H7_UR_C1], ur)
@@ -7006,12 +7006,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     2
                 };
-                let key0 = (l << 5) | (q << 2) | rel;
-                let key = if SMALL {
-                    key0 | (((ur >> 2) & 63) << 13)
-                } else {
-                    key0
-                };
+                let key = (l << 5) | (q << 2) | rel;
                 h13 = mix_salt_first!(11, 0x6D2B_79F5, key);
             } else {
                 let qd = unsafe {
