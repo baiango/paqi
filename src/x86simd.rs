@@ -3357,7 +3357,8 @@ pub(crate) unsafe fn rm_begin_avg_large(
             _mm256_min_epu16(la, l2a),
         )
     };
-    let acc = _mm256_add_epi16(acc, feat);
+    let feat_gate = _mm256_cmpeq_epi16(ua, _mm256_setzero_si256());
+    let acc = _mm256_add_epi16(acc, _mm256_and_si256(feat, feat_gate));
     let acc = if is_red {
         _mm256_add_epi16(acc, abs16!(ur4))
     } else {
