@@ -232,7 +232,12 @@ impl Compact16 {
     }
 
     pub fn new_sched(bits: u32, sched: &'static [u8; 16]) -> Self {
-        let bits = bits.clamp(8, 25);
+        Self::new_sched_min(bits, sched, 8)
+    }
+
+    /// Tiny placeholder table for unused small-profile slots.
+    pub fn new_sched_min(bits: u32, sched: &'static [u8; 16], min_bits: u32) -> Self {
+        let bits = bits.clamp(min_bits, 25);
         let size = 1usize << bits;
         #[cfg(target_os = "linux")]
         let slots = SlotStorage::new_uninit(size);

@@ -4503,15 +4503,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let compact_tables: Vec<Compact16> = if small28 {
             let wide_delta = if wide { 2 } else { 0 };
             let real0 = Compact16::new_sched((table_bits[0].min(cap) + 1).min(25), sched);
+            // Move one bit of small-profile table budget from the unused
+            // extra lane into the dense slot-13 table, and shrink unused
+            // placeholder tables so total table memory does not increase.
             let real4 = Compact16::new_sched(
-                (table_bits[4].min(cap) + 1 + wide_delta).min(25),
+                (table_bits[4].min(cap) + 2 + wide_delta).min(25),
                 sched,
             );
             vec![
                 real0,
-                Compact16::new_sched(8, sched),
-                Compact16::new_sched(8, sched),
-                Compact16::new_sched(8, sched),
+                Compact16::new_sched_min(1, sched, 1),
+                Compact16::new_sched_min(1, sched, 1),
+                Compact16::new_sched_min(1, sched, 1),
                 real4,
             ]
         } else {
@@ -4536,7 +4539,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let flat_ext16: Vec<Compact16> = if small28 {
             let wide_delta = if wide { 1 } else { 0 };
             (0..3)
-                .map(|_| Compact16::new_sched((cap.min(21) + 1 + wide_delta).min(25), sched))
+                .map(|e| {
+                    // In wide-table mode the extra reallocated bit is funded
+                    // by trimming one bit from two extended context tables.
+                    let shrink = wide && e < 2;
+                    let bits = (cap.min(21) + 1 + wide_delta)
+                        .saturating_sub(shrink as u32)
+                        .max(8);
+                    Compact16::new_sched(bits.min(25), sched)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -4547,7 +4558,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let extra_ct: Vec<Compact16> = (0..1)
             .map(|_| {
-                let b = if small28 { cap.min(21) } else { cap.min(23) };
+                if small28 {
+                    return Compact16::new_sched(8, sched);
+                }
+                let b = cap.min(23);
                 let wide_delta = if wide { 1 } else { 0 };
                 Compact16::new_sched((b + 1 + wide_delta).min(25), sched)
             })
@@ -4579,7 +4593,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let big_mask = if small28 {
             let mut m = flat_masks[4];
-            m = m.min(extra_masks[0]);
             for e in 0..3usize { m = m.min(flat_ext_masks[e]); }
             m as usize
         } else {
@@ -7123,12 +7136,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 mix2(h_l, pdh_m)
             } else if c == 1 {
-                mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l)
+                let kc = (pc_left << 16) | (pc_cur << 8) | l;
+                let k = if (ll as i32 - l as i32).abs() >= 7 {
+                    kc | ((((ll + 4) >> 3) & 31) << 24)
+                } else {
+                    kc
+                };
+                mix_salt_first!(0, 0, k)
             } else {
                 mix_salt_first!(
                     5,
                     0x2222_0003,
-                    ((gu >> 2) << 16) | ((bgu >> 2) << 8) | (u >> 1),
+                    (((gu + 1) >> 2) << 16) | (((bgu + 1) >> 2) << 8) | (u >> 1),
                 )
             };
             let h_j: u32 = if c == 0 {
