@@ -620,6 +620,180 @@ unsafe fn tile14_feat_copy_u32(dst: *mut i8, src: *const i8) {
     );
 }
 
+/// Baseline large green-channel feature generation for partial RGB region
+/// streams where skipped source channels leave the reusable feature row
+/// counts and cached neighbours stale.
+#[cold]
+#[inline(never)]
+unsafe fn tile14_large_green_partial(
+    fp: *mut i8,
+    img: &ImageData,
+    x: usize,
+    y: usize,
+    l32: i32,
+    uur: u32,
+    uul: u32,
+    pc_cur: u32,
+    pc_left: u32,
+    sc_l: u32,
+    sc_u: u32,
+    sc_ul: u32,
+    sc_ur: u32,
+    int: bool,
+) {
+    let f = Frame::new(img);
+    let xi = x as isize;
+    let yi = y as isize;
+    let get = |dx: isize, dy: isize, cc: usize| -> i32 {
+        f.get(xi + dx, yi + dy, cc) as i32
+    };
+    let pc_up = if int { src_ch0(sc_u) as i32 } else { get(0, -1, 0) };
+    let pc_ul = if int {
+        src_ch0(sc_ul) as i32
+    } else {
+        get(-1, -1, 0)
+    };
+    let pc_uu = get(0, -2, 0);
+    let pc_ur = if int {
+        src_ch0(sc_ur) as i32
+    } else {
+        get(1, -1, 0)
+    };
+    let pc_l = get(-1, 0, 0);
+    { *fp.add(8) = flat_s(uur as i32 - l32) as i8; }
+    { *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32) as i8; }
+    { *fp.add(11) = flat_s(pc_left as i32 - l32) as i8; }
+    { *fp.add(12) = flat_s(pc_cur as i32 - pc_up) as i8; }
+    { *fp.add(13) = flat_s(pc_left as i32 - pc_ul) as i8; }
+    { *fp.add(14) = flat_s(get(4, -1, 1) - l32) as i8; }
+    { *fp.add(15) = flat_s(get(9, -1, 1) - l32) as i8; }
+    { *fp.add(16) = flat_s(pc_up - pc_uu) as i8; }
+    let c2l = ((((sc_l >> 16) & 255).wrapping_sub((sc_l >> 8) & 255)) as i32) & 255;
+    let c2u = ((((sc_u >> 16) & 255).wrapping_sub((sc_u >> 8) & 255)) as i32) & 255;
+    let c2ul = ((((sc_ul >> 16) & 255).wrapping_sub((sc_ul >> 8) & 255)) as i32) & 255;
+    let c2ur = ((((sc_ur >> 16) & 255).wrapping_sub((sc_ur >> 8) & 255)) as i32) & 255;
+    { *fp.add(17) = flat_s(c2l - c2u) as i8; }
+    { *fp.add(18) = flat_s(c2ul - c2l) as i8; }
+    { *fp.add(19) = flat_s(c2ur - c2l) as i8; }
+    { *fp.add(20) = flat_s(get(2, -1, 1) - l32) as i8; }
+    { *fp.add(21) = flat_s(uul as i32 - l32) as i8; }
+    { *fp.add(22) = flat_s(pc_ur - pc_l) as i8; }
+    { *fp.add(23) = flat_s(get(-2, -1, 0) - pc_l) as i8; }
+    { *fp.add(24) = flat_s(get(-3, -1, 1) - l32) as i8; }
+    { *fp.add(25) = flat_s(get(-3, 0, 0) - pc_l) as i8; }
+}
+
+/// Baseline large blue-channel feature generation for partial RGB region
+/// streams. Mirrors the generic non-RGB large branch so streams stay exact
+/// even when cached upper neighbours or source feature rows are stale.
+#[cold]
+#[inline(never)]
+unsafe fn tile14_large_blue_partial(
+    fp: *mut i8,
+    img: &ImageData,
+    x: usize,
+    y: usize,
+    l32: i32,
+    uul: u32,
+    uur: u32,
+    pc_cur: u32,
+    pc_left: u32,
+    pc2_cur: u32,
+    pc2_left: u32,
+    sc_l: u32,
+    sc_u: u32,
+    sc_ul: u32,
+    sc_ur: u32,
+    int: bool,
+) {
+    let f = Frame::new(img);
+    let xi = x as isize;
+    let yi = y as isize;
+    let get = |dx: isize, dy: isize, cc: usize| -> i32 {
+        f.get(xi + dx, yi + dy, cc) as i32
+    };
+    let up_prev = |pch: usize| -> i32 {
+        if int {
+            if pch == 0 {
+                src_ch0(sc_u) as i32
+            } else if pch == 1 {
+                src_ch1(sc_u) as i32
+            } else {
+                get(0, -1, pch)
+            }
+        } else {
+            get(0, -1, pch)
+        }
+    };
+    let pc_up = up_prev(1);
+    let pc_ul = if int {
+        src_ch1(sc_ul) as i32
+    } else {
+        get(-1, -1, 1)
+    };
+    let pc_ll = get(-2, 0, 1);
+    let raw_guu = get(0, -2, 1);
+    let pc2_up = up_prev(0);
+    let p2_ul = if int {
+        src_ch0(sc_ul) as i32
+    } else {
+        get(-1, -1, 0)
+    };
+    let p2_up = pc2_up;
+    let raw_gu = ((sc_u >> 8) & 255) as i32;
+    let raw_gl = ((sc_l >> 8) & 255) as i32;
+    let raw_gul = ((sc_ul >> 8) & 255) as i32;
+    let raw_gur = ((sc_ur >> 8) & 255) as i32;
+    let p2_ll = get(-2, 0, 0);
+    let p2_uu = get(0, -2, 0);
+    let g_l = if int {
+        src_ch1(sc_l) as i32
+    } else {
+        get(-1, 0, 1)
+    };
+    let g_lll = get(-3, 0, 1);
+    let rmin_g_l = if int {
+        src_ch0(sc_l) as i32
+    } else {
+        get(-1, 0, 0)
+    };
+    let rmin_g_lul = get(-2, -1, 0);
+    let rmin_g_ur = if int {
+        src_ch0(sc_ur) as i32
+    } else {
+        get(1, -1, 0)
+    };
+    let g_lul = get(-2, -1, 1);
+    let p2_lll = get(-3, 0, 0);
+    { *fp.add(5) = flat_s((pc_cur as i32 - pc_left as i32) - (pc2_cur as i32 - pc2_left as i32)) as i8; }
+    { *fp.add(8) = flat_s(uur as i32 - l32) as i8; }
+    { *fp.add(10) = flat_s(pc_cur as i32 - pc_left as i32) as i8; }
+    { *fp.add(11) = flat_s(pc_left as i32 - l32) as i8; }
+    { *fp.add(12) = flat_s(pc_cur as i32 - pc_up) as i8; }
+    { *fp.add(13) = flat_s(pc2_cur as i32 - pc2_left as i32) as i8; }
+    { *fp.add(14) = flat_s(pc2_left as i32 - l32) as i8; }
+    { *fp.add(15) = flat_s(pc2_cur as i32 - pc2_up) as i8; }
+    { *fp.add(16) = flat_s(raw_gu - raw_gl) as i8; }
+    { *fp.add(17) = flat_s(raw_gul - raw_gl) as i8; }
+    { *fp.add(18) = flat_s(raw_gur - raw_gl) as i8; }
+    { *fp.add(19) = flat_s(raw_guu - raw_gl) as i8; }
+    { *fp.add(20) = flat_s(pc_left as i32 - pc_ul) as i8; }
+    { *fp.add(21) = flat_s(pc_up - pc_ul) as i8; }
+    { *fp.add(22) = flat_s(pc_left as i32 - pc_ll) as i8; }
+    { *fp.add(23) = flat_s(pc_up - raw_guu) as i8; }
+    { *fp.add(24) = flat_s(pc2_left as i32 - p2_ul) as i8; }
+    { *fp.add(25) = flat_s(p2_up - p2_ul) as i8; }
+    { *fp.add(26) = flat_s(pc2_left as i32 - p2_ll) as i8; }
+    { *fp.add(27) = flat_s(pc2_up - p2_uu) as i8; }
+    { *fp.add(28) = flat_s(g_lll - g_l) as i8; }
+    { *fp.add(29) = flat_s(rmin_g_lul - rmin_g_l) as i8; }
+    { *fp.add(30) = flat_s(rmin_g_ur - rmin_g_l) as i8; }
+    { *fp.add(31) = flat_s(uul as i32 - l32) as i8; }
+    { *fp.add(32) = flat_s(p2_uu - rmin_g_l) as i8; }
+    { *fp.add(33) = flat_s(g_lul - g_l) as i8; }
+    { *fp.add(34) = flat_s(p2_lll - rmin_g_l) as i8; }
+}
+
 // Keep feature widening and smlal explicit on the large-profile dot path:
 // LLVM otherwise lowers half-vector widen results through zip/shift
 // sequences and inserts an extra ext per 16-feature pair. The small profile
@@ -6613,16 +6787,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             ($k:expr, $cv:expr) => {{
                 if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
                     if SMALL || x + 9 < img.width as usize {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false, false, false, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, true, false, false, false, false, false, false>(
                             img, x, y, $cv, aux,
                         )
                     } else {
-                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false, false, false, false, false>(
+                        self.start_byte_flat_top5_impl::<$k, SMALL, EXT, true, false, false, false, false, false, false, false>(
                             img, x, y, $cv, aux,
                         )
                     }
                 } else {
-                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false, false, false, false, false>(
+                    self.start_byte_flat_top5_impl::<$k, SMALL, EXT, false, false, false, false, false, false, false, false>(
                         img, x, y, $cv, aux,
                     )
                 }
@@ -6646,16 +6820,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     ) {
         if img.bits <= 8 && x >= 5 && y >= 4 && x + 2 < img.width as usize {
             if SMALL || x + 9 < img.width as usize {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, false, false>(
                     img, x, y, C, 0,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, false>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, false, false>(
                     img, x, y, C, 0,
                 )
             }
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, false>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, false, false>(
                 img, x, y, C, 0,
             )
         }
@@ -6681,29 +6855,29 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if interior {
             if feat {
                 if use_gfirst {
-                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, true, LGFX, S2>(
+                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, true, LGFX, S2, false>(
                         img, x, y, C, 0,
                     )
                 } else {
-                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, S2>(
+                    self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, true, true, true, false, false, S2, false>(
                         img, x, y, C, 0,
                     )
                 }
             } else if use_gfirst {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, true, LGFX, S2>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, true, LGFX, S2, false>(
                     img, x, y, C, 0,
                 )
             } else {
-                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, S2>(
+                self.start_byte_flat_top5_impl::<C, SMALL, EXT, true, false, true, true, false, false, S2, false>(
                     img, x, y, C, 0,
                 )
             }
         } else if use_gfirst {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, true, LGFX, S2>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, true, LGFX, S2, false>(
                 img, x, y, C, 0,
             )
         } else {
-            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, S2>(
+            self.start_byte_flat_top5_impl::<C, SMALL, EXT, false, false, true, true, false, false, S2, false>(
                 img, x, y, C, 0,
             )
         }
@@ -6740,6 +6914,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const GFIRST: bool,
         const LGFX: bool,
         const S2: bool,
+        const PARTIAL: bool,
     >(
         &mut self,
         img: &ImageData,
@@ -7973,7 +8148,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             let raw_gll = if (INT || x >= 2) { getw(-2, 0, 1) as i32 } else { 0 };
                             let raw_glul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 1) as i32 } else { 0 };
                             let raw_guul = if (INT || x > 0) && (INT || y >= 2) { getw(-1, -2, 1) as i32 } else { 0 };
-                            let raw_g_l = if (INT || x > 0) { getw(-1, 0, 1) as i32 } else { 0 };
                             { let v = (flat_s(getw(-3, -1, 0) as i32 - l32)); *fp.add(8) = v as i8; }
                             { let v = (flat_s(raw_gu - raw_gl)); *fp.add(10) = v as i8; }
                             { let v = (flat_s(raw_gul - raw_gl)); *fp.add(11) = v as i8; }
@@ -7986,100 +8160,112 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(raw_gll - raw_gl)); *fp.add(18) = v as i8; }
                             { let v = (flat_s(raw_glul - raw_gl)); *fp.add(19) = v as i8; }
                             { let v = (flat_s(raw_guul - raw_gl)); *fp.add(20) = v as i8; }
-                            { let v = (flat_s(raw_g_l - l32)); *fp.add(21) = v as i8; }
+                            { let v = (flat_s(raw_gl - l32)); *fp.add(21) = v as i8; }
                             { let v = (flat_s(uul as i32 - l32)); *fp.add(22) = v as i8; }
                             { let v = (flat_s(getw(2, -1, 0) as i32 - l32)); *fp.add(23) = v as i8; }
                             nfe = 24;
                         }
                         1 => {
-                            let pc_up = up_prev(0);
-                            let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
-                            let pc_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                            let pc_l = if (INT || x > 0) { getw(-1, 0, 0) as i32 } else { 0 };
-                            let pc_ur = if INT {
-                                src_ch0(self.src_cache.ur) as i32
-                            } else if y > 0 && x + 1 < img.width as usize {
-                                getw(1, -1, 0) as i32
-                            } else { 0 };
-                            let pc_lul = if (INT || x >= 2) && (INT || y > 0) { getw(-2, -1, 0) as i32 } else { 0 };
-                            let pc_lll = if (INT || x >= 3) { getw(-3, 0, 0) as i32 } else { 0 };
-                            { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
-                            { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12) = v as i8; }
-                            { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(13) = v as i8; }
-                            { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *fp.add(14) = v as i8; }
-                            { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *fp.add(15) = v as i8; }
-                            { let v = (flat_s(pc_up - pc_uu)); *fp.add(16) = v as i8; }
-                            if RGB3 && C == 1 {
-                                let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
-                                tile14_feat_copy_u32(fp.add(17), red_row.add(14));
+                            if PARTIAL {
+                                tile14_large_green_partial(
+                                    fp, img, x, y, l32, uur, uul,
+                                    pc_cur, pc_left,
+                                    self.src_cache.l, self.src_cache.u,
+                                    self.src_cache.ul, self.src_cache.ur,
+                                    INT,
+                                );
                             } else {
-                                let c2l = ((((self.src_cache.l >> 16) & 255)
-                                    .wrapping_sub((self.src_cache.l >> 8) & 255)) as i32) & 255;
-                                let c2u = ((((self.src_cache.u >> 16) & 255)
-                                    .wrapping_sub((self.src_cache.u >> 8) & 255)) as i32) & 255;
-                                let c2ul = ((((self.src_cache.ul >> 16) & 255)
-                                    .wrapping_sub((self.src_cache.ul >> 8) & 255)) as i32) & 255;
-                                let c2ur = ((((self.src_cache.ur >> 16) & 255)
-                                    .wrapping_sub((self.src_cache.ur >> 8) & 255)) as i32) & 255;
-                                { let v = (flat_s(c2l - c2u)); *fp.add(17) = v as i8; }
-                                { let v = (flat_s(c2ul - c2l)); *fp.add(18) = v as i8; }
-                                { let v = (flat_s(c2ur - c2l)); *fp.add(19) = v as i8; }
+                                let pc_up = up_prev(0);
+                                let pc_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 0) as i32 } else { 0 };
+                                let pc_ur = if INT {
+                                    src_ch0(self.src_cache.ur) as i32
+                                } else if y > 0 && x + 1 < img.width as usize {
+                                    getw(1, -1, 0) as i32
+                                } else { 0 };
+                                let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                let g10 = flat_s(pc_cur as i32 - pc_left as i32);
+                                let g12 = flat_s(pc_cur as i32 - pc_up);
+                                { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
+                                *fp.add(10) = g10 as i8;
+                                { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
+                                *fp.add(12) = g12 as i8;
+                                { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(13) = v as i8; }
+                                { let v = (flat_s(getw(4, -1, 1) as i32 - l32)); *fp.add(14) = v as i8; }
+                                { let v = (flat_s(getw(9, -1, 1) as i32 - l32)); *fp.add(15) = v as i8; }
+                                { let v = flat_s(g10 - g12 - *red_row.add(4) as i32); *fp.add(16) = v as i8; }
+                                tile14_feat_copy_u32(fp.add(17), red_row.add(14));
+                                { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *fp.add(20) = v as i8; }
+                                { let v = (flat_s(uul as i32 - l32)); *fp.add(21) = v as i8; }
+                                { let v = (flat_s(pc_ur as i32 - pc_left as i32)); *fp.add(22) = v as i8; }
+                                *fp.add(23) = *red_row.add(9);
+                                *fp.add(25) = *red_row.add(6);
+                                { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *fp.add(24) = v as i8; }
                             }
-                            { let v = (flat_s(getw(2, -1, 1) as i32 - l32)); *fp.add(20) = v as i8; }
-                            { let v = (flat_s(uul as i32 - l32)); *fp.add(21) = v as i8; }
-                            { let v = (flat_s(pc_ur - pc_l)); *fp.add(22) = v as i8; }
-                            { let v = (flat_s(pc_lul - pc_l)); *fp.add(23) = v as i8; }
-                            { let v = (flat_s(getw(-3, -1, 1) as i32 - l32)); *fp.add(24) = v as i8; }
-                            { let v = (flat_s(pc_lll - pc_l)); *fp.add(25) = v as i8; }
                             nfe = 26;
                         }
                         _ => {
-                            if RGB3 && C == 2 {
-                                let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
-                                let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
-                                let pc_up = up_prev(1);
-                                let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
-                                let raw_guu = if (INT || y >= 2) { getw(0, -2, 1) as i32 } else { 0 };
-                                let pc2_up = up_prev(0);
-                                let p2_ul = if INT { src_ch0(self.src_cache.ul) as i32 } else if y > 0 && x > 0 { getw(-1, -1, 0) as i32 } else { 0 };
-                                let p2_up = pc2_up;
-                                let p2_ll = if (INT || x >= 2) { getw(-2, 0, 0) as i32 } else { 0 };
-                                let p2_uu = if (INT || y >= 2) { getw(0, -2, 0) as i32 } else { 0 };
-                                let rmin_g_l = if INT { src_ch0(self.src_cache.l) as i32 } else if x > 0 { getw(-1, 0, 0) as i32 } else { 0 };
-                                { let v = (flat_s((pc_cur as i32 - pc_left as i32) - (pc2_cur as i32 - pc2_left as i32))); *fp.add(5) = v as i8; }
-                                { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
-                                { let v = (flat_s(pc_cur as i32 - pc_left as i32)); *fp.add(10) = v as i8; }
-                                { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
-                                { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12) = v as i8; }
-                                { let v = (flat_s(pc2_cur as i32 - pc2_left as i32)); *fp.add(13) = v as i8; }
-                                { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14) = v as i8; }
-                                { let v = (flat_s(pc2_cur as i32 - pc2_up)); *fp.add(15) = v as i8; }
-                                tile14_feat_copy_u16(fp.add(16), red_row.add(10));
-                                {
-                                    let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
-                                    let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
-                                    { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18) = v as i8; }
+                            if C == 2 {
+                                if PARTIAL {
+                                    tile14_large_blue_partial(
+                                        fp, img, x, y, l32, uul, uur,
+                                        pc_cur, pc_left, pc2_cur, pc2_left,
+                                        self.src_cache.l, self.src_cache.u,
+                                        self.src_cache.ul, self.src_cache.ur,
+                                        INT,
+                                    );
+                                } else {
+                                    let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
+                                    let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                    let g_diff = flat_s(pc_cur as i32 - pc_left as i32);
+                                    { let v = (flat_s(g_diff - *green_row.add(10) as i32)); *fp.add(5) = v as i8; }
+                                    { let v = (flat_s(uur as i32 - l32)); *fp.add(8) = v as i8; }
+                                    *fp.add(10) = g_diff as i8;
+                                    { let v = (flat_s(pc_left as i32 - l32)); *fp.add(11) = v as i8; }
+                                    if INT {
+                                        { let v = (flat_s(g_diff - *red_row.add(10) as i32)); *fp.add(12) = v as i8; }
+                                    } else {
+                                        let pc_up = up_prev(1);
+                                        { let v = (flat_s(pc_cur as i32 - pc_up)); *fp.add(12) = v as i8; }
+                                    }
+                                    *fp.add(13) = *green_row.add(10);
+                                    { let v = (flat_s(pc2_left as i32 - l32)); *fp.add(14) = v as i8; }
+                                    *fp.add(15) = *green_row.add(12);
+                                    tile14_feat_copy_u16(fp.add(16), red_row.add(10));
+                                    {
+                                        let raw_gl = ((self.src_cache.l >> 8) & 255) as i32;
+                                        let raw_gur = ((self.src_cache.ur >> 8) & 255) as i32;
+                                        { let v = (flat_s(raw_gur - raw_gl)); *fp.add(18) = v as i8; }
+                                    }
+                                    *fp.add(19) = *green_row.add(4);
+                                    if INT {
+                                        *fp.add(20) = (*red_row.add(11)).wrapping_neg();
+                                        *fp.add(21) = (*red_row.add(10)).wrapping_sub(*red_row.add(11));
+                                        *fp.add(23) = (*red_row.add(10)).wrapping_sub(*green_row.add(4));
+                                    } else {
+                                        let pc_up = up_prev(1);
+                                        let pc_ul = if y > 0 && x > 0 { getw(-1, -1, 1) as i32 } else { 0 };
+                                        *fp.add(20) = flat_s(pc_left as i32 - pc_ul) as i8;
+                                        *fp.add(21) = flat_s(pc_up - pc_ul) as i8;
+                                        let raw_guu = if y >= 2 { getw(0, -2, 1) as i32 } else { 0 };
+                                        *fp.add(23) = flat_s(pc_up - raw_guu) as i8;
+                                    }
+                                    *fp.add(22) = (*green_row.add(3)).wrapping_neg();
+                                    *fp.add(24) = *green_row.add(13);
+                                    *fp.add(25) = (*green_row.add(10))
+                                        .wrapping_sub(*green_row.add(12))
+                                        .wrapping_add(*green_row.add(13));
+                                    *fp.add(26) = (*red_row.add(3)).wrapping_neg();
+                                    *fp.add(27) = *green_row.add(16);
+                                    *fp.add(28) = *green_row.add(6);
+                                    let swapped = core::ptr::read_unaligned(
+                                        green_row.add(22) as *const u16,
+                                    ).swap_bytes();
+                                    core::ptr::write_unaligned(fp.add(29) as *mut u16, swapped);
+                                    { let v = (flat_s(uul as i32 - l32)); *fp.add(31) = v as i8; }
+                                    *fp.add(32) = *red_row.add(4);
+                                    *fp.add(33) = *green_row.add(9);
+                                    *fp.add(34) = *green_row.add(25);
                                 }
-                                *fp.add(19) = *green_row.add(4);
-                                { let v = (flat_s(pc_left as i32 - pc_ul)); *fp.add(20) = v as i8; }
-                                { let v = (flat_s(pc_up - pc_ul)); *fp.add(21) = v as i8; }
-                                *fp.add(22) = (*green_row.add(3)).wrapping_neg();
-                                { let v = (flat_s(pc_up - raw_guu)); *fp.add(23) = v as i8; }
-                                { let v = (flat_s(pc2_left as i32 - p2_ul)); *fp.add(24) = v as i8; }
-                                { let v = (flat_s(p2_up - p2_ul)); *fp.add(25) = v as i8; }
-                                { let v = (flat_s(pc2_left as i32 - p2_ll)); *fp.add(26) = v as i8; }
-                                { let v = (flat_s(pc2_up - p2_uu)); *fp.add(27) = v as i8; }
-                                *fp.add(28) = *green_row.add(6);
-                                let swapped = core::ptr::read_unaligned(
-                                    green_row.add(22) as *const u16,
-                                ).swap_bytes();
-                                core::ptr::write_unaligned(fp.add(29) as *mut u16, swapped);
-                                { let v = (flat_s(uul as i32 - l32)); *fp.add(31) = v as i8; }
-                                { let v = (flat_s(p2_uu - rmin_g_l)); *fp.add(32) = v as i8; }
-                                *fp.add(33) = *green_row.add(9);
-                                *fp.add(34) = *green_row.add(25);
                             } else {
                             let pc_up = up_prev(1);
                             let pc_ul = if INT { src_ch1(self.src_cache.ul) as i32 } else if (y > 0) && (x > 0) { getw(-1, -1, 1) as i32 } else { 0 };
@@ -8135,6 +8321,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             }
                             nfe = 35;
                         }
+
                     }
                 }
             }
@@ -8699,6 +8886,55 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     #[inline]
     pub fn start_byte(&mut self, img: &ImageData, x: usize, y: usize, c: usize, aux: u32) {
         self.start_byte_flat_full_c_dispatch(img, x, y, c, aux);
+    }
+
+    /// Partial-RGB RGBA region streams can skip green/blue channels while
+    /// keeping red, desynchronising the per-channel feature rows during
+    /// prediction. Route only those two channels through a baseline feature
+    /// generation instantiation so normal streams keep the branch-free reuse
+    /// path.
+    pub(crate) fn start_byte_partial_channel(
+        &mut self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        c: usize,
+        aux: u32,
+    ) {
+        if self.small28 || self.use_ext || img.bits > 8 || (c != 1 && c != 2) {
+            self.start_byte(img, x, y, c, aux);
+            return;
+        }
+        let interior = x >= 5 && y >= 4 && x + 2 < img.width as usize;
+        if interior {
+            if x + 9 < img.width as usize {
+                if c == 1 {
+                    self.start_byte_flat_top5_impl::<1, false, false, true, true, false, false, false, false, false, true>(
+                        img, x, y, 1, aux,
+                    )
+                } else {
+                    self.start_byte_flat_top5_impl::<2, false, false, true, true, false, false, false, false, false, true>(
+                        img, x, y, 2, aux,
+                    )
+                }
+            } else if c == 1 {
+                self.start_byte_flat_top5_impl::<1, false, false, true, false, false, false, false, false, false, true>(
+                    img, x, y, 1, aux,
+                )
+            } else {
+                self.start_byte_flat_top5_impl::<2, false, false, true, false, false, false, false, false, false, true>(
+                    img, x, y, 2, aux,
+                )
+            }
+        } else if c == 1 {
+            self.start_byte_flat_top5_impl::<1, false, false, false, false, false, false, false, false, false, true>(
+                img, x, y, 1, aux,
+            )
+        } else {
+            self.start_byte_flat_top5_impl::<2, false, false, false, false, false, false, false, false, false, true>(
+                img, x, y, 2, aux,
+            )
+        }
     }
     #[inline(always)]
     fn stretch_p(&self, p: i32) -> i32 {

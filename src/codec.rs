@@ -2244,6 +2244,19 @@ fn first_region_model_x(
     }
 }
 
+/// True when a region map copies some but not all RGB channels in a tile,
+/// which makes per-channel feature-row counts diverge on RGBA streams.
+fn region_has_partial_rgb(modes: &[u8], channels: usize) -> bool {
+    channels >= 4
+        && modes.iter().any(|&mode| {
+            if mode == 0 {
+                return false;
+            }
+            let rgb = region_copied_channels(mode, channels) & 0x07;
+            rgb != 0 && rgb != 0x07
+        })
+}
+
 #[inline]
 fn region_copied_channels(mode: u8, channels: usize) -> u8 {
     if mode == 0 {
@@ -6113,6 +6126,7 @@ fn encode_rgba_region_stream(
     let samples = img.samples.as_ptr();
     let (ox, oy) = phase;
     let (cols, rows) = region_dims(w, h, ox, oy);
+    let partial_rgb = region_has_partial_rgb(modes, ch);
     for y in 0..h {
         let Some((first_x, first_c)) =
             first_region_model_byte(modes, cols, rows, ox, oy, w, y, ch)
@@ -6135,7 +6149,11 @@ fn encode_rgba_region_stream(
                     continue;
                 }
                 let byte = unsafe { *samples.add(px + c) as u8 };
-                model.start_byte(img, x, y, c, 0);
+                if partial_rgb && (c == 1 || c == 2) {
+                    model.start_byte_partial_channel(img, x, y, c, 0);
+                } else {
+                    model.start_byte(img, x, y, c, 0);
+                }
                 if c == 0 {
                     model.set_flat_route(0, 0);
                 }
@@ -6776,6 +6794,7 @@ fn decode_rgba_region_stream(
     let samples = img.samples.as_mut_ptr();
     let (ox, oy) = phase;
     let (cols, rows) = region_dims(w, h, ox, oy);
+    let partial_rgb = region_has_partial_rgb(modes, ch);
     for y in 0..h {
         let first = first_region_model_byte(modes, cols, rows, ox, oy, w, y, ch);
         if let Some((first_x, first_c)) = first {
@@ -6836,7 +6855,11 @@ fn decode_rgba_region_stream(
                         }
                         continue;
                     }
-                    model.start_byte(&*img, x, y, c, 0);
+                    if partial_rgb && (c == 1 || c == 2) {
+                        model.start_byte_partial_channel(&*img, x, y, c, 0);
+                    } else {
+                        model.start_byte(&*img, x, y, c, 0);
+                    }
                     if c == 0 {
                         model.set_flat_route(0, 0);
                     }
