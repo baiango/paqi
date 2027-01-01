@@ -1392,9 +1392,11 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// for raw-dominant smooth graphics (including dense correlated
 /// continuous-tone low-spread gradients) and high-contrast mid-spread natural
 /// inputs, route medium-energy UI screenshot variants to raw B/R/G or dense
-/// color-enhanced UI to green-flipped layouts, default other low-spread
-/// natural images to Diff (portrait inputs retain the weighted fallback), and
-/// choose DiffBR for low-spread low-correlation graphics.
+/// color-enhanced UI to green-flipped layouts, route saturated dark
+/// red-dominant natural images to the flipped green-first layout, default
+/// other low-spread natural images to Diff (portrait inputs retain the
+/// weighted fallback), and choose DiffBR for low-spread low-correlation
+/// graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -2195,6 +2197,29 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             return mode;
         }
         return ColorMode::Diff;
+    }
+    // Saturated dark red-dominant natural images with moderate spread and
+    // dense level occupancy compress better in the flipped green-first layout
+    // than in raw B/R/G order or green-base Diff.
+    if base_sum >= 8.5
+        && base_sum <= 11.0
+        && cur_sum < base_sum
+        && raw_sum > base_sum
+        && base_spread >= 0.30
+        && base_spread <= 0.60
+        && max_occupancy >= 0.98
+        && corr_gb >= 0.60
+        && corr_gb <= 0.80
+        && blue_madv >= 38.0
+        && blue_madv <= 52.0
+        && mean_gr >= 55.0
+        && mean_gr <= 95.0
+        && mean_r >= 40.0
+        && mean_r <= 70.0
+        && std_r >= 30.0
+        && std_r <= 45.0
+    {
+        return ColorMode::DiffGFlipB;
     }
     // High-contrast mid-spread natural images increase blue activity while
     // keeping correlated channels; raw order preserves their clipped
