@@ -4928,7 +4928,10 @@ fn region_phase_evaluate_modes(
         && modes
             .iter()
             .any(|&m| m >= 3 && region_copied_channels(m, 4) & 1 != 0);
-    if alpha_mask != 0x1e || uses_odd_partial {
+    let has_full_mode = modes.iter().any(|&m| m > 0 && m < 3);
+    let compact_gate_ok = !uses_odd_partial
+        && (alpha_mask == 0x1e || (alpha_mask == 1 && !has_full_mode));
+    if !compact_gate_ok {
         let selection_format = region_selection_map_format(&modes, ch);
         let selection_framing = match selection_format {
             RegionSelectionMapFormat::Legacy => {
@@ -8941,8 +8944,13 @@ mod tests {
 
     #[test]
     fn region_compact_gate_pair_and_triple_adoption() {
-        let (w, h) = (512usize, 512usize);
         let make = |kind: u8| -> ImageData {
+            let (w, h) = if kind == 3 {
+                (1024usize, 1024usize)
+            } else {
+                (512usize, 512usize)
+            };
+            let half = h / 2;
             let mut samples = vec![0u16; w * h * 4];
             for y in 0..h {
                 let ty = y % 16;
@@ -9010,20 +9018,18 @@ mod tests {
                             b3,
                         ),
                         _ => (
-                            if (128..256).contains(&y) {
-                                (b0 + tilex as i32 * 17 + tiley as i32 * 11) & 255
-                            } else if y >= 256 {
+                            if y < half {
                                 (b0 + tilex as i32 * 13 + tiley as i32 * 19) & 255
                             } else {
-                                b0
+                                (b0 + tilex as i32 * 17 + tiley as i32 * 11) & 255
                             },
-                            if y >= 256 {
-                                (b1 + tilex as i32 * 29 + tiley as i32 * 31) & 255
-                            } else {
+                            if y < half {
                                 b1
+                            } else {
+                                (b1 + tilex as i32 * 29 + tiley as i32 * 31) & 255
                             },
                             b2,
-                            b3,
+                            255,
                         ),
                     };
                     let dst = (y * w + x) * 4;
@@ -9041,7 +9047,7 @@ mod tests {
                 samples,
             }
         };
-        for (kind, expected_code) in [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48)] {
+        for (kind, expected_code) in [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48), (3, 32)] {
             let img = make(kind);
             let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
             let header = read_header(&coded).unwrap();
