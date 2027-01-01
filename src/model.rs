@@ -7121,7 +7121,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         } else {
             0
         };
-        let bm = self.big_mask as u32;
         if SMALL {
             // Small RGB uses the large-profile left/up colour and directional
             // contexts in the ext0/ext2 banks and keeps the vertical delta in
@@ -7169,7 +7168,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 mix2(h_ur, pdur_m)
             };
-            self.flat_ext_hashes[0] = h_j & bm;
+            self.flat_ext_hashes[0] = h_j & self.flat_ext_masks[0];
             self.flat_ext_hashes[1] = (if has_prev {
                 let side = if has_prev2 {
                     mix2(pdv | 0x10000, p2dv | 0x20000)
@@ -7187,10 +7186,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 )
             } else {
                 mix_salt_first!(8, 0x2222_0002, (cur_dv << 8) | u)
-            }) & bm;
-            self.flat_ext_hashes[2] = h_i & bm;
-            // big_mask is the minimum of all small-profile extension masks,
-            // so the & bm above already keeps each hash within its table.
+            }) & self.flat_ext_masks[1];
+            self.flat_ext_hashes[2] = h_i & self.flat_ext_masks[2];
         }
         let ctx1 = if c > 0 { pc_cur as u8 } else { l as u8 };
         self.direct_base = ((c.min(3) as u32) << 16) | ctx1 as u32;
@@ -7228,7 +7225,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let key0 = (l << 5) | (q << 2) | rel;
                 let key = if SMALL {
                     let du4 = ((du.abs() as u32) >> 4) & 15;
-                    key0 | (((ur >> 2) & 63) << 13) | (du4 << 19)
+                    key0 | (((ur >> 2) & 63) << 13)
+                        | (du4 << 19)
+                        | (((pc_cur >> 7) & 1) << 23)
+                        | (((uu >> 4) & 15) << 24)
                 } else {
                     key0
                 };
