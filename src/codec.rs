@@ -1388,7 +1388,8 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// the detailed red/blue-base gates for high-spread natural images (with
 /// sampled clipping and channel level-coverage gates routing contrast-
 /// stretched images back to Diff), prefer raw channel order for raw-dominant
-/// smooth graphics and high-contrast mid-spread natural inputs, default other
+/// smooth graphics (including dense correlated continuous-tone low-spread
+/// gradients) and high-contrast mid-spread natural inputs, default other
 /// low-spread natural images to Diff (portrait inputs retain the weighted
 /// fallback), and choose DiffBR for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
@@ -2083,6 +2084,18 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             if raw_sum > base_sum {
                 return ColorMode::RawBGR;
             }
+        }
+        // Dense, strongly correlated continuous-tone graphics (smooth
+        // rendered gradients) keep raw spatial residual entropy below both
+        // the blue-base and green-base differenced layouts even when it does
+        // not reach the stricter 0.8x dominance margin.
+        if !is_small
+            && max_occupancy >= 0.95
+            && corr_gb >= 0.80
+            && raw_sum < base_sum
+            && raw_sum < cur_sum
+        {
+            return ColorMode::RawBGR;
         }
         // Raw channel order wins when the raw spatial residual is much
         // smaller than both the blue-base and current green-base layouts.
