@@ -2391,8 +2391,24 @@ impl Mixer {
             (pra, prb, prc)
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
-            (a.predict_with(inputs), b.predict_with(inputs), c.predict_with(inputs))
+        unsafe {
+            // Use the passed row pointers rather than mixer.sel so the
+            // non-AArch64 path reads the same rows as the AArch64 path above
+            // even when selector fields are not updated by a caller.
+            let wa = std::slice::from_raw_parts(pa, 20);
+            let wb = std::slice::from_raw_parts(pb, 20);
+            let wc = std::slice::from_raw_parts(pc, 20);
+            let x = &inputs[..20];
+            let dota = dot_i64(wa, x);
+            let dotb = dot_i64(wb, x);
+            let dotc = dot_i64(wc, x);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            (pra, prb, prc)
         }
     }
     /// Fused prediction of three same-width mixers for any runtime width
