@@ -13417,6 +13417,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(not(target_arch = "aarch64"))]
                     {
                         next_state.idx[0] = raw;
+                        #[cfg(target_arch = "x86_64")]
+                        if AVX && (CACHED || FUSED) {
+                            crate::x86simd::dense_hash_xor_store(
+                                self.dense_hashes.as_ptr().add(1),
+                                *self.dense_hashes.get_unchecked(5),
+                                ps,
+                                next_state.idx.as_mut_ptr(),
+                            );
+                        } else {
+                            for a in 1..6usize {
+                                let idx = (self.dense_hashes[a] ^ ps) as usize;
+                                next_state.idx[a] = idx as u32;
+                                pf_slot!(*ptrs.ct.get_unchecked(a), idx);
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
                         for a in 1..6usize {
                             let idx = (self.dense_hashes[a] ^ ps) as usize;
                             next_state.idx[a] = idx as u32;
@@ -13911,6 +13927,22 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(not(target_arch = "aarch64"))]
                     {
                         state.idx[0] = raw;
+                        #[cfg(target_arch = "x86_64")]
+                        if AVX {
+                            crate::x86simd::dense_hash_xor_store(
+                                self.dense_hashes.as_ptr().add(1),
+                                *self.dense_hashes.get_unchecked(5),
+                                ps,
+                                state.idx.as_mut_ptr(),
+                            );
+                        } else {
+                            for a in 1..6usize {
+                                let idx = (self.dense_hashes[a] ^ ps) as usize;
+                                state.idx[a] = idx as u32;
+                                pf_slot!(*ptrs.ct.get_unchecked(a), idx);
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
                         for a in 1..6usize {
                             let idx = (self.dense_hashes[a] ^ ps) as usize;
                             state.idx[a] = idx as u32;

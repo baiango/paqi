@@ -930,6 +930,23 @@ mod tests {
     }
 }
 
+/// Compute the four large dense-table indices and the h13 dense index for
+/// the next prefix, storing them into the flat bit state. Used on the AVX2
+/// fast/cached paths where no per-slot L1 prefetches are issued.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn dense_hash_xor_store(
+    dense: *const u32,
+    h13: u32,
+    ps: u32,
+    out_idx: *mut u32,
+) {
+    let v = _mm_loadu_si128(dense as *const __m128i);
+    let iv = _mm_xor_si128(v, _mm_set1_epi32(ps as i32));
+    _mm_storeu_si128(out_idx.add(1) as *mut __m128i, iv);
+    *out_idx.add(5) = h13 ^ ps;
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn squash_ptr(tbl: *const i16, x: i32) -> i32 {
