@@ -1866,11 +1866,20 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         return ColorMode::DiffGFirst;
     }
     if base_sum < 6.0 {
-        return if base_spread > 0.7 {
-            ColorMode::MixGR
-        } else {
-            ColorMode::DiffRCenter
-        };
+        if base_spread > 0.7 {
+            return ColorMode::MixGR;
+        }
+        // Large, non-ultraflat images whose raw and current-layout sampled
+        // residual entropies both exceed the blue-base layout benefit from
+        // retaining raw channel order (e.g. opaque full-screen game captures).
+        if !is_small && base_sum < 5.0 && cur_sum > base_sum {
+            let raw_sum =
+                (ent(&hist_raw[0]) + ent(&hist_raw[1]) + ent(&hist_raw[2])) * inv_n;
+            if raw_sum > base_sum {
+                return ColorMode::RawBGR;
+            }
+        }
+        return ColorMode::DiffRCenter;
     }
     if total_samples < SMALL_PROFILE_MAX {
         if base_sum >= 6.0 {
