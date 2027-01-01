@@ -12628,8 +12628,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         }
         let bit = bitpos as usize;
         let cached_small = CACHED || (FUSED && SMALL);
+        // Large generic byte loops preload the mixer row bases in mix_cache:
+        // encode_generic_byte_body via FUSE_MIX and decode_generic_byte_body via
+        // CACHE_RM. Reuse those bases and leave m2_row/m3_row/mout_row stores
+        // to the paths that still advance them per bit.
         #[cfg(target_arch = "aarch64")]
-        let hoist_generic = !SMALL && FUSE_MIX && !FUSED && !CACHED;
+        let hoist_generic = !SMALL && CACHE_RM && !FUSED && !CACHED;
         #[cfg(not(target_arch = "aarch64"))]
         let hoist_generic = false;
         let sel;
@@ -15576,6 +15580,29 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let (pa0, pa1, pa2, pa3) = load_mixer_quad_v4(p);
                 mix_cache.pa = [pa0, pa1, pa2, pa3, vld1q_s32(p.add(16))];
             }
+            // Hoist the large mixer row bases across the eight generic
+            // decode bits instead of rebuilding the per-bit row pointers and
+            // writing them back through the model fields.
+            let sel3_base = self.ch.min(2) * (256 * 9) + left_hi * 256;
+            let out_base = ch_shift + tile_q * 256;
+            mix_cache.m1_base = self.mixer.row_ptr_mut(self.mix_gate, 20);
+            unsafe {
+                mix_cache.m3_base = self
+                    .mixer3
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel3_base, 20);
+                mix_cache.mout_base = self
+                    .mixer_out
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(out_base, 4);
+                mix_cache.m2_row = self
+                    .mixer_pred
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel2_base, 20);
+            }
         }
         // Keep large non-EXT RM mass/upper state in the cache across the
         // eight bits (matching the cached decode path) and use the byte-start
@@ -15623,8 +15650,8 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 self.flat_res_idx,
                 0,
                 self.pd_idx_a,
-                self.res_slots_ptr,
-                self.res_update_row,
+                res_slots,
+                res_upd,
                 &mut state,
                 &ptrs,
                 &mut rm_cache,
@@ -15653,8 +15680,15 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let pr_a = m1.pr;
                 let pr_b = m2.pr;
                 let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-                let p2 = self.m2_row;
-                let p3 = self.m3_row;
+                #[cfg(target_arch = "aarch64")]
+                let (p2, p3) = unsafe {
+                    (
+                        mix_cache.m2_row.add(bitpos as usize * 20),
+                        mix_cache.m3_base.add((prefix as usize) * 20),
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let (p2, p3) = (self.m2_row, self.m3_row);
                 #[cfg(target_arch = "aarch64")]
                 Mixer::update_three_n24_large_shift_cached_a(
                     &mut mix_cache.pa, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
@@ -15710,6 +15744,9 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 }
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
+                #[cfg(target_arch = "aarch64")]
+                let wp = unsafe { mix_cache.mout_base.add((prefix as usize) * 4) };
+                #[cfg(not(target_arch = "aarch64"))]
                 let wp = self.mout_row;
                 mout.update_n4_shift_at(wp, bit, slice, sh);
             }
@@ -15722,7 +15759,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         if !SMALL {
             unsafe {
                 use std::arch::aarch64::*;
-                let p = self.mixer.row_ptr_mut(self.mix_gate, 20);
+                let p = mix_cache.m1_base;
                 vst1q_s32_x4(
                     p,
                     int32x4x4_t(
