@@ -5238,11 +5238,10 @@ fn count_region_copy_phases_rgba_channels(
 
 #[cfg(feature = "encoder")]
 fn region_phase_switch_margin(alpha_mask: u32) -> u64 {
-    // Non-opaque route streams use the alpha-channel lower bounds and can
-    // gain substantially from a shifted grid on offset alpha panels. Keep
-    // the larger margin for RGB/opaque streams to preserve canonical phase
-    // selection exactly.
-    if alpha_mask == 0x1e {
+    // Non-opaque route streams and opaque RGBA panels can gain substantially
+    // from a shifted grid. Keep the larger margin for RGB streams to preserve
+    // canonical RGB phase selection exactly.
+    if alpha_mask == 0x1e || alpha_mask == 1 {
         2 * 65536
     } else {
         32 * 65536
@@ -10069,6 +10068,51 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x07);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_opaque_offset_panel_phase_selection_roundtrips() {
+        let (w, h) = (512usize, 512usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let (x0, y0) = (4usize, 7usize);
+        let mut seed = 0x2468_ace1u32;
+        for y in 0..h {
+            for x in 0..w {
+                let dst = (y * w + x) * 4;
+                let inside = x >= x0
+                    && x < x0 + 24 * 16
+                    && y >= y0
+                    && y < y0 + 24 * 16;
+                for c in 0..3 {
+                    let v = if inside {
+                        let tx = (x - x0) % 16;
+                        let ty = (y - y0) % 16;
+                        ((tx * 37 + ty * 53 + c * 71 + tx * ty * 7)
+                            & 0xff) as u32
+                    } else {
+                        seed = seed
+                            .wrapping_mul(1_664_525)
+                            .wrapping_add(1_013_904_223);
+                        (seed >> 24) & 0xff
+                    };
+                    samples[dst + c] = v as u16;
+                }
+                samples[dst + 3] = 255;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x04 | (0x07 << 4));
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
