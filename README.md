@@ -5,6 +5,8 @@ from scratch in Rust. It predicts each pixel byte bit-by-bit from its 2D
 neighbourhood, mixes the predictions with a logistic network, and codes the
 result with a binary arithmetic coder.
 
+**Discussion:** [PAQI Lossless 32-bit RGBA compressor on encode.su](https://encode.su/threads/4648-PAQI-Lossless-32-bit-RGBA-compressor)
+
 * Strong ratios: typically **35–55 % smaller than PNG** on photographs, and
   several times smaller on screenshots / UI graphics.
 * **Flat-top5 default profile:** 21 context models and five byte predictors
