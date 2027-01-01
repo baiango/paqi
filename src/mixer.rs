@@ -648,6 +648,40 @@ unsafe fn load_pair_s32_32(
     (a, b)
 }
 
+/// Store two adjacent 4-lane i32 vectors with one AArch64 STP.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_pair_s32(
+    p: *mut i32,
+    a: std::arch::aarch64::int32x4_t,
+    b: std::arch::aarch64::int32x4_t,
+) {
+    core::arch::asm!(
+        "stp {a:q}, {b:q}, [{p}]",
+        a = in(vreg) a,
+        b = in(vreg) b,
+        p = in(reg) p,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// Store two adjacent 4-lane i32 vectors at displacement 32 with one STP.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_pair_s32_32(
+    p: *mut i32,
+    a: std::arch::aarch64::int32x4_t,
+    b: std::arch::aarch64::int32x4_t,
+) {
+    core::arch::asm!(
+        "stp {a:q}, {b:q}, [{p}, #32]",
+        a = in(vreg) a,
+        b = in(vreg) b,
+        p = in(reg) p,
+        options(nostack, preserves_flags)
+    );
+}
+
 /// Five-chunk width-20 gate dot product with independent low/high 64-bit
 /// accumulators. The asm block prevents LLVM from collapsing the two halves
 /// into a single serial multiply-accumulate chain on the decode critical path.
@@ -3737,6 +3771,123 @@ impl Mixer {
         }
     }
 
+    /// Fused width-24 prediction and floor-shift update for the generic
+    /// AArch64 large path. Loads each active weight row and the shared input
+    /// vector once with paired LDP/STP moves, computes the three gate dots,
+    /// and applies the exact floor-shift updates used by the split
+    /// predict_three_n24_cached_a + update_three_n24_large_shift_cached_a path.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn predict_update_three_n24_floor_cached_a(
+        a: &mut Self,
+        b: &mut Self,
+        c: &mut Self,
+        pa: &mut [std::arch::aarch64::int32x4_t; 5],
+        pb: *mut i32,
+        pc: *mut i32,
+        inputs: &[i32],
+        bit: u32,
+        sb: u32,
+        squash: &'static [i16; 4096],
+    ) -> (i32, i32, i32) {
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = inputs.as_ptr();
+            let (x0, x1) = load_pair_s32(xp);
+            let (x2, x3) = load_pair_s32_32(xp);
+            let x4 = vld1q_s32(xp.add(16));
+            let (wb0, wb1) = load_pair_s32(pb);
+            let (wb2, wb3) = load_pair_s32_32(pb);
+            let wb4 = vld1q_s32(pb.add(16));
+            let (wc0, wc1) = load_pair_s32(pc);
+            let (wc2, wc3) = load_pair_s32_32(pc);
+            let wc4 = vld1q_s32(pc.add(16));
+            let wa0 = pa[0];
+            let wa1 = pa[1];
+            let wa2 = pa[2];
+            let wa3 = pa[3];
+            let wa4 = pa[4];
+            let da = gate_dot5(x0, x1, x2, x3, x4, wa0, wa1, wa2, wa3, wa4);
+            let db = gate_dot5(x0, x1, x2, x3, x4, wb0, wb1, wb2, wb3, wb4);
+            let dc = gate_dot5(x0, x1, x2, x3, x4, wc0, wc1, wc2, wc3, wc4);
+            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
+            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
+            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
+            let pra = squash_at(squash, (dota >> 16) as i32);
+            let prb = squash_at(squash, (dotb >> 16) as i32);
+            let prc = squash_at(squash, (dotc >> 16) as i32);
+            a.pr = pra;
+            b.pr = prb;
+            c.pr = prc;
+            let target = bit as i32 * 4096;
+            let va = vdupq_n_s32(target - pra);
+            let vb = vdupq_n_s32(target - prb);
+            let vc = vdupq_n_s32(target - prc);
+            let na0 = vsraq_n_s32::<11>(wa0, vmulq_s32(va, x0));
+            let na1 = vsraq_n_s32::<11>(wa1, vmulq_s32(va, x1));
+            let na2 = vsraq_n_s32::<11>(wa2, vmulq_s32(va, x2));
+            let na3 = vsraq_n_s32::<11>(wa3, vmulq_s32(va, x3));
+            let na4 = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x4));
+            let nc0 = vsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
+            let nc1 = vsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
+            let nc2 = vsraq_n_s32::<12>(wc2, vmulq_s32(vc, x2));
+            let nc3 = vsraq_n_s32::<12>(wc3, vmulq_s32(vc, x3));
+            let nc4 = vsraq_n_s32::<12>(wc4, vmulq_s32(vc, x4));
+            pa[0] = na0;
+            pa[1] = na1;
+            pa[2] = na2;
+            pa[3] = na3;
+            pa[4] = na4;
+            store_pair_s32(pc, nc0, nc1);
+            store_pair_s32_32(pc, nc2, nc3);
+            vst1q_s32(pc.add(16), nc4);
+            match sb {
+                11 => {
+                    let n0 = vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vsraq_n_s32::<11>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vsraq_n_s32::<11>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vsraq_n_s32::<11>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
+                }
+                12 => {
+                    let n0 = vsraq_n_s32::<12>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vsraq_n_s32::<12>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vsraq_n_s32::<12>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vsraq_n_s32::<12>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vsraq_n_s32::<12>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
+                }
+                13 => {
+                    let n0 = vsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vsraq_n_s32::<13>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vsraq_n_s32::<13>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vsraq_n_s32::<13>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vsraq_n_s32::<13>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
+                }
+                _ => {
+                    let vsb = vdupq_n_s32(-(sb as i32));
+                    let n0 = vaddq_s32(wb0, vshlq_s32(vmulq_s32(vb, x0), vsb));
+                    let n1 = vaddq_s32(wb1, vshlq_s32(vmulq_s32(vb, x1), vsb));
+                    let n2 = vaddq_s32(wb2, vshlq_s32(vmulq_s32(vb, x2), vsb));
+                    let n3 = vaddq_s32(wb3, vshlq_s32(vmulq_s32(vb, x3), vsb));
+                    let n4 = vaddq_s32(wb4, vshlq_s32(vmulq_s32(vb, x4), vsb));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
+                }
+            }
+            (pra, prb, prc)
+        }
+    }
+
     /// Fused width-24 prediction/update with the first row cached locally.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -3752,55 +3903,49 @@ impl Mixer {
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let x0 = vld1q_s32(xp.add(0));
-            let x0lo = vget_low_s32(x0);
+            let (x0, x1) = load_pair_s32(xp);
+            let (x2, x3) = load_pair_s32_32(xp);
+            let x4 = vld1q_s32(xp.add(16));
+            let (wb0, wb1) = load_pair_s32(pb);
+            let (wb2, wb3) = load_pair_s32_32(pb);
+            let wb4 = vld1q_s32(pb.add(16));
+            let (wc0, wc1) = load_pair_s32(pc);
+            let (wc2, wc3) = load_pair_s32_32(pc);
+            let wc4 = vld1q_s32(pc.add(16));
             let wa0 = pa[0];
-            let wb0 = vld1q_s32(pb.add(0));
-            let wc0 = vld1q_s32(pc.add(0));
+            let wa1 = pa[1];
+            let wa2 = pa[2];
+            let wa3 = pa[3];
+            let wa4 = pa[4];
+            let x0lo = vget_low_s32(x0);
             let mut da = vmull_s32(vget_low_s32(wa0), x0lo);
             let mut db = vmull_s32(vget_low_s32(wb0), x0lo);
             let mut dc = vmull_s32(vget_low_s32(wc0), x0lo);
             da = vmlal_high_s32(da, wa0, x0);
             db = vmlal_high_s32(db, wb0, x0);
             dc = vmlal_high_s32(dc, wc0, x0);
-            let x1 = vld1q_s32(xp.add(4));
             let x1lo = vget_low_s32(x1);
-            let wa1 = pa[1];
-            let wb1 = vld1q_s32(pb.add(4));
-            let wc1 = vld1q_s32(pc.add(4));
             da = vmlal_s32(da, vget_low_s32(wa1), x1lo);
             da = vmlal_high_s32(da, wa1, x1);
             db = vmlal_s32(db, vget_low_s32(wb1), x1lo);
             db = vmlal_high_s32(db, wb1, x1);
             dc = vmlal_s32(dc, vget_low_s32(wc1), x1lo);
             dc = vmlal_high_s32(dc, wc1, x1);
-            let x2 = vld1q_s32(xp.add(8));
             let x2lo = vget_low_s32(x2);
-            let wa2 = pa[2];
-            let wb2 = vld1q_s32(pb.add(8));
-            let wc2 = vld1q_s32(pc.add(8));
             da = vmlal_s32(da, vget_low_s32(wa2), x2lo);
             da = vmlal_high_s32(da, wa2, x2);
             db = vmlal_s32(db, vget_low_s32(wb2), x2lo);
             db = vmlal_high_s32(db, wb2, x2);
             dc = vmlal_s32(dc, vget_low_s32(wc2), x2lo);
             dc = vmlal_high_s32(dc, wc2, x2);
-            let x3 = vld1q_s32(xp.add(12));
             let x3lo = vget_low_s32(x3);
-            let wa3 = pa[3];
-            let wb3 = vld1q_s32(pb.add(12));
-            let wc3 = vld1q_s32(pc.add(12));
             da = vmlal_s32(da, vget_low_s32(wa3), x3lo);
             da = vmlal_high_s32(da, wa3, x3);
             db = vmlal_s32(db, vget_low_s32(wb3), x3lo);
             db = vmlal_high_s32(db, wb3, x3);
             dc = vmlal_s32(dc, vget_low_s32(wc3), x3lo);
             dc = vmlal_high_s32(dc, wc3, x3);
-            let x4 = vld1q_s32(xp.add(16));
             let x4lo = vget_low_s32(x4);
-            let wa4 = pa[4];
-            let wb4 = vld1q_s32(pb.add(16));
-            let wc4 = vld1q_s32(pc.add(16));
             da = vmlal_s32(da, vget_low_s32(wa4), x4lo);
             da = vmlal_high_s32(da, wa4, x4);
             db = vmlal_s32(db, vget_low_s32(wb4), x4lo);
@@ -3840,55 +3985,67 @@ impl Mixer {
             pa[2] = na2;
             pa[3] = na3;
             pa[4] = na4;
-            vst1q_s32(pc.add(0), nc0);
-            vst1q_s32(pc.add(4), nc1);
-            vst1q_s32(pc.add(8), nc2);
-            vst1q_s32(pc.add(12), nc3);
+            store_pair_s32(pc, nc0, nc1);
+            store_pair_s32_32(pc, nc2, nc3);
             vst1q_s32(pc.add(16), nc4);
             match sb {
                 10 => {
-                    vst1q_s32(pb.add(0), vrsraq_n_s32::<10>(wb0, vmulq_s32(vb, x0)));
-                    vst1q_s32(pb.add(4), vrsraq_n_s32::<10>(wb1, vmulq_s32(vb, x1)));
-                    vst1q_s32(pb.add(8), vrsraq_n_s32::<10>(wb2, vmulq_s32(vb, x2)));
-                    vst1q_s32(pb.add(12), vrsraq_n_s32::<10>(wb3, vmulq_s32(vb, x3)));
-                    vst1q_s32(pb.add(16), vrsraq_n_s32::<10>(wb4, vmulq_s32(vb, x4)));
+                    let n0 = vrsraq_n_s32::<10>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vrsraq_n_s32::<10>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vrsraq_n_s32::<10>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vrsraq_n_s32::<10>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vrsraq_n_s32::<10>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
                 }
                 11 => {
-                    vst1q_s32(pb.add(0), vrsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0)));
-                    vst1q_s32(pb.add(4), vrsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1)));
-                    vst1q_s32(pb.add(8), vrsraq_n_s32::<11>(wb2, vmulq_s32(vb, x2)));
-                    vst1q_s32(pb.add(12), vrsraq_n_s32::<11>(wb3, vmulq_s32(vb, x3)));
-                    vst1q_s32(pb.add(16), vrsraq_n_s32::<11>(wb4, vmulq_s32(vb, x4)));
+                    let n0 = vrsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vrsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vrsraq_n_s32::<11>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vrsraq_n_s32::<11>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vrsraq_n_s32::<11>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
                 }
                 12 => {
-                    vst1q_s32(pb.add(0), vrsraq_n_s32::<12>(wb0, vmulq_s32(vb, x0)));
-                    vst1q_s32(pb.add(4), vrsraq_n_s32::<12>(wb1, vmulq_s32(vb, x1)));
-                    vst1q_s32(pb.add(8), vrsraq_n_s32::<12>(wb2, vmulq_s32(vb, x2)));
-                    vst1q_s32(pb.add(12), vrsraq_n_s32::<12>(wb3, vmulq_s32(vb, x3)));
-                    vst1q_s32(pb.add(16), vrsraq_n_s32::<12>(wb4, vmulq_s32(vb, x4)));
+                    let n0 = vrsraq_n_s32::<12>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vrsraq_n_s32::<12>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vrsraq_n_s32::<12>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vrsraq_n_s32::<12>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vrsraq_n_s32::<12>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
                 }
                 13 => {
-                    vst1q_s32(pb.add(0), vrsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0)));
-                    vst1q_s32(pb.add(4), vrsraq_n_s32::<13>(wb1, vmulq_s32(vb, x1)));
-                    vst1q_s32(pb.add(8), vrsraq_n_s32::<13>(wb2, vmulq_s32(vb, x2)));
-                    vst1q_s32(pb.add(12), vrsraq_n_s32::<13>(wb3, vmulq_s32(vb, x3)));
-                    vst1q_s32(pb.add(16), vrsraq_n_s32::<13>(wb4, vmulq_s32(vb, x4)));
+                    let n0 = vrsraq_n_s32::<13>(wb0, vmulq_s32(vb, x0));
+                    let n1 = vrsraq_n_s32::<13>(wb1, vmulq_s32(vb, x1));
+                    let n2 = vrsraq_n_s32::<13>(wb2, vmulq_s32(vb, x2));
+                    let n3 = vrsraq_n_s32::<13>(wb3, vmulq_s32(vb, x3));
+                    let n4 = vrsraq_n_s32::<13>(wb4, vmulq_s32(vb, x4));
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
                 }
                 _ => {
                     let sh = sb as i32;
                     let round = vdupq_n_s32(1 << (sh - 1));
                     let vsh = vdupq_n_s32(-sh);
                     macro_rules! upd_b {
-                        ($p:expr, $w:expr, $x:expr) => {{
-                            let d = vshlq_s32(vaddq_s32(vmulq_s32(vb, $x), round), vsh);
-                            vst1q_s32($p, vaddq_s32($w, d));
+                        ($w:expr, $x:expr) => {{
+                            vaddq_s32($w, vshlq_s32(vaddq_s32(vmulq_s32(vb, $x), round), vsh))
                         }};
                     }
-                    upd_b!(pb.add(0), wb0, x0);
-                    upd_b!(pb.add(4), wb1, x1);
-                    upd_b!(pb.add(8), wb2, x2);
-                    upd_b!(pb.add(12), wb3, x3);
-                    upd_b!(pb.add(16), wb4, x4);
+                    let n0 = upd_b!(wb0, x0);
+                    let n1 = upd_b!(wb1, x1);
+                    let n2 = upd_b!(wb2, x2);
+                    let n3 = upd_b!(wb3, x3);
+                    let n4 = upd_b!(wb4, x4);
+                    store_pair_s32(pb, n0, n1);
+                    store_pair_s32_32(pb, n2, n3);
+                    vst1q_s32(pb.add(16), n4);
                 }
             }
             (pra, prb, prc)
@@ -5330,6 +5487,94 @@ mod tests {
             assert_eq!(a.w, ga.w);
             assert_eq!(b.w, gb.w);
             assert_eq!(c.w, gc.w);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fused_floor_large_mixer_matches_split_path() {
+        use std::arch::aarch64::*;
+        let squash = std::sync::LazyLock::force(&crate::tables::FLAT_SQUASH);
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for sb in [10u32, 11, 12, 13] {
+            for bit in [0u32, 1] {
+                let weights: Vec<i32> = (0..20 * 4)
+                    .map(|_| (next() % 120001) as i32 - 60000)
+                    .collect();
+                let inputs: Vec<i32> = (0..20)
+                    .map(|_| (next() % 8193) as i32 - 4096)
+                    .collect();
+                let init = || {
+                    let mut m = Mixer::with_lr(20, 4, 12);
+                    m.sel = 2;
+                    m.w.copy_from_slice(&weights);
+                    m
+                };
+                let (mut a, mut b, mut c) = (init(), init(), init());
+                let (mut a2, mut b2, mut c2) = (init(), init(), init());
+                let off = 2 * 20;
+                unsafe {
+                    let mut pa_split = [vdupq_n_s32(0); 5];
+                    let mut pa_fused = [vdupq_n_s32(0); 5];
+                    for k in 0..5 {
+                        let v = vld1q_s32(a.w.as_ptr().add(off + 4 * k));
+                        pa_split[k] = v;
+                        pa_fused[k] = v;
+                    }
+                    let pb_ptr = b2.w.as_mut_ptr().add(off);
+                    let pc_ptr = c2.w.as_mut_ptr().add(off);
+                    let pb_fused = b.w.as_mut_ptr().add(off);
+                    let pc_fused = c.w.as_mut_ptr().add(off);
+                    let prs = Mixer::predict_three_n24_cached_a(
+                        &mut a2,
+                        &mut b2,
+                        &mut c2,
+                        &pa_split,
+                        pb_ptr as *const i32,
+                        pc_ptr as *const i32,
+                        &inputs,
+                        squash,
+                    );
+                    Mixer::update_three_n24_large_shift_cached_a(
+                        &mut pa_split,
+                        pb_ptr,
+                        pc_ptr,
+                        prs.0,
+                        prs.1,
+                        prs.2,
+                        bit,
+                        &inputs,
+                        sb,
+                    );
+                    let prf = Mixer::predict_update_three_n24_floor_cached_a(
+                        &mut a,
+                        &mut b,
+                        &mut c,
+                        &mut pa_fused,
+                        pb_fused,
+                        pc_fused,
+                        &inputs,
+                        bit,
+                        sb,
+                        squash,
+                    );
+                    assert_eq!(prf, prs, "pr sb={sb} bit={bit}");
+                    assert_eq!(a.pr, a2.pr);
+                    assert_eq!(b.pr, b2.pr);
+                    assert_eq!(c.pr, c2.pr);
+                    for k in 0..5 {
+                        let s: [i32; 4] = std::mem::transmute(pa_split[k]);
+                        let f: [i32; 4] = std::mem::transmute(pa_fused[k]);
+                        assert_eq!(f, s, "pa k={k} sb={sb} bit={bit}");
+                    }
+                    assert_eq!(&b.w[off..off + 20], &b2.w[off..off + 20]);
+                    assert_eq!(&c.w[off..off + 20], &c2.w[off..off + 20]);
+                }
+            }
         }
     }
 }

@@ -11337,6 +11337,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const CACHED: bool,
         const AVX: bool,
         const CACHE_RM: bool,
+        const FUSE_MIX: bool,
     >(
         &mut self,
         enc_bit: u32,
@@ -13035,16 +13036,32 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     #[cfg(target_arch = "aarch64")]
                     {
-                        Mixer::predict_three_n24_cached_a(
-                            &mut self.mixer,
-                            mixer_pred,
-                            mixer3,
-                            &mix_cache.pa,
-                            p2,
-                            p3,
-                            view,
-                            squash,
-                        )
+                        if FUSE_MIX {
+                            let s2 = mixer_pred.bump_use_count_lr_large();
+                            Mixer::predict_update_three_n24_floor_cached_a(
+                                &mut self.mixer,
+                                mixer_pred,
+                                mixer3,
+                                &mut mix_cache.pa,
+                                p2,
+                                p3,
+                                view,
+                                enc_bit,
+                                s2,
+                                squash,
+                            )
+                        } else {
+                            Mixer::predict_three_n24_cached_a(
+                                &mut self.mixer,
+                                mixer_pred,
+                                mixer3,
+                                &mix_cache.pa,
+                                p2,
+                                p3,
+                                view,
+                                squash,
+                            )
+                        }
                     }
                     #[cfg(target_arch = "x86_64")]
                     {
@@ -14357,7 +14374,7 @@ fn decode_flat_full_byte_impl<
         let mut prev_bit = 0u32;
         macro_rules! bit_step {
             ($k:expr) => {{
-                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, AVX, false>(
+                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, AVX, false, false>(
                     prev_bit, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -14535,7 +14552,7 @@ fn encode_flat_full_byte_fast_impl<
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 probs[$k] = self
-                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false>(
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -14629,7 +14646,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false>(
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15107,14 +15124,14 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let sched = self.active_sched;
         if self.small28 {
             if self.extra_on {
-                self.predict_flat_top5::<true, true, 8, false, false, false, AVX, false>(
+                self.predict_flat_top5::<true, true, 8, false, false, false, AVX, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
-                self.predict_flat_top5::<true, false, 8, false, false, false, AVX, false>(
+                self.predict_flat_top5::<true, false, 8, false, false, false, AVX, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15123,14 +15140,14 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             }
         } else if self.use_ext {
             if self.extra_on {
-                self.predict_flat_top5::<false, true, 8, true, false, false, AVX, false>(
+                self.predict_flat_top5::<false, true, 8, true, false, false, AVX, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
                 )
             } else {
-                self.predict_flat_top5::<false, false, 8, true, false, false, AVX, false>(
+                self.predict_flat_top5::<false, false, 8, true, false, false, AVX, false, false>(
                     0, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15138,14 +15155,14 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 )
             }
         } else if self.extra_on {
-            self.predict_flat_top5::<false, true, 8, false, false, false, AVX, false>(
+            self.predict_flat_top5::<false, true, 8, false, false, false, AVX, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             )
         } else {
-            self.predict_flat_top5::<false, false, 8, false, false, false, AVX, false>(
+            self.predict_flat_top5::<false, false, 8, false, false, false, AVX, false, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15278,7 +15295,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 }
             }
             self.bitpos = bitpos;
-            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, AVX, true>(
+            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, AVX, true, false>(
                 0, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15508,13 +15525,13 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 rm_cache = self.load_flat_rm_r0_only();
             }
             self.bitpos = bitpos;
-            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, false, true>(
-                0, prefix, 0, tblp, tbl, squash_tbl,
+            let bit = ((byte >> (7 - k)) & 1) as u32;
+            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, false, true, true>(
+                bit, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
             ) as u32;
-            let bit = ((byte >> (7 - k)) & 1) as u32;
             enc.encode(bit, p);
             let next_prefix = (prefix << 1) | bit;
             self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, false, true>(
@@ -15531,10 +15548,9 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 &mut rm_cache,
                 sched,
             );
-            let n_mix = if SMALL { 8usize } else { 20usize };
-            let view = unsafe { self.inputs.get_unchecked(..n_mix) };
-            let m1 = &mut self.mixer;
             if SMALL {
+                let view = unsafe { self.inputs.get_unchecked(..8usize) };
+                let m1 = &mut self.mixer;
                 let p1 = self.m1_row;
                 let p3 = self.m3_row;
                 let pr_a = m1.pr;
@@ -15543,18 +15559,9 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
-            } else {
-                let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-                let s2 = m2.bump_use_count_lr_large();
-                let pr_a = m1.pr;
-                let pr_b = m2.pr;
-                let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-                let p2 = self.m2_row;
-                let p3 = self.m3_row;
-                Mixer::update_three_n24_large_shift_cached_a(
-                    &mut mix_cache.pa, p2, p3, pr_a, pr_b, pr_c, bit, view, s2,
-                );
             }
+            // Large main-mixer prediction and weight update are fused into
+            // predict_flat_top5 (FUSE_MIX=true) above.
             let logits = self.flat_logits.as_ptr();
             let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
             let sh = if SMALL {
