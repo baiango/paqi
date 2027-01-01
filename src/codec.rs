@@ -1773,12 +1773,20 @@ fn choose_flat_config(img: &ImageData, work: &ImageData) -> FlatConfig {
                         cfg.cadence = [1, 1, 1];
                         cfg.solver_iters = [
                             if h[0] >= 2.9 && h[0] < 5.5 && zeros[0] >= 0.24 {
-                                5
+                                6
+                            } else if h[0] > 2.7 && h[0] < 5.5 && zeros[0] > 0.32 {
+                                6
                             } else {
                                 4
                             },
-                            if h[1] >= 2.7 && h[1] < 3.6 { 5 } else { 4 },
-                            if zeros[2] >= 0.185 && zeros[2] < 0.30 {
+                            if h[1] >= 2.7 && h[1] < 3.6 {
+                                if h[1] < 2.85 || h[1] >= 2.92 { 6 } else { 5 }
+                            } else {
+                                4
+                            },
+                            if h[2] > 5.3 && h[2] < 6.0 && zeros[2] > 0.11 {
+                                7
+                            } else if zeros[2] >= 0.185 && zeros[2] < 0.30 {
                                 5
                             } else {
                                 4
