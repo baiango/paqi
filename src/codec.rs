@@ -1378,8 +1378,10 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// Small-profile gates also use sampled directional R/G gradients (signed
 /// mean and spread), conditional residual spread and lane-residual covariance;
 /// tonal/saturation-clipped small RGB images returned as hybrid or blue-base
-/// difference layouts fall back to plain green-base Diff. RGBA streams select
-/// colour layouts for their RGB lanes from sampled residual entropy,
+/// difference layouts fall back to plain green-base Diff, while dense
+/// low-mean-red small RGB natural images with moderate blue activity and low
+/// spread use the hybrid red-base layout. RGBA streams select colour layouts
+/// for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
 /// keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
@@ -2180,6 +2182,19 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && dir_r_dy_mean < 1.6
             {
                 return ColorMode::Diff;
+            }
+            // Dense low-mean-red small RGB natural images with moderate blue
+            // activity and modest base residual spread compress better in the
+            // hybrid red-base layout than in plain green-base Diff.
+            if mode == ColorMode::Diff
+                && mean_r <= 65.0
+                && max_occupancy >= 0.90
+                && blue_madv >= 35.0
+                && corr_gb >= 0.5
+                && base_spread <= 0.55
+                && base_sum >= 9.5
+            {
+                return ColorMode::DiffRHybrid;
             }
             return mode;
         }
