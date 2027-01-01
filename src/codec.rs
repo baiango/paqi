@@ -2372,6 +2372,18 @@ fn is_near_low_energy_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
         && (h[0] - h[1]).abs() < 0.12
 }
 
+/// Near-low-energy RGBA UI/screenshot-style graphics with a clear blue-lane
+/// residual-entropy deficit and high zero fraction. Distinct from balanced
+/// near-low graphics, low-energy region-copy screens and sparse noise.
+#[cfg(feature = "encoder")]
+fn is_near_low_energy_rgba_ui(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
+    mean >= 1.25
+        && mean < 2.1
+        && zero > 0.72
+        && zero < 0.90
+        && h[0] + 0.12 < h[1]
+}
+
 /// Choose the self-describing flat-top5 configuration. Small-profile images
 /// reinvest table space in wider counter tables and, for high-activity
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
@@ -2395,7 +2407,9 @@ fn is_near_low_energy_graphics(mean: f64, zero: f64, h: &[f64; 3]) -> bool {
 /// graphics select fast or very-fast schedules by blue-lane entropy structure
 /// with the same unit-weight, 16-row, zero-initialized solver menu; near-low-
 /// energy non-region RGB/RGBA graphics with balanced lane entropy select
-/// very-fast schedules and unit own weights.
+/// very-fast schedules and unit own weights; near-low-energy RGBA UI graphics
+/// with a blue-lane residual-entropy deficit select fast schedules, unit own
+/// weights, a 16-row Gram window and zero-initialized predictors.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
@@ -2573,6 +2587,14 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
         // entropy: very-fast schedules with unit neighbour weights.
         cfg.schedules = [2, 2, 2];
         cfg.neighbor_weight = [1, 1, 1];
+    } else if img.channels == 4 && is_near_low_energy_rgba_ui(mean, zero, &h) {
+        // Near-low-energy RGBA UI graphics with a blue-lane entropy deficit:
+        // fast schedules, unit own weights, 16-row candidate window and
+        // zero-initialized predictors.
+        cfg.schedules = [1, 1, 1];
+        cfg.neighbor_weight = [1, 1, 1];
+        cfg.candidate = 3;
+        cfg.solver_init = [1, 1, 1];
     }
     cfg
 }
@@ -8670,6 +8692,11 @@ mod tests {
         assert!(is_near_low_energy_graphics(1.65, 0.842, &[1.61, 1.68, 1.66]));
         assert!(!is_near_low_energy_graphics(1.48, 0.842, &[1.35, 1.61, 1.47]));
         assert!(!is_near_low_energy_graphics(1.37, 0.876, &[1.20, 1.50, 1.40]));
+        assert!(is_near_low_energy_rgba_ui(1.48, 0.84, &[1.35, 1.61, 1.47]));
+        assert!(is_near_low_energy_rgba_ui(1.60, 0.82, &[1.49, 1.81, 1.50]));
+        assert!(!is_near_low_energy_rgba_ui(1.41, 0.67, &[1.12, 1.30, 1.80]));
+        assert!(!is_near_low_energy_rgba_ui(2.20, 0.84, &[1.35, 1.61, 1.47]));
+        assert!(!is_near_low_energy_rgba_ui(1.60, 0.82, &[1.70, 1.60, 1.50]));
     }
 
     #[test]
