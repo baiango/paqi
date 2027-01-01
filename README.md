@@ -191,7 +191,10 @@ version string; this is distinct from the older v0.1.25 GUI EMMA); EMMA, JXL,
 WebP and PNG timings in the Kodak24/VN4 tables are recorded reference runs; the
 screenshot rows were measured fresh on the same host. PNG uses Pillow
 `compress_level=6`; WebP uses `cwebp -lossless -z 9` and `dwebp`; JXL uses
-`cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`.
+`cjxl -d 0 -e 9 --num_threads=0` and `djxl --num_threads=0`. HALIC 1.3.6
+64-bit `-8` sizes were measured with `halic_sse2.exe` under Wine (Rosetta
+lacks AVX2; all 64-bit HALIC binaries produce identical `.halic` files);
+encoding/decoding timings are omitted.
 
 Corpus and comparison references:
 - The VN4 corpus consists of four 1600×900 RGBA visual-novel backgrounds
@@ -220,6 +223,7 @@ Corpus and comparison references:
 
 | codec | total bytes | encode / image | decode / image |
 | --- | ---: | ---: | ---: |
+| HALIC 1.3.6 `-8` | 6,048,224 | — | — |
 | paq8px v218 `-8L` | 6,593,713 | ~286 s | ~286 s |
 | paq8px v218 `-8` | 6,646,252 | ~65.6 s | ~64.4 s |
 | **PAQI** | **7,323,109** | **0.189 s** (4.53 s total) | **0.268 s** (6.43 s total) |
@@ -234,6 +238,7 @@ Corpus and comparison references:
 | --- | ---: | ---: | ---: |
 | paq8px v218 `-8S` | 4,911,075 | ~241 s | ~253 s |
 | **PAQI** | **5,021,541** | **1.348 s** (5.39 s total) | **1.678 s** (6.71 s total) |
+| HALIC 1.3.6 `-8` | 5,097,896 | — | — |
 | EMMA GDCC'20 | 5,143,359 | 12.817 s (51.27 s total) | 12.704 s (50.81 s total) |
 | JXL lossless `-e 9` (1 thread) | 5,852,343 | 10.154 s (40.62 s total) | 0.163 s (0.65 s total) |
 | WebP lossless `-z 9` | 6,082,618 | 7.911 s (31.64 s total) | 0.286 s (1.15 s total) |
@@ -255,6 +260,7 @@ pixel-exact. At current main (`9ecc88a`), the same RGB pixels encode to
 | paq8px v218 `-8S` | 331,885 | ~445 s | ~443 s |
 | **PAQI** | **442,278** | **2.92 s** | **3.44 s** |
 | EMMA GDCC'20 | 530,075 | 29.2 s | 25.6 s |
+| HALIC 1.3.6 `-8` | 615,569 | — | — |
 | JXL lossless `-e 9` (1 thread) | 902,417 | 12.5 s | 0.393 s |
 | WebP lossless `-z 9` | 920,958 | 6.42 s | 0.242 s |
 | PNG | 1,465,224 | 0.093 s | 0.023 s |
