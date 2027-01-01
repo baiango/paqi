@@ -7191,6 +7191,38 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
         }
         let row_off = y * w * 3;
         let row_interior = img.bits <= 8 && y >= 4;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let grid_y =
+                rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
+            let grid_end = ox + cols * REGION_TILE;
+            let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+            let mut x = 0usize;
+            while x < w {
+                let (mode, x_end) = if !grid_y {
+                    (0u8, w)
+                } else if x < ox {
+                    (0u8, ox)
+                } else if x >= grid_end {
+                    (0u8, w)
+                } else {
+                    let tx = (x - ox) / REGION_TILE;
+                    (modes[ty * cols + tx], ox + (tx + 1) * REGION_TILE)
+                };
+                if mode == 0 {
+                    for x in x..x_end {
+                        let interior = row_interior && x >= 5 && x + 2 < w;
+                        let feat = interior && (SMALL || x + 9 < w);
+                        let px = row_off + x * 3;
+                        enc_chan!(y, x, px, interior, feat, 0);
+                        enc_chan!(y, x, px + 1, interior, feat, 1);
+                        enc_chan!(y, x, px + 2, interior, feat, 2);
+                    }
+                }
+                x = x_end;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for x in 0..w {
             if region_mode_at(modes, cols, rows, ox, oy, x, y) != 0 {
                 continue;
@@ -7480,6 +7512,75 @@ fn encode_rgba_region_stream(
             model.begin_region_row(y);
         }
         let row_base = y * w * ch;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let grid_y =
+                rows != 0 && cols != 0 && y >= oy && y < oy + rows * REGION_TILE;
+            let grid_end = ox + cols * REGION_TILE;
+            let ty = if grid_y { (y - oy) / REGION_TILE } else { 0 };
+            let mut x = 0usize;
+            while x < w {
+                let (mode, x_end) = if !grid_y {
+                    (0u8, w)
+                } else if x < ox {
+                    (0u8, ox)
+                } else if x >= grid_end {
+                    (0u8, w)
+                } else {
+                    let tx = (x - ox) / REGION_TILE;
+                    (modes[ty * cols + tx], ox + (tx + 1) * REGION_TILE)
+                };
+                let mask = region_copied_channels(mode, ch);
+                if mask != full_mask {
+                    for x in x..x_end {
+                        let px = row_base + x * ch;
+                        for c in 0..ch {
+                            if mask & (1 << c) != 0 {
+                                continue;
+                            }
+                            let byte = unsafe { *samples.add(px + c) as u8 };
+                            if partial_rgb && (c == 1 || c == 2) {
+                                model.start_byte_partial_channel(img, x, y, c, 0);
+                            } else {
+                                model.start_byte(img, x, y, c, 0);
+                            }
+                            if c == 0 {
+                                model.set_flat_route(0, 0);
+                            }
+                            let handled = if c == 3 {
+                                if let Some(st) = alpha.as_mut() {
+                                    let mut io = EncIo { enc };
+                                    code_alpha_byte(&mut io, img, x, y, c, Some(byte), st)?
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(rec) = handled {
+                                if rec != byte {
+                                    return Err("internal error: shortcut mismatch".into());
+                                }
+                                model.bypass_byte(rec);
+                            } else {
+                                #[cfg(target_arch = "aarch64")]
+                                model.encode_generic_byte(enc, byte);
+                                #[cfg(not(target_arch = "aarch64"))]
+                                for k in 0..8 {
+                                    let bit = ((byte >> (7 - k)) & 1) as u32;
+                                    let p = model.predict() as u32;
+                                    enc.encode(bit, p);
+                                    model.update(bit);
+                                }
+                            }
+                            model.end_byte(byte);
+                        }
+                    }
+                }
+                x = x_end;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for x in 0..w {
             let mode = region_mode_at(modes, cols, rows, ox, oy, x, y);
             let mask = region_copied_channels(mode, ch);
