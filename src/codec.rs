@@ -2012,16 +2012,21 @@ fn sampled_lane_entropies(img: &ImageData) -> Option<([f64; 3], [f64; 3], f64)> 
 /// from lane residual entropy/zero statistics; blue switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
-/// larger images keep the sampled-residual BGR schedule classifier, and
-/// low-energy region-copy graphics opt into the large-profile zero-initial/
-/// frozen red solver, neighbour-weight and shorter-window candidate menu.
+/// larger RGB images keep the sampled-residual BGR schedule classifier, and
+/// low-energy region-copy graphics (RGB or RGBA) opt into the large-profile
+/// zero-initial/frozen red solver, neighbour-weight and shorter-window
+/// candidate menu. Screen-like region-copy graphics additionally select the
+/// faster red schedule when red residual entropy is not below green.
 #[cfg(feature = "encoder")]
 fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) -> FlatConfig {
     let mut cfg = FlatConfig::default();
-    if img.channels != 3 || img.bits != 8 {
+    if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
         return cfg;
     }
     if img.samples.len() < 2_000_000 {
+        if img.channels != 3 {
+            return cfg;
+        }
         if img.samples.len() >= 262_144 {
             cfg.wide_tables = true;
             if let Some((h, zeros, _zero)) = sampled_lane_entropies(work) {
@@ -2066,8 +2071,9 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     if w < 2 || h < 2 {
         return cfg;
     }
+    let ch = img.channels as usize;
     let get = |x: usize, y: usize| -> [i32; 3] {
-        let i = (y * w + x) * 3;
+        let i = (y * w + x) * ch;
         let s = &img.samples[i..i + 3];
         [s[2] as i32, s[1] as i32, s[0] as i32]
     };
@@ -2107,15 +2113,28 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     };
     let mean = (ent(&hist[0]) + ent(&hist[1]) + ent(&hist[2])) / (3.0 * n as f64);
     let zero = (hist[0][0] + hist[1][0] + hist[2][0]) as f64 / (3.0 * n as f64);
-    let code = if mean < 1.25 {
-        2
-    } else if mean < 3.18 {
-        1
-    } else {
-        0
-    };
-    cfg.schedules = [code; 3];
+    let h = [ent(&hist[0]) / n as f64, ent(&hist[1]) / n as f64, ent(&hist[2]) / n as f64];
+    if img.channels == 3 {
+        let code = if mean < 1.25 {
+            2
+        } else if mean < 3.18 {
+            1
+        } else {
+            0
+        };
+        cfg.schedules = [code; 3];
+    }
     if region_active && mean < 1.25 && zero > 0.90 {
+        let screen_like = if img.channels == 4 {
+            h[0] + 0.01 >= h[1] && zero < 0.97
+        } else {
+            h[0] + 0.01 >= h[1]
+        };
+        if screen_like {
+            cfg.schedules = [1, 2, 2];
+        } else if img.channels == 4 {
+            cfg.schedules = [2, 2, 2];
+        }
         // Large-profile low-energy region-copy graphics: zero-initialize all
         // lane predictors, freeze red and run green/blue at 6 iterations,
         // pool each lane with unit own weight, and select the 5-row Gram
@@ -6097,6 +6116,45 @@ mod tests {
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, img);
         assert_eq!(decoded_header.flat_config, header.flat_config);
+    }
+
+    #[test]
+    fn large_low_energy_graphics_selector_handles_rgb_and_rgba() {
+        let (w, h) = (1024u32, 768u32);
+        let rgb = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples: [10u16, 20, 30].repeat((w * h) as usize),
+        };
+        let cfg = choose_flat_config(&rgb, &rgb, true);
+        assert_eq!(cfg.schedules, [1, 2, 2]);
+        assert_eq!(cfg.solver_iters, [1, 5, 5]);
+        assert_eq!(cfg.neighbor_weight, [1, 1, 1]);
+        assert_eq!(cfg.candidate, 1);
+        assert_eq!(cfg.solver_init, [1, 1, 1]);
+        let off = choose_flat_config(&rgb, &rgb, false);
+        assert_eq!(off.schedules, [2, 2, 2]);
+        assert_eq!(off.solver_iters, [0, 0, 0]);
+        assert_eq!(off.neighbor_weight, [0, 0, 0]);
+        assert_eq!(off.candidate, 0);
+        assert_eq!(off.solver_init, [0, 0, 0]);
+
+        let rgba = ImageData {
+            width: w,
+            height: h,
+            channels: 4,
+            bits: 8,
+            samples: [10u16, 20, 30, 255].repeat((w * h) as usize),
+        };
+        let cfg = choose_flat_config(&rgba, &rgba, true);
+        assert_eq!(cfg.schedules, [2, 2, 2]);
+        assert_eq!(cfg.solver_iters, [1, 5, 5]);
+        assert_eq!(cfg.neighbor_weight, [1, 1, 1]);
+        assert_eq!(cfg.candidate, 1);
+        assert_eq!(cfg.solver_init, [1, 1, 1]);
+        assert_eq!(choose_flat_config(&rgba, &rgba, false), FlatConfig::default());
     }
 
     #[test]
