@@ -2849,7 +2849,7 @@ fn encode_current_stream(
     region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
     let crc = crc32_image(img);
-    let mut payload = encode_payload(work, feature_mask, flat_mode, flat_config, region_sel)?;
+    let mut payload = encode_payload(work, feature_mask, flat_mode, color, flat_config, region_sel)?;
     if orient != 0 {
         let mut with_orient = Vec::with_capacity(payload.len() + 1);
         with_orient.push(orient);
@@ -2879,13 +2879,14 @@ fn encode_payload(
     img: &ImageData,
     feature_mask: u32,
     flat_mode: u8,
+    color: ColorMode,
     flat_config: FlatConfig,
     region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
     if img.bits != 8 || img.samples.len() != img.expected_samples() {
         return Err("internal error: expected an 8-bit plane".into());
     }
-    encode_stream(img, feature_mask, flat_mode, flat_config, region_sel)
+    encode_stream(img, feature_mask, flat_mode, color, flat_config, region_sel)
 }
 
 /// Adaptive binary counter for the Worker B route tests. Starts at (1,1),
@@ -3191,7 +3192,7 @@ fn code_alpha_byte<IO: BitIo>(
 
 #[inline(always)]
 #[cfg(feature = "encoder")]
-fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool>(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     enc: &mut Encoder,
@@ -3209,13 +3210,13 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             let y = $y;
             let px = $px;
             let byte = unsafe { *samples.add(px) as u8 };
-            model.start_byte_flat_full_c_flags::<0, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             model.encode_flat_full_byte_fast::<SMALL, EXT, false, DEFAULT_SCHED>(enc, byte);
             model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
             let byte = unsafe { *samples.add(px + 1) as u8 };
-            model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             // The small profile spends its mixer lanes on five residual
@@ -3227,7 +3228,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             }
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             let byte = unsafe { *samples.add(px + 2) as u8 };
-            model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             // The small profile spends its mixer lanes on five residual
@@ -3285,7 +3286,7 @@ fn encode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
 
 #[cfg(feature = "encoder")]
 #[inline(never)]
-fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool>(
     img: &ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     enc: &mut Encoder,
@@ -3307,7 +3308,7 @@ fn encode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
             let y = $y;
             let px = $px;
             let byte = unsafe { *samples.add(px) as u8 };
-            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             if SMALL {
@@ -3349,6 +3350,7 @@ fn encode_stream(
     img: &ImageData,
     feature_mask: u32,
     _flat_mode: u8,
+    color: ColorMode,
     flat_config: FlatConfig,
     region_sel: Option<RegionSelection>,
 ) -> Result<Vec<u8>, String> {
@@ -3388,36 +3390,53 @@ fn encode_stream(
     };
     if ch == 3 {
         let def = model.schedule_is_default();
+        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
-                    encode_rgb_region_stream::<true, false, true>(
+                    if gfirst {
+                        encode_rgb_region_stream::<true, false, true, true>(
+                            img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                        )?;
+                    } else {
+                        encode_rgb_region_stream::<true, false, true, false>(
+                            img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                        )?;
+                    }
+                } else if gfirst {
+                    encode_rgb_region_stream::<true, false, false, true>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 } else {
-                    encode_rgb_region_stream::<true, false, false>(
+                    encode_rgb_region_stream::<true, false, false, false>(
                         img, &mut model, &mut enc, w, h, modes, (rox, roy),
                     )?;
                 }
             } else if def {
-                encode_rgb_region_stream::<false, true, true>(
+                encode_rgb_region_stream::<false, true, true, false>(
                     img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             } else {
-                encode_rgb_region_stream::<false, true, false>(
+                encode_rgb_region_stream::<false, true, false, false>(
                     img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             }
         } else if model.is_small28() {
             if def {
-                encode_rgb_flat_stream::<true, false, true>(img, &mut model, &mut enc, w, h)?;
+                if gfirst {
+                    encode_rgb_flat_stream::<true, false, true, true>(img, &mut model, &mut enc, w, h)?;
+                } else {
+                    encode_rgb_flat_stream::<true, false, true, false>(img, &mut model, &mut enc, w, h)?;
+                }
+            } else if gfirst {
+                encode_rgb_flat_stream::<true, false, false, true>(img, &mut model, &mut enc, w, h)?;
             } else {
-                encode_rgb_flat_stream::<true, false, false>(img, &mut model, &mut enc, w, h)?;
+                encode_rgb_flat_stream::<true, false, false, false>(img, &mut model, &mut enc, w, h)?;
             }
         } else if def {
-            encode_rgb_flat_stream::<false, true, true>(img, &mut model, &mut enc, w, h)?;
+            encode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut enc, w, h)?;
         } else {
-            encode_rgb_flat_stream::<false, true, false>(img, &mut model, &mut enc, w, h)?;
+            encode_rgb_flat_stream::<false, true, false, false>(img, &mut model, &mut enc, w, h)?;
         }
     } else if ch == 4 {
         if let Some(modes) = modes.as_deref() {
@@ -3632,6 +3651,7 @@ pub fn decode(data: &[u8]) -> Result<(ImageData, Header), String> {
             payload,
             header.feature_mask,
             header.flat_mode,
+            header.color,
             header.flat_config,
         )?
     };
@@ -3667,6 +3687,7 @@ fn decode_payload(
     payload: &[u8],
     feature_mask: u32,
     flat_mode: u8,
+    color: ColorMode,
     flat_config: FlatConfig,
 ) -> Result<Vec<u16>, String> {
     let total = (width as usize)
@@ -3680,13 +3701,13 @@ fn decode_payload(
         bits: 8,
         samples: vec![0u16; total],
     };
-    decode_stream(&mut img, payload, feature_mask, flat_mode, flat_config)?;
+    decode_stream(&mut img, payload, feature_mask, flat_mode, color, flat_config)?;
     Ok(img.samples)
 }
 
 #[inline(always)]
 #[cfg(feature = "decoder")]
-fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
@@ -3703,7 +3724,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             let x = $x;
             let y = $y;
             let px = $px;
-            model.start_byte_flat_full_c_flags::<0, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, false, DEFAULT_SCHED>(dec);
@@ -3711,7 +3732,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             unsafe {
                 *samples.add(px) = byte as u16;
             }
-            model.start_byte_flat_full_c_flags::<1, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<1, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             // Mirrors the encoder's small-profile lane layout.
@@ -3724,7 +3745,7 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             unsafe {
                 *samples.add(px + 1) = byte as u16;
             }
-            model.start_byte_flat_full_c_flags::<2, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<2, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             // Mirrors the encoder's small-profile lane layout.
@@ -3783,17 +3804,17 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
 
 #[inline(never)]
 #[cfg(feature = "decoder")]
-fn decode_rgb_flat_small_stream<const DEFAULT_SCHED: bool>(
+fn decode_rgb_flat_small_stream<const DEFAULT_SCHED: bool, const GFIRST: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
 ) -> Result<(), String> {
-    decode_rgb_flat_stream::<true, false, DEFAULT_SCHED>(img, model, dec)
+    decode_rgb_flat_stream::<true, false, DEFAULT_SCHED, GFIRST>(img, model, dec)
 }
 
 #[cfg(feature = "decoder")]
 #[inline(never)]
-fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool>(
+fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHED: bool, const GFIRST: bool>(
     img: &mut ImageData,
     model: &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
     dec: &mut Decoder,
@@ -3814,7 +3835,7 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
             let x = $x;
             let y = $y;
             let px = $px;
-            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT>(
+            model.start_byte_flat_full_c_flags::<$c, SMALL, EXT, GFIRST>(
                 img, x, y, $interior, $feat,
             );
             let byte = if SMALL {
@@ -3879,6 +3900,7 @@ fn decode_stream(
     payload: &[u8],
     feature_mask: u32,
     _flat_mode: u8,
+    color: ColorMode,
     flat_config: FlatConfig,
 ) -> Result<(), String> {
     let w = img.width as usize;
@@ -3938,36 +3960,53 @@ fn decode_stream(
     };
     if ch == 3 {
         let def = model.schedule_is_default();
+        let gfirst = matches!(color, ColorMode::Diff | ColorMode::DiffGFirst);
         if let Some(modes) = modes.as_deref() {
             if model.is_small28() {
                 if def {
-                    decode_rgb_region_stream::<true, false, true>(
+                    if gfirst {
+                        decode_rgb_region_stream::<true, false, true, true>(
+                            img, &mut model, &mut dec, w, h, modes, region_phase,
+                        )?;
+                    } else {
+                        decode_rgb_region_stream::<true, false, true, false>(
+                            img, &mut model, &mut dec, w, h, modes, region_phase,
+                        )?;
+                    }
+                } else if gfirst {
+                    decode_rgb_region_stream::<true, false, false, true>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 } else {
-                    decode_rgb_region_stream::<true, false, false>(
+                    decode_rgb_region_stream::<true, false, false, false>(
                         img, &mut model, &mut dec, w, h, modes, region_phase,
                     )?;
                 }
             } else if def {
-                decode_rgb_region_stream::<false, true, true>(
+                decode_rgb_region_stream::<false, true, true, false>(
                     img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             } else {
-                decode_rgb_region_stream::<false, true, false>(
+                decode_rgb_region_stream::<false, true, false, false>(
                     img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             }
         } else if model.is_small28() {
             if def {
-                decode_rgb_flat_small_stream::<true>(img, &mut model, &mut dec)?;
+                if gfirst {
+                    decode_rgb_flat_small_stream::<true, true>(img, &mut model, &mut dec)?;
+                } else {
+                    decode_rgb_flat_small_stream::<true, false>(img, &mut model, &mut dec)?;
+                }
+            } else if gfirst {
+                decode_rgb_flat_small_stream::<false, true>(img, &mut model, &mut dec)?;
             } else {
-                decode_rgb_flat_small_stream::<false>(img, &mut model, &mut dec)?;
+                decode_rgb_flat_small_stream::<false, false>(img, &mut model, &mut dec)?;
             }
         } else if def {
-            decode_rgb_flat_stream::<false, true, true>(img, &mut model, &mut dec)?;
+            decode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut dec)?;
         } else {
-            decode_rgb_flat_stream::<false, true, false>(img, &mut model, &mut dec)?;
+            decode_rgb_flat_stream::<false, true, false, false>(img, &mut model, &mut dec)?;
         }
     } else if ch == 4 {
         if let Some(modes) = modes.as_deref() {
