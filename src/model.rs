@@ -6461,7 +6461,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         interior: bool,
         feat: bool,
     ) {
-        let use_gfirst = C == 0 && GFIRST;
+        let use_gfirst = GFIRST && (C == 0 || !SMALL);
         if interior {
             if feat {
                 if use_gfirst {
@@ -8250,7 +8250,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let grp = c.min(2) * 9 + gidx;
             let res = self.flat_res_pbyte as usize;
             let tile = self.flat_tile_pred as usize;
-            let raw_hi = ((self.flat_raw_up as usize) >= 192) as usize;
+            let raw_hi = if GFIRST {
+                all_eq as usize
+            } else {
+                ((self.flat_raw_up as usize) >= 192) as usize
+            };
             let tile_bin = left_red_byte!(tile) as usize;
             self.mix_gate =
                 ((((grp * 16 + (res >> 4)) * 9 + tile_bin) << 1) | raw_hi);

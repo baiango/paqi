@@ -3413,7 +3413,17 @@ fn encode_stream(
                     )?;
                 }
             } else if def {
-                encode_rgb_region_stream::<false, true, true, false>(
+                if gfirst {
+                    encode_rgb_region_stream::<false, true, true, true>(
+                        img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                    )?;
+                } else {
+                    encode_rgb_region_stream::<false, true, true, false>(
+                        img, &mut model, &mut enc, w, h, modes, (rox, roy),
+                    )?;
+                }
+            } else if gfirst {
+                encode_rgb_region_stream::<false, true, false, true>(
                     img, &mut model, &mut enc, w, h, modes, (rox, roy),
                 )?;
             } else {
@@ -3434,7 +3444,13 @@ fn encode_stream(
                 encode_rgb_flat_stream::<true, false, false, false>(img, &mut model, &mut enc, w, h)?;
             }
         } else if def {
-            encode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut enc, w, h)?;
+            if gfirst {
+                encode_rgb_flat_stream::<false, true, true, true>(img, &mut model, &mut enc, w, h)?;
+            } else {
+                encode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut enc, w, h)?;
+            }
+        } else if gfirst {
+            encode_rgb_flat_stream::<false, true, false, true>(img, &mut model, &mut enc, w, h)?;
         } else {
             encode_rgb_flat_stream::<false, true, false, false>(img, &mut model, &mut enc, w, h)?;
         }
@@ -3983,7 +3999,17 @@ fn decode_stream(
                     )?;
                 }
             } else if def {
-                decode_rgb_region_stream::<false, true, true, false>(
+                if gfirst {
+                    decode_rgb_region_stream::<false, true, true, true>(
+                        img, &mut model, &mut dec, w, h, modes, region_phase,
+                    )?;
+                } else {
+                    decode_rgb_region_stream::<false, true, true, false>(
+                        img, &mut model, &mut dec, w, h, modes, region_phase,
+                    )?;
+                }
+            } else if gfirst {
+                decode_rgb_region_stream::<false, true, false, true>(
                     img, &mut model, &mut dec, w, h, modes, region_phase,
                 )?;
             } else {
@@ -4004,7 +4030,13 @@ fn decode_stream(
                 decode_rgb_flat_small_stream::<false, false>(img, &mut model, &mut dec)?;
             }
         } else if def {
-            decode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut dec)?;
+            if gfirst {
+                decode_rgb_flat_stream::<false, true, true, true>(img, &mut model, &mut dec)?;
+            } else {
+                decode_rgb_flat_stream::<false, true, true, false>(img, &mut model, &mut dec)?;
+            }
+        } else if gfirst {
+            decode_rgb_flat_stream::<false, true, false, true>(img, &mut model, &mut dec)?;
         } else {
             decode_rgb_flat_stream::<false, true, false, false>(img, &mut model, &mut dec)?;
         }
