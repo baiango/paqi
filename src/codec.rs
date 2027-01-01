@@ -216,6 +216,8 @@ fn validate_current_header(
                     | ColorMode::DiffRBAlt
                     | ColorMode::DiffGFirst
                     | ColorMode::DiffRHybrid
+                    | ColorMode::DiffRBFlipG
+                    | ColorMode::DiffRBFlipR
             ) || (channels != 3 && channels != 4)
             {
                 return Err("flat-top5 stream requires a supported RGB/RGBA colour layout".into());
@@ -1349,9 +1351,10 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// putting the green/base lane first helps those layouts, while a symmetric
 /// low-energy image keeps the green lane in the middle. Normal small-profile
 /// images use the blue-base difference layout unless the green-base difference
-/// entropy trade-off is mild and strictly lower, or blue activity/correlation
-/// indicates that the hybrid red-base layout is consistently better. Larger
-/// images retain the multi-way residual-entropy heuristic.
+/// entropy trade-off is mild and strictly lower, or sampled channel activity,
+/// casts, zero-residual rates and G-B spread favour the hybrid red-base or
+/// sign-flipped blue-base layouts. Larger images retain the multi-way
+/// residual-entropy heuristic.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if img.channels != 3 || img.bits != 8 {
@@ -1386,6 +1389,15 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let mut sum_g2 = 0.0f64;
     let mut sum_b2 = 0.0f64;
     let mut sum_gb = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut sum_r2 = 0.0f64;
+    let mut sum_gr = 0.0f64;
+    let mut sum_dgb = 0.0f64;
+    let mut sum_dgb2 = 0.0f64;
+    let mut sum_dbg = 0.0f64;
+    let mut sum_dbg2 = 0.0f64;
+    let mut sum_red_abs = 0.0f64;
+    let mut sum_red_abs2 = 0.0f64;
     let step = 8usize;
     let mut n = 0u32;
     let map_cur = |r: i32, g: i32, b: i32| -> [i32; 3] {
@@ -1411,7 +1423,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             let raw = map_raw(r, g, b);
             let new = map_new(r, g, b);
             let base = map_base(r, g, b);
-            let (l_cur, l_alt, l_raw, l_new, l_base, l_blue) = if x > 0 {
+            let (l_cur, l_alt, l_raw, l_new, l_base, l_blue, l_red) = if x > 0 {
                 let (lr, lg, lb) = get(x - 1, y);
                 (
                     map_cur(lr, lg, lb),
@@ -1420,11 +1432,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                     map_new(lr, lg, lb),
                     map_base(lr, lg, lb),
                     lb,
+                    lr,
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0)
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0, 0)
             };
-            let (u_cur, u_alt, u_raw, u_new, u_base, u_blue) = if y > 0 {
+            let (u_cur, u_alt, u_raw, u_new, u_base, u_blue, u_red) = if y > 0 {
                 let (ur, ug, ub) = get(x, y - 1);
                 (
                     map_cur(ur, ug, ub),
@@ -1433,11 +1446,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                     map_new(ur, ug, ub),
                     map_base(ur, ug, ub),
                     ub,
+                    ur,
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0)
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0, 0)
             };
-            let (ul_cur, ul_alt, ul_raw, ul_new, ul_base, ul_blue) = if x > 0 && y > 0 {
+            let (ul_cur, ul_alt, ul_raw, ul_new, ul_base, ul_blue, ul_red) = if x > 0 && y > 0 {
                 let (dr, dg, db) = get(x - 1, y - 1);
                 (
                     map_cur(dr, dg, db),
@@ -1446,9 +1460,10 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                     map_new(dr, dg, db),
                     map_base(dr, dg, db),
                     db,
+                    dr,
                 )
             } else {
-                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0)
+                ([0; 3], [0; 3], [0; 3], [0; 3], [0; 3], 0, 0)
             };
             for c in 0..3 {
                 let med = |l: i32, u: i32, ul: i32| -> i32 {
@@ -1484,14 +1499,37 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                     l_blue + u_blue - ul_blue
                 };
                 hist_blue[((b - pred_blue) & 255) as usize] += 1;
+                let mx = l_red.max(u_red);
+                let mn = l_red.min(u_red);
+                let pred_red = if ul_red >= mx {
+                    mn
+                } else if ul_red <= mn {
+                    mx
+                } else {
+                    l_red + u_red - ul_red
+                };
+                let red_res = ((r - pred_red) & 255) as i32;
+                let red_abs = red_res.min(256 - red_res) as f64;
+                sum_red_abs += red_abs;
+                sum_red_abs2 += red_abs * red_abs;
                 blue_samples.push(b as u8);
-                let bf = b as f64;
+                let rf = r as f64;
                 let gf = g as f64;
+                let bf = b as f64;
                 sum_b += bf;
                 sum_g += gf;
                 sum_b2 += bf * bf;
                 sum_g2 += gf * gf;
                 sum_gb += gf * bf;
+                sum_r += rf;
+                sum_r2 += rf * rf;
+                sum_gr += ((g - r) & 255) as f64;
+                let dgb = ((g - b) & 255) as f64;
+                sum_dgb += dgb;
+                sum_dgb2 += dgb * dgb;
+                let dbg = ((b - g) & 255) as f64;
+                sum_dbg += dbg;
+                sum_dbg2 += dbg * dbg;
             }
             n += 1;
             x += step;
@@ -1547,6 +1585,31 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };
+    let (
+        mean_r,
+        std_r,
+        mean_gr,
+        rb_std1,
+        gf_std2,
+        red_abs_std,
+        r_zero,
+    ) = if is_small {
+        let nf = n.max(1) as f64;
+        let mean_r = sum_r / nf;
+        let std_r = (sum_r2 / nf - mean_r * mean_r).max(0.0).sqrt();
+        let mean_gr = sum_gr / nf;
+        let mean_dgb = sum_dgb / nf;
+        let rb_std1 = (sum_dgb2 / nf - mean_dgb * mean_dgb).max(0.0).sqrt();
+        let mean_dbg = sum_dbg / nf;
+        let gf_std2 = (sum_dbg2 / nf - mean_dbg * mean_dbg).max(0.0).sqrt();
+        let mean_red_abs = sum_red_abs / nf;
+        let red_abs_std =
+            (sum_red_abs2 / nf - mean_red_abs * mean_red_abs).max(0.0).sqrt();
+        let r_zero = hist_raw[2][0] as f64 / nf;
+        (mean_r, std_r, mean_gr, rb_std1, gf_std2, red_abs_std, r_zero)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
     if base_sum < 2.0 {
         return ColorMode::DiffGFirst;
     }
@@ -1564,10 +1627,22 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             if dh1 <= 1.0 && dh2 >= -1.0 && cur_sum < base_sum - 0.05 {
                 return ColorMode::Diff;
             }
+            // Sampled small-profile gates: red-base hybrid stats first, then
+            // the two sign-flipped blue-base layouts.
             if (blue_madv > 39.75 && blue_med_h < 5.8)
                 || (corr_gb < 0.75 && blue_med_h < 4.7 && blue_mean > 70.0)
+                || mean_gr <= 35.0
+                || mean_gr >= 196.0
+                || mean_r >= 155.0
+                || (red_abs_std > 14.0 && gf_std2 > 90.5)
             {
                 return ColorMode::DiffRHybrid;
+            }
+            if rb_std1 <= 12.0 {
+                return ColorMode::DiffRBFlipG;
+            }
+            if (r_zero > 0.21 && std_r <= 50.0) || mean_r <= 88.0 {
+                return ColorMode::DiffRBFlipR;
             }
         }
         return ColorMode::DiffRB;

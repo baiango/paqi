@@ -25,6 +25,14 @@ fn make_image(
     }
 }
 
+fn color_pattern_hash(x: usize, y: usize, a: u64, b: u64, c: u64) -> u64 {
+    let xv = x as u64;
+    let yv = y as u64;
+    let mut v = (xv * a) ^ (yv * b) ^ (xv * yv * c);
+    v = (v ^ (v >> 11)).wrapping_mul(2654435761);
+    (v ^ (v >> 15)) & 255
+}
+
 #[test]
 fn gradient_and_random_roundtrips() {
     let mut seed = 7u64;
@@ -75,6 +83,8 @@ fn current_header_is_readable_without_decode() {
             | ColorMode::DiffRBAlt
             | ColorMode::DiffGFirst
             | ColorMode::DiffRHybrid
+            | ColorMode::DiffRBFlipG
+            | ColorMode::DiffRBFlipR
     ));
     assert_eq!(h.suggest_ext, "png");
 }
@@ -109,6 +119,31 @@ fn r_hybrid_layout_roundtrips() {
     let header = codec::read_header(&coded).unwrap();
     assert_eq!(header.color, ColorMode::DiffRHybrid);
     assert_eq!(codec::decode(&coded).unwrap().0, img);
+}
+
+#[test]
+fn flipped_layouts_roundtrip() {
+    let green_first = make_image(400, 300, 3, |x, y, c| {
+        let b = color_pattern_hash(x, y, 73, 151, 37);
+        let g = (b + 5) & 255;
+        let r = (g + 186) & 255;
+        [r, g, b][c] as u16
+    });
+    let coded = codec::encode(&green_first, EncodeOptions::default(), "png").unwrap();
+    let header = codec::read_header(&coded).unwrap();
+    assert_eq!(header.color, ColorMode::DiffRBFlipG);
+    assert_eq!(codec::decode(&coded).unwrap().0, green_first);
+
+    let red_first = make_image(400, 300, 3, |x, y, c| {
+        let b = color_pattern_hash(x, y, 73, 151, 37);
+        let r = color_pattern_hash(x, y, 53, 97, 19) & 127;
+        let g = (b + 20 + (x as u64 * 200) / 400) & 255;
+        [r, g, b][c] as u16
+    });
+    let coded = codec::encode(&red_first, EncodeOptions::default(), "png").unwrap();
+    let header = codec::read_header(&coded).unwrap();
+    assert_eq!(header.color, ColorMode::DiffRBFlipR);
+    assert_eq!(codec::decode(&coded).unwrap().0, red_first);
 }
 
 #[test]
@@ -180,6 +215,8 @@ fn colour_transforms_are_reversible() {
         ColorMode::DiffRBAlt,
         ColorMode::DiffGFirst,
         ColorMode::DiffRHybrid,
+        ColorMode::DiffRBFlipG,
+        ColorMode::DiffRBFlipR,
     ] {
         let mut t = img.clone();
         color_forward(&mut t, mode);
