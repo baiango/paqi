@@ -2838,15 +2838,133 @@ fn region_tile_guaranteed_units(mode: u8, channels: usize, alpha_mask: u32) -> u
 }
 
 #[cfg(feature = "encoder")]
+#[inline]
+fn region_alpha_pixel_guaranteed_units(
+    samples: &[u16],
+    w: usize,
+    x: usize,
+    y: usize,
+) -> u64 {
+    // Mirrors the deterministic branch conditions of code_alpha_byte for
+    // the active 0x1e alpha route. A route bin costs at least one coded bit
+    // (> 2 units); a pixel that falls through to the model costs at least a
+    // full model-coded byte (> 23 units). Copying a repeated alpha lane
+    // avoids that coding entirely.
+    if x == 0 || y == 0 {
+        return 23;
+    }
+    let px = (y * w + x) * 4 + 3;
+    let l = samples[px - 4] as u8;
+    let u = samples[px - w * 4] as u8;
+    let ul = samples[px - w * 4 - 4] as u8;
+    if (l == 255 && l == u && u == ul)
+        || (l == u && u == ul && l != 255)
+        || (l != u && (ul == l || ul == u))
+    {
+        return 2;
+    }
+    let dl = (l as i32 - u as i32).abs();
+    let du = (u as i32 - ul as i32).abs();
+    if dl.max(du) <= 2 {
+        return 2;
+    }
+    23
+}
+
+#[cfg(feature = "encoder")]
+fn region_alpha_guaranteed_total(img: &ImageData) -> u64 {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let samples = &img.samples;
+    let mut total = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            total += region_alpha_pixel_guaranteed_units(samples, w, x, y);
+        }
+    }
+    total
+}
+
+#[cfg(feature = "encoder")]
+fn region_alpha_tile_units(
+    img: &ImageData,
+    ox: usize,
+    oy: usize,
+) -> Vec<u32> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let (cols, rows) = region_dims(w, h, ox, oy);
+    let samples = &img.samples;
+    let mut out = vec![0u32; cols * rows];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let x0 = ox + tx * REGION_TILE;
+            let y0 = oy + ty * REGION_TILE;
+            let mut sum = 0u64;
+            for y in y0..y0 + REGION_TILE {
+                for x in x0..x0 + REGION_TILE {
+                    sum += region_alpha_pixel_guaranteed_units(
+                        samples, w, x, y,
+                    );
+                }
+            }
+            out[ty * cols + tx] = sum as u32;
+        }
+    }
+    out
+}
+
+#[cfg(feature = "encoder")]
 fn region_modes_guaranteed_units(
+    img: &ImageData,
+    ox: usize,
+    oy: usize,
     modes: &[u8],
     channels: usize,
     alpha_mask: u32,
+    alpha_tiles: Option<&[u32]>,
 ) -> u64 {
-    modes
-        .iter()
-        .map(|&m| region_tile_guaranteed_units(m, channels, alpha_mask))
-        .sum()
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let (cols, rows) = region_dims(w, h, ox, oy);
+    let samples = &img.samples;
+    let mut total = 0u64;
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mode = modes[ty * cols + tx];
+            if mode == 0 {
+                continue;
+            }
+            let mask = region_copied_channels(mode, channels);
+            let rgb_bits = (mask & 0x07).count_ones() as u64;
+            let mut units =
+                rgb_bits * (REGION_TILE * REGION_TILE * 23) as u64;
+            if channels >= 4 && mask & 0x08 != 0 {
+                match alpha_mask {
+                    0 => units += (REGION_TILE * REGION_TILE * 23) as u64,
+                    0x1e => {
+                        if let Some(tiles) = alpha_tiles {
+                            units += tiles[ty * cols + tx] as u64;
+                        } else {
+                            let x0 = ox + tx * REGION_TILE;
+                            let y0 = oy + ty * REGION_TILE;
+                            for y in y0..y0 + REGION_TILE {
+                                for x in x0..x0 + REGION_TILE {
+                                    units +=
+                                        region_alpha_pixel_guaranteed_units(
+                                            samples, w, x, y,
+                                        );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            total += units;
+        }
+    }
+    total
 }
 
 #[cfg(all(feature = "encoder", target_arch = "aarch64"))]
@@ -4700,11 +4818,24 @@ fn region_upper_may_pass(
     totals: &[[u32; 16]; 4],
     units: &[u64; 4],
     nch: usize,
+    alpha_cap: Option<u64>,
 ) -> bool {
     for ox in 0..16usize {
         let mut ub = 0u64;
-        for c in 0..nch {
+        let rgb_nch = if alpha_cap.is_some() { nch.min(3) } else { nch };
+        for c in 0..rgb_nch {
             ub += totals[c][ox] as u64 * units[c];
+        }
+        if let Some(cap) = alpha_cap {
+            if totals[3][ox] != 0 {
+                let run_ub =
+                    totals[3][ox] as u64 * REGION_RGB_CHANNEL_UNITS;
+                ub += cap.min(run_ub);
+            }
+        } else {
+            for c in rgb_nch..nch {
+                ub += totals[c][ox] as u64 * units[c];
+            }
         }
         if ub > REGION_MIN_OVERHEAD_UNITS {
             return true;
@@ -4714,7 +4845,20 @@ fn region_upper_may_pass(
 }
 
 #[cfg(feature = "encoder")]
-fn region_rgba_channel_precheck(img: &ImageData, alpha_mask: u32) -> bool {
+fn region_alpha_cap(img: &ImageData, alpha_mask: u32) -> Option<u64> {
+    if img.channels == 4 && alpha_mask == 0x1e {
+        Some(region_alpha_guaranteed_total(img))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "encoder")]
+fn region_rgba_channel_precheck(
+    img: &ImageData,
+    alpha_mask: u32,
+    alpha_cap: Option<u64>,
+) -> bool {
     let w = img.width as usize;
     let h = img.height as usize;
     if img.bits != 8 || img.channels != 4 || w < REGION_TILE || h < REGION_TILE {
@@ -4747,7 +4891,7 @@ fn region_rgba_channel_precheck(img: &ImageData, alpha_mask: u32) -> bool {
                     run_mask16_into(&bits[c], words, runbuf.as_mut_ptr(), 1);
                     region_tally_runs(&runbuf, &mut totals[c]);
                 }
-                if region_upper_may_pass(&totals, &units, nch) {
+                if region_upper_may_pass(&totals, &units, nch, alpha_cap) {
                     return true;
                 }
             }
@@ -4768,7 +4912,7 @@ fn region_rgba_channel_precheck(img: &ImageData, alpha_mask: u32) -> bool {
                     run_mask16_into(&bits[c], words, runbuf.as_mut_ptr(), 1);
                     region_tally_runs(&runbuf, &mut totals[c]);
                 }
-                if region_upper_may_pass(&totals, &units, nch) {
+                if region_upper_may_pass(&totals, &units, nch, alpha_cap) {
                     return true;
                 }
             }
@@ -4938,16 +5082,29 @@ fn count_region_copy_phases_rgba_channels(
 fn choose_region_phase_channels(
     img: &ImageData,
     alpha_mask: u32,
+    alpha_cap: Option<u64>,
 ) -> Option<RegionSelection> {
     let counts = count_region_copy_phases_rgba_channels(img, alpha_mask);
     let units = region_channel_units(alpha_mask);
     let nch = if alpha_mask == 0x1e { 4 } else { 3 };
+    let rgb_nch = if alpha_cap.is_some() { nch.min(3) } else { nch };
     let mut scores = [0u64; 256];
     let mut max_score = 0u64;
     for p in 0..256usize {
         let mut s = 0u64;
-        for c in 0..nch {
+        for c in 0..rgb_nch {
             s += counts[c][p] as u64 * units[c];
+        }
+        if let Some(cap) = alpha_cap {
+            if counts[3][p] != 0 {
+                let run_ub =
+                    counts[3][p] as u64 * REGION_RGB_CHANNEL_UNITS;
+                s += cap.min(run_ub);
+            }
+        } else {
+            for c in rgb_nch..nch {
+                s += counts[c][p] as u64 * units[c];
+            }
         }
         scores[p] = s;
         max_score = max_score.max(s);
@@ -5110,6 +5267,27 @@ fn region_rgb_run_precheck(img: &ImageData) -> bool {
 }
 
 #[cfg(feature = "encoder")]
+fn region_ext_header_bytes(ox: usize, oy: usize) -> u64 {
+    if ox == 0 && oy == 0 {
+        2
+    } else {
+        3
+    }
+}
+
+#[cfg(feature = "encoder")]
+fn region_legacy_header_bytes(ox: usize, oy: usize) -> u64 {
+    let phase = (ox as u8) | ((oy as u8) << 4);
+    if ox == 0 && oy == 0 {
+        0
+    } else if phase & 0x80 == 0 {
+        2
+    } else {
+        3
+    }
+}
+
+#[cfg(feature = "encoder")]
 fn region_phase_evaluate_modes(
     img: &ImageData,
     ox: usize,
@@ -5117,6 +5295,7 @@ fn region_phase_evaluate_modes(
     alpha_mask: u32,
     modes: Vec<u8>,
     legacy_gate: bool,
+    alpha_tiles: Option<&[u32]>,
 ) -> Option<(u64, Vec<u8>, Vec<u8>)> {
     let ch = img.channels as usize;
     let (cols, rows) = region_dims(img.width as usize, img.height as usize, ox, oy);
@@ -5127,7 +5306,15 @@ fn region_phase_evaluate_modes(
     let guaranteed = if legacy_gate {
         selected.saturating_mul((REGION_TILE * REGION_TILE * 3 * 23) as u64)
     } else {
-        region_modes_guaranteed_units(&modes, ch, alpha_mask)
+        region_modes_guaranteed_units(
+            img,
+            ox,
+            oy,
+            &modes,
+            ch,
+            alpha_mask,
+            alpha_tiles,
+        )
     };
     if guaranteed == 0 {
         return None;
@@ -5148,14 +5335,12 @@ fn region_phase_evaluate_modes(
         let selection_format = region_selection_map_format(&modes, ch);
         let selection_framing = match selection_format {
             RegionSelectionMapFormat::Legacy => {
-                if ox != 0 || oy != 0 {
-                    7
-                } else {
-                    5
-                }
+                region_legacy_header_bytes(ox, oy) + 5
             }
-            RegionSelectionMapFormat::FixedFull(_) => 10,
-            _ => 9,
+            RegionSelectionMapFormat::FixedFull(_) => {
+                region_ext_header_bytes(ox, oy) + 6
+            }
+            _ => region_ext_header_bytes(ox, oy) + 5,
         };
         if guaranteed <= (4 + selection_framing) * 65536 * 2 {
             return None;
@@ -5176,14 +5361,9 @@ fn region_phase_evaluate_modes(
             RegionMapFormat::Legacy
         };
         let framing = match format {
-            RegionMapFormat::Legacy => {
-                if ox != 0 || oy != 0 {
-                    7
-                } else {
-                    5
-                }
-            }
-            _ => 9,
+            RegionMapFormat::Legacy => region_legacy_header_bytes(ox, oy) + 5,
+            RegionMapFormat::FixedPalette(_) => region_ext_header_bytes(ox, oy) + 6,
+            _ => region_ext_header_bytes(ox, oy) + 5,
         };
         if guaranteed <= (4 + framing) * 65536 * 2 {
             return None;
@@ -5207,6 +5387,14 @@ fn region_phase_evaluate(
     modes: Vec<u8>,
     legacy_gate: bool,
 ) -> Option<(u64, Vec<u8>, Vec<u8>)> {
+    let alpha_tiles = if !legacy_gate
+        && img.channels == 4
+        && alpha_mask == 0x1e
+    {
+        Some(region_alpha_tile_units(img, ox, oy))
+    } else {
+        None
+    };
     let mut best = region_phase_evaluate_modes(
         img,
         ox,
@@ -5214,6 +5402,7 @@ fn region_phase_evaluate(
         alpha_mask,
         modes.clone(),
         legacy_gate,
+        alpha_tiles.as_deref(),
     );
     if img.channels != 4 || legacy_gate {
         return best;
@@ -5248,6 +5437,7 @@ fn region_phase_evaluate(
             alpha_mask,
             trimmed,
             false,
+            alpha_tiles.as_deref(),
         ) {
             if best.as_ref().map_or(true, |b| cand.0 > b.0) {
                 best = Some(cand);
@@ -5372,8 +5562,11 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         return None;
     }
     if !region_rgb_run_precheck(img) {
-        if img.channels == 4 && region_rgba_channel_precheck(img, alpha_mask) {
-            return choose_region_phase_channels(img, alpha_mask);
+        let alpha_cap = region_alpha_cap(img, alpha_mask);
+        if img.channels == 4
+            && region_rgba_channel_precheck(img, alpha_mask, alpha_cap)
+        {
+            return choose_region_phase_channels(img, alpha_mask, alpha_cap);
         }
         return None;
     }
@@ -5396,8 +5589,9 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         // Pure alpha-only maps cannot pay the conservative map framing with
         // the route-bit lower bound, so require useful RGB repetition.
         if max_rgb < 67 {
-            if region_rgba_channel_precheck(img, alpha_mask) {
-                return choose_region_phase_channels(img, alpha_mask);
+            let alpha_cap = region_alpha_cap(img, alpha_mask);
+            if region_rgba_channel_precheck(img, alpha_mask, alpha_cap) {
+                return choose_region_phase_channels(img, alpha_mask, alpha_cap);
             }
             return None;
         }
@@ -5419,8 +5613,11 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
     // The conservative gate needs enough selected tiles to pay for its
     // framing; below 67 tiles no phase can be accepted.
     if max_count < 67 {
-        if img.channels == 4 && region_rgba_channel_precheck(img, alpha_mask) {
-            return choose_region_phase_channels(img, alpha_mask);
+        let alpha_cap = region_alpha_cap(img, alpha_mask);
+        if img.channels == 4
+            && region_rgba_channel_precheck(img, alpha_mask, alpha_cap)
+        {
+            return choose_region_phase_channels(img, alpha_mask, alpha_cap);
         }
         return None;
     }
@@ -5553,8 +5750,9 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         if let Some(sel) = partial_base_sel {
             return Some(sel);
         }
-        if region_rgba_channel_precheck(img, alpha_mask) {
-            return choose_region_phase_channels(img, alpha_mask);
+        let alpha_cap = region_alpha_cap(img, alpha_mask);
+        if region_rgba_channel_precheck(img, alpha_mask, alpha_cap) {
+            return choose_region_phase_channels(img, alpha_mask, alpha_cap);
         }
         return None;
     }
@@ -5791,14 +5989,6 @@ const REGION_PAIR_MASKS: [(u8, u8); 21] = [
     (0x0a, 0x0c),
     (0x0a, 0x0e),
 ];
-
-fn region_pair_code(idx: u8) -> u8 {
-    if idx < 15 {
-        32 + idx
-    } else {
-        64 + (idx - 15)
-    }
-}
 
 #[cfg(feature = "encoder")]
 fn region_pair_index(a: u8, b: u8) -> Option<u8> {
@@ -7538,49 +7728,46 @@ fn encode_stream(
             encode_region_map_with_format(modes, rcols, rrows, format)
         });
         let mut out = Vec::with_capacity(coded.len() + map.len() + 10);
-        match format {
-            RegionMapFormat::Legacy => {
-                if rox != 0 || roy != 0 {
-                    out.push(0);
-                    out.push((rox as u8) | ((roy as u8) << 4));
+        let phase_code = (rox as u8) | ((roy as u8) << 4);
+        let mut palette_bits = None;
+        let extended_code = match format {
+            RegionMapFormat::Legacy => None,
+            RegionMapFormat::General => Some(0u8),
+            RegionMapFormat::Fixed(mask) => Some(mask),
+            RegionMapFormat::FixedFull(mask) => Some(15 + mask),
+            RegionMapFormat::FixedPair(a, b) => {
+                let idx = region_pair_index(a, b).unwrap_or(0);
+                if idx < 15 {
+                    Some(32 + idx)
+                } else {
+                    Some(49 + (idx - 15))
                 }
             }
-            RegionMapFormat::General => {
-                out.push(0);
-                out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                out.push(0);
-            }
-            RegionMapFormat::Fixed(mask) => {
-                out.push(0);
-                out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                out.push(mask);
-            }
-            RegionMapFormat::FixedFull(mask) => {
-                out.push(0);
-                out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                out.push(15 + mask);
-            }
-            RegionMapFormat::FixedPair(a, b) => {
-                out.push(0);
-                out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                let idx = region_pair_index(a, b).unwrap_or(0);
-                out.push(region_pair_code(idx));
-            }
-            RegionMapFormat::FixedTriple(_, _, _) => {
-                out.push(0);
-                out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                out.push(48);
-            }
+            RegionMapFormat::FixedTriple(_, _, _) => Some(48),
             RegionMapFormat::FixedPalette(bits) => {
+                palette_bits = Some(bits);
+                Some(55)
+            }
+        };
+        if let Some(code) = extended_code {
+            out.push(0);
+            if rox == 0 && roy == 0 {
+                out.push(0x80 | code);
+            } else {
+                out.push(0xC0 | code);
+                out.push(phase_code);
+            }
+            if let Some(bits) = palette_bits {
+                out.push(bits);
+            }
+        } else if rox != 0 || roy != 0 {
+            if phase_code & 0x80 == 0 {
                 out.push(0);
+                out.push(phase_code);
+            } else {
                 out.push(0);
-                out.push((rox as u8) | ((roy as u8) << 4));
-                out.push(128 + bits);
+                out.push(0xC0 | 63);
+                out.push(phase_code);
             }
         }
         let mut v = map.len() as u32;
@@ -8153,45 +8340,9 @@ fn decode_stream(
             if payload.len() < 2 {
                 return Err("truncated region grid phase".into());
             }
-            if payload[1] == 0 {
-                if payload.len() < 4 {
-                    return Err("truncated extended region grid phase".into());
-                }
-                let code = payload[2] as usize;
-                region_phase = (code & 15, (code >> 4) & 15);
-                extended = true;
-                let mask_code = payload[3];
-                region_format = if mask_code == 0 {
-                    RegionMapFormat::General
-                } else if mask_code < 0x0f {
-                    RegionMapFormat::Fixed(mask_code)
-                } else if (16..=29).contains(&mask_code) {
-                    RegionMapFormat::FixedFull(mask_code - 15)
-                } else if (32..=46).contains(&mask_code) {
-                    let (a, b) = REGION_PAIR_MASKS[(mask_code - 32) as usize];
-                    RegionMapFormat::FixedPair(a, b)
-                } else if (64..=69).contains(&mask_code) {
-                    let idx = 15 + (mask_code - 64) as usize;
-                    let (a, b) = REGION_PAIR_MASKS[idx];
-                    RegionMapFormat::FixedPair(a, b)
-                } else if mask_code == 48 {
-                    RegionMapFormat::FixedTriple(
-                        REGION_SUFFIX_TRIPLE.0,
-                        REGION_SUFFIX_TRIPLE.1,
-                        REGION_SUFFIX_TRIPLE.2,
-                    )
-                } else if mask_code >= 128 {
-                    let bits = mask_code - 128;
-                    if bits.count_ones() < 2 {
-                        return Err("invalid fixed-palette region map submode".into());
-                    }
-                    RegionMapFormat::FixedPalette(bits)
-                } else {
-                    return Err("invalid extended region map submode".into());
-                };
-                pos = 4;
-            } else {
-                let code = payload[1] as usize;
+            let tag = payload[1];
+            if tag & 0x80 == 0 {
+                let code = tag as usize;
                 let ox = code & 15;
                 let oy = (code >> 4) & 15;
                 if ox == 0 && oy == 0 {
@@ -8199,6 +8350,60 @@ fn decode_stream(
                 }
                 region_phase = (ox, oy);
                 pos = 2;
+            } else {
+                let code = tag & 0x3f;
+                let has_phase = tag & 0x40 != 0;
+                if has_phase {
+                    if payload.len() < 3 {
+                        return Err("truncated extended region grid phase".into());
+                    }
+                    let phase = payload[2] as usize;
+                    region_phase = (phase & 15, (phase >> 4) & 15);
+                    pos = 3;
+                }
+                if code == 63 {
+                    if !has_phase {
+                        return Err("invalid legacy region grid phase".into());
+                    }
+                    region_format = RegionMapFormat::Legacy;
+                    extended = false;
+                } else if code == 55 {
+                    if pos >= payload.len() {
+                        return Err("truncated fixed-palette region map submode".into());
+                    }
+                    let bits = payload[pos];
+                    pos += 1;
+                    if bits.count_ones() < 2 {
+                        return Err("invalid fixed-palette region map submode".into());
+                    }
+                    extended = true;
+                    region_format = RegionMapFormat::FixedPalette(bits);
+                } else {
+                    extended = true;
+                    region_format = if code == 0 {
+                        RegionMapFormat::General
+                    } else if code < 0x0f {
+                        RegionMapFormat::Fixed(code as u8)
+                    } else if (16..=29).contains(&code) {
+                        RegionMapFormat::FixedFull((code - 15) as u8)
+                    } else if (32..=46).contains(&code) {
+                        let (a, b) = REGION_PAIR_MASKS[(code - 32) as usize];
+                        RegionMapFormat::FixedPair(a, b)
+                    } else if (49..=54).contains(&code) {
+                        let idx = 15 + (code - 49) as usize;
+                        let (a, b) = REGION_PAIR_MASKS[idx];
+                        RegionMapFormat::FixedPair(a, b)
+                    } else if code == 48 {
+                        RegionMapFormat::FixedTriple(
+                            REGION_SUFFIX_TRIPLE.0,
+                            REGION_SUFFIX_TRIPLE.1,
+                            REGION_SUFFIX_TRIPLE.2,
+                        )
+                    } else {
+                        return Err("invalid extended region map submode".into());
+                    };
+                    pos = if has_phase { 3 } else { 2 };
+                }
             }
         }
         let mut len = 0usize;
@@ -9309,8 +9514,7 @@ mod tests {
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
-        assert_eq!(coded[HEADER_LEN + 1], 0);
-        assert_eq!(coded[HEADER_LEN + 3], 7);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 7);
         assert_eq!(decode(&coded).unwrap().0, img);
 
         // Mix full RGBA tiles in the top half with RGB-only tiles below,
@@ -9342,8 +9546,7 @@ mod tests {
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
-        assert_eq!(coded[HEADER_LEN + 1], 0);
-        assert_eq!(coded[HEADER_LEN + 3], 15 + 7);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | (15 + 7));
         assert_eq!(decode(&coded).unwrap().0, img);
 
         // Pure alpha repetition with non-repetitive RGB stays on baseline.
@@ -9409,8 +9612,39 @@ mod tests {
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
-        assert_eq!(coded[HEADER_LEN + 1], 0);
-        assert_eq!(coded[HEADER_LEN + 3], 15 + 8);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | (15 + 8));
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_alpha_only_repetition_adopts_and_roundtrips() {
+        let (w, h) = (512usize, 512usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let mut seed = 0x1357_9bdfu32;
+        for y in 0..h {
+            let ty = y % 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let dst = (y * w + x) * 4;
+                for c in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    samples[dst + c] = ((seed >> 24) & 0xff) as u16;
+                }
+                samples[dst + 3] = ((tx * 37 + ty * 53 + tx * ty * 11 + 1) % 250 + 1) as u16;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x08);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
@@ -9449,8 +9683,7 @@ mod tests {
         let header = read_header(&coded).unwrap();
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
-        assert_eq!(coded[HEADER_LEN + 1], 0);
-        assert_eq!(coded[HEADER_LEN + 3], 14);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 14);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
@@ -9671,8 +9904,11 @@ mod tests {
             let header = read_header(&coded).unwrap();
             assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
             assert_eq!(coded[HEADER_LEN], 0);
-            assert_eq!(coded[HEADER_LEN + 1], 0);
-            assert_eq!(coded[HEADER_LEN + 3], expected_code, "kind {kind}");
+            assert_eq!(
+                coded[HEADER_LEN + 1],
+                0x80 | expected_code,
+                "kind {kind}"
+            );
             assert_eq!(decode(&coded).unwrap().0, img);
         }
     }
