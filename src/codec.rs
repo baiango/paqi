@@ -1384,10 +1384,12 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, and
 /// choose DiffBR for low-spread synthetic graphics. Large RGB streams keep
-/// the weighted fallback for low-contrast mid-spread inputs, use the detailed
-/// red/blue-base gates for high-spread natural images, default low-spread
-/// natural images to Diff (portrait inputs retain the weighted fallback),
-/// and choose DiffBR for low-spread low-correlation graphics.
+/// the weighted fallback for correlated low-contrast mid-spread inputs, use
+/// the detailed red/blue-base gates for high-spread natural images, prefer
+/// raw channel order for raw-dominant smooth graphics and high-contrast
+/// mid-spread natural inputs, default other low-spread natural images to
+/// Diff (portrait inputs retain the weighted fallback), and choose DiffBR
+/// for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -2047,6 +2049,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 return ColorMode::RawBGR;
             }
         }
+        // Raw channel order wins when the raw spatial residual is much
+        // smaller than both the blue-base and current green-base layouts.
+        if !is_small && raw_sum < 0.8 * base_sum && raw_sum < cur_sum {
+            return ColorMode::RawBGR;
+        }
         return ColorMode::DiffRCenter;
     }
     if total_samples < SMALL_PROFILE_MAX {
@@ -2058,15 +2065,37 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let vn_like = base_spread >= 0.65
         && base_spread <= 0.95
         && raw_range > 0.10
-        && raw_sum <= 1.10 * base_sum;
+        && raw_sum <= 1.10 * base_sum
+        && mean_gr < 190.0
+        && corr_gb > 0.82;
     if vn_like {
         return weighted_large_fallback();
+    }
+    // Raw-dominant smooth graphics (e.g. rendered gradient backgrounds)
+    // compress better in raw channel order despite higher differenced cost.
+    if raw_sum < 0.8 * base_sum && raw_sum < cur_sum {
+        return ColorMode::RawBGR;
     }
     if base_spread >= 1.0 {
         if let Some(mode) = detailed_gate(true) {
             return mode;
         }
         return ColorMode::Diff;
+    }
+    // High-contrast mid-spread natural images increase blue activity while
+    // keeping correlated channels; raw order preserves their clipped
+    // transitions better than differenced layouts.
+    if base_spread < 0.7
+        && corr_gb > 0.5
+        && corr_gb < 0.85
+        && blue_madv > 43.0
+        && raw_sum > base_sum
+    {
+        return if blue_madv > 51.0 {
+            ColorMode::RawBGR
+        } else {
+            ColorMode::RawBRG
+        };
     }
     if w < h {
         return weighted_large_fallback();
