@@ -2788,11 +2788,19 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
         let grad = _mm_sub_epi16(_mm_max_epu16(l, u), _mm_min_epu16(l, u));
         acc = _mm_add_epi16(acc, grad);
         acc = _mm_add_epi16(acc, lul_grad);
-        if !SMALL {
-            _mm_add_epi16(acc, rgba_feat)
+        let acc = if !SMALL {
+            let mut acc = _mm_add_epi16(acc, rgba_feat);
+            if !has_prev {
+                acc = _mm_add_epi16(
+                    acc,
+                    _mm_sub_epi16(_mm_max_epu16(ulp, urp), _mm_min_epu16(ulp, urp)),
+                );
+            }
+            acc
         } else {
             acc
-        }
+        };
+        acc
     };
     let eavg = _mm_min_epi16(
         _mm_srli_epi16::<3>(acc),
