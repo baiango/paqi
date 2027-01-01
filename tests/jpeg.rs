@@ -1,3 +1,5 @@
+#![cfg(all(feature = "encoder", feature = "decoder"))]
+
 use paqi::jpeg::{self, JpegMode};
 
 fn roundtrip(data: &[u8]) -> jpeg::TranscodeOutcome {

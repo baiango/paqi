@@ -18,6 +18,165 @@ pub(crate) fn has_avx2() -> bool {
     false
 }
 
+/// Fill the row bitset with 16-pixel equality flags for `n` RGB/RGBA pixels
+/// comparing `a` and `b`, starting at `start_block * 16` bits. Returns the OR
+/// of all produced 16-bit masks. Only valid for 8-bit images, whose u16
+/// samples have a zero high byte.
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn region_eq_row_masks<const CH: usize>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: *mut u64,
+    words: usize,
+    start_block: usize,
+) -> u16 {
+    let full = n / 16;
+    let tail = n & 15;
+    let mut word_idx = start_block >> 2;
+    let mut shift = (start_block & 3) * 16;
+    let mut acc = 0u64;
+    let mut any = 0u16;
+    macro_rules! eq_mask16 {
+        ($base:expr) => {{
+            let base = $base;
+            let mut bits = 0u16;
+            if CH == 3 {
+                let mut h = 0usize;
+                while h < 2 {
+                    let pa = a.add((base + h * 8) * 3);
+                    let pb = b.add((base + h * 8) * 3);
+                    let a0 = _mm256_loadu_si256(pa as *const __m256i);
+                    let b0 = _mm256_loadu_si256(pb as *const __m256i);
+                    let a1 = _mm_loadu_si128(pa.add(16) as *const __m128i);
+                    let b1 = _mm_loadu_si128(pb.add(16) as *const __m128i);
+                    let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a0, b0)) as u32 as u64;
+                    let m1 = _mm_movemask_epi8(_mm_cmpeq_epi16(a1, b1)) as u32 as u64;
+                    let mask = m0 | (m1 << 32);
+                    let t = mask
+                        & (mask >> 1)
+                        & (mask >> 2)
+                        & (mask >> 3)
+                        & (mask >> 4)
+                        & (mask >> 5);
+                    let bits8 = ((t & 1)
+                        | ((t >> 5) & 2)
+                        | ((t >> 10) & 4)
+                        | ((t >> 15) & 8)
+                        | ((t >> 20) & 16)
+                        | ((t >> 25) & 32)
+                        | ((t >> 30) & 64)
+                        | ((t >> 35) & 128)) as u16;
+                    bits |= bits8 << (h * 8);
+                    h += 1;
+                }
+            } else {
+                let mut h = 0usize;
+                while h < 2 {
+                    let pa = a.add((base + h * 8) * 4);
+                    let pb = b.add((base + h * 8) * 4);
+                    let a0 = _mm256_loadu_si256(pa as *const __m256i);
+                    let b0 = _mm256_loadu_si256(pb as *const __m256i);
+                    let a1 = _mm256_loadu_si256(pa.add(16) as *const __m256i);
+                    let b1 = _mm256_loadu_si256(pb.add(16) as *const __m256i);
+                    let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a0, b0)) as u32 as u64;
+                    let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi16(a1, b1)) as u32 as u64;
+                    let mask = m0 | (m1 << 32);
+                    let t = mask
+                        & (mask >> 1)
+                        & (mask >> 2)
+                        & (mask >> 3)
+                        & (mask >> 4)
+                        & (mask >> 5)
+                        & (mask >> 6)
+                        & (mask >> 7);
+                    let bits8 = ((t & 1)
+                        | ((t >> 7) & 2)
+                        | ((t >> 14) & 4)
+                        | ((t >> 21) & 8)
+                        | ((t >> 28) & 16)
+                        | ((t >> 35) & 32)
+                        | ((t >> 42) & 64)
+                        | ((t >> 49) & 128)) as u16;
+                    bits |= bits8 << (h * 8);
+                    h += 1;
+                }
+            }
+            bits
+        }};
+    }
+    let mut chunk = 0usize;
+    let lead = if shift == 0 { 0 } else { 4 - (start_block & 3) };
+    let lead_count = lead.min(full);
+    while chunk < lead_count {
+        let m = eq_mask16!(chunk * 16);
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.add(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+        chunk += 1;
+    }
+    while chunk + 4 <= full {
+        let m0 = eq_mask16!(chunk * 16) as u64;
+        let m1 = eq_mask16!((chunk + 1) * 16) as u64;
+        let m2 = eq_mask16!((chunk + 2) * 16) as u64;
+        let m3 = eq_mask16!((chunk + 3) * 16) as u64;
+        any |= (m0 | m1 | m2 | m3) as u16;
+        *out.add(word_idx) = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+        word_idx += 1;
+        chunk += 4;
+    }
+    while chunk < full {
+        let m = eq_mask16!(chunk * 16);
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.add(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+            shift = 0;
+        }
+        chunk += 1;
+    }
+    if tail != 0 {
+        let base = full * 16;
+        let mut m = 0u16;
+        for j in 0..tail {
+            let off = (base + j) * CH;
+            let mut eq = true;
+            for c in 0..CH {
+                if *a.add(off + c) != *b.add(off + c) {
+                    eq = false;
+                    break;
+                }
+            }
+            m |= (eq as u16) << j;
+        }
+        any |= m;
+        acc |= (m as u64) << shift;
+        shift += 16;
+        if shift == 64 {
+            *out.add(word_idx) = acc;
+            word_idx += 1;
+            acc = 0;
+        }
+    }
+    while word_idx < words {
+        *out.add(word_idx) = acc;
+        word_idx += 1;
+        acc = 0;
+    }
+    any
+}
+
 
 /// Cached RM interval endpoints and wrap values for one byte. Only the first
 /// 8 lanes are used by the small profile; the large profile uses all 16.
@@ -1025,6 +1184,7 @@ mod mixer_tests {
     }
 
     #[test]
+    #[cfg(feature = "decoder")]
     fn small_mixer_decode_matches_scalar() {
         if !has_avx2() {
             return;

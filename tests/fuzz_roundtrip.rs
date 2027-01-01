@@ -1,3 +1,5 @@
+#![cfg(all(feature = "encoder", feature = "decoder"))]
+
 use paqi::codec::{self, EncodeOptions};
 use paqi::ImageData;
 

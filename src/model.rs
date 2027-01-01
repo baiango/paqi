@@ -2838,6 +2838,17 @@ fn tile14_pcg_solve<const NF: usize>(
                 j += 1;
             }
         }
+        let np_pad = (NF + 3) & !3;
+        if np_pad > NF {
+            for i in 0..NF {
+                let row = ap.add(i * S);
+                let mut j = NF;
+                while j < np_pad {
+                    *row.add(j) = 0.0;
+                    j += 1;
+                }
+            }
+        }
         for i in 0..np {
             let d = if i < NF { *ap.add(i * S + i) } else { 1.0 };
             *zp.add(i) = if d > 1.0 { d } else { 1.0 };
@@ -12171,9 +12182,19 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
                     use std::arch::aarch64::*;
+                    // The large EXT error record is 11 bytes, not a whole
+                    // vector: a 16-byte store would clobber maps 0..4 of the
+                    // next sample, which can remain visible in skipped
+                    // region-copy pixels and leak into the next row's RM
+                    // activity. Match the scalar record layout exactly.
                     let bv = vdupq_n_u8(byte);
                     let err = vsubq_u8(bv, vld1q_u8(preds8));
-                    vst1q_u8(dst, err);
+                    let hi = vget_high_u8(err);
+                    vst1_u8(dst, vget_low_u8(err));
+                    vst1_lane_u8::<0>(dst.add(8), hi);
+                    vst1_lane_u8::<1>(dst.add(9), hi);
+                    vst1_lane_u8::<2>(dst.add(10), hi);
+                    *dst.add(6) = 0;
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 unsafe {

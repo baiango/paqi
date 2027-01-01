@@ -309,11 +309,17 @@ fn crc32_image(img: &ImageData) -> u32 {
         return !crc;
     }
     let mut crc = 0xffff_ffffu32;
-    for &s in &img.samples {
-        if two {
-            crc = crc32_step(crc, (s >> 8) as u8);
+    let table = &*CRC32_TABLE;
+    if two {
+        for &s in &img.samples {
+            crc = (crc >> 8)
+                ^ table[((crc ^ ((s >> 8) as u32)) & 255) as usize];
+            crc = (crc >> 8) ^ table[((crc ^ (s as u32)) & 255) as usize];
         }
-        crc = crc32_step(crc, s as u8);
+    } else {
+        for &s in &img.samples {
+            crc = (crc >> 8) ^ table[((crc ^ (s as u32)) & 255) as usize];
+        }
     }
     !crc
 }
@@ -2886,7 +2892,7 @@ unsafe fn eq_row_masks4(
 
 #[cfg(all(feature = "encoder", not(target_arch = "aarch64")))]
 #[inline]
-unsafe fn eq_row_masks_for<const CH: usize>(
+unsafe fn eq_row_masks_for_scalar<const CH: usize>(
     a: *const u16,
     b: *const u16,
     n: usize,
@@ -2952,6 +2958,45 @@ unsafe fn eq_row_masks_for<const CH: usize>(
         acc = 0;
     }
     any
+}
+
+#[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+#[inline]
+unsafe fn eq_row_masks_for<const CH: usize>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    if crate::x86simd::has_avx2() {
+        crate::x86simd::region_eq_row_masks::<CH>(
+            a,
+            b,
+            n,
+            out.as_mut_ptr(),
+            out.len(),
+            start_block,
+        )
+    } else {
+        eq_row_masks_for_scalar::<CH>(a, b, n, out, start_block)
+    }
+}
+
+#[cfg(all(
+    feature = "encoder",
+    not(target_arch = "aarch64"),
+    not(target_arch = "x86_64")
+))]
+#[inline]
+unsafe fn eq_row_masks_for<const CH: usize>(
+    a: *const u16,
+    b: *const u16,
+    n: usize,
+    out: &mut [u64],
+    start_block: usize,
+) -> u16 {
+    eq_row_masks_for_scalar::<CH>(a, b, n, out, start_block)
 }
 
 #[cfg(all(feature = "encoder", target_arch = "aarch64"))]
@@ -6105,6 +6150,137 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn large_region_copy_stream_matches_canonical_hash() {
+        // Large EXT profiles store an 11-byte RM error record per sample.
+        // Overwriting the following record used to leak into skipped
+        // region-copy pixels and alter the stream on AArch64 only.
+        let (w, h) = (896u32, 750u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            let ly = y % 16;
+            for x in 0..w as usize {
+                let lx = x % 16;
+                let v = ((lx * 37 + ly * 53 + lx * ly * 7) & 0xff) as u16;
+                samples.extend_from_slice(&[
+                    v,
+                    ((v * 3 + 17) & 0xff) as u16,
+                    ((v * 5 + ly as u16 * 11) & 0xff) as u16,
+                ]);
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        assert!(img.samples.len() >= 2_000_000);
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded.len(), 871);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in &coded {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        assert_eq!(hash, 0x5fb6_b667_faec_0a7a);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[cfg(all(feature = "encoder", target_arch = "x86_64"))]
+    #[test]
+    fn region_phase_masks_avx2_match_scalar() {
+        if !crate::x86simd::has_avx2() {
+            return;
+        }
+        fn check<const CH: usize>(
+            a: &[u16],
+            b: &[u16],
+            n: usize,
+            start: usize,
+        ) {
+            let words = (start * 16 + n + 63) / 64;
+            let mut scalar = vec![0xfeed_face_dead_beefu64; words];
+            let mut vector = scalar.clone();
+            let any_s = unsafe {
+                eq_row_masks_for_scalar::<CH>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut scalar,
+                    start,
+                )
+            };
+            let any_v = unsafe {
+                eq_row_masks_for::<CH>(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    n,
+                    &mut vector,
+                    start,
+                )
+            };
+            assert_eq!(any_v, any_s);
+            assert_eq!(vector, scalar);
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u16
+        };
+        let len = 320usize;
+        let mut a3 = vec![0u16; len * 3 + 16];
+        let mut b3 = vec![0u16; len * 3 + 16];
+        let mut a4 = vec![0u16; len * 4 + 16];
+        let mut b4 = vec![0u16; len * 4 + 16];
+        for v in a3.iter_mut() {
+            *v = next();
+        }
+        for v in b3.iter_mut() {
+            *v = next();
+        }
+        for v in a4.iter_mut() {
+            *v = next();
+        }
+        for v in b4.iter_mut() {
+            *v = next();
+        }
+        // Mix exact pixels into noise so runs exercise both hits and misses.
+        for p in (3..len).step_by(7) {
+            b3[p * 3..p * 3 + 3].copy_from_slice(&a3[p * 3..p * 3 + 3]);
+        }
+        for p in (5..len).step_by(9) {
+            b4[p * 4..p * 4 + 4].copy_from_slice(&a4[p * 4..p * 4 + 4]);
+        }
+        for &(n, start) in &[
+            (1usize, 0usize),
+            (7, 0),
+            (15, 0),
+            (16, 0),
+            (17, 0),
+            (31, 0),
+            (33, 0),
+            (64, 0),
+            (103, 0),
+            (255, 0),
+            (16, 1),
+            (17, 1),
+            (63, 1),
+            (64, 1),
+            (103, 1),
+            (256, 1),
+            (17, 3),
+        ] {
+            check::<3>(&a3, &b3, n, start);
+            check::<4>(&a4, &b4, n, start);
+        }
     }
 
     fn region_phase_counts_reference(img: &ImageData) -> [u32; 256] {

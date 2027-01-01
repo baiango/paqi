@@ -1,3 +1,5 @@
+#![cfg(all(feature = "encoder", feature = "decoder"))]
+
 use std::path::PathBuf;
 
 use paqi::codec::{self, EncodeOptions};

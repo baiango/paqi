@@ -1,3 +1,5 @@
+#![cfg(all(feature = "encoder", feature = "decoder"))]
+
 use paqi::codec::{self, EncodeOptions};
 use paqi::image::{color_forward, color_inverse, ColorMode};
 use paqi::ImageData;
