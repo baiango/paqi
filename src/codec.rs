@@ -1385,15 +1385,16 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
 /// DiffBR for low-spread synthetic graphics, route sparse low-energy alpha
 /// layers to RawBGR, and route dense mid-energy alpha-masked UI to DiffRBAlt.
-/// Large RGB streams keep
-/// the weighted fallback for correlated low-contrast mid-spread inputs, use
-/// the detailed red/blue-base gates for high-spread natural images (with
-/// sampled clipping and channel level-coverage gates routing contrast-
-/// stretched images back to Diff), prefer raw channel order for raw-dominant
-/// smooth graphics (including dense correlated continuous-tone low-spread
-/// gradients) and high-contrast mid-spread natural inputs, default other
-/// low-spread natural images to Diff (portrait inputs retain the weighted
-/// fallback), and choose DiffBR for low-spread low-correlation graphics.
+/// Large RGB streams keep the weighted fallback for correlated low-contrast
+/// mid-spread inputs, use the detailed red/blue-base gates for high-spread
+/// natural images (with sampled clipping and channel level-coverage gates
+/// routing contrast-stretched images back to Diff), prefer raw channel order
+/// for raw-dominant smooth graphics (including dense correlated
+/// continuous-tone low-spread gradients) and high-contrast mid-spread natural
+/// inputs, route medium-energy UI screenshot variants to raw B/R/G or dense
+/// color-enhanced UI to green-flipped layouts, default other low-spread
+/// natural images to Diff (portrait inputs retain the weighted fallback), and
+/// choose DiffBR for low-spread low-correlation graphics.
 #[cfg(feature = "encoder")]
 fn choose_color_mode(img: &ImageData) -> ColorMode {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
@@ -2153,6 +2154,29 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         return ColorMode::RawBGR;
     }
     if base_spread >= 1.0 {
+        // Dense color-enhanced UI screenshots keep a low raw residual next to
+        // a high green-base residual; the flipped green-first layout fits
+        // their saturated channel ordering better than green-base Diff.
+        if base_sum >= 7.0
+            && base_sum <= 11.0
+            && base_spread >= 1.25
+            && base_spread <= 1.80
+            && max_occupancy >= 0.95
+            && corr_gb >= 0.45
+            && corr_gb <= 0.65
+            && blue_madv >= 25.0
+            && blue_madv <= 33.0
+            && blue_med_h >= 1.5
+            && blue_med_h <= 2.8
+            && mean_gr >= 125.0
+            && mean_gr <= 150.0
+            && mean_r >= 115.0
+            && mean_r <= 135.0
+            && raw_sum < base_sum
+            && cur_sum > raw_sum + 2.0
+        {
+            return ColorMode::DiffGFlipB;
+        }
         if let Some(mode) = detailed_gate(true) {
             // Tonal contrast stretching expands channel ranges and leaves
             // histogram gaps in every channel, while saturation clipping
@@ -2192,6 +2216,27 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
     if base_spread < 0.2 && corr_gb < 0.1 && raw_sum < base_sum {
         return ColorMode::DiffBR;
+    }
+    // Medium-energy UI screenshot variants with moderate spread and
+    // green-red activity compress better in raw B/R/G order than green-base
+    // Diff; the stronger raw residual and channel means separate them from
+    // natural images.
+    if base_sum >= 8.5
+        && base_sum <= 11.0
+        && base_spread >= 0.18
+        && base_spread <= 0.50
+        && max_occupancy >= 0.85
+        && corr_gb >= 0.50
+        && corr_gb <= 0.70
+        && blue_madv >= 18.0
+        && blue_madv <= 35.0
+        && mean_gr >= 140.0
+        && mean_r >= 90.0
+        && mean_r <= 130.0
+        && raw_sum > base_sum
+        && cur_sum > raw_sum
+    {
+        return ColorMode::RawBRG;
     }
     ColorMode::Diff
 }
