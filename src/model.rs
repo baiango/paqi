@@ -7765,6 +7765,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let large_flush = !SMALL;
+        let red26_large = large_flush && self._flat_pred_pad[0] == 0;
         let mut track_nz = self.tile14_track_nz;
         let mut feat_work = [0i8; TILE14_STRIDE * TILE14_B_LEN];
         let (ring_base_a, ring_base_b) = unsafe {
@@ -7817,9 +7818,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     }
                     let feats = feat_work.as_ptr();
                     match $ci {
-                        0 => flat_tile14_flush::<24>(
-                            $row_a, $row_b, $tot_a, $tot_b, feats, $ts, $cnt, $vw,
-                        ),
+                        0 => if red26_large {
+                            flat_tile14_flush::<26>(
+                                $row_a, $row_b, $tot_a, $tot_b, feats, $ts, $cnt, $vw,
+                            )
+                        } else {
+                            flat_tile14_flush::<24>(
+                                $row_a, $row_b, $tot_a, $tot_b, feats, $ts, $cnt, $vw,
+                            )
+                        },
                         1 => if large_flush {
                             flat_tile14_flush::<26>(
                                 $row_a, $row_b, $tot_a, $tot_b, feats, $ts, $cnt, $vw,
@@ -7919,7 +7926,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let mut tx = 0usize;
             while tx < cols {
                 let slot = tx * 3;
-                self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                if red26_large {
+                    self.tile14_solve_pool::<26, false>(slot, ring_base_a, ring_base_b);
+                } else {
+                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                }
                 self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
                 if blue_this_row {
                     self.tile14_solve_pool::<35, false>(slot + 2, ring_base_a, ring_base_b);
@@ -7940,7 +7951,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             while tx < cols {
                 let slot = tx * 3;
                 if do_r {
-                    self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                    if red26_large {
+                        self.tile14_solve_pool::<26, false>(slot, ring_base_a, ring_base_b);
+                    } else {
+                        self.tile14_solve_pool::<24, false>(slot, ring_base_a, ring_base_b);
+                    }
                 }
                 if do_g {
                     self.tile14_solve_pool::<26, false>(slot + 1, ring_base_a, ring_base_b);
@@ -10061,6 +10076,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             };
             let feat_ptr = fp as *const i8;
+            let red26_large = !SMALL && self._flat_pred_pad[0] == 0;
             if c < 3 {
             if SMALL {
                 unsafe {
@@ -10285,7 +10301,20 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(raw_gl - l32)); *fp.add(21) = v as i8; }
                             { let v = (flat_s(uul as i32 - l32)); *fp.add(22) = v as i8; }
                             { let v = (flat_s(getw(2, -1, 0) as i32 - l32)); *fp.add(23) = v as i8; }
-                            nfe = 24;
+                            // Large non-region red rows add the causal
+                            // up-up-right and up-left diagonal taps used by
+                            // the adaptive predictors, aligning red with the
+                            // richer neighbor set of green/blue rows.
+                            // Region-copy streams keep the 24-feature red row
+                            // so copy maps retain their exact stale-neighbour
+                            // behavior.
+                            if red26_large {
+                                { let v = (flat_s(uur as i32 - l32)); *fp.add(24) = v as i8; }
+                                { let v = (flat_s(getw(-2, -2, 0) as i32 - l32)); *fp.add(25) = v as i8; }
+                                nfe = 26;
+                            } else {
+                                nfe = 24;
+                            }
                         }
                         1 => {
                             macro_rules! green_fast {
@@ -10485,9 +10514,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     };
                     let d = if C == 0 || C == 2 {
                         match ch_t {
-                            0 => tile14_dot4::<24, true>(
-                                base, feat_ptr, self.avx2, l32, sh,
-                            ),
+                            0 => if red26_large {
+                                tile14_dot4::<26, true>(base, feat_ptr, self.avx2, l32, sh)
+                            } else {
+                                tile14_dot4::<24, true>(base, feat_ptr, self.avx2, l32, sh)
+                            },
                             1 => tile14_dot4::<26, true>(
                                 base, feat_ptr, self.avx2, l32, sh,
                             ),
@@ -10497,9 +10528,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     } else {
                         match ch_t {
-                            0 => tile14_dot4::<24, false>(
-                                base, feat_ptr, self.avx2, l32, sh,
-                            ),
+                            0 => if red26_large {
+                                tile14_dot4::<26, false>(base, feat_ptr, self.avx2, l32, sh)
+                            } else {
+                                tile14_dot4::<24, false>(base, feat_ptr, self.avx2, l32, sh)
+                            },
                             1 => tile14_dot4::<26, false>(
                                 base, feat_ptr, self.avx2, l32, sh,
                             ),
@@ -10520,7 +10553,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let wp = unsafe { self.tile14_w.as_ptr().add(slot * TILE14_B_LEN) };
                 let dot = if !SMALL {
                     match ch_t {
-                        0 => tile14_dot::<24>(wp, feat_ptr, self.avx2),
+                        0 => if red26_large {
+                            tile14_dot::<26>(wp, feat_ptr, self.avx2)
+                        } else {
+                            tile14_dot::<24>(wp, feat_ptr, self.avx2)
+                        },
                         1 => tile14_dot::<26>(wp, feat_ptr, self.avx2),
                         _ => tile14_dot::<35>(wp, feat_ptr, self.avx2),
                     }
@@ -10540,7 +10577,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             self.tile14_w.as_ptr().add(ns * TILE14_B_LEN)
                         };
                         let d = match ch_t {
-                            0 => tile14_dot::<24>(wp, feat_ptr, self.avx2),
+                            0 => if red26_large {
+                                tile14_dot::<26>(wp, feat_ptr, self.avx2)
+                            } else {
+                                tile14_dot::<24>(wp, feat_ptr, self.avx2)
+                            },
                             1 => tile14_dot::<26>(wp, feat_ptr, self.avx2),
                             _ => tile14_dot::<35>(wp, feat_ptr, self.avx2),
                         };
