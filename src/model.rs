@@ -6848,7 +6848,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     0x2222_0003,
                     ((gu >> 2) << 16) | ((bgu >> 2) << 8) | (u >> 1),
                 );
-                let key7 = ((gl >> 2) << 16) | ((bgl >> 2) << 8) | l;
+                let key7 = ((gl >> 2) << 16)
+                    | ((bgl >> 2) << 8)
+                    | l
+                    | ((((ll + 4) >> 3) & 31) << 22);
                 h7 = mix_salt_first!(6, 0x2222_0006, key7);
             } else if c == 1 {
                 h4 = mix_salt_first!(0, 0, (pc_left << 16) | (pc_cur << 8) | l);
@@ -6974,7 +6977,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // this context; keeping only the left-byte hash and input
                 // gradient avoids over-conditioning the green context.
                 h13 = if SMALL {
-                    mix2(in13, mix2(u, qd))
+                    mix2(in13, mix2((ur + 4) >> 3, qd))
                 } else {
                     mix2(in13, mix2(0, qd))
                 };
