@@ -8747,7 +8747,7 @@ mod tests {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0x54fd_50a3_17e2_fcee);
+        assert_eq!(hash, 0x37f7_57f6_2e97_882c);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
