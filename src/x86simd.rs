@@ -899,7 +899,7 @@ mod tests {
             let mut ta1 = ta0.clone();
             let mut tb1 = tb0.clone();
             let vw = unsafe {
-                crate::model::tile14_activity_weight(ts.as_ptr(), n, true, n % 3)
+                crate::model::tile14_activity_weight(ts.as_ptr(), n, true, n % 3, false)
             };
             scalar_flush::<NF>(&mut a0, &mut b0, &mut ta0, &mut tb0, &feats, &ts, n, vw);
             unsafe {

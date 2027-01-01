@@ -2344,13 +2344,15 @@ fn tile14_energy_isqrt(e: i32) -> i32 {
 /// Rows with low target-residual energy are upweighted and high-energy rows
 /// are downweighted. The quantized weights are powers of two around unit
 /// weight 4, matched by scaling the solver ridge by 4. On the small-profile
-/// red/blue channels, a finer inverse-square-root weighting is used instead.
+/// red/blue channels and on large default-schedule non-region tiles, a finer
+/// inverse-square-root weighting is used instead.
 #[inline(always)]
 pub(crate) unsafe fn tile14_activity_weight(
     ts: *const i8,
     n: usize,
     small: bool,
     ci: usize,
+    inv_sqrt: bool,
 ) -> i32 {
     let (t, step) = if small { (11i32, 2i32) } else { (14i32, 4i32) };
     let mut e = 0i32;
@@ -2359,6 +2361,10 @@ pub(crate) unsafe fn tile14_activity_weight(
         let v = *ts.add(q) as i32;
         e += v * v;
         q += 1;
+    }
+    if inv_sqrt {
+        let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
+        return ((640 + s / 2) / s).clamp(1, 16);
     }
     if small && ci != 1 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
@@ -7181,6 +7187,14 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self._flat_pred_pad[0] = region as u8;
     }
 
+    /// Select the inverse-square-root activity weighting profile for large
+    /// default-fast non-region tile rows (used by the source colour layouts
+    /// whose transformed lanes benefit from the finer row weighting).
+    #[inline]
+    pub(crate) fn set_tile14_fine_activity(&mut self, enabled: bool) {
+        self._flat_pred_pad[4] = enabled as u8;
+    }
+
     pub fn configure_layout(&mut self, width: usize, channels: usize, _channel_planar: bool) {
         self.layout_channels = channels as u8;
         self.layout_width = width;
@@ -7765,7 +7779,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             return;
         }
         let large_flush = !SMALL;
-        let red26_large = large_flush && self._flat_pred_pad[0] == 0;
+        let nonregion_large = large_flush && self._flat_pred_pad[0] == 0;
+        let red26_large = nonregion_large;
+        let fast_sched_all = core::ptr::eq(self.flat_sched[0], &crate::compact::SCHED_FAST)
+            && core::ptr::eq(self.flat_sched[1], &crate::compact::SCHED_FAST)
+            && core::ptr::eq(self.flat_sched[2], &crate::compact::SCHED_FAST);
+        let inv_activity = nonregion_large && fast_sched_all && self._flat_pred_pad[4] != 0;
         let mut track_nz = self.tile14_track_nz;
         let mut feat_work = [0i8; TILE14_STRIDE * TILE14_B_LEN];
         let (ring_base_a, ring_base_b) = unsafe {
@@ -7859,7 +7878,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let tot_a = tot_a_base.add(sa);
                     let tot_b = tot_b_base.add(sb);
                     let ci = slot % 3;
-                    let vw = tile14_activity_weight(ts, cnt, SMALL, ci);
+                    let vw = tile14_activity_weight(ts, cnt, SMALL, ci, inv_activity);
                     flush_slot!(slot, ci, cnt, row_a, row_b, ts, tot_a, tot_b, vw);
                     *row_cnt_ptr.add(slot) = 0;
                 }
@@ -7895,7 +7914,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             *ring_nz_ptr.add(nz_idx) = 1;
                             *nz_rows_ptr.add(slot) += 1;
                         }
-                        vw = tile14_activity_weight(ts, cnt, SMALL, ci);
+                        vw = tile14_activity_weight(ts, cnt, SMALL, ci, inv_activity);
                     }
                     if do_flush {
                         flush_slot!(slot, ci, cnt, row_a, row_b, ts, tot_a, tot_b, vw);

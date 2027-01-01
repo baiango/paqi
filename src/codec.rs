@@ -7628,6 +7628,7 @@ fn encode_stream(
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
+    model.set_tile14_fine_activity(matches!(color, ColorMode::RawBGR | ColorMode::Diff));
     let (w, h, ch) = (
         img.width as usize,
         img.height as usize,
@@ -8398,6 +8399,7 @@ fn decode_stream(
     );
     model.configure_layout(img.width as usize, img.channels as usize, false);
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
+    model.set_tile14_fine_activity(matches!(color, ColorMode::RawBGR | ColorMode::Diff));
     let region = feature_mask & REGION_COPY_FEATURE != 0;
     let mut modes = None;
     let mut region_phase = (0usize, 0usize);
