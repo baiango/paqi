@@ -3206,7 +3206,17 @@ pub(crate) unsafe fn rm_begin_avg_small<const SMALL: bool>(
         acc = _mm_add_epi16(acc, grad);
         acc = _mm_add_epi16(acc, lul_grad);
         let acc = if !SMALL {
-            let mut acc = _mm_add_epi16(acc, rgba_feat);
+            let mut acc = if red_or_green {
+                let act4 = _mm_max_epu16(_mm_max_epu16(l, u), _mm_max_epu16(ulp, urp));
+                let min4 = _mm_min_epu16(_mm_min_epu16(l, u), _mm_min_epu16(ulp, urp));
+                let t0_gate = _mm_or_si128(
+                    _mm_cmpeq_epi16(min4, _mm_setzero_si128()),
+                    _mm_cmpgt_epi16(_mm_set1_epi16(8), act4),
+                );
+                _mm_add_epi16(acc, _mm_and_si128(rgba_feat, t0_gate))
+            } else {
+                _mm_add_epi16(acc, rgba_feat)
+            };
             if red_or_green {
                 acc = _mm_add_epi16(
                     acc,

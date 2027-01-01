@@ -8130,26 +8130,35 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     acc = vaddq_u16(acc, grad);
                     acc = vaddq_u16(acc, lul_grad);
                     if !SMALL {
-                        acc = vaddq_u16(acc, vmovl_u8(vmax_u8(ul, ur)));
                         if c == 0 || c == 1 {
+                            let act4 = vmax_u8(vmax_u8(l, u), vmax_u8(ul, ur));
+                            let min4 = vmin_u8(vmin_u8(l, u), vmin_u8(ul, ur));
+                            let t0_gate = vorr_u8(
+                                vceq_u8(min4, vdup_n_u8(0)),
+                                vcgt_u8(vdup_n_u8(8), act4),
+                            );
+                            acc = vaddq_u16(
+                                acc,
+                                vmovl_u8(vand_u8(vmax_u8(ul, ur), t0_gate)),
+                            );
                             acc = vaddq_u16(acc, vmovl_u8(vabd_u8(ul, ur)));
                             acc = vaddq_u16(
                                 acc,
                                 vmovl_u8(vadd_u8(vmin_u8(l, u), vmin_u8(ul, ur))),
                             );
-                        }
-                        if c == 0 {
-                            acc = vaddq_u16(acc, vmovl_u8(vabd_u8(u, ur)));
-                            acc = vaddq_u16(acc, vmovl_u8(ur));
-                        }
-                        if c == 1 {
-                            let ur3 = vld1_u8(up_right3);
-                            let act4 = vmax_u8(vmax_u8(l, u), vmax_u8(ul, ur));
-                            let term = vand_u8(
-                                vabd_u8(ur, ur3),
-                                vcgt_u8(vdup_n_u8(16), act4),
-                            );
-                            acc = vaddq_u16(acc, vmovl_u8(term));
+                            if c == 0 {
+                                acc = vaddq_u16(acc, vmovl_u8(vabd_u8(u, ur)));
+                                acc = vaddq_u16(acc, vmovl_u8(ur));
+                            } else {
+                                let ur3 = vld1_u8(up_right3);
+                                let term = vand_u8(
+                                    vabd_u8(ur, ur3),
+                                    vcgt_u8(vdup_n_u8(16), act4),
+                                );
+                                acc = vaddq_u16(acc, vmovl_u8(term));
+                            }
+                        } else {
+                            acc = vaddq_u16(acc, vmovl_u8(vmax_u8(ul, ur)));
                         }
                     }
                     vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255))
@@ -8223,7 +8232,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     0
                                 }
                         };
-                        let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
+                        let t0 = ulv.max(urv);
+                        let t0 = if !SMALL && (c == 0 || c == 1) {
+                            let act4 = lv.max(uv).max(ulv).max(urv);
+                            let min4 = lv.min(uv).min(ulv).min(urv);
+                            if min4 == 0 || act4 < 8 { t0 } else { 0 }
+                        } else {
+                            t0
+                        };
+                        let acc = if !SMALL { acc + t0 } else { acc };
                         let e = (acc >> 3).min(255) as u8;
                         eavgs[a] = e;
                         let eu = e as usize;
@@ -8269,7 +8286,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 0
                             }
                     };
-                    let acc = if !SMALL { acc + ulv.max(urv) } else { acc };
+                    let t0 = ulv.max(urv);
+                    let t0 = if !SMALL && (c == 0 || c == 1) {
+                        let act4 = lv.max(uv).max(ulv).max(urv);
+                        let min4 = lv.min(uv).min(ulv).min(urv);
+                        if min4 == 0 || act4 < 8 { t0 } else { 0 }
+                    } else {
+                        t0
+                    };
+                    let acc = if !SMALL { acc + t0 } else { acc };
                     let e = (acc >> 3).min(255) as u8;
                     eavgs[a] = e;
                     let eu = e as usize;
