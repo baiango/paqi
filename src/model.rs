@@ -7196,8 +7196,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     }
 
     /// Select the inverse-square-root activity weighting profile for large
-    /// default-fast non-region tile rows (used by the source colour layouts
-    /// whose transformed lanes benefit from the finer row weighting).
+    /// non-region tile rows (default-fast/very-fast RGB source colour layouts
+    /// and larger RGBA layouts whose transformed lanes benefit from it).
     #[inline]
     pub(crate) fn set_tile14_fine_activity(&mut self, enabled: bool) {
         self._flat_pred_pad[4] = enabled as u8;
@@ -7792,7 +7792,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let fast_sched_all = core::ptr::eq(self.flat_sched[0], &crate::compact::SCHED_FAST)
             && core::ptr::eq(self.flat_sched[1], &crate::compact::SCHED_FAST)
             && core::ptr::eq(self.flat_sched[2], &crate::compact::SCHED_FAST);
-        let inv_activity = nonregion_large && fast_sched_all && self._flat_pred_pad[4] != 0;
+        let very_fast_sched_all = core::ptr::eq(self.flat_sched[0], &crate::compact::SCHED_VERY_FAST)
+            && core::ptr::eq(self.flat_sched[1], &crate::compact::SCHED_VERY_FAST)
+            && core::ptr::eq(self.flat_sched[2], &crate::compact::SCHED_VERY_FAST);
+        let inv_activity = nonregion_large
+            && ((self._flat_pred_pad[4] != 0 && (fast_sched_all || very_fast_sched_all))
+                || self.layout_channels == 4);
         let mut track_nz = self.tile14_track_nz;
         let mut feat_work = [0i8; TILE14_STRIDE * TILE14_B_LEN];
         let (ring_base_a, ring_base_b) = unsafe {
