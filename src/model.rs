@@ -8692,7 +8692,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         3
                     } else if dep0 != 0 {
                         4
-                    } else if GFIRST && ((self.src_cache.med >> 15) & 1) != 0 {
+                    } else if (LGFX && (self.flat_raw_up as usize) >= 128)
+                        || (GFIRST && !LGFX && act_u != 0)
+                    {
                         5
                     } else {
                         tile_q
