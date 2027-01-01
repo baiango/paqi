@@ -1382,8 +1382,10 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// small-profile gates, keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
-/// the weighted raw/mixed fallback for low-contrast mid-spread inputs, and
-/// choose DiffBR for low-spread synthetic graphics. Large RGB streams keep
+/// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
+/// DiffBR for low-spread synthetic graphics, route sparse low-energy alpha
+/// layers to RawBGR, and route dense mid-energy alpha-masked UI to DiffRBAlt.
+/// Large RGB streams keep
 /// the weighted fallback for correlated low-contrast mid-spread inputs, use
 /// the detailed red/blue-base gates for high-spread natural images (with
 /// sampled clipping and channel level-coverage gates routing contrast-
@@ -1416,9 +1418,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let is_small = total_samples < SMALL_PROFILE_MAX;
     let detailed = is_small || img.channels == 3;
     let mut skip_transparent = false;
+    let mut alpha_zero = 0u32;
+    let mut alpha_partial = 0u32;
     if ch == 4 && !is_small {
         const CHECK_STEP: usize = 16;
         let mut trans = 0u32;
+        let mut partial_alpha = 0u32;
         let mut zero = 0u32;
         let mut res_n = 0u32;
         let mut res_abs = 0u64;
@@ -1427,7 +1432,8 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             let mut xx = 0usize;
             while xx < w {
                 let i = (yy * w + xx) * ch;
-                if img.samples[i + 3] == 0 {
+                let alpha = img.samples[i + 3];
+                if alpha == 0 {
                     trans += 1;
                     let r = img.samples[i] as i32;
                     let g = img.samples[i + 1] as i32;
@@ -1447,11 +1453,15 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                         res_abs += ad(r, lr) + ad(g, lg) + ad(b, lb);
                         res_n += 1;
                     }
+                } else if alpha < 255 {
+                    partial_alpha += 1;
                 }
                 xx += CHECK_STEP;
             }
             yy += CHECK_STEP;
         }
+        alpha_zero = trans;
+        alpha_partial = partial_alpha;
         let grid_n = (((h + CHECK_STEP - 1) / CHECK_STEP)
             * ((w + CHECK_STEP - 1) / CHECK_STEP)) as u32;
         if trans >= 64 && trans * 200 >= grid_n && trans * 100 <= grid_n * 99 {
@@ -1981,11 +1991,19 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 return ColorMode::RawBGR;
             }
             if base_sum < 6.0 {
-                return if base_spread > 0.7 && red_abs_std < 8.0 {
-                    ColorMode::MixGR
-                } else {
-                    ColorMode::Diff
-                };
+                if base_spread > 0.7 && red_abs_std < 8.0 {
+                    return ColorMode::MixGR;
+                }
+                // Low-energy alpha-masked UI: raw channel order preserves
+                // sparse translucent layers better than green-base Diff.
+                if alpha_zero + alpha_partial > 0
+                    && base_spread <= 0.5
+                    && max_occupancy >= 0.80
+                    && cur_sum > base_sum
+                {
+                    return ColorMode::RawBGR;
+                }
+                return ColorMode::Diff;
             }
             let rgba_vn_like = !skip_transparent
                 && raw_sum <= 1.10 * base_sum
@@ -1998,6 +2016,16 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             }
             if base_spread < 0.2 && raw_sum < base_sum {
                 return ColorMode::DiffBR;
+            }
+            // Mid-energy alpha-masked UI with dense occupied levels favors
+            // the centered blue-base layout over green-base Diff.
+            if alpha_zero + alpha_partial > 0
+                && base_sum >= 8.0
+                && base_spread <= 0.5
+                && max_occupancy >= 0.97
+                && (!skip_transparent || alpha_partial == 0)
+            {
+                return ColorMode::DiffRBAlt;
             }
             return ColorMode::Diff;
         }
