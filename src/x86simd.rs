@@ -2114,33 +2114,78 @@ static CDF_DELTA_MASK33: [[u16; 16]; 34] = build_cdf_delta_mask33();
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn rm_cdf_update_row_avx2(row: *mut u16, len: usize) {
-    if len <= 16 || len >= 240 {
-        let is_suf = (len > 128) as usize;
-        let m = 0usize.wrapping_sub(is_suf);
-        let offset = 240 & m;
-        let idx = (len & !m) | (len.wrapping_sub(240).wrapping_add(17) & m);
-        let ptr = row.add(offset);
-        let v = _mm256_loadu_si256(ptr as *const __m256i);
+pub(crate) unsafe fn rm_cdf_update_row_avx2(row: *mut u16, len: usize) {
+    if len <= 16 {
         let dm = _mm256_loadu_si256(
-            CDF_DELTA_MASK33.get_unchecked(idx).as_ptr() as *const __m256i,
+            CDF_DELTA_MASK33.get_unchecked(len).as_ptr() as *const __m256i,
         );
-        _mm256_storeu_si256(ptr as *mut __m256i, _mm256_add_epi16(v, dm));
-        *row.add(256) = (*row.add(256)).wrapping_add(is_suf as u16);
-    } else if len <= 128 {
-        let mut i = 0usize;
-        while i < len {
-            *row.add(i) = (*row.add(i)).wrapping_add(1);
-            i += 1;
-        }
-    } else {
-        *row.add(256) = (*row.add(256)).wrapping_add(1);
-        let mut i = len;
-        while i < 256 {
-            *row.add(i) = (*row.add(i)).wrapping_sub(1);
-            i += 1;
-        }
+        let v = _mm256_loadu_si256(row as *const __m256i);
+        _mm256_storeu_si256(row as *mut __m256i, _mm256_add_epi16(v, dm));
+        return;
     }
+    if len <= 128 {
+        let ones = _mm256_set1_epi16(1);
+        let mut p = row;
+        let mut left = len;
+        while left >= 32 {
+            let v0 = _mm256_loadu_si256(p as *const __m256i);
+            let v1 = _mm256_loadu_si256(p.add(16) as *const __m256i);
+            _mm256_storeu_si256(p as *mut __m256i, _mm256_add_epi16(v0, ones));
+            _mm256_storeu_si256(p.add(16) as *mut __m256i, _mm256_add_epi16(v1, ones));
+            p = p.add(32);
+            left -= 32;
+        }
+        if left >= 16 {
+            let v = _mm256_loadu_si256(p as *const __m256i);
+            _mm256_storeu_si256(p as *mut __m256i, _mm256_add_epi16(v, ones));
+            p = p.add(16);
+            left -= 16;
+        }
+        if left > 0 {
+            let dm = _mm256_loadu_si256(
+                CDF_DELTA_MASK33.get_unchecked(left).as_ptr() as *const __m256i,
+            );
+            let v = _mm256_loadu_si256(p as *const __m256i);
+            _mm256_storeu_si256(p as *mut __m256i, _mm256_add_epi16(v, dm));
+        }
+        return;
+    }
+    *row.add(256) = (*row.add(256)).wrapping_add(1);
+    if len >= 240 {
+        let dm = _mm256_loadu_si256(
+            CDF_DELTA_MASK33.get_unchecked(len - 223).as_ptr() as *const __m256i,
+        );
+        let p = row.add(240);
+        let v = _mm256_loadu_si256(p as *const __m256i);
+        _mm256_storeu_si256(p as *mut __m256i, _mm256_add_epi16(v, dm));
+        return;
+    }
+    let ones = _mm256_set1_epi16(1);
+    let mut p = row.add(len);
+    let mut left = 256 - len;
+    while left >= 32 {
+        let v0 = _mm256_loadu_si256(p as *const __m256i);
+        let v1 = _mm256_loadu_si256(p.add(16) as *const __m256i);
+        _mm256_storeu_si256(p as *mut __m256i, _mm256_sub_epi16(v0, ones));
+        _mm256_storeu_si256(p.add(16) as *mut __m256i, _mm256_sub_epi16(v1, ones));
+        p = p.add(32);
+        left -= 32;
+    }
+    if left >= 16 {
+        let v = _mm256_loadu_si256(p as *const __m256i);
+        _mm256_storeu_si256(p as *mut __m256i, _mm256_sub_epi16(v, ones));
+        p = p.add(16);
+        left -= 16;
+    }
+    if left > 0 {
+        let dm = _mm256_loadu_si256(
+            CDF_DELTA_MASK33.get_unchecked(33 - left).as_ptr() as *const __m256i,
+        );
+        let tail = row.add(240);
+        let v = _mm256_loadu_si256(tail as *const __m256i);
+        _mm256_storeu_si256(tail as *mut __m256i, _mm256_add_epi16(v, dm));
+    }
+    let _ = p;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2173,12 +2218,24 @@ pub(crate) unsafe fn rm_cdf_update_small5_avx2(
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn rm_cdf_update_large_ext_avx2(
     rows: *const usize,
-    dst: *const u8,
+    preds: *const u8,
+    byte: u8,
+    dst: *mut u8,
 ) {
+    let err = _mm_sub_epi8(
+        _mm_set1_epi8(byte as i8),
+        _mm_loadu_si128(preds as *const __m128i),
+    );
+    _mm_storel_epi64(dst as *mut __m128i, err);
+    *dst.add(8) = _mm_extract_epi8::<8>(err) as u8;
+    *dst.add(9) = _mm_extract_epi8::<9>(err) as u8;
+    *dst.add(10) = _mm_extract_epi8::<10>(err) as u8;
+    *dst.add(6) = 0;
     macro_rules! upd {
-        ($row:expr, $dst:expr) => {{
+        ($row:expr, $lane:literal) => {{
             let row = *rows.add($row) as *mut u16;
-            rm_cdf_update_row_avx2(row, *dst.add($dst) as usize + 1);
+            let r = _mm_extract_epi8::<$lane>(err) as usize;
+            rm_cdf_update_row_avx2(row, r + 1);
         }};
     }
     upd!(0, 0);
@@ -2191,6 +2248,38 @@ pub(crate) unsafe fn rm_cdf_update_large_ext_avx2(
     // prediction lane 9) and flat_rm_base[8] is map 7 (tile, lane 7).
     upd!(7, 9);
     upd!(8, 7);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rm_cdf_update_large_plain_avx2(
+    rows: *const usize,
+    preds: *const u8,
+    byte: u8,
+    dst: *mut u8,
+) {
+    let err = _mm_sub_epi8(
+        _mm_set1_epi8(byte as i8),
+        _mm_loadl_epi64(preds as *const __m128i),
+    );
+    let mag = _mm_min_epu8(err, _mm_sub_epi8(_mm_setzero_si128(), err));
+    _mm_storel_epi64(dst as *mut __m128i, mag);
+    macro_rules! upd {
+        ($a:literal) => {{
+            let row = *rows.add($a) as *mut u16;
+            let r = _mm_extract_epi8::<$a>(err) as usize;
+            rm_cdf_update_row_avx2(row, r + 1);
+        }};
+    }
+    upd!(0);
+    upd!(1);
+    upd!(2);
+    upd!(3);
+    upd!(4);
+    upd!(5);
+    upd!(6);
+    upd!(7);
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

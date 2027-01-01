@@ -12589,89 +12589,118 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     vst1_lane_u8::<2>(dst.add(10), hi);
                     *dst.add(6) = 0;
                 }
-                #[cfg(not(target_arch = "aarch64"))]
-                unsafe {
-                    for a in 0..11usize {
-                        if a == 6 {
-                            *dst.add(a) = 0;
-                        } else {
-                            let pred = *preds8.add(a) as usize;
-                            *dst.add(a) =
-                                ((byte as usize + 256 - pred) & 255) as u8;
-                        }
-                    }
-                }
                 #[cfg(target_arch = "x86_64")]
                 if self.avx2 {
                     unsafe {
                         crate::x86simd::rm_cdf_update_large_ext_avx2(
                             bases.add(32),
-                            dst as *const u8,
+                            preds8,
+                            byte,
+                            dst,
                         );
                     }
                 } else {
-                let (b0, b1) = load_row_pair!(bases, "256");
-                let (b2, b3) = load_row_pair!(bases, "272");
-                let (b4, b5) = load_row_pair!(bases, "288");
-                let (b7, b8) = load_row_pair!(bases, "312");
-                macro_rules! rm_upd_ext_row {
-                    ($row:expr, $a:expr) => {{
-                        unsafe {
-                            let r = *dst.add($a) as usize;
-                            let row = std::slice::from_raw_parts_mut(
-                                $row as *mut u16, FLAT_RM_ROW,
-                            );
-                            flat_rm_cdf_add::<false>(row, r + 1);
+                    unsafe {
+                        for a in 0..11usize {
+                            if a == 6 {
+                                *dst.add(a) = 0;
+                            } else {
+                                let pred = *preds8.add(a) as usize;
+                                *dst.add(a) =
+                                    ((byte as usize + 256 - pred) & 255) as u8;
+                            }
                         }
-                    }};
-                }
-                rm_upd_ext_row!(b0, 0);
-                rm_upd_ext_row!(b1, 1);
-                rm_upd_ext_row!(b2, 2);
-                rm_upd_ext_row!(b3, 3);
-                rm_upd_ext_row!(b4, 4);
-                rm_upd_ext_row!(b5, 5);
-                rm_upd_ext_row!(b7, 9);
-                rm_upd_ext_row!(b8, 7);
+                    }
+                    let (b0, b1) = load_row_pair!(bases, "256");
+                    let (b2, b3) = load_row_pair!(bases, "272");
+                    let (b4, b5) = load_row_pair!(bases, "288");
+                    let (b7, b8) = load_row_pair!(bases, "312");
+                    macro_rules! rm_upd_ext_row {
+                        ($row:expr, $a:expr) => {{
+                            unsafe {
+                                let r = *dst.add($a) as usize;
+                                let row = std::slice::from_raw_parts_mut(
+                                    $row as *mut u16, FLAT_RM_ROW,
+                                );
+                                flat_rm_cdf_add::<false>(row, r + 1);
+                            }
+                        }};
+                    }
+                    rm_upd_ext_row!(b0, 0);
+                    rm_upd_ext_row!(b1, 1);
+                    rm_upd_ext_row!(b2, 2);
+                    rm_upd_ext_row!(b3, 3);
+                    rm_upd_ext_row!(b4, 4);
+                    rm_upd_ext_row!(b5, 5);
+                    rm_upd_ext_row!(b7, 9);
+                    rm_upd_ext_row!(b8, 7);
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                let (b0, b1) = load_row_pair!(bases, "256");
-                let (b2, b3) = load_row_pair!(bases, "272");
-                let (b4, b5) = load_row_pair!(bases, "288");
-                let (b7, b8) = load_row_pair!(bases, "312");
-                macro_rules! rm_upd_ext_row {
-                    ($row:expr, $a:expr) => {{
-                        unsafe {
-                            let r = *dst.add($a) as usize;
-                            let row = std::slice::from_raw_parts_mut(
-                                $row as *mut u16, FLAT_RM_ROW,
-                            );
-                            flat_rm_cdf_add::<false>(row, r + 1);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    unsafe {
+                        for a in 0..11usize {
+                            if a == 6 {
+                                *dst.add(a) = 0;
+                            } else {
+                                let pred = *preds8.add(a) as usize;
+                                *dst.add(a) =
+                                    ((byte as usize + 256 - pred) & 255) as u8;
+                            }
                         }
-                    }};
-                }
-                rm_upd_ext_row!(b0, 0);
-                rm_upd_ext_row!(b1, 1);
-                rm_upd_ext_row!(b2, 2);
-                rm_upd_ext_row!(b3, 3);
-                rm_upd_ext_row!(b4, 4);
-                rm_upd_ext_row!(b5, 5);
-                rm_upd_ext_row!(b7, 9);
-                rm_upd_ext_row!(b8, 7);
+                    }
+                    let (b0, b1) = load_row_pair!(bases, "256");
+                    let (b2, b3) = load_row_pair!(bases, "272");
+                    let (b4, b5) = load_row_pair!(bases, "288");
+                    let (b7, b8) = load_row_pair!(bases, "312");
+                    macro_rules! rm_upd_ext_row {
+                        ($row:expr, $a:expr) => {{
+                            unsafe {
+                                let r = *dst.add($a) as usize;
+                                let row = std::slice::from_raw_parts_mut(
+                                    $row as *mut u16, FLAT_RM_ROW,
+                                );
+                                flat_rm_cdf_add::<false>(row, r + 1);
+                            }
+                        }};
+                    }
+                    rm_upd_ext_row!(b0, 0);
+                    rm_upd_ext_row!(b1, 1);
+                    rm_upd_ext_row!(b2, 2);
+                    rm_upd_ext_row!(b3, 3);
+                    rm_upd_ext_row!(b4, 4);
+                    rm_upd_ext_row!(b5, 5);
+                    rm_upd_ext_row!(b7, 9);
+                    rm_upd_ext_row!(b8, 7);
                 }
             } else {
-                for a in 0..upd_maps {
+                #[cfg(target_arch = "x86_64")]
+                let use_avx_plain = !SMALL && self.avx2;
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx_plain = false;
+                if use_avx_plain {
+                    #[cfg(target_arch = "x86_64")]
                     unsafe {
-                        let pred = *preds8.add(a) as usize;
-                        let r = (byte as usize + 256 - pred) & 255;
-                        if do_update {
-                            let row_ptr = *bases.add(32 + a) as *mut u16;
-                            let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
-                            flat_rm_cdf_add::<SMALL>(row, r + 1);
+                        crate::x86simd::rm_cdf_update_large_plain_avx2(
+                            bases.add(32),
+                            preds8,
+                            byte,
+                            dst,
+                        );
+                    }
+                } else {
+                    for a in 0..upd_maps {
+                        unsafe {
+                            let pred = *preds8.add(a) as usize;
+                            let r = (byte as usize + 256 - pred) & 255;
+                            if do_update {
+                                let row_ptr = *bases.add(32 + a) as *mut u16;
+                                let row = std::slice::from_raw_parts_mut(row_ptr, FLAT_RM_ROW);
+                                flat_rm_cdf_add::<SMALL>(row, r + 1);
+                            }
+                            *dst.add(a) =
+                                flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                         }
-                        *dst.add(a) =
-                            flat_s(byte_i - pred as i32).unsigned_abs().min(255) as u8;
                     }
                 }
             }
