@@ -493,6 +493,20 @@ static FLAT_RES_BIN_GREEN: [u8; 512] = flat_res_bin_lut(false);
 
 const TILE14_MAXF: usize = 36;
 const TILE14_STRIDE: usize = 32;
+/// Internal feature-staging layout per 32-sample tile column:
+/// red rows use 32-byte strides (two rows per cache line), green rows use
+/// 32-byte strides, and blue rows use 64-byte strides (one row per cache
+/// line, enough for the 35-feature vector tail). All row offsets are
+/// power-of-two shifts and each 4096-byte tile block is 64-byte aligned.
+const TILE14_ROW_RED_STRIDE: usize = 32;
+const TILE14_ROW_GREEN_STRIDE: usize = 32;
+const TILE14_ROW_BLUE_STRIDE: usize = 64;
+const TILE14_GREEN_FEAT_OFF: usize = TILE14_STRIDE * TILE14_ROW_RED_STRIDE;
+const TILE14_BLUE_FEAT_OFF: usize = TILE14_GREEN_FEAT_OFF + TILE14_STRIDE * TILE14_ROW_GREEN_STRIDE;
+const TILE14_TILE_FEAT_BYTES: usize = TILE14_BLUE_FEAT_OFF + TILE14_STRIDE * TILE14_ROW_BLUE_STRIDE;
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Tile14TileFeat([i8; TILE14_TILE_FEAT_BYTES]);
 const TILE14_CLAMP: i32 = 8192;
 const TILE14_F0_V15: [u8; 18] = [
     0, 1, 2, 3, 4, 8, 9, 13, 14, 15, 16, 18, 19, 20, 17, 21, 22, 23,
@@ -523,15 +537,14 @@ const TILE14_CHOL_OFF: [usize; 35] = [
 /// Transpose four contiguous feature rows into the 4-sample interleaved
 /// flush block layout `[feature][sample]` for one group of 36 features.
 #[inline(always)]
-unsafe fn tile14_store_feat_group(dst: *mut i8, rows: *const i8) {
-    const R: usize = TILE14_B_LEN;
+unsafe fn tile14_store_feat_group(dst: *mut i8, rows: *const i8, row_stride: usize) {
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
         let r0 = rows;
-        let r1 = rows.add(R);
-        let r2 = rows.add(2 * R);
-        let r3 = rows.add(3 * R);
+        let r1 = rows.add(row_stride);
+        let r2 = rows.add(2 * row_stride);
+        let r3 = rows.add(3 * row_stride);
         for off in [0usize, 16] {
             let a = vld1q_s8(r0.add(off));
             let b = vld1q_s8(r1.add(off));
@@ -552,9 +565,9 @@ unsafe fn tile14_store_feat_group(dst: *mut i8, rows: *const i8) {
     {
         use core::arch::x86_64::*;
         let r0 = rows;
-        let r1 = rows.add(R);
-        let r2 = rows.add(2 * R);
-        let r3 = rows.add(3 * R);
+        let r1 = rows.add(row_stride);
+        let r2 = rows.add(2 * row_stride);
+        let r3 = rows.add(3 * row_stride);
         for off in [0usize, 16] {
             let a = _mm_loadu_si128(r0.add(off) as *const __m128i);
             let b = _mm_loadu_si128(r1.add(off) as *const __m128i);
@@ -580,7 +593,7 @@ unsafe fn tile14_store_feat_group(dst: *mut i8, rows: *const i8) {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for q in 0..4usize {
-            let src = rows.add(q * R);
+            let src = rows.add(q * row_stride);
             for j in 0..TILE14_B_LEN {
                 *dst.add(j * 4 + q) = *src.add(j);
             }
@@ -4493,7 +4506,7 @@ pub struct Model<
     // Contiguous per-sample feature rows. Prediction reads a sample row
     // directly; row flush transposes four rows into the interleaved Gram
     // kernel layout in a small reusable workspace.
-    tile14_feat_scratch: Vec<i8>,
+    tile14_feat_scratch: Vec<Tile14TileFeat>,
     tile14_t_buf: Vec<i8>,
     tile14_row_cnt: Vec<u8>,
     flat_ct: Option<Vec<Compact16>>,
@@ -5171,7 +5184,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         self.tile14_track_nz = false;
         // Keep 64 bytes of tail padding for the final 16-byte feature chunk load.
         self.tile14_feat_scratch =
-            vec![0i8; slots * TILE14_STRIDE * TILE14_B_LEN + 64];
+            vec![Tile14TileFeat([0i8; TILE14_TILE_FEAT_BYTES]); cols];
         self.tile14_t_buf = vec![0i8; slots * TILE14_STRIDE];
         self.tile14_row_cnt = vec![0u8; slots];
         let maps = if self.use_ext { 11usize } else { 8usize };
@@ -5735,7 +5748,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let nz_rows_ptr = self.tile14_nz_rows.as_mut_ptr();
             let tot_a_base = self.tile14_tot_a.as_mut_ptr() as *mut i32;
             let tot_b_base = self.tile14_tot_b.as_mut_ptr() as *mut i32;
-            let scratch_base = self.tile14_feat_scratch.as_ptr();
+            let scratch_base = self.tile14_feat_scratch.as_ptr() as *const i8;
             let t_base = self.tile14_t_buf.as_ptr();
             let row_cnt_ptr = self.tile14_row_cnt.as_mut_ptr();
             let ring_nz_ptr = self.tile14_ring_nz.as_mut_ptr();
@@ -5756,12 +5769,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 ($slot:expr, $ci:expr, $cnt:expr, $row_a:expr, $row_b:expr, $ts:expr, $tot_a:expr, $tot_b:expr, $vw:expr) => {{
                     let cnt_u = $cnt as usize;
                     let ng = (cnt_u + 3) >> 2;
-                    let rows_base = scratch_base.add($slot * TILE14_STRIDE * TILE14_B_LEN);
+                    let tile_base = scratch_base.add(($slot / 3) * TILE14_TILE_FEAT_BYTES);
+                    let (row_stride, rows_base) = match $ci {
+                        0 => (TILE14_ROW_RED_STRIDE, tile_base),
+                        1 => (TILE14_ROW_GREEN_STRIDE, tile_base.add(TILE14_GREEN_FEAT_OFF)),
+                        _ => (TILE14_ROW_BLUE_STRIDE, tile_base.add(TILE14_BLUE_FEAT_OFF)),
+                    };
                     let mut g = 0usize;
                     while g < ng {
                         tile14_store_feat_group(
                             feat_work.as_mut_ptr().add(g * (TILE14_B_LEN * 4)),
-                            rows_base.add(g * 4 * TILE14_B_LEN),
+                            rows_base.add(g * 4 * row_stride),
+                            row_stride,
                         );
                         g += 1;
                     }
@@ -7971,13 +7990,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 _ => 26,
             };
             let mut nfe = nf;
-            let (fp, feat_ptr) = unsafe {
-                let cnt = *self.tile14_row_cnt.get_unchecked(slot) as usize;
-                let scratch = self.tile14_feat_scratch
-                    .as_mut_ptr()
-                    .add((slot * TILE14_STRIDE + cnt) * TILE14_B_LEN);
-                (scratch, scratch as *const i8)
+            let cnt = unsafe { *self.tile14_row_cnt.get_unchecked(slot) as usize };
+            let feat_base = unsafe {
+                self.tile14_feat_scratch.as_mut_ptr().add(tx) as *mut i8
             };
+            let fp = unsafe {
+                match ch_t {
+                    0 => feat_base.add(cnt * TILE14_ROW_RED_STRIDE),
+                    1 => feat_base.add(TILE14_GREEN_FEAT_OFF + cnt * TILE14_ROW_GREEN_STRIDE),
+                    _ => feat_base.add(TILE14_BLUE_FEAT_OFF + cnt * TILE14_ROW_BLUE_STRIDE),
+                }
+            };
+            let feat_ptr = fp as *const i8;
             if c < 3 {
             if SMALL {
                 unsafe {
@@ -8044,7 +8068,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             { let v = (flat_s(l32 - 2 * ll32 + lll as i32)); *fp.add(18) = v as i8; }
                             { let v = (flat_s(u32 - 2 * (uu as i32) + uuu as i32)); *fp.add(19) = v as i8; }
                             if RGB3 && C == 1 {
-                                let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                let red_row = feat_base.add(cnt * TILE14_ROW_RED_STRIDE) as *const i8;
                                 *fp.add(20) = *red_row.add(17);
                             } else {
                                 let sc = self.src_cache;
@@ -8067,8 +8091,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                         _ => {
                             if RGB3 && C == 2 {
-                                let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
-                                let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                let red_row = feat_base.add(cnt * TILE14_ROW_RED_STRIDE) as *const i8;
+                                let green_row = feat_base.add(TILE14_GREEN_FEAT_OFF + cnt * TILE14_ROW_GREEN_STRIDE) as *const i8;
                                 *fp.add(11) =
                                     flat_s(l32 - 2 * (ll as i32) + lll as i32) as i8;
                                 *fp.add(14) =
@@ -8207,7 +8231,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         1 => {
                             macro_rules! green_fast {
                                 () => {{
-                                    let red_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                    let red_row = feat_base.add(cnt * TILE14_ROW_RED_STRIDE) as *const i8;
                                     let g10 = flat_s(pc_cur as i32 - pc_left as i32);
                                     let (g12, g13, g22) = if RGB3 && self._flat_pred_pad[0] == 0 {
                                         (
@@ -8262,8 +8286,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             if C == 2 {
                                 macro_rules! blue_fast {
                                     () => {{
-                                        let red_row = feat_ptr.sub(2 * TILE14_STRIDE * TILE14_B_LEN);
-                                        let green_row = feat_ptr.sub(TILE14_STRIDE * TILE14_B_LEN);
+                                        let red_row = feat_base.add(cnt * TILE14_ROW_RED_STRIDE) as *const i8;
+                                        let green_row = feat_base.add(TILE14_GREEN_FEAT_OFF + cnt * TILE14_ROW_GREEN_STRIDE) as *const i8;
                                         // Precompute bytes reused across several blue features so
                                         // feature-row stores cannot force repeated alias loads.
                                         let r10 = *red_row.add(10);
