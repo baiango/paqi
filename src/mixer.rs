@@ -3054,35 +3054,24 @@ impl Mixer {
         unsafe {
             use std::arch::aarch64::*;
             let xp = inputs.as_ptr();
-            let mut alo = vdupq_n_s64(0);
-            let mut ahi = vdupq_n_s64(0);
-            let mut blo = vdupq_n_s64(0);
-            let mut bhi = vdupq_n_s64(0);
-            let mut clo = vdupq_n_s64(0);
-            let mut chi = vdupq_n_s64(0);
-            macro_rules! dot_step {
-                ($i:expr, $j:expr) => {{
-                    let x = vld1q_s32(xp.add($i));
-                    let xlo = vget_low_s32(x);
-                    let wa = pa[$j];
-                    let wb = vld1q_s32(pb.add($i));
-                    let wc = vld1q_s32(pc.add($i));
-                    alo = vmlal_s32(alo, vget_low_s32(wa), xlo);
-                    ahi = vmlal_high_s32(ahi, wa, x);
-                    blo = vmlal_s32(blo, vget_low_s32(wb), xlo);
-                    bhi = vmlal_high_s32(bhi, wb, x);
-                    clo = vmlal_s32(clo, vget_low_s32(wc), xlo);
-                    chi = vmlal_high_s32(chi, wc, x);
-                }};
-            }
-            dot_step!(0, 0);
-            dot_step!(4, 1);
-            dot_step!(8, 2);
-            dot_step!(12, 3);
-            dot_step!(16, 4);
-            let da = vaddq_s64(alo, ahi);
-            let db = vaddq_s64(blo, bhi);
-            let dc = vaddq_s64(clo, chi);
+            let x0 = vld1q_s32(xp);
+            let x1 = vld1q_s32(xp.add(4));
+            let x2 = vld1q_s32(xp.add(8));
+            let x3 = vld1q_s32(xp.add(12));
+            let x4 = vld1q_s32(xp.add(16));
+            let b0 = vld1q_s32(pb);
+            let b1 = vld1q_s32(pb.add(4));
+            let b2 = vld1q_s32(pb.add(8));
+            let b3 = vld1q_s32(pb.add(12));
+            let b4 = vld1q_s32(pb.add(16));
+            let c0 = vld1q_s32(pc);
+            let c1 = vld1q_s32(pc.add(4));
+            let c2 = vld1q_s32(pc.add(8));
+            let c3 = vld1q_s32(pc.add(12));
+            let c4 = vld1q_s32(pc.add(16));
+            let da = gate_dot5(x0, x1, x2, x3, x4, pa[0], pa[1], pa[2], pa[3], pa[4]);
+            let db = gate_dot5(x0, x1, x2, x3, x4, b0, b1, b2, b3, b4);
+            let dc = gate_dot5(x0, x1, x2, x3, x4, c0, c1, c2, c3, c4);
             let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
             let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
             let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
