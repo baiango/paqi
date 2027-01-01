@@ -344,21 +344,83 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
             }
             let rem = NF - b;
             let mut col = 0usize;
+            // Four 4-column chunks share the two row broadcasts per group.
+            while col + 16 <= rem {
+                let j = b + col;
+                let mut aa0 = _mm256_setzero_si256();
+                let mut aa1 = _mm256_setzero_si256();
+                let mut aa2 = _mm256_setzero_si256();
+                let mut aa3 = _mm256_setzero_si256();
+                let mut ab0 = _mm256_setzero_si256();
+                let mut ab1 = _mm256_setzero_si256();
+                let mut ab2 = _mm256_setzero_si256();
+                let mut ab3 = _mm256_setzero_si256();
+                let mut g = 0usize;
+                while g < ng {
+                    let bg = feats.add(g * BLOCK);
+                    let fa = bcast_feat4(bg.add(a * 4));
+                    let fb = bcast_feat4(bg.add(b * 4));
+                    let x0 = load_feat16(bg.add(j * 4));
+                    aa0 = _mm256_add_epi32(aa0, _mm256_madd_epi16(fa, x0));
+                    ab0 = _mm256_add_epi32(ab0, _mm256_madd_epi16(fb, x0));
+                    let x1 = load_feat16(bg.add((j + 4) * 4));
+                    aa1 = _mm256_add_epi32(aa1, _mm256_madd_epi16(fa, x1));
+                    ab1 = _mm256_add_epi32(ab1, _mm256_madd_epi16(fb, x1));
+                    let x2 = load_feat16(bg.add((j + 8) * 4));
+                    aa2 = _mm256_add_epi32(aa2, _mm256_madd_epi16(fa, x2));
+                    ab2 = _mm256_add_epi32(ab2, _mm256_madd_epi16(fb, x2));
+                    let x3 = load_feat16(bg.add((j + 12) * 4));
+                    aa3 = _mm256_add_epi32(aa3, _mm256_madd_epi16(fa, x3));
+                    ab3 = _mm256_add_epi32(ab3, _mm256_madd_epi16(fb, x3));
+                    g += 1;
+                }
+                commit4(aa0, row_a.add(off_a + 4 + col), tot_a.add(off_a + 4 + col), vw);
+                commit4(ab0, row_a.add(off_b + col), tot_a.add(off_b + col), vw);
+                commit4(aa1, row_a.add(off_a + 8 + col), tot_a.add(off_a + 8 + col), vw);
+                commit4(ab1, row_a.add(off_b + 4 + col), tot_a.add(off_b + 4 + col), vw);
+                commit4(aa2, row_a.add(off_a + 12 + col), tot_a.add(off_a + 12 + col), vw);
+                commit4(ab2, row_a.add(off_b + 8 + col), tot_a.add(off_b + 8 + col), vw);
+                commit4(aa3, row_a.add(off_a + 16 + col), tot_a.add(off_a + 16 + col), vw);
+                commit4(ab3, row_a.add(off_b + 12 + col), tot_a.add(off_b + 12 + col), vw);
+                col += 16;
+            }
+            while col + 8 <= rem {
+                let j = b + col;
+                let mut aa0 = _mm256_setzero_si256();
+                let mut aa1 = _mm256_setzero_si256();
+                let mut ab0 = _mm256_setzero_si256();
+                let mut ab1 = _mm256_setzero_si256();
+                let mut g = 0usize;
+                while g < ng {
+                    let bg = feats.add(g * BLOCK);
+                    let fa = bcast_feat4(bg.add(a * 4));
+                    let fb = bcast_feat4(bg.add(b * 4));
+                    let x0 = load_feat16(bg.add(j * 4));
+                    aa0 = _mm256_add_epi32(aa0, _mm256_madd_epi16(fa, x0));
+                    ab0 = _mm256_add_epi32(ab0, _mm256_madd_epi16(fb, x0));
+                    let x1 = load_feat16(bg.add((j + 4) * 4));
+                    aa1 = _mm256_add_epi32(aa1, _mm256_madd_epi16(fa, x1));
+                    ab1 = _mm256_add_epi32(ab1, _mm256_madd_epi16(fb, x1));
+                    g += 1;
+                }
+                commit4(aa0, row_a.add(off_a + 4 + col), tot_a.add(off_a + 4 + col), vw);
+                commit4(ab0, row_a.add(off_b + col), tot_a.add(off_b + col), vw);
+                commit4(aa1, row_a.add(off_a + 8 + col), tot_a.add(off_a + 8 + col), vw);
+                commit4(ab1, row_a.add(off_b + 4 + col), tot_a.add(off_b + 4 + col), vw);
+                col += 8;
+            }
             while col + 4 <= rem {
                 let j = b + col;
                 let mut acc_a = _mm256_setzero_si256();
                 let mut acc_b = _mm256_setzero_si256();
                 let mut g = 0usize;
                 while g < ng {
-                    let base_g = feats.add(g * BLOCK);
-                    let base = base_g.add(j * 4);
-                    let fa = bcast_feat4(base_g.add(a * 4));
-                    let fb = bcast_feat4(base_g.add(b * 4));
-                    let x = load_feat16(base);
-                    let p = _mm256_madd_epi16(fa, x);
-                    acc_a = _mm256_add_epi32(acc_a, p);
-                    let q = _mm256_madd_epi16(fb, x);
-                    acc_b = _mm256_add_epi32(acc_b, q);
+                    let bg = feats.add(g * BLOCK);
+                    let fa = bcast_feat4(bg.add(a * 4));
+                    let fb = bcast_feat4(bg.add(b * 4));
+                    let x = load_feat16(bg.add(j * 4));
+                    acc_a = _mm256_add_epi32(acc_a, _mm256_madd_epi16(fa, x));
+                    acc_b = _mm256_add_epi32(acc_b, _mm256_madd_epi16(fb, x));
                     g += 1;
                 }
                 commit4(acc_a, row_a.add(off_a + 4 + col), tot_a.add(off_a + 4 + col), vw);
@@ -372,15 +434,12 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
                 let mut acc_b = _mm256_setzero_si256();
                 let mut g = 0usize;
                 while g < ng {
-                    let base_g = feats.add(g * BLOCK);
-                    let base = base_g.add(j * 4);
-                    let fa = bcast_feat4(base_g.add(a * 4));
-                    let fb = bcast_feat4(base_g.add(b * 4));
-                    let x = load_feat16(base);
-                    let p = _mm256_madd_epi16(fa, x);
-                    acc_a = _mm256_add_epi32(acc_a, p);
-                    let q = _mm256_madd_epi16(fb, x);
-                    acc_b = _mm256_add_epi32(acc_b, q);
+                    let bg = feats.add(g * BLOCK);
+                    let fa = bcast_feat4(bg.add(a * 4));
+                    let fb = bcast_feat4(bg.add(b * 4));
+                    let x = load_feat16(bg.add(j * 4));
+                    acc_a = _mm256_add_epi32(acc_a, _mm256_madd_epi16(fa, x));
+                    acc_b = _mm256_add_epi32(acc_b, _mm256_madd_epi16(fb, x));
                     g += 1;
                 }
                 commit_partial(
@@ -401,21 +460,60 @@ pub(crate) unsafe fn tile14_flush<const NF: usize>(
         }};
     }
 
-    // Target vector b = sum_g feats[:, q] * t[q].
-    let mut j = 0usize;
-    while j < NF {
-        let valid = (NF - j).min(4);
-        let mut acc = _mm256_setzero_si256();
-        let mut g = 0usize;
-        while g < ng {
-            let t = bcast_feat4(ts.add(g * 4));
-            let x = load_feat16(feats.add(g * BLOCK + j * 4));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(t, x));
-            g += 1;
+    // Target vector b = sum_g feats[:, q] * t[q]. Keep one accumulator per
+    // 4-column chunk so the timestamp broadcast is shared across the row.
+    let mut b0 = _mm256_setzero_si256();
+    let mut b1 = _mm256_setzero_si256();
+    let mut b2 = _mm256_setzero_si256();
+    let mut b3 = _mm256_setzero_si256();
+    let mut b4 = _mm256_setzero_si256();
+    let mut b5 = _mm256_setzero_si256();
+    let mut b6 = _mm256_setzero_si256();
+    let mut b7 = _mm256_setzero_si256();
+    let mut b8 = _mm256_setzero_si256();
+    let mut g = 0usize;
+    while g < ng {
+        let t = bcast_feat4(ts.add(g * 4));
+        let bg = feats.add(g * BLOCK);
+        macro_rules! target_add {
+            ($j:literal, $acc:ident) => {{
+                if $j < NF {
+                    let x = load_feat16(bg.add($j * 4));
+                    $acc = _mm256_add_epi32($acc, _mm256_madd_epi16(t, x));
+                }
+            }};
         }
-        commit_partial(acc, row_b.add(j), tot_b.add(j), valid, vw);
-        j += 4;
+        target_add!(0, b0);
+        target_add!(4, b1);
+        target_add!(8, b2);
+        target_add!(12, b3);
+        target_add!(16, b4);
+        target_add!(20, b5);
+        target_add!(24, b6);
+        target_add!(28, b7);
+        target_add!(32, b8);
+        g += 1;
     }
+    macro_rules! target_commit {
+        ($j:literal, $acc:expr) => {{
+            if $j < NF {
+                if NF - $j >= 4 {
+                    commit4($acc, row_b.add($j), tot_b.add($j), vw);
+                } else {
+                    commit_partial($acc, row_b.add($j), tot_b.add($j), NF - $j, vw);
+                }
+            }
+        }};
+    }
+    target_commit!(0, b0);
+    target_commit!(4, b1);
+    target_commit!(8, b2);
+    target_commit!(12, b3);
+    target_commit!(16, b4);
+    target_commit!(20, b5);
+    target_commit!(24, b6);
+    target_commit!(28, b7);
+    target_commit!(32, b8);
 
     let mut base = 0usize;
     while base < 32 {
