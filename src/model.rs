@@ -9382,7 +9382,17 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     mix_salt_first!(2, 0x1111_0003, l)
                 };
-                let pdh_idx = if !RGB3 { pdh & 0xff } else { pdh & 0xfe };
+                let pdh_idx = if !RGB3 {
+                    pdh & 0xff
+                } else {
+                    let q = (pdh & 0xff) as u8 as i8 as i32;
+                    let r = if q >= 0 {
+                        ((q + 1) >> 1) << 1
+                    } else {
+                        -((((-q) + 1) >> 1) << 1)
+                    };
+                    (r.clamp(-128, 126) as u32) & 0xff
+                };
                 let pdh_mix = unsafe {
                     *self.mix_table_ptrs[MIX_TBL_PDH_1234].add(pdh_idx as usize)
                 };
@@ -9398,7 +9408,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 let pdur_idx = if c == 2 {
                     let q = (pdur & 0xff) as u8 as i8 as i32;
-                    let q = if q < 0 { -(((-q) + 1) >> 1) } else { (q + 1) >> 1 };
+                    let q = if RGB3 {
+                        q >> 1
+                    } else if q < 0 {
+                        -(((-q) + 1) >> 1)
+                    } else {
+                        (q + 1) >> 1
+                    };
                     (q as u32) & 0xff
                 } else {
                     pdur & 0xff
@@ -9408,11 +9424,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 h7 = mix2(h7_ur, pdur_mix);
             }
-            h5 = mix_salt_first!(
-                4,
-                0x1000_005F,
-                ((((gl + 1) >> 1) << 7) | ((bgl + 1) >> 1)) as u32,
-            );
+            let h5k: u32 = if c == 2 {
+                (((gl + 2) >> 2) << 6) | ((bgl + 2) >> 2)
+            } else {
+                (((gl + 1) >> 1) << 7) | ((bgl + 1) >> 1)
+            };
+            h5 = mix_salt_first!(4, 0x1000_005F, h5k);
             if c == 0 {
                 // Quantised source-domain colour neighbourhoods of the up
                 // and left samples use h4 and h7 respectively; h8 carries
