@@ -1384,8 +1384,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// difference layouts fall back to plain green-base Diff, while dense
 /// low-mean-red small RGB natural images with moderate blue activity and low
 /// spread use the hybrid red-base layout, dense low-blue-activity small RGB
-/// natural images use the flipped blue-base layout, and dense green-rich
-/// small RGB natural images with moderate spread use the hybrid layout. RGBA
+/// natural images use the flipped blue-base layout, dense green-rich small RGB
+/// natural images with moderate spread use the hybrid layout, and sparse-tone
+/// small RGB images with low level occupancy keep raw channel order. RGBA
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
 /// including dense low-mean-red and low-blue natural gates and low-energy
@@ -2231,6 +2232,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         return ColorMode::DiffRCenter;
     }
     if total_samples < SMALL_PROFILE_MAX {
+        let sparse_tone_raw = max_occupancy <= 0.45;
         if let Some(mode) = detailed_gate(false) {
             // Limit the small-profile tonal-clipping fallback to the
             // activity-gated blue-base/hybrid layouts; the zero-residual
@@ -2240,6 +2242,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && matches!(mode, ColorMode::DiffRHybrid | ColorMode::DiffRB)
                 && dir_r_dy_mean < 1.6
             {
+                if sparse_tone_raw {
+                    return ColorMode::RawBGR;
+                }
                 return ColorMode::Diff;
             }
             // Dense low-mean-red small RGB natural images with moderate blue
@@ -2272,6 +2277,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && base_spread <= 0.76
             {
                 return ColorMode::DiffRHybrid;
+            }
+            if mode == ColorMode::Diff && sparse_tone_raw {
+                return ColorMode::RawBGR;
             }
             return mode;
         }
