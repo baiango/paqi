@@ -3434,10 +3434,14 @@ impl Mixer {
             let target = bit as i32 * 4096;
             let ca = vdupq_n_s32(target - pra);
             let cb = vdupq_n_s32(target - prb);
-            vst1q_s32(pa, vsraq_n_s32::<11>(wa0, vmulq_s32(ca, x0)));
-            vst1q_s32(pb, vsraq_n_s32::<11>(wb0, vmulq_s32(cb, x0)));
-            vst1q_s32(pa.add(4), vsraq_n_s32::<11>(wa1, vmulq_s32(ca, x1)));
-            vst1q_s32(pb.add(4), vsraq_n_s32::<11>(wb1, vmulq_s32(cb, x1)));
+            let na0 = vsraq_n_s32::<11>(wa0, vmulq_s32(ca, x0));
+            let na1 = vsraq_n_s32::<11>(wa1, vmulq_s32(ca, x1));
+            let nb0 = vsraq_n_s32::<11>(wb0, vmulq_s32(cb, x0));
+            let nb1 = vsraq_n_s32::<11>(wb1, vmulq_s32(cb, x1));
+            vst1q_s32(pa, na0);
+            vst1q_s32(pa.add(4), na1);
+            vst1q_s32(pb, nb0);
+            vst1q_s32(pb.add(4), nb1);
             (pra, prb)
         }
         #[cfg(not(target_arch = "aarch64"))]
