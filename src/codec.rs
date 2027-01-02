@@ -5846,6 +5846,143 @@ fn region_phase_partial(
 }
 
 #[cfg(feature = "encoder")]
+fn choose_region_phase_rgba_phases(
+    img: &ImageData,
+    alpha_mask: u32,
+    rgb_counts: &[u32; 256],
+    alpha_counts: &[u32; 256],
+    phases: &[usize],
+) -> Option<RegionSelection> {
+    let mut base_sel = None;
+    let mut best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> = None;
+    let mut full_winner: Option<RegionSelection> = None;
+    let mut full_base_score = None;
+    let mut full_modes_by_phase: Vec<(usize, Vec<u8>)> = Vec::new();
+    for &phase in phases {
+        let ox = phase & 15;
+        let oy = (phase >> 4) & 15;
+        let (full_modes, full_res) =
+            region_phase_full_modes(img, ox, oy, alpha_mask);
+        full_modes_by_phase.push((phase, full_modes));
+        if let Some((score, modes, map)) = full_res {
+            let sel = RegionSelection {
+                phase: (ox, oy),
+                modes,
+                map,
+            };
+            if phase == 0 {
+                full_base_score = Some(score);
+                base_sel = Some(sel);
+            } else {
+                let replace = match best_nonzero {
+                    None => true,
+                    Some((bs, bp, _, _)) => {
+                        score > bs || (score == bs && phase < bp)
+                    }
+                };
+                if replace {
+                    best_nonzero = Some((score, phase, sel.modes, sel.map));
+                }
+            }
+        }
+    }
+    if let Some(sel) = base_sel.take() {
+        full_winner = Some(sel);
+    }
+    if let Some((score, phase, modes, map)) = best_nonzero {
+        let wins = match full_base_score {
+            Some(base) => {
+                score
+                    > base.saturating_add(region_phase_switch_margin(alpha_mask))
+            }
+            None => true,
+        };
+        if wins {
+            full_winner = Some(RegionSelection {
+                phase: (phase & 15, (phase >> 4) & 15),
+                modes,
+                map,
+            });
+        }
+    }
+    if let Some(sel) = full_winner {
+        let phase = sel.phase;
+        let idx = (phase.0 | (phase.1 << 4)) as usize;
+        let selected = sel.modes.iter().filter(|&&m| m != 0).count() as u64;
+        let evidence_rgb = rgb_counts[idx] as u64 > selected.saturating_add(16);
+        let evidence_alpha = alpha_mask == 0x1e
+            && alpha_counts[idx] as u64 > selected.saturating_add(16);
+        if evidence_rgb || evidence_alpha {
+            if let Some((_score, modes, map)) = region_phase_partial(
+                img,
+                phase.0,
+                phase.1,
+                alpha_mask,
+                &sel.modes,
+            ) {
+                return Some(RegionSelection { phase, modes, map });
+            }
+        }
+        return Some(sel);
+    }
+    let mut partial_base_score = None;
+    let mut partial_base_sel = None;
+    let mut partial_best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> =
+        None;
+    for (phase, base_modes) in &full_modes_by_phase {
+        let phase = *phase;
+        let ox = phase & 15;
+        let oy = (phase >> 4) & 15;
+        if let Some((score, modes, map)) =
+            region_phase_partial(img, ox, oy, alpha_mask, base_modes)
+        {
+            if phase == 0 {
+                partial_base_score = Some(score);
+                partial_base_sel = Some(RegionSelection {
+                    phase: (0, 0),
+                    modes,
+                    map,
+                });
+            } else {
+                let replace = match partial_best_nonzero {
+                    None => true,
+                    Some((bs, bp, _, _)) => {
+                        score > bs || (score == bs && phase < bp)
+                    }
+                };
+                if replace {
+                    partial_best_nonzero = Some((score, phase, modes, map));
+                }
+            }
+        }
+    }
+    if let Some((score, phase, modes, map)) = partial_best_nonzero {
+        let wins = match partial_base_score {
+            Some(base) => {
+                score
+                    > base.saturating_add(region_phase_switch_margin(alpha_mask))
+            }
+            None => true,
+        };
+        if wins {
+            return Some(RegionSelection {
+                phase: (phase & 15, (phase >> 4) & 15),
+                modes,
+                map,
+            });
+        }
+    }
+    if let Some(sel) = partial_base_sel {
+        return Some(sel);
+    }
+    let alpha_cap = region_alpha_cap(img, alpha_mask);
+    if region_rgba_channel_precheck(img, alpha_mask, alpha_cap) {
+        return choose_region_phase_channels(img, alpha_mask, alpha_cap);
+    }
+    return None;
+}
+
+#[cfg(feature = "encoder")]
 fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelection> {
     if (img.channels != 3 && img.channels != 4) || img.bits != 8 {
         return None;
@@ -5937,133 +6074,52 @@ fn choose_region_phase(img: &ImageData, alpha_mask: u32) -> Option<RegionSelecti
         }
     }
     if is_rgba {
-        let mut base_sel = None;
-        let mut best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> = None;
-        let mut full_winner: Option<RegionSelection> = None;
-        let mut full_base_score = None;
-        let mut full_modes_by_phase: Vec<(usize, Vec<u8>)> = Vec::new();
-        for &phase in &phases {
-            let ox = phase & 15;
-            let oy = (phase >> 4) & 15;
-            let (full_modes, full_res) =
-                region_phase_full_modes(img, ox, oy, alpha_mask);
-            full_modes_by_phase.push((phase, full_modes));
-            if let Some((score, modes, map)) = full_res {
-                let sel = RegionSelection {
-                    phase: (ox, oy),
-                    modes,
-                    map,
-                };
-                if phase == 0 {
-                    full_base_score = Some(score);
-                    base_sel = Some(sel);
-                } else {
-                    let replace = match best_nonzero {
-                        None => true,
-                        Some((bs, bp, _, _)) => {
-                            score > bs || (score == bs && phase < bp)
-                        }
-                    };
-                    if replace {
-                        best_nonzero = Some((score, phase, sel.modes, sel.map));
-                    }
+        let mut selection = choose_region_phase_rgba_phases(
+            img,
+            alpha_mask,
+            &rgb_counts,
+            &alpha_counts,
+            &phases,
+        );
+        // Opaque partial masks can repeat at an offset phase where no full
+        // RGB tile matches; extend the candidate phases only after the
+        // baseline selection actually uses partial modes.
+        if alpha_mask == 1
+            && selection.as_ref().map_or(false, |s| {
+                s.modes.iter().any(|&m| m >= 3)
+            })
+        {
+            let channel_counts =
+                count_region_copy_phases_rgba_channels(img, alpha_mask);
+            let mut channel_ranked: Vec<(u32, usize)> = (1..256usize)
+                .map(|p| {
+                    (
+                        channel_counts[0][p]
+                            + channel_counts[1][p]
+                            + channel_counts[2][p],
+                        p,
+                    )
+                })
+                .filter(|&(c, _)| c >= 67)
+                .collect();
+            channel_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut expanded = phases.clone();
+            for &(_, phase) in channel_ranked.iter().take(4) {
+                if !expanded.contains(&phase) {
+                    expanded.push(phase);
                 }
             }
-        }
-        if let Some(sel) = base_sel.take() {
-            full_winner = Some(sel);
-        }
-        if let Some((score, phase, modes, map)) = best_nonzero {
-            let wins = match full_base_score {
-                Some(base) => {
-                    score
-                        > base.saturating_add(region_phase_switch_margin(alpha_mask))
-                }
-                None => true,
-            };
-            if wins {
-                full_winner = Some(RegionSelection {
-                    phase: (phase & 15, (phase >> 4) & 15),
-                    modes,
-                    map,
-                });
-            }
-        }
-        if let Some(sel) = full_winner {
-            let phase = sel.phase;
-            let idx = (phase.0 | (phase.1 << 4)) as usize;
-            let selected = sel.modes.iter().filter(|&&m| m != 0).count() as u64;
-            let evidence_rgb = rgb_counts[idx] as u64 > selected.saturating_add(16);
-            let evidence_alpha = alpha_mask == 0x1e
-                && alpha_counts[idx] as u64 > selected.saturating_add(16);
-            if evidence_rgb || evidence_alpha {
-                if let Some((_score, modes, map)) = region_phase_partial(
+            if expanded.len() != phases.len() {
+                selection = choose_region_phase_rgba_phases(
                     img,
-                    phase.0,
-                    phase.1,
                     alpha_mask,
-                    &sel.modes,
-                ) {
-                    return Some(RegionSelection { phase, modes, map });
-                }
-            }
-            return Some(sel);
-        }
-        let mut partial_base_score = None;
-        let mut partial_base_sel = None;
-        let mut partial_best_nonzero: Option<(u64, usize, Vec<u8>, Vec<u8>)> =
-            None;
-        for (phase, base_modes) in &full_modes_by_phase {
-            let phase = *phase;
-            let ox = phase & 15;
-            let oy = (phase >> 4) & 15;
-            if let Some((score, modes, map)) =
-                region_phase_partial(img, ox, oy, alpha_mask, base_modes)
-            {
-                if phase == 0 {
-                    partial_base_score = Some(score);
-                    partial_base_sel = Some(RegionSelection {
-                        phase: (0, 0),
-                        modes,
-                        map,
-                    });
-                } else {
-                    let replace = match partial_best_nonzero {
-                        None => true,
-                        Some((bs, bp, _, _)) => {
-                            score > bs || (score == bs && phase < bp)
-                        }
-                    };
-                    if replace {
-                        partial_best_nonzero = Some((score, phase, modes, map));
-                    }
-                }
+                    &rgb_counts,
+                    &alpha_counts,
+                    &expanded,
+                );
             }
         }
-        if let Some((score, phase, modes, map)) = partial_best_nonzero {
-            let wins = match partial_base_score {
-                Some(base) => {
-                    score
-                        > base.saturating_add(region_phase_switch_margin(alpha_mask))
-                }
-                None => true,
-            };
-            if wins {
-                return Some(RegionSelection {
-                    phase: (phase & 15, (phase >> 4) & 15),
-                    modes,
-                    map,
-                });
-            }
-        }
-        if let Some(sel) = partial_base_sel {
-            return Some(sel);
-        }
-        let alpha_cap = region_alpha_cap(img, alpha_mask);
-        if region_rgba_channel_precheck(img, alpha_mask, alpha_cap) {
-            return choose_region_phase_channels(img, alpha_mask, alpha_cap);
-        }
-        return None;
+        return selection;
     }
     let mut base_score = None;
     let mut base_sel = None;
@@ -10313,6 +10369,63 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x04 | (0x07 << 4));
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_opaque_mixed_panel_phase_selection_roundtrips() {
+        let (w, h) = (512usize, 512usize);
+        let mut samples = vec![0u16; w * h * 4];
+        let (x0, y0) = (100usize, 100usize);
+        let mut seed = 0x2468_ace1u32;
+        for y in 0..h {
+            let ty = y % 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let dst = (y * w + x) * 4;
+                let mut vals = [0u32; 3];
+                for c in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    vals[c] = (seed >> 24) & 0xff;
+                }
+                if x < 144 && y < 144 {
+                    for c in 0..3 {
+                        vals[c] = ((tx * 37 + ty * 53 + c * 71 + tx * ty * 7)
+                            & 0xff) as u32;
+                    }
+                }
+                if x >= x0
+                    && x < x0 + 24 * 16
+                    && y >= y0
+                    && y < y0 + 24 * 16
+                {
+                    let ax = (x - x0) % 16;
+                    let ay = (y - y0) % 16;
+                    for c in 1..3 {
+                        vals[c] =
+                            ((ax * 37 + ay * 53 + c * 71 + ax * ay * 7 + 13)
+                                & 0xff) as u32;
+                    }
+                }
+                for c in 0..3 {
+                    samples[dst + c] = vals[c] as u16;
+                }
+                samples[dst + 3] = 255;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0xC0 | (15 + 0x06));
+        assert_eq!(coded[HEADER_LEN + 2], 0x04 | (0x04 << 4));
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
