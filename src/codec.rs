@@ -1974,6 +1974,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             ColorMode::MixBGR
         } else if raw_sum > 9.5 && raw_sum < 10.5 && raw_range < 0.3 {
             ColorMode::DiffBR
+        } else if raw_range < 0.7 && raw_sum > cur_sum + 0.2 {
+            // Raw fallback should not ignore sampled residual cost when the
+            // green-base Diff layout is clearly cheaper than raw order and
+            // the raw channel spread does not signal a raw-order exception.
+            ColorMode::Diff
         } else {
             ColorMode::RawBGR
         }
@@ -2482,6 +2487,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         // Cost gate: when sampled green-base residuals are clearly lower
         // than both blue-base and raw layouts, retain Diff.
         if cur_sum + 0.2 < base_sum && cur_sum + 0.2 < raw_sum {
+            return ColorMode::Diff;
+        }
+        // Symmetric cost gate: with a narrow raw channel-entropy spread,
+        // raw channel order should not beat green-base Diff when its sampled
+        // residual cost is materially higher.
+        if raw_range < 0.7 && raw_sum > cur_sum + 0.2 {
             return ColorMode::Diff;
         }
         return if blue_madv > 51.0 {
