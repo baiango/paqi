@@ -2355,8 +2355,10 @@ fn tile14_energy_isqrt(e: i32) -> i32 {
     res as i32
 }
 
-/// Tighter green/blue activity scales for the RawBGR source-lane profile.
+/// Tighter green/blue activity scales and per-lane upper bounds for the
+/// RawBGR source-lane profile.
 const TILE14_RAW_BGR_SCALE: [i32; 3] = [640, 496, 448];
+const TILE14_RAW_BGR_MAX: [i32; 3] = [16, 16, 28];
 /// Activity scales for the profile-3 fast colour-lane class.
 const TILE14_ALT_FAST_SCALE: [i32; 3] = [256, 288, 320];
 /// Activity scales for the profile-4 large layout-4 lane class.
@@ -2373,10 +2375,11 @@ const TILE14_DEFAULT_RAW_SCALE: [i32; 3] = [200, 248, 1280];
 /// weight 4, matched by scaling the solver ridge by 4. On the small-profile
 /// red/blue channels a finer inverse-square-root weighting is used instead;
 /// selected large non-region tile rows use a bounded inverse-square-root
-/// weighting, with tighter per-lane scales for profile 2 (RawBGR),
-/// profile 3 (alternate fast colour lanes), profile 4 (large layout-4
-/// lanes), profile 5 (default-schedule large RGB lanes), and profile 6
-/// (default-schedule RawBGR lanes, with a lower upper weight bound).
+/// weighting, with tighter per-lane scales for profile 2 (RawBGR, with a
+/// higher blue-lane upper bound), profile 3 (alternate fast colour lanes),
+/// profile 4 (large layout-4 lanes), profile 5 (default-schedule large RGB
+/// lanes), and profile 6 (default-schedule RawBGR lanes, with a lower upper
+/// weight bound).
 #[inline(always)]
 pub(crate) unsafe fn tile14_activity_weight(
     ts: *const i8,
@@ -2396,7 +2399,7 @@ pub(crate) unsafe fn tile14_activity_weight(
     if activity_profile != 0 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
         let (scale, max) = if activity_profile == 2 {
-            (TILE14_RAW_BGR_SCALE[ci], 16)
+            (TILE14_RAW_BGR_SCALE[ci], TILE14_RAW_BGR_MAX[ci])
         } else if activity_profile == 3 {
             (TILE14_ALT_FAST_SCALE[ci], 16)
         } else if activity_profile == 4 {
