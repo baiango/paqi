@@ -29,7 +29,9 @@ USAGE:
   paqi decompress <file.paq> [-o <out>]
   paqi decompress <file.paqi> [-o <out.y4m>]
   paqi decompress <out_dir | out.zip | file...> -o <out_dir | out.zip> [--jobs N] [--verify]
+  paqi decompress --list <files.txt> -o <out_dir | out.zip> [--jobs N] [--verify]
   paqi info <file.paq>
+  paqi <compress|decompress|info> --help
 
 Every image uses an automatically selected reversible 8-bit colour transform
 and the flat-top5 image profile by default. Containers are self-describing, so
@@ -51,7 +53,7 @@ OPTIONS:
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
-  -h, --help            show this help
+  -h, --help            show this help or a command's help
   -V, --version         show version and commit
 
 The AV2 profile uses patched dav2d to convert an unmodified avmenc OBU into a
@@ -69,6 +71,76 @@ and inter-channel contexts plus a match model and predictor experts are mixed
 by a single logistic network and coded with a binary arithmetic coder.
 ";
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+const COMPRESS_USAGE: &str = "\
+paqi compress - encode images or batch-produce PAQI streams
+
+USAGE:
+  paqi compress <image> [-o <out.paq>] [--pixels] [--verify] [--compare-png]
+  paqi compress <input.obu> --config av2 [-o <out.paqi>] [--verify]
+  paqi compress <images.zip | directory | file...> -o <out_dir | out.zip> [--jobs N] [--verify] [--pixels]
+  paqi compress --list <images.txt> -o <out_dir | out.zip> [--jobs N]
+  paqi compress -h | --help
+
+OPTIONS:
+  -o, --output <path>   output file (single image) or directory/.zip (batch)
+      --pixels          force pixel coding for JPEG input (default: DCT coefficients)
+      --verify          decode in memory and verify exact reconstruction
+      --compare-png     also encode a PNG and report the size ratio (alias: --stats)
+      --jobs, -j <N>    batch worker threads (default: ceil(75% of available parallelism))
+      --list <file>     read batch input paths from a file (also @<file>)
+      --config <name>   input profile: flat-top5 (default) or av2 (AVM OBU -> .paqi)
+      --dav2d <path>    patched dav2d CLI (AV2 profile)
+      --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
+      --paqi-lib <path> dynamic libpaqi library (AV2 profile)
+  -h, --help            show this help
+  -V, --version         show version and commit
+
+Single-image mode writes one self-describing PAQI stream. Batch mode writes
+one ordinary single-image stream per input, named <relative_path>.paqi, into
+an output directory or an uncompressed ZIP archive; whole images run in
+parallel one image per worker. Batch mode requires -o.
+";
+
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+const DECOMPRESS_USAGE: &str = "\
+paqi decompress - decode a PAQI stream or batch-restore images
+
+USAGE:
+  paqi decompress <file.paq> [-o <out>]
+  paqi decompress <file.paqi> [-o <out.y4m>]
+  paqi decompress <out_dir | out.zip | file...> -o <out_dir | out.zip> [--jobs N] [--verify]
+  paqi decompress --list <files.txt> -o <out_dir | out.zip> [--jobs N] [--verify]
+  paqi decompress -h | --help
+
+OPTIONS:
+  -o, --output <path>   output file (single input) or directory/.zip (batch)
+      --jobs, -j <N>    batch worker threads (default: ceil(75% of available parallelism))
+      --list <file>     read batch input paths from a file (also @<file>)
+      --verify          verify each batch entry while decoding
+      --dav2d <path>    patched dav2d CLI (AV2 .paqi profile)
+      --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
+      --paqi-lib <path> dynamic libpaqi library (AV2 profile)
+  -h, --help            show this help
+  -V, --version         show version and commit
+
+Batch mode accepts a directory, a stored ZIP archive, or multiple single-image
+streams and restores original relative image names by stripping .paqi/.paq.
+Batch mode requires -o.
+";
+
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+const INFO_USAGE: &str = "\
+paqi info - inspect a PAQI image/JPEG container
+
+USAGE:
+  paqi info <file>
+  paqi info -h | --help
+
+Prints container metadata (image dimensions, colour/model layout, checksum,
+and compression rate) without decompressing pixel data.
+";
+
 #[cfg(feature = "encoder")]
 const ENCODE_USAGE: &str = "\
 paqi-encode - PAQI image encoder
@@ -77,6 +149,7 @@ USAGE:
   paqi-encode <image> [-o <out.paq>] [--pixels] [--compare-png]
   paqi-encode <input.obu> --config av2 [-o <out.paqi>]
   paqi-encode <images.zip | directory | file...> -o <out_dir | out.zip> [--jobs N] [--pixels]
+  paqi-encode --list <images.txt> -o <out_dir | out.zip> [--jobs N] [--pixels]
   paqi-encode -h | --help
   paqi-encode -V | --version
 
@@ -104,6 +177,7 @@ USAGE:
   paqi-decode <file.paq> [-o <out>]
   paqi-decode <file.paqi> [-o <out.y4m>]
   paqi-decode <out_dir | out.zip | file...> -o <out_dir | out.zip> [--jobs N] [--verify]
+  paqi-decode --list <files.txt> -o <out_dir | out.zip> [--jobs N] [--verify]
   paqi-decode -h | --help
   paqi-decode -V | --version
 
@@ -126,6 +200,17 @@ fn usage_text() -> String {
     format!("{USAGE}version {VERSION} (commit {COMMIT})\n")
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+fn usage_text_for(topic: &str) -> Option<String> {
+    match topic {
+        "compress" | "c" => Some(COMPRESS_USAGE.to_string()),
+        "decompress" | "d" => Some(DECOMPRESS_USAGE.to_string()),
+        "info" => Some(INFO_USAGE.to_string()),
+        _ => None,
+    }
+    .map(|text| format!("{text}version {VERSION} (commit {COMMIT})\n"))
+}
+
 #[cfg(feature = "encoder")]
 fn encode_usage_text() -> String {
     format!("{ENCODE_USAGE}version {VERSION} (commit {COMMIT})\n")
@@ -143,14 +228,39 @@ pub fn cli_paqi() -> Result<(), String> {
         print!("{}", usage_text());
         return Ok(());
     };
-    match cmd.as_str() {
-        "c" | "compress" => compress_cmd(&args[1..]),
-        "d" | "decompress" => decompress_cmd(&args[1..]),
-        "info" => info_cmd(&args[1..]),
-        "-h" | "--help" | "help" => {
+    let help_topic = |topic: &str| {
+        if let Some(text) = usage_text_for(topic) {
+            print!("{text}");
+            Ok(())
+        } else {
             print!("{}", usage_text());
             Ok(())
         }
+    };
+    match cmd.as_str() {
+        "c" | "compress" => match args.get(1).map(String::as_str) {
+            Some("-h" | "--help" | "help") => help_topic("compress"),
+            _ => compress_cmd(&args[1..]),
+        },
+        "d" | "decompress" => match args.get(1).map(String::as_str) {
+            Some("-h" | "--help" | "help") => help_topic("decompress"),
+            _ => decompress_cmd(&args[1..]),
+        },
+        "info" => match args.get(1).map(String::as_str) {
+            Some("-h" | "--help" | "help") => help_topic("info"),
+            _ => info_cmd(&args[1..]),
+        },
+        "-h" | "--help" => {
+            print!("{}", usage_text());
+            Ok(())
+        }
+        "help" => match args.get(1).map(String::as_str) {
+            Some(topic) => help_topic(topic),
+            None => {
+                print!("{}", usage_text());
+                Ok(())
+            }
+        },
         "-V" | "--version" => {
             println!("paqi {VERSION} (commit {COMMIT})");
             Ok(())
