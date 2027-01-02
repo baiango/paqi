@@ -2018,11 +2018,64 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     // green-base Diff; keep the raw B/G/R channel order instead of falling
     // through to Diff. High raw-range dark-clipped or very smooth captures
     // need not meet the low red/blue residual-spread guard.
-    let raw_noise_gate = raw_sum < cur_sum
+    let raw_noise_gate = (raw_sum < cur_sum
         && ((rb_std1 < 50.0 && (raw_range > 0.75 || dark_clip > 0.1))
             || (raw_range > 0.75 && dark_clip > 0.1)
             || (raw_range > 0.75 && edge30 < 0.1)
-            || (mean_r < 40.0 && raw_range > 1.0));
+            || (mean_r < 40.0 && raw_range > 1.0)))
+        || (raw_range > 1.0 && dark_clip > 0.1 && mean_r < 40.0);
+    // Coarse 4x4 tile activity variance on the sampled grid. Among noisy
+    // low-dispersion captures, high cross-region activity variance separates
+    // structured exposures that favor DiffRCenter from uniform raw-order ones.
+    let raw_noise_mode = if raw_noise_gate && rb_std1 < 50.0 {
+        let mut tile_grad = [[0.0f64; 4]; 4];
+        let mut tile_n = [[0.0f64; 4]; 4];
+        let mut ey = 1usize;
+        while ey + 1 < h {
+            let mut ex = 1usize;
+            while ex + 1 < w {
+                let (r, g, b) = get(ex, ey);
+                let mut grad = 0i32;
+                if ex > 1 {
+                    let (lr, lg, lb) = get(ex - step, ey);
+                    grad += (r - lr).abs() + (g - lg).abs() + (b - lb).abs();
+                }
+                if ey > 1 {
+                    let (ur, ug, ub) = get(ex, ey - step);
+                    grad += (r - ur).abs() + (g - ug).abs() + (b - ub).abs();
+                }
+                let tx = ((ex * 4) / w).min(3);
+                let ty = ((ey * 4) / h).min(3);
+                tile_grad[ty][tx] += grad as f64;
+                tile_n[ty][tx] += 1.0;
+                ex += step;
+            }
+            ey += step;
+        }
+        let mut tile_vals = [0.0f64; 16];
+        let mut tile_mean = 0.0f64;
+        for ty in 0..4 {
+            for tx in 0..4 {
+                let idx = ty * 4 + tx;
+                let v = tile_grad[ty][tx] / tile_n[ty][tx].max(1.0);
+                tile_vals[idx] = v;
+                tile_mean += v;
+            }
+        }
+        tile_mean /= 16.0;
+        let tile_var = tile_vals
+            .iter()
+            .map(|v| (v - tile_mean) * (v - tile_mean))
+            .sum::<f64>()
+            / 16.0;
+        if tile_var.max(0.0).sqrt() > 48.0 {
+            ColorMode::DiffRCenter
+        } else {
+            ColorMode::RawBGR
+        }
+    } else {
+        ColorMode::RawBGR
+    };
     // Tonal contrast stretching expands channel ranges and leaves histogram
     // gaps in every channel, while saturation clipping keeps dense level
     // coverage. The signed-difference layouts selected by the activity gates
@@ -2358,13 +2411,13 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         if let Some(mode) = detailed_gate(true) {
             if tonal_clipped_diff(mode) {
                 if raw_noise_gate {
-                    return ColorMode::RawBGR;
+                    return raw_noise_mode;
                 }
                 return ColorMode::Diff;
             }
             if mode == ColorMode::Diff {
                 if raw_noise_gate {
-                    return ColorMode::RawBGR;
+                    return raw_noise_mode;
                 }
                 if dense_rflip_gate {
                     return ColorMode::DiffRBFlipR;
@@ -2373,7 +2426,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             return mode;
         }
         if raw_noise_gate {
-            return ColorMode::RawBGR;
+            return raw_noise_mode;
         }
         if dense_rflip_gate {
             return ColorMode::DiffRBFlipR;
@@ -2466,7 +2519,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         return ColorMode::RawBRG;
     }
     if raw_noise_gate {
-        return ColorMode::RawBGR;
+        return raw_noise_mode;
     }
     // Dense high-occupancy natural images with strong blue activity or low
     // red conditional residual spread favor the flipped blue-base layout
