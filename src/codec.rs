@@ -2730,11 +2730,11 @@ fn is_blue_dominant_low_energy_small_rgb_graphics(
 }
 
 /// Low/moderate-mean small-profile RGB graphics/UI with balanced lane
-/// entropy and moderate occupancy that benefit from the reversible photo-model
-/// output prior even when their transformed work entropy is below the default
-/// photo-model threshold. Near-flat high-zero grayscale posters, sparse
-/// plasma-like noise, very flat balanced screens and dense natural photos keep
-/// their existing photo-model selection.
+/// entropy that benefit from the reversible photo-model output prior even when
+/// their transformed work entropy is below the default photo-model threshold.
+/// Covers both moderate-occupancy streams and high-zero/high-occupancy UI-like
+/// graphics while excluding sparse plasma-like noise, protected lower-occupancy
+/// flat screens, near-flat high-zero grayscale posters and dense natural photos.
 #[cfg(feature = "encoder")]
 fn is_photo_model_small_rgb_graphics(
     mean: f64,
@@ -2749,7 +2749,7 @@ fn is_photo_model_small_rgb_graphics(
     mean < 2.0
         && spread < 0.6
         && total >= 0.05
-        && (zero < 0.85 || total < 1.4)
+        && (zero < 0.85 || total < 1.4 || zero > 0.90 || total > 1.55)
         && !(zero >= 0.8 && total < 0.2 && spread < 0.05 && mean >= 1.0)
 }
 
@@ -2874,7 +2874,8 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// accelerate the blue-lane refit cadence from default every-eight-row to
 /// every-four-row refits; low/moderate-mean balanced-entropy RGB graphics/UI
 /// enable the photo-model output prior even below the transformed-entropy
-/// threshold when occupancy and zero-fraction gates match; blue
+/// threshold when occupancy and zero-fraction gates match, including
+/// high-zero/high-occupancy UI-like graphics; blue
 /// switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
@@ -10100,6 +10101,24 @@ mod tests {
             0.82,
             &[0.05, 0.05, 0.05]
         ));
+        assert!(is_photo_model_small_rgb_graphics(
+            1.0,
+            &[0.9, 1.0, 1.1],
+            0.91,
+            &[0.1, 0.1, 0.1]
+        ));
+        assert!(is_photo_model_small_rgb_graphics(
+            1.0,
+            &[0.9, 1.0, 1.1],
+            0.86,
+            &[0.5, 0.5, 0.5625]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            1.0,
+            &[0.9, 1.0, 1.1],
+            0.86,
+            &[0.5, 0.5, 0.546875]
+        ));
     }
 
     #[test]
@@ -10202,6 +10221,41 @@ mod tests {
                 };
             }
             samples.extend_from_slice(&px);
+        }
+        let rgb = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let cfg = choose_flat_config(&rgb, &rgb, false);
+        assert!(cfg.wide_tables);
+        assert!(cfg.photo_model);
+        let coded = encode(&rgb, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.flat_config, cfg);
+        assert!(header.flat_config.photo_model);
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, rgb);
+        assert_eq!(decoded_header.flat_config, cfg);
+    }
+
+    #[test]
+    fn high_zero_occupancy_rgb_graphics_enables_photo_model_prior() {
+        let (w, h) = (320u32, 320u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        let mut seed = 0x2468_ace1u32;
+        for _ in 0..w * h {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if seed % 20 == 0 {
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    samples.push(((seed >> 24) & 0xff) as u16);
+                }
+            } else {
+                samples.extend_from_slice(&[10, 20, 30]);
+            }
         }
         let rgb = ImageData {
             width: w,
