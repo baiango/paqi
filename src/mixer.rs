@@ -783,7 +783,7 @@ impl Mixer {
         unsafe {
             let p = uses.add(sel);
             let old = *p as u32;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 // Counts saturate at 12289 after a few thousand updates. Once
                 // above 12288 the count is unchanged and the LR shift is 13,
@@ -795,7 +795,7 @@ impl Mixer {
                 *p = c as u16;
                 if c <= 1280 { 10 } else if c <= 12288 { 12 } else { 13 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 let c = if old > 12288 { old } else { old + 1 };
                 *p = c as u16;
@@ -1517,7 +1517,7 @@ impl Mixer {
     pub fn bump_use_count_lr_large_block(&mut self, base: usize) -> u32 {
         debug_assert!(base + 8 <= self.uses.len());
         let c = unsafe { *self.uses.get_unchecked(base) };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             // All eight rows advance together once per fused byte, so a
             // saturated lead counter means the whole block is already at
@@ -1536,7 +1536,7 @@ impl Mixer {
             unsafe { store_u16_block8(self.uses.as_mut_ptr().add(base), nc) };
             sh
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let nc = if c < 12289 { c + 1 } else { c };
             let sh = if nc <= 1280 {

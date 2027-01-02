@@ -13156,7 +13156,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     self.mixer_out.as_mut().unwrap_unchecked().row_ptr_mut(out_sel, 4)
                 }
             };
-            if !FUSED && !CACHED {
+            if !FUSED
+                && !CACHED
+                && !(cfg!(target_arch = "aarch64") && hoist_generic && FUSE_MIX)
+            {
                 self.mout_row = mout_row;
             }
             #[cfg(target_arch = "x86_64")]
@@ -16230,7 +16233,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 }
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
-                let wp = self.mout_row;
+                let wp = unsafe { mix_cache.mout_base.add((prefix as usize) * 4) };
                 mout.update_n4_shift_at(wp, bit, slice, sh);
             }
             prefix = next_prefix;
