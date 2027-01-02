@@ -1135,34 +1135,26 @@ impl Mixer {
             let vb = vdupq_n_s32(eb_scaled);
             let vc = vdupq_n_s32(ec);
             macro_rules! upd_pair {
-                ($i0:expr, $j0:expr, $wa0:expr, $wb0:expr, $i1:expr, $j1:expr, $wa1:expr, $wb1:expr, $off:expr) => {{
-                    let xs = if $i0 == 0 {
-                        load_pair_s32(xp)
-                    } else {
-                        load_pair_s32_32(xp)
-                    };
-                    let x0 = xs.0;
-                    let x1 = xs.1;
+                ($x0:expr, $j0:expr, $wa0:expr, $wb0:expr, $wc0:expr, $x1:expr, $j1:expr, $wa1:expr, $wb1:expr, $wc1:expr, $off:expr) => {{
+                    let x0 = $x0;
+                    let x1 = $x1;
                     pa_cache[$j0] = vsraq_n_s32::<11>($wa0, vmulq_s32(va, x0));
                     let pb0 = vrsraq_n_s32::<13>($wb0, vmulq_s32(vb, x0));
-                    let wc0 = vld1q_s32(pc.add($i0));
-                    let new0 = vrsraq_n_s32::<12>(wc0, vmulq_s32(vc, x0));
+                    let new0 = vrsraq_n_s32::<12>($wc0, vmulq_s32(vc, x0));
                     pa_cache[$j1] = vsraq_n_s32::<11>($wa1, vmulq_s32(va, x1));
                     let pb1 = vrsraq_n_s32::<13>($wb1, vmulq_s32(vb, x1));
-                    let wc1 = vld1q_s32(pc.add($i1));
-                    let new1 = vrsraq_n_s32::<12>(wc1, vmulq_s32(vc, x1));
+                    let new1 = vrsraq_n_s32::<12>($wc1, vmulq_s32(vc, x1));
                     std::ptr::write(pb.add($off) as *mut [int32x4_t; 2], [pb0, pb1]);
                     std::ptr::write(pc.add($off) as *mut [int32x4_t; 2], [new0, new1]);
                 }};
             }
-            upd_pair!(0, 0, wa0, wb0, 4, 1, wa1, wb1, 0);
-            upd_pair!(8, 2, wa2, wb2, 12, 3, wa3, wb3, 8);
+            upd_pair!(x0, 0, wa0, wb0, wc0, x1, 1, wa1, wb1, wc1, 0);
+            upd_pair!(x2, 2, wa2, wb2, wc2, x3, 3, wa3, wb3, wc3, 8);
             {
-                let x = vld1q_s32(xp.add(16));
+                let x = x4;
                 pa_cache[4] = vsraq_n_s32::<11>(wa4, vmulq_s32(va, x));
                 vst1q_s32(pb.add(16), vrsraq_n_s32::<13>(wb4, vmulq_s32(vb, x)));
-                let wc = vld1q_s32(pc.add(16));
-                vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc, vmulq_s32(vc, x)));
+                vst1q_s32(pc.add(16), vrsraq_n_s32::<12>(wc4, vmulq_s32(vc, x)));
             }
             dec.renorm();
             bit
