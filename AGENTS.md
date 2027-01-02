@@ -124,6 +124,14 @@ verified increments (or report a clear negative result with measurements).
   overlapping hypotheses to two agents.
 - If a subagent ends without a usable report, re-prompt the same session for
   the missing report before starting a replacement agent.
+- Performance-focused agents/tracks (AVX2, AArch64 NEON, decode-speed, and any
+  speed-only increment) must record deterministic instruction counts (e.g.,
+  retired-instruction/PMU counts or callgrind refs) and paired timing/cycle
+  measurements against the stated base commit for each affected representative
+  stream and unchanged control, together with the measurement method and tool.
+  Instruction-count reductions and wall-time improvements must be reported
+  separately; do not claim a speedup from instructions alone when paired wall
+  time regresses or is neutral.
 
 ## Current targets
 
