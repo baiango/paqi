@@ -105,10 +105,14 @@ verified increments (or report a clear negative result with measurements).
   timer running while exploring (for example, every 30 minutes for the active
   exploration window). Each timer firing should review subagent/worktree
   status, integrate verified results, and dispatch next bounded prompts for
-  idle tracks from the updated main commit; remain quiet if nothing changed.
+  any idle tracks from the updated main commit. Only remain quiet when every
+  track is actively working and nothing is queued for integration.
 - Keep a pre-written backlog of distinct hypotheses per track so idle slots can
-  be restarted without a gap. If no useful non-overlapping hypothesis exists,
-  leave that slot idle rather than assigning filler work.
+  be restarted without a gap. Always keep every track working: if the current
+  hypothesis is exhausted or negative, dispatch the next concrete bounded
+  investigation (new architecture hypothesis, deeper profiling, broader
+  validation/benchmarking, or a measured negative-result follow-up) rather
+  than leaving the slot idle.
 - Do not interrupt a running agent inside its timebox unless it is clearly
   stuck or has produced a clear negative result. When a progress check is
   needed, check roughly every 30–45 minutes; enforce a 60–120 minute timebox
