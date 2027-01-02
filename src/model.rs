@@ -2347,6 +2347,8 @@ const TILE14_ALT_FAST_SCALE: [i32; 3] = [256, 288, 320];
 const TILE14_LAYOUT4_SCALE: [i32; 3] = [640, 896, 960];
 /// Activity scales for the profile-5 default-schedule large RGB class.
 const TILE14_DEFAULT_SCALE: [i32; 3] = [184, 256, 1152];
+/// Activity scales for the profile-6 default-schedule RawBGR class.
+const TILE14_DEFAULT_RAW_SCALE: [i32; 3] = [200, 248, 1280];
 
 /// Per-row activity weight for tile normal-equation history.
 ///
@@ -2357,7 +2359,8 @@ const TILE14_DEFAULT_SCALE: [i32; 3] = [184, 256, 1152];
 /// selected large non-region tile rows use a bounded inverse-square-root
 /// weighting, with tighter per-lane scales for profile 2 (RawBGR),
 /// profile 3 (alternate fast colour lanes), profile 4 (large layout-4
-/// lanes), and profile 5 (default-schedule large RGB lanes).
+/// lanes), profile 5 (default-schedule large RGB lanes), and profile 6
+/// (default-schedule RawBGR lanes, with a lower upper weight bound).
 #[inline(always)]
 pub(crate) unsafe fn tile14_activity_weight(
     ts: *const i8,
@@ -2376,18 +2379,20 @@ pub(crate) unsafe fn tile14_activity_weight(
     }
     if activity_profile != 0 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
-        let scale = if activity_profile == 2 {
-            TILE14_RAW_BGR_SCALE[ci]
+        let (scale, max) = if activity_profile == 2 {
+            (TILE14_RAW_BGR_SCALE[ci], 16)
         } else if activity_profile == 3 {
-            TILE14_ALT_FAST_SCALE[ci]
+            (TILE14_ALT_FAST_SCALE[ci], 16)
         } else if activity_profile == 4 {
-            TILE14_LAYOUT4_SCALE[ci]
+            (TILE14_LAYOUT4_SCALE[ci], 16)
         } else if activity_profile == 5 {
-            TILE14_DEFAULT_SCALE[ci]
+            (TILE14_DEFAULT_SCALE[ci], 16)
+        } else if activity_profile == 6 {
+            (TILE14_DEFAULT_RAW_SCALE[ci], 14)
         } else {
-            640
+            (640, 16)
         };
-        return ((scale + s / 2) / s).clamp(1, 16);
+        return ((scale + s / 2) / s).clamp(1, max);
     }
     if small && ci != 1 {
         let s = if e <= 0 { 1 } else { tile14_energy_isqrt(e) };
@@ -7234,8 +7239,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
     /// Select the inverse-square-root activity weighting profile for large
     /// non-region tile rows: 0 off, 1 the base profile, 2 the tighter RawBGR
     /// profile, 3 the alternate fast colour-lane profile. Large layout-4 and
-    /// default-schedule streams map to effective profiles 4 and 5. The value
-    /// is set identically on encode and decode.
+    /// default-schedule streams map to effective profiles 4, 5, and 6. The
+    /// value is set identically on encode and decode.
     #[inline]
     pub(crate) fn set_tile14_fine_activity(&mut self, profile: u8) {
         self._flat_pred_pad[4] = profile;
@@ -7848,7 +7853,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 1
             }
         } else if self.sched_is_default {
-            5
+            if profile == 2 { 6 } else { 5 }
         } else {
             0
         };
