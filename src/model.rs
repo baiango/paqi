@@ -2359,8 +2359,10 @@ fn tile14_energy_isqrt(e: i32) -> i32 {
 /// RawBGR source-lane profile.
 const TILE14_RAW_BGR_SCALE: [i32; 3] = [640, 480, 438];
 const TILE14_RAW_BGR_MAX: [i32; 3] = [16, 18, 28];
-/// Activity scales for the profile-3 fast colour-lane class.
-const TILE14_ALT_FAST_SCALE: [i32; 3] = [256, 288, 320];
+/// Activity scales and per-lane upper bounds for the profile-3 fast
+/// colour-lane class.
+const TILE14_ALT_FAST_SCALE: [i32; 3] = [240, 306, 312];
+const TILE14_ALT_FAST_MAX: [i32; 3] = [15, 15, 13];
 /// Activity scales for the profile-4 large layout-4 lane class.
 const TILE14_LAYOUT4_SCALE: [i32; 3] = [640, 896, 960];
 /// Activity scales for the profile-5 default-schedule large RGB class.
@@ -2402,7 +2404,7 @@ pub(crate) unsafe fn tile14_activity_weight(
         let (scale, max) = if activity_profile == 2 {
             (TILE14_RAW_BGR_SCALE[ci], TILE14_RAW_BGR_MAX[ci])
         } else if activity_profile == 3 {
-            (TILE14_ALT_FAST_SCALE[ci], 16)
+            (TILE14_ALT_FAST_SCALE[ci], TILE14_ALT_FAST_MAX[ci])
         } else if activity_profile == 4 {
             (TILE14_LAYOUT4_SCALE[ci], 16)
         } else if activity_profile == 5 {
