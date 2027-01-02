@@ -2,13 +2,15 @@
 
 #[cfg(feature = "decoder")]
 use std::fs::File;
+#[cfg(feature = "encoder")]
+use std::io::Cursor as EncoderCursor;
 #[cfg(feature = "decoder")]
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 
-use image::{DynamicImage, ImageBuffer};
-#[cfg(feature = "encoder")]
+#[cfg(any(feature = "encoder", feature = "decoder"))]
 use image::ImageFormat;
+use image::{DynamicImage, ImageBuffer};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageData {
@@ -481,6 +483,30 @@ pub fn load(path: &Path) -> Result<ImageData, String> {
     from_dynamic(img)
 }
 
+/// Decode an in-memory image, using `name` for the format hint exactly like
+/// [`load`] uses the file path. Batch mode reads ZIP entries without touching
+/// the filesystem.
+#[cfg(feature = "encoder")]
+pub fn load_bytes(data: &[u8], name: &Path) -> Result<ImageData, String> {
+    if let Some(ext) = name.extension().and_then(|e| e.to_str()) {
+        let e = ext.to_ascii_lowercase();
+        if matches!(e.as_str(), "ppm" | "pgm" | "pnm") {
+            return load_pnm_bytes(data);
+        }
+    }
+    let format = name.extension().and_then(ImageFormat::from_extension);
+    let reader = match format {
+        Some(fmt) => image::ImageReader::with_format(EncoderCursor::new(data), fmt),
+        None => image::ImageReader::new(EncoderCursor::new(data))
+            .with_guessed_format()
+            .map_err(|e| format!("{}: {e}", name.display()))?,
+    };
+    let img = reader
+        .decode()
+        .map_err(|e| format!("{}: {e}", name.display()))?;
+    from_dynamic(img)
+}
+
 #[cfg(feature = "encoder")]
 pub fn from_dynamic(img: DynamicImage) -> Result<ImageData, String> {
     use DynamicImage::*;
@@ -629,6 +655,58 @@ pub fn png_bytes(img: &ImageData) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Encode an image to the bytes [`save`] would write for `path`'s extension.
+/// `save` keeps the direct file path; batch mode uses this to write identical
+/// bytes either to a directory or to a stored ZIP member.
+#[cfg(feature = "decoder")]
+pub fn encode_bytes(img: &ImageData, path: &Path) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    if matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "webp" | "avif" | "exr" | "hdr" | "gif"
+    ) {
+        return Err(format!(
+            "refusing to write .{ext}: this tool only writes lossless integer formats \
+             (.png, .bmp, .tif, .ppm, .pgm, .tga)"
+        ));
+    }
+    if matches!(ext.as_str(), "ppm" | "pgm" | "pnm") {
+        return pnm_bytes(img, &ext);
+    }
+    let d = to_dynamic(img)?;
+    let mut out = Vec::new();
+    let format = ImageFormat::from_extension(&ext);
+    let result = match format {
+        Some(fmt) => d
+            .write_to(&mut Cursor::new(&mut out), fmt)
+            .map_err(|e| e.to_string()),
+        None => Err(format!("unsupported image format .{ext}")),
+    };
+    match result {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            out.clear();
+            d.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                .map_err(|e2| {
+                    format!(
+                        "could not encode {} ({} channels at {} bits) as .{ext} ({e}); \
+                         PNG fallback also failed: {e2}",
+                        "image", img.channels, img.bits
+                    )
+                })?;
+            println!(
+                "note: .{ext} cannot store {} channels at {} bits; wrote PNG data instead",
+                img.channels, img.bits
+            );
+            Ok(out)
+        }
+    }
+}
+
 /// Save an image, choosing the format from the extension. Formats that cannot
 /// represent the pixel format fall back to PNG.
 #[cfg(feature = "decoder")]
@@ -679,6 +757,7 @@ pub fn save(img: &ImageData, path: &Path) -> Result<(), String> {
 // Minimal binary PNM (P5/P6) reader/writer.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "encoder")]
 fn pnm_token(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     while *pos < data.len() {
         if data[*pos] == b'#' {
@@ -705,6 +784,11 @@ fn pnm_token(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
 #[cfg(feature = "encoder")]
 fn load_pnm(path: &Path) -> Result<ImageData, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    load_pnm_bytes(&data)
+}
+
+#[cfg(feature = "encoder")]
+fn load_pnm_bytes(data: &[u8]) -> Result<ImageData, String> {
     if data.len() < 2 || data[0] != b'P' {
         return Err("not a PNM file".into());
     }
@@ -764,7 +848,7 @@ fn load_pnm(path: &Path) -> Result<ImageData, String> {
 }
 
 #[cfg(feature = "decoder")]
-fn save_pnm(img: &ImageData, path: &Path, ext: &str) -> Result<(), String> {
+fn pnm_bytes(img: &ImageData, ext: &str) -> Result<Vec<u8>, String> {
     if img.channels != 1 && img.channels != 3 {
         return Err("PNM only supports 1 or 3 channels".into());
     }
@@ -772,19 +856,25 @@ fn save_pnm(img: &ImageData, path: &Path, ext: &str) -> Result<(), String> {
         return Err(format!(".{ext} does not match {} channels", img.channels));
     }
     let kind = if img.channels == 1 { "P5" } else { "P6" };
-    let mut out =
-        BufWriter::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
     let maxval = if img.bits == 16 { 65535 } else { 255 };
-    writeln!(out, "{kind}\n{} {}\n{maxval}", img.width, img.height).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("{kind}\n{} {}\n{maxval}\n", img.width, img.height).as_bytes());
     if img.bits == 8 {
-        let bytes: Vec<u8> = img.samples.iter().map(|&s| s as u8).collect();
-        out.write_all(&bytes).map_err(|e| e.to_string())?;
+        out.extend(img.samples.iter().map(|&s| s as u8));
     } else {
         for &s in &img.samples {
-            out.write_all(&[(s >> 8) as u8, s as u8])
-                .map_err(|e| e.to_string())?;
+            out.extend_from_slice(&[(s >> 8) as u8, s as u8]);
         }
     }
+    Ok(out)
+}
+
+#[cfg(feature = "decoder")]
+fn save_pnm(img: &ImageData, path: &Path, ext: &str) -> Result<(), String> {
+    let bytes = pnm_bytes(img, ext)?;
+    let mut out =
+        BufWriter::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    out.write_all(&bytes).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

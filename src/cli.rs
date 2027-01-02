@@ -1,10 +1,11 @@
-#[cfg(feature = "encoder")]
+#[cfg(any(feature = "encoder", feature = "decoder"))]
 use std::io::Read;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::av2;
+use crate::batch::{self, InputRef};
 use crate::codec;
 #[cfg(feature = "encoder")]
 use crate::codec::EncodeOptions;
@@ -23,19 +24,29 @@ paqi - a 2D context-mixing lossless image compressor
 USAGE:
   paqi compress <image> [-o <out.paq>] [--pixels] [--verify] [--compare-png]
   paqi compress <input.obu> --config av2 [-o <out.paqi>] [--verify]
+  paqi compress <images.zip | directory | file...> -o <out_dir | out.zip> [--jobs N] [--verify] [--pixels]
+  paqi compress --list <images.txt> -o <out_dir | out.zip> [--jobs N]
   paqi decompress <file.paq> [-o <out>]
   paqi decompress <file.paqi> [-o <out.y4m>]
+  paqi decompress <out_dir | out.zip | file...> -o <out_dir | out.zip> [--jobs N] [--verify]
   paqi info <file.paq>
 
 Every image uses an automatically selected reversible 8-bit colour transform
 and the flat-top5 image profile by default. Containers are self-describing, so
 decompression needs no profile flag.
 
+Batch mode compresses whole images in parallel (one image per worker) into a
+directory or an uncompressed ZIP archive; each member is an ordinary
+single-image PAQI stream named <relative_path>.paqi. Batch decompression
+restores the original relative names by stripping .paqi/.paq.
+
 OPTIONS:
-  -o, --output <path>   output file
+  -o, --output <path>   output file (single image) or directory/.zip (batch)
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
+      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --list <file>     read batch input paths from a file (also @<file>)
       --config <name>   input profile: flat-top5 (default image profile) or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
@@ -65,13 +76,16 @@ paqi-encode - PAQI image encoder
 USAGE:
   paqi-encode <image> [-o <out.paq>] [--pixels] [--compare-png]
   paqi-encode <input.obu> --config av2 [-o <out.paqi>]
+  paqi-encode <images.zip | directory | file...> -o <out_dir | out.zip> [--jobs N] [--pixels]
   paqi-encode -h | --help
   paqi-encode -V | --version
 
 OPTIONS:
-  -o, --output <path>   output file
+  -o, --output <path>   output file (single image) or directory/.zip (batch)
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --compare-png     also encode a PNG and report the size ratio
+      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --list <file>     read batch input paths from a file (also @<file>)
       --config <name>   input profile: flat-top5 (default image profile) or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
@@ -89,11 +103,15 @@ paqi-decode - PAQI image decoder
 USAGE:
   paqi-decode <file.paq> [-o <out>]
   paqi-decode <file.paqi> [-o <out.y4m>]
+  paqi-decode <out_dir | out.zip | file...> -o <out_dir | out.zip> [--jobs N] [--verify]
   paqi-decode -h | --help
   paqi-decode -V | --version
 
 OPTIONS:
-  -o, --output <path>   output file
+  -o, --output <path>   output file (single image) or directory/.zip (batch)
+      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --list <file>     read batch input paths from a file (also @<file>)
+      --verify          verify each batch entry while decoding
       --dav2d <path>    patched dav2d CLI (AV2 profile)
       --dav2d-libdir <path>  directory containing libdav2d (AV2 profile)
       --paqi-lib <path> dynamic libpaqi library (AV2 profile)
@@ -194,25 +212,47 @@ enum ConfigKind {
 
 #[cfg(feature = "encoder")]
 struct CompressArgs {
-    input: PathBuf,
-    output: PathBuf,
+    inputs: Vec<InputRef>,
+    output: Option<PathBuf>,
     opts: EncodeOptions,
     pixels: bool,
     verify: bool,
     compare_png: bool,
     config: ConfigKind,
     av2_cli: av2::Av2CliPaths,
+    jobs: Option<usize>,
+    used_list: bool,
+}
+
+fn parse_jobs_value(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("invalid --jobs value '{s}'"))?;
+    if n == 0 {
+        return Err("--jobs must be at least 1".into());
+    }
+    Ok(n)
+}
+
+fn output_is_dir_or_zip(path: &Path) -> bool {
+    path.is_dir()
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
 #[cfg(feature = "encoder")]
 fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
-    let mut input: Option<PathBuf> = None;
+    let mut inputs: Vec<InputRef> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut pixels = false;
     let mut verify = false;
     let mut compare_png = false;
     let mut config = ConfigKind::FlatTop5;
     let mut av2_cli = av2::Av2CliPaths::default();
+    let mut jobs: Option<usize> = None;
+    let mut used_list = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -226,6 +266,28 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
             "--pixels" => pixels = true,
             "--verify" => verify = true,
             "--compare-png" | "--stats" => compare_png = true,
+            "--jobs" | "-j" => {
+                i += 1;
+                let s = args.get(i).ok_or("--jobs needs a number")?;
+                jobs = Some(parse_jobs_value(s)?);
+            }
+            s if s.starts_with("--jobs=") => {
+                jobs = Some(parse_jobs_value(&s[7..])?);
+            }
+            "--list" => {
+                i += 1;
+                let p = args.get(i).ok_or("--list needs a file argument")?;
+                inputs.extend(batch::read_list_file(Path::new(p))?);
+                used_list = true;
+            }
+            s if s.starts_with("--list=") => {
+                inputs.extend(batch::read_list_file(Path::new(&s[7..]))?);
+                used_list = true;
+            }
+            s if s.starts_with('@') && s.len() > 1 => {
+                inputs.extend(batch::read_list_file(Path::new(&s[1..]))?);
+                used_list = true;
+            }
             "--config" | "--profile" => {
                 i += 1;
                 config = match args.get(i).map(String::as_str) {
@@ -258,28 +320,18 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
                 ));
             }
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected extra argument '{s}'"));
-                }
-                input = Some(PathBuf::from(s));
-            }
+            s => inputs.push(InputRef::new(PathBuf::from(s))),
         }
         i += 1;
     }
-    let input = input.ok_or("no input image given")?;
-    let output = output.unwrap_or_else(|| {
-        if config == ConfigKind::Av2 {
-            input.with_extension("paqi")
-        } else {
-            input.with_extension("paq")
-        }
-    });
+    if inputs.is_empty() {
+        return Err("no input image given".into());
+    }
     if config == ConfigKind::Av2 && (pixels || compare_png) {
         return Err("--pixels and --compare-png are only valid for image input".into());
     }
     Ok(CompressArgs {
-        input,
+        inputs,
         output,
         opts: EncodeOptions::default(),
         pixels,
@@ -287,7 +339,40 @@ fn parse_compress_args(args: &[String]) -> Result<CompressArgs, String> {
         compare_png,
         config,
         av2_cli,
+        jobs,
+        used_list,
     })
+}
+
+#[cfg(feature = "encoder")]
+fn compress_is_batch(a: &CompressArgs) -> bool {
+    a.used_list
+        || a.inputs.len() > 1
+        || a.output.as_ref().is_some_and(|o| output_is_dir_or_zip(o))
+        || a.inputs
+            .iter()
+            .any(|i| i.path.is_dir() || batch::looks_like_zip(&i.path))
+}
+
+fn print_batch_summary(summary: &batch::BatchSummary, jobs: usize, verify: bool) {
+    let ratio = if summary.input_bytes > 0 {
+        100.0 * summary.output_bytes as f64 / summary.input_bytes as f64
+    } else {
+        0.0
+    };
+    println!(
+        "batch   {} entries, jobs {}, {} bytes -> {} bytes ({:.1}%)",
+        summary.entries, jobs, summary.input_bytes, summary.output_bytes, ratio
+    );
+    let mpx = if summary.elapsed_secs > 0.0 {
+        summary.pixels as f64 / summary.elapsed_secs / 1e6
+    } else {
+        0.0
+    };
+    println!("time    {:.2}s ({:.2} Mpx/s)", summary.elapsed_secs, mpx);
+    if verify {
+        println!("verify  ok ({} entries)", summary.entries);
+    }
 }
 
 #[cfg(all(feature = "encoder", feature = "decoder"))]
@@ -301,25 +386,54 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
     if a.verify && !ALLOW_VERIFY {
         return Err("--verify requires the full paqi binary".into());
     }
-    if same_file(&a.input, &a.output) {
+    if compress_is_batch(&a) {
+        if a.config == ConfigKind::Av2 {
+            return Err("batch mode does not support --config av2".into());
+        }
+        if a.compare_png {
+            return Err("--compare-png is not supported in batch mode".into());
+        }
+        let output = a
+            .output
+            .as_ref()
+            .ok_or("batch compress requires -o <output_dir | output.zip>")?;
+        let jobs = a.jobs.unwrap_or_else(batch::default_jobs).max(1);
+        let opts = batch::CompressBatchOptions {
+            jobs,
+            verify: a.verify,
+            pixels: a.pixels,
+        };
+        let summary = batch::compress_batch(&a.inputs, output, &opts)?;
+        print_batch_summary(&summary, jobs, a.verify);
+        return Ok(());
+    }
+    let input = &a.inputs[0].path;
+    let output = a.output.clone().unwrap_or_else(|| {
+        if a.config == ConfigKind::Av2 {
+            input.with_extension("paqi")
+        } else {
+            input.with_extension("paq")
+        }
+    });
+    if same_file(input, &output) {
         return Err("input and output refer to the same file".into());
     }
     if a.config == ConfigKind::Av2 {
-        return compress_av2::<ALLOW_VERIFY>(&a);
+        return compress_av2::<ALLOW_VERIFY>(&a, input, &output);
     }
-    if !a.pixels && is_jpeg_file(&a.input) {
-        let raw = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    if !a.pixels && is_jpeg_file(input) {
+        let raw = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
         if jpeg::is_jpeg(&raw) {
-            return compress_jpeg::<ALLOW_VERIFY>(&a, raw);
+            return compress_jpeg::<ALLOW_VERIFY>(&a, input, &output, raw);
         }
     }
     let t0 = Instant::now();
-    let img = image::load(&a.input)?;
+    let img = image::load(input)?;
     let load_time = t0.elapsed();
     let raw_bytes = img.samples.len() * (img.bits as usize / 8);
     println!(
         "input   {}  ({}x{}, {} channel{}, {} bit, {:.2} MiB)",
-        a.input.display(),
+        input.display(),
         img.width,
         img.height,
         img.channels,
@@ -328,7 +442,7 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
         raw_bytes as f64 / (1024.0 * 1024.0)
     );
     let t1 = Instant::now();
-    let coded = codec::encode(&img, a.opts, suggest_ext(&a.input))?;
+    let coded = codec::encode(&img, a.opts, suggest_ext(input))?;
     let enc_time = t1.elapsed();
     let selected_color = coded
         .get(6)
@@ -340,12 +454,12 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
         color_name(selected_color)
     );
 
-    std::fs::write(&a.output, &coded).map_err(|e| format!("{}: {e}", a.output.display()))?;
+    std::fs::write(&output, &coded).map_err(|e| format!("{}: {e}", output.display()))?;
     let pixels = img.width as u64 * img.height as u64;
     let bpp = coded.len() as f64 * 8.0 / pixels as f64;
     println!(
         "output  {}  {} bytes  ({:.2} bpp, {:.1}% of raw)",
-        a.output.display(),
+        output.display(),
         coded.len(),
         bpp,
         100.0 * coded.len() as f64 / raw_bytes as f64
@@ -356,12 +470,12 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
             Ok(png) => best = Some((png.len(), "re-encoded")),
             Err(e) => println!("png     unavailable: {e}"),
         }
-        if a.input
+        if input
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("png"))
         {
-            if let Ok(md) = std::fs::metadata(&a.input) {
+            if let Ok(md) = std::fs::metadata(input) {
                 let n = md.len() as usize;
                 if best.is_none_or(|(b, _)| n < b) {
                     best = Some((n, "input file"));
@@ -397,23 +511,22 @@ fn compress_cmd_impl<const ALLOW_VERIFY: bool>(args: &[String]) -> Result<(), St
 }
 
 #[cfg(feature = "encoder")]
-fn compress_av2<const ALLOW_VERIFY: bool>(a: &CompressArgs) -> Result<(), String> {
+fn compress_av2<const ALLOW_VERIFY: bool>(
+    a: &CompressArgs,
+    input: &Path,
+    output: &Path,
+) -> Result<(), String> {
     let t0 = Instant::now();
-    let stats = av2::transcode_obu(
-        &a.input,
-        &a.output,
-        ALLOW_VERIFY && a.verify,
-        &a.av2_cli,
-    )?;
+    let stats = av2::transcode_obu(input, output, ALLOW_VERIFY && a.verify, &a.av2_cli)?;
     println!(
         "input   {}  ({} bytes, AVM OBU bitstream)",
-        a.input.display(),
+        input.display(),
         stats.raw_obu
     );
     println!("model   AV2 profile: PAQI entropy stream via patched dav2d");
     println!(
         "output  {}  {} bytes  (PAQI stream {} bytes; saved {:+} bytes vs OBU, {:.1}% of OBU)",
-        a.output.display(),
+        output.display(),
         stats.output,
         stats.stream,
         stats.raw_obu as i64 - stats.output as i64,
@@ -429,18 +542,19 @@ fn compress_av2<const ALLOW_VERIFY: bool>(a: &CompressArgs) -> Result<(), String
 #[cfg(feature = "encoder")]
 fn compress_jpeg<const ALLOW_VERIFY: bool>(
     a: &CompressArgs,
+    input: &Path,
+    output: &Path,
     raw: Vec<u8>,
 ) -> Result<(), String> {
     let info = jpeg::info(&raw)?;
     let t0 = Instant::now();
     let outcome = jpeg::transcode(&raw)?;
     let elapsed = t0.elapsed();
-    std::fs::write(&a.output, &outcome.bytes)
-        .map_err(|e| format!("{}: {e}", a.output.display()))?;
+    std::fs::write(output, &outcome.bytes).map_err(|e| format!("{}: {e}", output.display()))?;
     let ratio = 100.0 * outcome.bytes.len() as f64 / raw.len() as f64;
     println!(
         "input   {}  ({}x{}, {} component{}, {} bit JPEG, {:.2} MiB)",
-        a.input.display(),
+        input.display(),
         info.width,
         info.height,
         info.components,
@@ -450,7 +564,7 @@ fn compress_jpeg<const ALLOW_VERIFY: bool>(
     );
     println!(
         "output  {}  {} bytes  ({:.1}% of JPEG)",
-        a.output.display(),
+        output.display(),
         outcome.bytes.len(),
         ratio
     );
@@ -484,18 +598,55 @@ fn compress_jpeg<const ALLOW_VERIFY: bool>(
 }
 
 #[cfg(feature = "decoder")]
-fn decompress_cmd(args: &[String]) -> Result<(), String> {
-    let mut input: Option<PathBuf> = None;
+struct DecompressArgs {
+    inputs: Vec<InputRef>,
+    output: Option<PathBuf>,
+    av2_cli: av2::Av2CliPaths,
+    jobs: Option<usize>,
+    verify: bool,
+    used_list: bool,
+}
+
+#[cfg(feature = "decoder")]
+fn parse_decompress_args(args: &[String]) -> Result<DecompressArgs, String> {
+    let mut inputs: Vec<InputRef> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut av2_cli = av2::Av2CliPaths::default();
+    let mut jobs: Option<usize> = None;
+    let mut verify = false;
+    let mut used_list = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let a = args[i].as_str();
+        match a {
             "-o" | "--output" => {
                 i += 1;
                 output = Some(PathBuf::from(
                     args.get(i).ok_or("-o needs a path argument")?,
                 ));
+            }
+            "--verify" => verify = true,
+            "--jobs" | "-j" => {
+                i += 1;
+                let s = args.get(i).ok_or("--jobs needs a number")?;
+                jobs = Some(parse_jobs_value(s)?);
+            }
+            s if s.starts_with("--jobs=") => {
+                jobs = Some(parse_jobs_value(&s[7..])?);
+            }
+            "--list" => {
+                i += 1;
+                let p = args.get(i).ok_or("--list needs a file argument")?;
+                inputs.extend(batch::read_list_file(Path::new(p))?);
+                used_list = true;
+            }
+            s if s.starts_with("--list=") => {
+                inputs.extend(batch::read_list_file(Path::new(&s[7..]))?);
+                used_list = true;
+            }
+            s if s.starts_with('@') && s.len() > 1 => {
+                inputs.extend(batch::read_list_file(Path::new(&s[1..]))?);
+                used_list = true;
             }
             "--dav2d" => {
                 i += 1;
@@ -516,27 +667,93 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
                 ));
             }
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected extra argument '{s}'"));
-                }
-                input = Some(PathBuf::from(s));
-            }
+            s => inputs.push(InputRef::new(PathBuf::from(s))),
         }
         i += 1;
     }
-    let input = input.ok_or("no input file given")?;
-    if input
+    if inputs.is_empty() {
+        return Err("no input file given".into());
+    }
+    Ok(DecompressArgs {
+        inputs,
+        output,
+        av2_cli,
+        jobs,
+        verify,
+        used_list,
+    })
+}
+
+#[cfg(feature = "decoder")]
+fn is_image_stream_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 5];
+    let mut n = 0usize;
+    while n < magic.len() {
+        match f.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return false,
+        }
+    }
+    (n >= 5 && &magic[..5] == b"PAQ2D")
+        || (n >= 4 && &magic[..4] == b"PAQJ")
+        || (n >= 2 && magic[..2] == [0xFF, 0xD8])
+}
+
+#[cfg(feature = "decoder")]
+fn decompress_is_batch(a: &DecompressArgs) -> bool {
+    a.used_list
+        || a.inputs.len() > 1
+        || a.output.as_ref().is_some_and(|o| output_is_dir_or_zip(o))
+        || a.inputs
+            .iter()
+            .any(|i| i.path.is_dir() || batch::looks_like_zip(&i.path))
+}
+
+#[cfg(feature = "decoder")]
+fn decompress_cmd(args: &[String]) -> Result<(), String> {
+    let a = parse_decompress_args(args)?;
+    if decompress_is_batch(&a) {
+        if a.av2_cli.dav2d.is_some()
+            || a.av2_cli.dav2d_libdir.is_some()
+            || a.av2_cli.paqi_lib.is_some()
+        {
+            return Err("AV2 options are not supported in batch mode".into());
+        }
+        let output = a
+            .output
+            .as_ref()
+            .ok_or("batch decompress requires -o <output_dir | output.zip>")?;
+        let jobs = a.jobs.unwrap_or_else(batch::default_jobs).max(1);
+        let opts = batch::DecompressBatchOptions {
+            jobs,
+            verify: a.verify,
+        };
+        let summary = batch::decompress_batch(&a.inputs, output, &opts)?;
+        print_batch_summary(&summary, jobs, a.verify);
+        return Ok(());
+    }
+    if a.verify {
+        return Err("--verify is only supported in batch decompression mode".into());
+    }
+    let input = &a.inputs[0].path;
+    let is_paqi_ext = input
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("paqi"))
-    {
-        let output = output.unwrap_or_else(|| input.with_extension("y4m"));
-        if same_file(&input, &output) {
+        .is_some_and(|e| e.eq_ignore_ascii_case("paqi"));
+    if is_paqi_ext && !is_image_stream_file(input) {
+        let output = a
+            .output
+            .clone()
+            .unwrap_or_else(|| input.with_extension("y4m"));
+        if same_file(input, &output) {
             return Err("input and output refer to the same file".into());
         }
         let t0 = Instant::now();
-        av2::decompress_paqi(&input, &output, &av2_cli)?;
+        av2::decompress_paqi(input, &output, &a.av2_cli)?;
         println!(
             "decoded {} -> {} (AV2/PAQI bitstream via patched dav2d)",
             input.display(),
@@ -545,7 +762,7 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
         println!("time    {:.2}s", t0.elapsed().as_secs_f64());
         return Ok(());
     }
-    let data = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let data = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
     if jpeg::is_container(&data) || jpeg::is_jpeg(&data) {
         let t0 = Instant::now();
         let is_coeffs = jpeg::is_container(&data);
@@ -554,8 +771,11 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
         } else {
             data.clone()
         };
-        let output = output.unwrap_or_else(|| default_jpeg_output(&input));
-        if same_file(&input, &output) {
+        let output = a
+            .output
+            .clone()
+            .unwrap_or_else(|| default_jpeg_output(input));
+        if same_file(input, &output) {
             return Err("input and output refer to the same file".into());
         }
         std::fs::write(&output, &back).map_err(|e| format!("{}: {e}", output.display()))?;
@@ -585,8 +805,11 @@ fn decompress_cmd(args: &[String]) -> Result<(), String> {
     let (img, header) = codec::decode(&data)?;
     let dec_time = t0.elapsed();
 
-    let output = output.unwrap_or_else(|| default_output(&input, &header));
-    if same_file(&input, &output) {
+    let output = a
+        .output
+        .clone()
+        .unwrap_or_else(|| default_output(input, &header));
+    if same_file(input, &output) {
         return Err("input and output refer to the same file".into());
     }
     image::save(&img, &output)?;
