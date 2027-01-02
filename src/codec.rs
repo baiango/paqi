@@ -1983,13 +1983,45 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let dense_rflip_gate = max_occupancy >= 0.97
         && (blue_madv > 40.0 || ra_cstd1 < 108.0)
         && !(ra_cstd1 > 112.0 && red_abs_std < 6.0 && cur_sum < base_sum);
+    // Fraction of sampled pixels with a strong horizontal/vertical L1
+    // gradient. Very low values mark smooth noisy captures such as flat-sky
+    // exposures, separating them from detailed natural scenes.
+    let edge30 = if raw_sum < cur_sum && raw_range > 0.75 {
+        let mut edge_count = 0u32;
+        let mut edge_samples = 0u32;
+        let mut ey = 1usize;
+        while ey + 1 < h {
+            let mut ex = 1usize;
+            while ex + 1 < w {
+                let (r, g, b) = get(ex, ey);
+                let (lr, lg, lb) = get(ex - 1, ey);
+                let (ur, ug, ub) = get(ex, ey - 1);
+                let grad = (r - lr).abs()
+                    + (g - lg).abs()
+                    + (b - lb).abs()
+                    + (r - ur).abs()
+                    + (g - ug).abs()
+                    + (b - ub).abs();
+                if grad > 30 {
+                    edge_count += 1;
+                }
+                edge_samples += 1;
+                ex += step;
+            }
+            ey += step;
+        }
+        edge_count as f64 / edge_samples.max(1) as f64
+    } else {
+        1.0
+    };
     // Noisy/dark natural captures have sampled raw residuals below
     // green-base Diff; keep the raw B/G/R channel order instead of falling
-    // through to Diff. High raw-range dark-clipped captures need not meet
-    // the low red/blue residual-spread guard.
+    // through to Diff. High raw-range dark-clipped or very smooth captures
+    // need not meet the low red/blue residual-spread guard.
     let raw_noise_gate = raw_sum < cur_sum
         && ((rb_std1 < 50.0 && (raw_range > 0.75 || dark_clip > 0.1))
             || (raw_range > 0.75 && dark_clip > 0.1)
+            || (raw_range > 0.75 && edge30 < 0.1)
             || (mean_r < 40.0 && raw_range > 1.0));
     // Tonal contrast stretching expands channel ranges and leaves histogram
     // gaps in every channel, while saturation clipping keeps dense level
@@ -2398,6 +2430,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     // portrait orientation fallback so decisive raw dominance also wins for
     // tall captures.
     if raw_sum + 0.5 < cur_sum && raw_sum + 0.5 < base_sum {
+        // Within the noisy-capture class, keep green ahead of red in the raw
+        // lane order when the green channel mean dominates blue; otherwise
+        // B/R/G is cheaper for the model's lane priors.
+        if raw_noise_gate && blue_mean <= sum_g * inv_n {
+            return ColorMode::RawBGR;
+        }
         return ColorMode::RawBRG;
     }
     if w < h {
