@@ -1388,15 +1388,16 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// small RGB natural images with moderate spread use the hybrid layout. RGBA
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
-/// including dense low-mean-red and low-blue natural gates, keeping alpha
-/// untouched; their default is Diff.
+/// including dense low-mean-red and low-blue natural gates and low-energy
+/// bright-blue alpha graphics, keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
 /// DiffBR for low-spread synthetic graphics, route sparse low-energy alpha
-/// layers to RawBGR, route dense mid-energy alpha-masked UI to DiffRBAlt, and
-/// route dense low-red-residual natural images with high vertical green
-/// activity to the hybrid red-base layout.
+/// layers to RawBGR, route dense mid-energy alpha-masked UI to DiffRBAlt,
+/// route low-energy bright-blue alpha graphics to DiffGFlipB, and route dense
+/// low-red-residual natural images with high vertical green activity to the
+/// hybrid red-base layout.
 /// Large RGB streams keep the weighted fallback for correlated low-contrast
 /// mid-spread inputs, use the detailed red/blue-base gates for high-spread
 /// natural images (with sampled clipping and channel level-coverage gates
@@ -2052,7 +2053,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 {
                     return ColorMode::RawBGR;
                 }
-                return if low_raw_range_gflip {
+                return if low_raw_range_gflip || blue_mean > 200.0 {
                     ColorMode::DiffGFlipB
                 } else {
                     ColorMode::Diff
@@ -2117,6 +2118,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             }
             if base_spread < 0.3 && raw_sum > 3.5 {
                 return ColorMode::DiffRCenter;
+            }
+            if blue_mean > 200.0 {
+                return ColorMode::DiffGFlipB;
             }
             return ColorMode::Diff;
         }
