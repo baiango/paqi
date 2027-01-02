@@ -8649,6 +8649,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     feat_abs,
                     vceq_u8(u_abs, vdup_n_u8(0)),
                 );
+                let u2_keep = if c == 1 || c == 2 {
+                    vceq_u8(
+                        vmin_u8(
+                            vmin_u8(l_abs, u_abs),
+                            vmin_u8(ul_abs, ur_abs),
+                        ),
+                        vdup_n_u8(0),
+                    )
+                } else {
+                    vdup_n_u8(255)
+                };
+                let u2_gated = vand_u8(u2_abs, u2_keep);
                 let ur4_lo = if c == 0 {
                     vmovl_u8(vreinterpret_u8_s8(vabs_s8(vld1_s8(
                         up_right4 as *const i8,
@@ -8663,7 +8675,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vshlq_n_u16::<1>(vaddq_u16(
                             vaddq_u16(
                                 vaddl_u8(ul_abs, l2_abs),
-                                vmovl_u8(u2_abs),
+                                vmovl_u8(u2_gated),
                             ),
                             vmovl_u8(ur2_abs),
                         )),
@@ -8719,6 +8731,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         up_right3,
                         up_right4,
                         c == 0,
+                        c == 1 || c == 2,
                         prev_ch,
                         self.flat_res_pbyte,
                         eavgs.as_mut_ptr(),
@@ -8751,11 +8764,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             0
                         };
+                        let min4v = lv
+                            .unsigned_abs()
+                            .min(uv.unsigned_abs())
+                            .min(ulv.unsigned_abs())
+                            .min(urv.unsigned_abs());
+                        let u2v_abs = if (c == 1 || c == 2) && min4v != 0 {
+                            0
+                        } else {
+                            u2v.unsigned_abs()
+                        };
                         let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                         eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                             + 2 * (ulv.unsigned_abs()
                                 + l2v.unsigned_abs()
-                                + u2v.unsigned_abs()
+                                + u2v_abs
                                 + ur2v.unsigned_abs())
                             + 3 * urv.unsigned_abs()
                             + p
@@ -8804,11 +8827,21 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         0
                     };
+                    let min4v = lv
+                        .unsigned_abs()
+                        .min(uv.unsigned_abs())
+                        .min(ulv.unsigned_abs())
+                        .min(urv.unsigned_abs());
+                    let u2v_abs = if (c == 1 || c == 2) && min4v != 0 {
+                        0
+                    } else {
+                        u2v.unsigned_abs()
+                    };
                     let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                     eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                         + 2 * (ulv.unsigned_abs()
                             + l2v.unsigned_abs()
-                            + u2v.unsigned_abs()
+                            + u2v_abs
                             + ur2v.unsigned_abs())
                         + 3 * urv.unsigned_abs()
                         + p
