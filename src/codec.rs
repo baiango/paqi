@@ -1386,7 +1386,8 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// spread use the hybrid red-base layout, dense low-blue-activity small RGB
 /// natural images use the flipped blue-base layout, dense green-rich small RGB
 /// natural images with moderate spread use the hybrid layout, sparse-tone
-/// small RGB images with low level occupancy keep raw channel order, and
+/// small RGB images with low level occupancy keep raw channel order,
+/// high-dispersion unclipped small RGB images keep raw channel order, and
 /// negatively correlated small RGB images use the centered blue-base layout. RGBA
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
@@ -2349,6 +2350,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     }
     if total_samples < SMALL_PROFILE_MAX {
         let sparse_tone_raw = max_occupancy <= 0.45;
+        let high_contrast_raw = g_std > 73.716 && dark_clip <= 0.0074325;
         if let Some(mode) = detailed_gate(false) {
             // Limit the small-profile tonal-clipping fallback to the
             // activity-gated blue-base/hybrid layouts; the zero-residual
@@ -2363,6 +2365,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 }
                 if corr_gb < 0.0 {
                     return ColorMode::DiffRBAlt;
+                }
+                if high_contrast_raw {
+                    return ColorMode::RawBGR;
                 }
                 return ColorMode::Diff;
             }
@@ -2402,6 +2407,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             }
             if mode == ColorMode::Diff && corr_gb < 0.0 {
                 return ColorMode::DiffRBAlt;
+            }
+            if mode == ColorMode::Diff && high_contrast_raw {
+                return ColorMode::RawBGR;
             }
             return mode;
         }
