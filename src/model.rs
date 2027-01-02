@@ -11464,6 +11464,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         rm_cache: &mut FlatRmCache,
         sched: &'static [u8; 16],
         dec: Option<&'a mut crate::arith::Decoder<'_>>,
+        feat_right_pred: i32,
+        feat_raw_pred: i32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
         let flat_act0 = self.flat_act;
@@ -12141,12 +12143,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let (f_right, f_raw) = if bitpos >= 4 {
                             let base = (bitpos as usize) << 9;
                             let feat_tbl = RESID_FEAT_TBL.as_ptr();
+                            let (right_pred, raw_pred) = if CACHED || (CACHE_RM && !FUSE_MIX) {
+                                (feat_right_pred, feat_raw_pred)
+                            } else {
+                                (
+                                    if (6 & (1 << self.ch)) != 0 {
+                                        self.adapt_pred as i32
+                                    } else {
+                                        self.flat_rm_preds8[8] as i32
+                                    },
+                                    self.flat_rm_preds8[10] as i32,
+                                )
+                            };
                             (
                                 *feat_tbl.add(
-                                    base + ((if (6 & (1 << self.ch)) != 0 { self.adapt_pred as i32 } else { self.flat_rm_preds8[8] as i32 }) - res_mid + 256) as usize,
+                                    base + (right_pred - res_mid + 256) as usize,
                                 ) as i32,
                                 *feat_tbl.add(
-                                    base + (self.flat_rm_preds8[10] as i32 - res_mid + 256) as usize,
+                                    base + (raw_pred - res_mid + 256) as usize,
                                 ) as i32,
                             )
                         } else {
@@ -12467,13 +12481,25 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let (f_right, f_raw) = if bitpos >= 4 {
                         let base = (bitpos as usize) << 9;
                         let feat_tbl = RESID_FEAT_TBL.as_ptr();
+                        let (right_pred, raw_pred) = if CACHED || (CACHE_RM && !FUSE_MIX) {
+                            (feat_right_pred, feat_raw_pred)
+                        } else {
+                            (
+                                if (6 & (1 << self.ch)) != 0 {
+                                    self.adapt_pred as i32
+                                } else {
+                                    self.flat_rm_preds8[8] as i32
+                                },
+                                self.flat_rm_preds8[10] as i32,
+                            )
+                        };
                         (
                             *feat_tbl.add(
-                                base + ((if (6 & (1 << self.ch)) != 0 { self.adapt_pred as i32 } else { self.flat_rm_preds8[8] as i32 }) - res_mid + 256)
+                                base + (right_pred - res_mid + 256)
                                     as usize,
                             ) as i32,
                             *feat_tbl.add(
-                                base + (self.flat_rm_preds8[10] as i32 - res_mid + 256)
+                                base + (raw_pred - res_mid + 256)
                                     as usize,
                             ) as i32,
                         )
@@ -14613,6 +14639,16 @@ fn decode_flat_full_byte_impl<
             self.load_flat_decode_mixer_cache::<false>()
         };
         let mut rm_cache = self.load_flat_rm_cache_decode::<SMALL>();
+        let feat_right_pred = if !SMALL {
+            if (6 & (1 << self.ch)) != 0 {
+                self.adapt_pred as i32
+            } else {
+                self.flat_rm_preds8[8] as i32
+            }
+        } else {
+            0
+        };
+        let feat_raw_pred = if !SMALL { self.flat_rm_preds8[10] as i32 } else { 0 };
         let sched = if DEFAULT_SCHED {
             if SMALL { &crate::compact::SCHED_SMALL } else { &crate::compact::SCHED_LARGE }
         } else {
@@ -14627,6 +14663,7 @@ fn decode_flat_full_byte_impl<
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache,
                     sched, Some(&mut *dec),
+                    feat_right_pred, feat_raw_pred,
                 ) as u32;
                 prefix = (prefix << 1) | bit;
                 prev_bit = bit;
@@ -14817,6 +14854,7 @@ fn encode_flat_full_byte_fast_impl<
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
                         &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                        0, 0,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
@@ -14930,6 +14968,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                    0, 0,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
@@ -15450,6 +15489,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                    0, 0,
                 )
             } else {
                 self.predict_flat_top5::<true, false, 8, false, false, false, AVX, false, false>(
@@ -15457,6 +15497,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                    0, 0,
                 )
             }
         } else if self.use_ext {
@@ -15466,6 +15507,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                    0, 0,
                 )
             } else {
                 self.predict_flat_top5::<false, false, 8, true, false, false, AVX, false, false>(
@@ -15473,6 +15515,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                    0, 0,
                 )
             }
         } else if self.extra_on {
@@ -15481,6 +15524,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                0, 0,
             )
         } else {
             self.predict_flat_top5::<false, false, 8, false, false, false, AVX, false, false>(
@@ -15488,6 +15532,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                0, 0,
             )
         }
     }
@@ -15623,6 +15668,16 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         } else {
             FlatRmCache::zero()
         };
+        let feat_right_pred = if !SMALL {
+            if (6 & (1 << self.ch)) != 0 {
+                self.adapt_pred as i32
+            } else {
+                self.flat_rm_preds8[8] as i32
+            }
+        } else {
+            0
+        };
+        let feat_raw_pred = if !SMALL { self.flat_rm_preds8[10] as i32 } else { 0 };
         // Large generic decode uses the same salt-group cache-line prefetch
         // scheme as the cached RGB path instead of prefetching every next
         // prefix slot through the model fields.
@@ -15650,6 +15705,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                feat_right_pred, feat_raw_pred,
             ) as u32;
             let bit = dec.decode(p);
             let next_prefix = (prefix << 1) | bit;
@@ -15925,6 +15981,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                0, 0,
             ) as u32;
             enc.encode(bit, p);
             let next_prefix = (prefix << 1) | bit;
@@ -16120,6 +16177,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
+                0, 0,
             ) as u32;
             probs[k as usize] = p as u16;
             let next_prefix = (prefix << 1) | bit;
