@@ -3734,11 +3734,18 @@ fn region_partial_mask(
     if eq == 0x08 {
         return unsafe { region_alpha_only_mask(samples, off, src, row_stride) };
     }
-    // Without the alpha lane, only the established blue/green+blue suffix
-    // masks (and mask 0x07 above) are adopted; other non-alpha subsets can
+    // Without the alpha lane, adopt only the established blue/green+blue
+    // suffix masks (and mask 0x07 above); other non-alpha subsets can
     // disrupt the remaining channel coding more than they save.
     if eq & 8 == 0 {
-        return 0;
+        let mut safe = 0u8;
+        if eq & 4 != 0 {
+            safe = 4;
+            if eq & 2 != 0 {
+                safe |= 2;
+            }
+        }
+        return safe;
     }
     eq
 }
@@ -11121,6 +11128,88 @@ mod tests {
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | (15 + 8));
         assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_nonopaque_rgb_suffix_partial_masks_roundtrip() {
+        let (w, h) = (256usize, 256usize);
+        let mut pat_g = vec![0u16; 256];
+        let mut seed = 0x1357_2468u32;
+        for v in pat_g.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        let mut pat_b = vec![0u16; 256];
+        let mut seed = 0x9abc_def0u32;
+        for v in pat_b.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((seed >> 24) & 0xff) as u16;
+        }
+        // Blue-only suffix partial copies on a non-opaque alpha stream.
+        let mut samples = vec![0u16; w * h * 4];
+        let mut rseed = 0x1234_5678u32;
+        let mut gseed = 0x8765_4321u32;
+        for y in 0..h {
+            for x in 0..w {
+                rseed = rseed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                gseed = gseed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let dst = (y * w + x) * 4;
+                samples[dst] = ((rseed >> 24) & 0xff) as u16;
+                samples[dst + 1] = ((gseed >> 24) & 0xff) as u16;
+                samples[dst + 2] = pat_b[(y % 16) * 16 + (x % 16)];
+                samples[dst + 3] =
+                    (((x / 16) * 13 + (y / 16) * 17) & 0xff) as u16;
+            }
+        }
+        let img4 = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let modes4 = build_region_copy_map(&img4, 0, 0, 0x1e, 3, None);
+        assert!(modes4.iter().any(|&m| {
+            m >= 3 && region_copied_channels(m, 4) == 0x04
+        }));
+        let coded4 = encode(&img4, EncodeOptions::default(), "png").unwrap();
+        let header4 = read_header(&coded4).unwrap();
+        assert_ne!(header4.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded4[HEADER_LEN], 0);
+        assert_eq!(coded4[HEADER_LEN + 1], 0x80 | 0x04);
+        assert_eq!(decode(&coded4).unwrap().0, img4);
+
+        // Green+blue suffix partial copies on a non-opaque alpha stream.
+        let mut samples = vec![0u16; w * h * 4];
+        let mut rseed = 0x1234_5678u32;
+        for y in 0..h {
+            for x in 0..w {
+                rseed = rseed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let dst = (y * w + x) * 4;
+                samples[dst] = ((rseed >> 24) & 0xff) as u16;
+                samples[dst + 1] = pat_g[(y % 16) * 16 + (x % 16)];
+                samples[dst + 2] = pat_b[(y % 16) * 16 + (x % 16)];
+                samples[dst + 3] =
+                    (((x / 16) * 13 + (y / 16) * 17) & 0xff) as u16;
+            }
+        }
+        let img6 = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let modes6 = build_region_copy_map(&img6, 0, 0, 0x1e, 3, None);
+        assert!(modes6.iter().any(|&m| {
+            m >= 3 && region_copied_channels(m, 4) == 0x06
+        }));
+        let coded6 = encode(&img6, EncodeOptions::default(), "png").unwrap();
+        let header6 = read_header(&coded6).unwrap();
+        assert_ne!(header6.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded6[HEADER_LEN], 0);
+        assert_eq!(coded6[HEADER_LEN + 1], 0x80 | 0x06);
+        assert_eq!(decode(&coded6).unwrap().0, img6);
     }
 
     #[test]
