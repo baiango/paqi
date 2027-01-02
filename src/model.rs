@@ -8520,6 +8520,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_rm_err_cur.fill(0);
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        const MAPS: usize = 8;
+        #[cfg(not(target_arch = "aarch64"))]
         const MAPS: usize = 11;
         let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
         let width = self.layout_width;
@@ -8572,27 +8575,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 use std::arch::aarch64::*;
                 let vone = vdupq_n_u16(1);
                 let sb_mask = vdupq_n_u16(0x400);
-                macro_rules! finish_half {
-                    ($acc:expr, $sum:expr, $dst:expr) => {{
-                        let eavgv = vminq_u16(
-                            vshrq_n_u16::<3>($acc),
-                            vdupq_n_u16(255),
-                        );
-                        vst1_u8(eavgs.as_mut_ptr().add($dst), vmovn_u16(eavgv));
-                        let shifted: uint16x8_t;
-                        let sb: uint16x8_t;
-                        core::arch::asm!(
-                            "ushr {shifted:v}.8h, {sum:v}.8h, #5",
-                            "bic {sb:v}.16b, {mask:v}.16b, {shifted:v}.16b",
-                            shifted = out(vreg) shifted,
-                            sb = out(vreg) sb,
-                            sum = in(vreg) $sum,
-                            mask = in(vreg) sb_mask,
-                            options(pure, nomem, nostack, preserves_flags)
-                        );
-                        (eavgv, sb)
-                    }};
-                }
                 macro_rules! add_prev {
                     ($p8:expr, $eavg:expr, $sb:expr, $v8:expr) => {{
                         let pv = vmovl_u8($p8);
@@ -8604,132 +8586,98 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         vorrq_u16($sb, vshlq_n_u16::<2>(b))
                     }};
                 }
-                let l16 = vld1q_s8(left as *const i8);
-                let u16v = vld1q_s8(up as *const i8);
-                let ul16 = vld1q_s8(up_left as *const i8);
-                let ur16 = vld1q_s8(up_right as *const i8);
-                let l2_16 = vld1q_s8(left2 as *const i8);
-                let u2_16 = vld1q_s8(up2 as *const i8);
-                let l_abs = vreinterpretq_u8_s8(vabsq_s8(l16));
-                let u_abs = vreinterpretq_u8_s8(vabsq_s8(u16v));
-                let ul_abs = vreinterpretq_u8_s8(vabsq_s8(ul16));
-                let ur_abs = vreinterpretq_u8_s8(vabsq_s8(ur16));
-                let l2_abs = vreinterpretq_u8_s8(vabsq_s8(l2_16));
-                let u2_abs = vreinterpretq_u8_s8(vabsq_s8(u2_16));
-                let p_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
-                    prev_ch as *const i8,
-                )));
-                let ur2_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
+                let l8 = vld1_s8(left as *const i8);
+                let u8v = vld1_s8(up as *const i8);
+                let ul8 = vld1_s8(up_left as *const i8);
+                let ur8 = vld1_s8(up_right as *const i8);
+                let l2_8 = vld1_s8(left2 as *const i8);
+                let u2_8 = vld1_s8(up2 as *const i8);
+                let l_abs = vreinterpret_u8_s8(vabs_s8(l8));
+                let u_abs = vreinterpret_u8_s8(vabs_s8(u8v));
+                let ul_abs = vreinterpret_u8_s8(vabs_s8(ul8));
+                let ur_abs = vreinterpret_u8_s8(vabs_s8(ur8));
+                let l2_abs = vreinterpret_u8_s8(vabs_s8(l2_8));
+                let u2_abs = vreinterpret_u8_s8(vabs_s8(u2_8));
+                let p_abs = if c != 0 {
+                    vreinterpret_u8_s8(vabs_s8(vld1_s8(prev_ch as *const i8)))
+                } else {
+                    vdup_n_u8(0)
+                };
+                let ur2_abs = vreinterpret_u8_s8(vabs_s8(vld1_s8(
                     up_right2 as *const i8,
                 )));
-                let left3_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
-                    left3 as *const i8,
-                )));
-                let ur3_abs = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
-                    up_right3 as *const i8,
-                )));
+                let left3_abs = if c != 0 {
+                    vreinterpret_u8_s8(vabs_s8(vld1_s8(left3 as *const i8)))
+                } else {
+                    vdup_n_u8(0)
+                };
+                let ur3_abs = if c != 0 {
+                    vreinterpret_u8_s8(vabs_s8(vld1_s8(up_right3 as *const i8)))
+                } else {
+                    vdup_n_u8(0)
+                };
                 let feat_abs = if c == 0 {
-                    vshrq_n_u8::<1>(vabdq_u8(ul_abs, ur_abs))
+                    vshr_n_u8::<1>(vabd_u8(ul_abs, ur_abs))
                 } else {
-                    vabdq_u8(l_abs, l2_abs)
+                    vabd_u8(l_abs, l2_abs)
                 };
-                let feat_gated = vandq_u8(
+                let feat_gated = vand_u8(
                     feat_abs,
-                    vceqq_u8(u_abs, vdupq_n_u8(0)),
+                    vceq_u8(u_abs, vdup_n_u8(0)),
                 );
-                let (ur4_lo, ur4_hi) = if c == 0 {
-                    let ur4 = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(
+                let ur4_lo = if c == 0 {
+                    vmovl_u8(vreinterpret_u8_s8(vabs_s8(vld1_s8(
                         up_right4 as *const i8,
-                    )));
-                    (vmovl_u8(vget_low_u8(ur4)), vmovl_high_u8(ur4))
+                    ))))
                 } else {
-                    (vdupq_n_u16(0), vdupq_n_u16(0))
+                    vdupq_n_u16(0)
                 };
-                let ur0 = vmovl_u8(vget_low_u8(ur_abs));
-                let acc0 = vaddq_u16(
+                let ur0 = vmovl_u8(ur_abs);
+                let acc = vaddq_u16(
                     vaddq_u16(
-                        vshlq_n_u16::<2>(vaddl_u8(
-                            vget_low_u8(l_abs),
-                            vget_low_u8(u_abs),
-                        )),
+                        vshlq_n_u16::<2>(vaddl_u8(l_abs, u_abs)),
                         vshlq_n_u16::<1>(vaddq_u16(
                             vaddq_u16(
-                                vaddl_u8(vget_low_u8(ul_abs), vget_low_u8(l2_abs)),
-                                vmovl_u8(vget_low_u8(u2_abs)),
+                                vaddl_u8(ul_abs, l2_abs),
+                                vmovl_u8(u2_abs),
                             ),
-                            vmovl_u8(vget_low_u8(ur2_abs)),
+                            vmovl_u8(ur2_abs),
                         )),
                     ),
                     vaddq_u16(ur0, vshlq_n_u16::<1>(ur0)),
                 );
-                let acc0 = vaddq_u16(acc0, vmovl_u8(vget_low_u8(p_abs)));
-                let acc0 = vaddq_u16(
-                    acc0,
-                    vmovl_u8(vget_low_u8(left3_abs)),
-                );
-                let acc0 = vaddq_u16(
-                    acc0,
-                    vmovl_u8(vget_low_u8(ur3_abs)),
-                );
-                let acc0 = vaddq_u16(acc0, vmovl_u8(vget_low_u8(feat_gated)));
-                let acc0 = if c == 0 {
-                    vaddq_u16(acc0, ur4_lo)
+                let acc = vaddq_u16(acc, vmovl_u8(p_abs));
+                let acc = vaddq_u16(acc, vmovl_u8(left3_abs));
+                let acc = vaddq_u16(acc, vmovl_u8(ur3_abs));
+                let acc = vaddq_u16(acc, vmovl_u8(feat_gated));
+                let acc = if c == 0 {
+                    vaddq_u16(acc, ur4_lo)
                 } else {
-                    acc0
+                    acc
                 };
-                let sum0 = vaddq_s16(
-                    vshlq_n_s16::<1>(vaddl_s8(
-                        vget_low_s8(l16),
-                        vget_low_s8(u16v),
-                    )),
-                    vaddl_s8(vget_low_s8(ul16), vget_low_s8(ur16)),
+                let sum = vaddq_s16(
+                    vshlq_n_s16::<1>(vaddl_s8(l8, u8v)),
+                    vaddl_s8(ul8, ur8),
                 );
-                let (eavg0, sb0) = finish_half!(acc0, sum0, 0);
-                let ur1 = vmovl_high_u8(ur_abs);
-                let acc1 = vaddq_u16(
-                    vaddq_u16(
-                        vshlq_n_u16::<2>(vaddl_high_u8(l_abs, u_abs)),
-                        vshlq_n_u16::<1>(vaddq_u16(
-                            vaddq_u16(
-                                vaddl_high_u8(ul_abs, l2_abs),
-                                vmovl_high_u8(u2_abs),
-                            ),
-                            vmovl_high_u8(ur2_abs),
-                        )),
-                    ),
-                    vaddq_u16(ur1, vshlq_n_u16::<1>(ur1)),
+                let eavg = vminq_u16(vshrq_n_u16::<3>(acc), vdupq_n_u16(255));
+                vst1_u8(eavgs.as_mut_ptr(), vmovn_u16(eavg));
+                let shifted: uint16x8_t;
+                let sb: uint16x8_t;
+                core::arch::asm!(
+                    "ushr {shifted:v}.8h, {sum:v}.8h, #5",
+                    "bic {sb:v}.16b, {mask:v}.16b, {shifted:v}.16b",
+                    shifted = out(vreg) shifted,
+                    sb = out(vreg) sb,
+                    sum = in(vreg) sum,
+                    mask = in(vreg) sb_mask,
+                    options(pure, nomem, nostack, preserves_flags)
                 );
-                let acc1 = vaddq_u16(acc1, vmovl_high_u8(p_abs));
-                let acc1 = vaddq_u16(
-                    acc1,
-                    vmovl_high_u8(left3_abs),
-                );
-                let acc1 = vaddq_u16(
-                    acc1,
-                    vmovl_high_u8(ur3_abs),
-                );
-                let acc1 = vaddq_u16(acc1, vmovl_high_u8(feat_gated));
-                let acc1 = if c == 0 {
-                    vaddq_u16(acc1, ur4_hi)
+                let sb = if c != 0 {
+                    add_prev!(p_abs, eavg, sb, vdupq_n_u16(8))
                 } else {
-                    acc1
+                    sb
                 };
-                let sum1 = vaddq_s16(
-                    vshlq_n_s16::<1>(vaddl_high_s8(l16, u16v)),
-                    vaddl_high_s8(ul16, ur16),
-                );
-                let (eavg1, sb1) = finish_half!(acc1, sum1, 8);
-                let (sb0, sb1) = if c != 0 {
-                    let v8 = vdupq_n_u16(8);
-                    (
-                        add_prev!(vget_low_u8(p_abs), eavg0, sb0, v8),
-                        add_prev!(vget_high_u8(p_abs), eavg1, sb1, v8),
-                    )
-                } else {
-                    (sb0, sb1)
-                };
-                vst1q_u16(sbs.as_mut_ptr(), sb0);
-                vst1q_u16(sbs.as_mut_ptr().add(8), sb1);
+                vst1q_u16(sbs.as_mut_ptr(), sb);
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -8883,7 +8831,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             macro_rules! rm_calc {
                 ($a:expr, $rowoff:expr) => {{
                     let a = $a;
-                    let eavg = *eavgs.get_unchecked(a) as usize;
+                    #[cfg(target_arch = "aarch64")]
+                    let eavg_lane = if a == 9 { 6 } else { a };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let eavg_lane = a;
+                    let eavg = *eavgs.get_unchecked(eavg_lane) as usize;
                     #[cfg(target_arch = "aarch64")]
                     let h = if a == 7 {
                         let tile_b = self.flat_tile_pred as usize;
@@ -8891,7 +8843,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         (*q7base.add(eavg) as usize) | (bin3 << 2)
                     } else {
                         let q = *qbase.add(eavg) as usize;
-                        let sb = *sbs.get_unchecked(a) as usize;
+                        let sb = *sbs
+                            .get_unchecked(if a == 9 { 6 } else { a })
+                            as usize;
                         (q << 4) | sb
                     };
                     #[cfg(not(target_arch = "aarch64"))]
@@ -15032,6 +14986,9 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         }
         if FULL || (!self.flat_rm_bypass && !self.flat_rm_cdf.is_empty()) {
             let ext = EXT;
+            #[cfg(target_arch = "aarch64")]
+            let maps = 8usize;
+            #[cfg(not(target_arch = "aarch64"))]
             let maps = if ext { 11usize } else { 8usize };
             let upd_maps = if SMALL { 6usize } else { maps };
             let lanes = if RGB3 { 3usize } else { self.layout_channels.max(1) as usize };
@@ -15160,19 +15117,11 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
                     use std::arch::aarch64::*;
-                    // The large EXT error record is 11 bytes, not a whole
-                    // vector: a 16-byte store would clobber maps 0..4 of the
-                    // next sample, which can remain visible in skipped
-                    // region-copy pixels and leak into the next row's RM
-                    // activity. Match the scalar record layout exactly.
-                    let bv = vdupq_n_u8(byte);
-                    let err = vsubq_u8(bv, vld1q_u8(preds8));
-                    let hi = vget_high_u8(err);
-                    vst1_u8(dst, vget_low_u8(err));
-                    vst1_lane_u8::<0>(dst.add(8), hi);
-                    vst1_lane_u8::<1>(dst.add(9), hi);
-                    vst1_lane_u8::<2>(dst.add(10), hi);
-                    *dst.add(6) = 0;
+                    // Active RM maps are packed into eight error-record
+                    // bytes on AArch64: maps 0..5, map 9 in slot 6 (its
+                    // prediction matches slot 6), and map 7 in slot 7.
+                    let err = vsub_u8(vdup_n_u8(byte), vld1_u8(preds8));
+                    vst1_u8(dst, err);
                 }
                 #[cfg(target_arch = "x86_64")]
                 if self.avx2 {
@@ -15255,6 +15204,9 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     rm_upd_ext_row!(b3, 3);
                     rm_upd_ext_row!(b4, 4);
                     rm_upd_ext_row!(b5, 5);
+                    #[cfg(target_arch = "aarch64")]
+                    rm_upd_ext_row!(b7, 6);
+                    #[cfg(not(target_arch = "aarch64"))]
                     rm_upd_ext_row!(b7, 9);
                     rm_upd_ext_row!(b8, 7);
                 }
