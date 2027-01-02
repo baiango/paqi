@@ -2343,6 +2343,8 @@ fn tile14_energy_isqrt(e: i32) -> i32 {
 const TILE14_RAW_BGR_SCALE: [i32; 3] = [640, 496, 448];
 /// Activity scales for the profile-3 fast colour-lane class.
 const TILE14_ALT_FAST_SCALE: [i32; 3] = [256, 288, 320];
+/// Activity scales for the profile-4 large layout-4 lane class.
+const TILE14_LAYOUT4_SCALE: [i32; 3] = [640, 896, 960];
 
 /// Per-row activity weight for tile normal-equation history.
 ///
@@ -2351,8 +2353,9 @@ const TILE14_ALT_FAST_SCALE: [i32; 3] = [256, 288, 320];
 /// weight 4, matched by scaling the solver ridge by 4. On the small-profile
 /// red/blue channels a finer inverse-square-root weighting is used instead;
 /// selected large non-region tile rows use a bounded inverse-square-root
-/// weighting, with tighter per-lane scales for profile 2 (RawBGR) and
-/// profile 3 (alternate fast colour lanes).
+/// weighting, with tighter per-lane scales for profile 2 (RawBGR),
+/// profile 3 (alternate fast colour lanes), and profile 4 (large layout-4
+/// lanes).
 #[inline(always)]
 pub(crate) unsafe fn tile14_activity_weight(
     ts: *const i8,
@@ -2375,6 +2378,8 @@ pub(crate) unsafe fn tile14_activity_weight(
             TILE14_RAW_BGR_SCALE[ci]
         } else if activity_profile == 3 {
             TILE14_ALT_FAST_SCALE[ci]
+        } else if activity_profile == 4 {
+            TILE14_LAYOUT4_SCALE[ci]
         } else {
             640
         };
@@ -7225,8 +7230,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
     /// Select the inverse-square-root activity weighting profile for large
     /// non-region tile rows: 0 off, 1 the base profile, 2 the tighter RawBGR
-    /// profile, 3 the alternate fast colour-lane profile. The value is set
-    /// identically on encode and decode.
+    /// profile, 3 the alternate fast colour-lane profile. Large layout-4
+    /// streams map non-RawBGR profiles to effective profile 4. The value is
+    /// set identically on encode and decode.
     #[inline]
     pub(crate) fn set_tile14_fine_activity(&mut self, profile: u8) {
         self._flat_pred_pad[4] = profile;
@@ -7829,7 +7835,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let inv_activity = if !nonregion_large {
             0
         } else if self.layout_channels == 4 {
-            if profile == 2 { 2 } else { 1 }
+            if profile == 2 { 2 } else { 4 }
         } else if fast_all && profile != 0 {
             if profile == 2 {
                 2
