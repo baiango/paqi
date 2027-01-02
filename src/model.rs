@@ -11670,7 +11670,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // the disjoint bit fields always fit in 4096 slots.
             let idx = if CACHED
                 || ((FUSED || FUSE_MIX) && cfg!(target_arch = "aarch64"))
-                || (FUSED && cfg!(target_arch = "x86_64") && AVX)
+                || ((FUSED || FUSE_MIX) && cfg!(target_arch = "x86_64") && AVX)
             {
                 ((bitpos as usize) << 7) | bin
             } else {
@@ -12735,7 +12735,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         let hoist_generic = !SMALL && CACHE_RM && !FUSED && !CACHED;
         #[cfg(not(target_arch = "aarch64"))]
-        let hoist_generic = false;
+        let hoist_generic = !SMALL && FUSE_MIX && AVX && !FUSED && !CACHED;
         let sel;
         let sel2;
         let sel3;
@@ -13513,7 +13513,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
             let raw = if !SMALL
                 && (((FUSED || FUSE_MIX) && cfg!(target_arch = "aarch64"))
-                    || (FUSED && cfg!(target_arch = "x86_64") && AVX))
+                    || ((FUSED || FUSE_MIX) && cfg!(target_arch = "x86_64") && AVX))
             {
                 pb << 8
             } else {
@@ -16360,7 +16360,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let left_hi = self.sel3_base;
         let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
-        let ptrs = if SMALL {
+        let mut ptrs = if SMALL {
             self.flat_table_ptrs::<true>()
         } else {
             self.flat_table_ptrs::<false>()
@@ -16368,22 +16368,46 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let sched = self.active_sched;
         let mut state = self.flat_bit_state();
         let mut mix_cache = FlatMixerCache::zero();
+        if !SMALL {
+            mix_cache.m1_base = self.mixer.row_ptr_mut(self.mix_gate, 20);
+            unsafe {
+                let sel3_base = self.ch.min(2) * (256 * 9) + left_hi * 256;
+                let out_base = ch_shift + tile_q * 256;
+                mix_cache.m3_base = self
+                    .mixer3
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel3_base, 20);
+                mix_cache.mout_base = self
+                    .mixer_out
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(out_base, 4);
+                mix_cache.m2_row = self
+                    .mixer_pred
+                    .as_mut()
+                    .unwrap_unchecked()
+                    .row_ptr_mut(sel2_base, 20);
+                ptrs.ct[0] = ptrs.ct[0].add(ptrs.direct_base as usize);
+            }
+            state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
+        }
+        let res_slots = if SMALL {
+            self.res_slots_ptr
+        } else {
+            unsafe { self.res_slots_ptr.add(res_base) }
+        };
         let mut rm_cache = FlatRmCache::zero();
         let mut prefix = prefix0;
         let mut bitpos = bitpos0;
         let flat_act0 = self.flat_act;
         let mut probs = [0u16; 8];
-        #[cfg(target_arch = "x86_64")]
-        if !SMALL {
-            self.flat_sel3_large_base =
-                (ch_shift >> 15) * (256 * 9) + left_hi * 256;
-            self.flat_out_base = ch_shift + tile_q * 256;
-        }
         for k in 0..8u32 {
             self.bitpos = bitpos;
             let bit = ((byte >> (7 - k)) & 1) as u32;
-            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, true, false, false, false, false>(
-                0, prefix, 0, tblp, tbl, squash_tbl,
+            let enc_bit = if SMALL { 0 } else { bit };
+            let p = self.predict_flat_top5::<SMALL, EXTRA, 8, EXT, false, false, true, false, true, false, false>(
+                enc_bit, prefix, 0, tblp, tbl, squash_tbl,
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
@@ -16391,14 +16415,14 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             ) as u32;
             probs[k as usize] = p as u16;
             let next_prefix = (prefix << 1) | bit;
-            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false, false, false, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false, false, true, false>(
                 bit,
                 bitpos,
                 next_prefix,
                 self.flat_res_idx,
                 0,
                 self.pd_idx_a,
-                self.res_slots_ptr,
+                res_slots,
                 self.res_update_row,
                 &mut state,
                 &ptrs,
@@ -16417,6 +16441,19 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
+                let logits = self.flat_logits.as_ptr();
+                let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
+                let uses = mout.bump_use_count_sel();
+                let sh = if uses <= 2048 { 12 } else { 13 };
+                let wp = self.mout_row;
+                if bitpos >= 4 {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
+                    let wq = self.m2_row;
+                    mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
+                } else {
+                    let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
+                    mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
+                }
             } else {
                 let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
                 let s2_base = m2.bump_use_count_lr_large();
@@ -16428,9 +16465,13 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let pr_a = m1.pr;
                 let pr_b = m2.pr;
                 let pr_c = unsafe { self.mixer3.as_ref().unwrap_unchecked().pr };
-                let p1 = self.m1_row;
-                let p2 = self.m2_row;
-                let p3 = self.m3_row;
+                let p1 = mix_cache.m1_base;
+                let (p2, p3) = unsafe {
+                    (
+                        mix_cache.m2_row.add(bitpos as usize * 20),
+                        mix_cache.m3_base.add(prefix as usize * 20),
+                    )
+                };
                 unsafe {
                     crate::x86simd::mixer_update_three_n24_large_shift_raw(
                         p1,
@@ -16444,33 +16485,18 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                         s2,
                     );
                 }
-            }
-            let logits = self.flat_logits.as_ptr();
-            let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-            let sh = if SMALL {
-                let uses = mout.bump_use_count_sel();
-                if uses <= 2048 { 12 } else { 13 }
-            } else {
-                13
-            };
-            if SMALL {
-                let wp = self.mout_row;
-                if bitpos >= 4 {
-                    let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
-                    let wq = self.m2_row;
-                    mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
-                } else {
-                    let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
-                    mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
-                }
-            } else {
+                let logits = self.flat_logits.as_ptr();
+                let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
                 let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
                 let wp = self.mout_row;
-                mout.update_n4_shift_at(wp, bit, slice, sh);
+                mout.update_n4_shift_at(wp, bit, slice, 13);
             }
             prefix = next_prefix;
             bitpos += 1;
             self.bitpos = bitpos;
+        }
+        if !SMALL {
+            state.idx[0] = state.idx[0].wrapping_add(ptrs.direct_base);
         }
         self.prefix = prefix;
         self.store_flat_bit_state(&state);
