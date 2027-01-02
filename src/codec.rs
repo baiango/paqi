@@ -2436,6 +2436,16 @@ fn is_dense_small_rgba(occ: &[f64; 3]) -> bool {
     occ[0] + occ[1] + occ[2] > 0.45
 }
 
+/// Low-energy, low-occupancy small-profile RGBA graphics/UI (smooth plasma,
+/// gradient, flat-panel or quantized synthetic content). Moderate nonzero
+/// residual entropy with combined residual-histogram occupancy at or below
+/// 0.15 separates them from dense structured RGBA and from denser resampled
+/// sparse content where very-fast schedules regress.
+#[cfg(feature = "encoder")]
+fn is_low_occupancy_small_rgba(mean: f64, occ: &[f64; 3]) -> bool {
+    mean >= 0.1 && mean < 2.0 && occ[0] + occ[1] + occ[2] <= 0.15
+}
+
 /// Small-profile low-energy RGB graphics/UI with unbalanced lane residual
 /// entropy (gradients, posterized or UI-like content). Balanced smooth or
 /// screen-crop content stays on the default schedule.
@@ -2577,8 +2587,9 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// images, select per-lane fast-refit cadence and solver iteration menu codes
 /// from lane residual entropy/zero statistics; dense small RGBA images use
 /// wider tables and faster blue-lane cadence gated by residual-histogram
-/// occupancy; low-energy small RGB graphics/UI with unbalanced lane entropy
-/// and sparse mid-energy RGB graphics/UI select very-fast schedules; blue
+/// occupancy and low-energy low-occupancy RGBA images select very-fast
+/// schedules; low-energy small RGB graphics/UI with unbalanced lane entropy
+/// and sparse mid-energy RGB graphics/UI also select very-fast schedules; blue
 /// switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
@@ -2615,10 +2626,13 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
     if img.samples.len() < 2_000_000 {
         if img.channels == 4 {
             if img.samples.len() >= 262_144 {
-                if let Some((_h, _zeros, _zero, occ)) = sampled_lane_entropies(img) {
+                if let Some((h, _zeros, _zero, occ)) = sampled_lane_entropies(img) {
+                    let mean = (h[0] + h[1] + h[2]) / 3.0;
                     if is_dense_small_rgba(&occ) {
                         cfg.wide_tables = true;
                         cfg.cadence = [3, 3, 3];
+                    } else if is_low_occupancy_small_rgba(mean, &occ) {
+                        cfg.schedules = [2, 2, 2];
                     }
                 }
             }
@@ -9295,6 +9309,20 @@ mod tests {
         assert!(is_dense_small_rgba(&[0.30, 0.35, 0.40]));
         assert!(!is_dense_small_rgba(&[0.03, 0.14, 0.14]));
         assert!(is_dense_small_rgba(&[0.08, 0.40, 0.64]));
+        assert!(is_low_occupancy_small_rgba(1.73, &[0.02, 0.03, 0.02]));
+        assert!(is_low_occupancy_small_rgba(
+            0.25,
+            &[0.046875, 0.046875, 0.0546875]
+        ));
+        assert!(is_low_occupancy_small_rgba(1.95, &[0.01, 0.01, 0.01]));
+        assert!(!is_low_occupancy_small_rgba(0.05, &[0.02, 0.03, 0.02]));
+        assert!(!is_low_occupancy_small_rgba(2.00, &[0.02, 0.03, 0.02]));
+        assert!(!is_low_occupancy_small_rgba(
+            1.73,
+            &[0.046875, 0.0546875, 0.0546875]
+        ));
+        assert!(!is_low_occupancy_small_rgba(1.73, &[0.02, 0.30, 0.02]));
+        assert!(!is_low_occupancy_small_rgba(1.73, &[0.30, 0.35, 0.40]));
         assert!(is_small_low_energy_rgb_graphics(0.95, &[0.85, 0.92, 1.07]));
         assert!(!is_small_low_energy_rgb_graphics(0.78, &[0.77, 0.75, 0.82]));
         assert!(!is_small_low_energy_rgb_graphics(0.80, &[0.80, 0.80, 0.80]));
@@ -9325,6 +9353,51 @@ mod tests {
             &[2.15, 1.62, 1.41],
             &[0.02, 0.02, 0.03]
         ));
+    }
+
+    #[test]
+    fn low_occupancy_small_rgba_selects_very_fast_schedules() {
+        let (w, h) = (320u32, 320u32);
+        let mut samples = Vec::with_capacity((w * h * 4) as usize);
+        let mut seed = 0x1357_9bdfu32;
+        for _ in 0..w * h {
+            let mut px = [0u16; 4];
+            for v in px[..3].iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = if (seed >> 31) != 0 { 7 } else { 0 };
+            }
+            px[3] = 255;
+            samples.extend_from_slice(&px);
+        }
+        let rgba = ImageData {
+            width: w,
+            height: h,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let cfg = choose_flat_config(&rgba, &rgba, false);
+        assert_eq!(cfg.schedules, [2, 2, 2]);
+        assert!(!cfg.wide_tables);
+        assert_eq!(cfg.cadence, [0, 0, 0]);
+        assert_eq!(cfg.solver_iters, [0, 0, 0]);
+        let small_rgba = ImageData {
+            width: 240,
+            height: 240,
+            channels: 4,
+            bits: 8,
+            samples: rgba.samples[..(240 * 240 * 4) as usize].to_vec(),
+        };
+        assert_eq!(
+            choose_flat_config(&small_rgba, &small_rgba, false),
+            FlatConfig::default()
+        );
+        let coded = encode(&rgba, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.flat_config, cfg);
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, rgba);
+        assert_eq!(decoded_header.flat_config, cfg);
     }
 
     #[test]
