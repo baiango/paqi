@@ -13563,9 +13563,24 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                     pf_ptr!(*ptrs.ext.get_unchecked($e), idx);
                                 }};
                             }
-                            pf_ext16!(0);
-                            pf_ext16!(1);
-                            pf_ext16!(2);
+                            #[cfg(target_arch = "x86_64")]
+                            if AVX && FUSED {
+                                crate::x86simd::ext_hash_xor_store(
+                                    self.flat_ext_hashes.as_ptr(),
+                                    ps,
+                                    next_state.ext_idx.as_mut_ptr(),
+                                );
+                            } else {
+                                pf_ext16!(0);
+                                pf_ext16!(1);
+                                pf_ext16!(2);
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                pf_ext16!(0);
+                                pf_ext16!(1);
+                                pf_ext16!(2);
+                            }
                         }
                     }
                     if EXTRA {

@@ -947,6 +947,21 @@ pub(crate) unsafe fn dense_hash_xor_store(
     *out_idx.add(5) = h13 ^ ps;
 }
 
+/// Compute the four small ext-table indices for the next prefix and store
+/// them into the flat bit state. Used on AVX2 fast/cached paths where no
+/// per-slot L1 prefetches are issued.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn ext_hash_xor_store(
+    hashes: *const u32,
+    ps: u32,
+    out_idx: *mut u32,
+) {
+    let v = _mm_loadu_si128(hashes as *const __m128i);
+    let iv = _mm_xor_si128(v, _mm_set1_epi32(ps as i32));
+    _mm_storeu_si128(out_idx as *mut __m128i, iv);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn squash_ptr(tbl: *const i16, x: i32) -> i32 {
