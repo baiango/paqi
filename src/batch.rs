@@ -136,10 +136,11 @@ impl Default for DecompressBatchOptions {
 }
 
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism()
+    let available = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .max(1)
+        .max(1);
+    ((available * 3 + 3) / 4).max(1)
 }
 
 // ---------------------------------------------------------------------------

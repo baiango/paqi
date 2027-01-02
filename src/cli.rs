@@ -45,7 +45,7 @@ OPTIONS:
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --verify          decode in memory and check the result is bit exact
       --compare-png     also encode a PNG and report the size ratio
-      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --jobs, -j <N>    batch worker threads (default: ceil(75% of available parallelism))
       --list <file>     read batch input paths from a file (also @<file>)
       --config <name>   input profile: flat-top5 (default image profile) or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
@@ -84,7 +84,7 @@ OPTIONS:
   -o, --output <path>   output file (single image) or directory/.zip (batch)
       --pixels          force pixel coding for JPEG input (default: DCT coefficients)
       --compare-png     also encode a PNG and report the size ratio
-      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --jobs, -j <N>    batch worker threads (default: ceil(75% of available parallelism))
       --list <file>     read batch input paths from a file (also @<file>)
       --config <name>   input profile: flat-top5 (default image profile) or av2 (AVM OBU -> PAQI)
       --dav2d <path>    patched dav2d CLI (AV2 profile)
@@ -109,7 +109,7 @@ USAGE:
 
 OPTIONS:
   -o, --output <path>   output file (single image) or directory/.zip (batch)
-      --jobs, -j <N>    batch worker threads (default: available parallelism)
+      --jobs, -j <N>    batch worker threads (default: ceil(75% of available parallelism))
       --list <file>     read batch input paths from a file (also @<file>)
       --verify          verify each batch entry while decoding
       --dav2d <path>    patched dav2d CLI (AV2 profile)
