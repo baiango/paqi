@@ -5878,6 +5878,8 @@ fn region_phase_evaluate_modes(
         };
         let min_precheck = if legacy_phase_merged {
             legacy_header + 2
+        } else if selection_format == RegionSelectionMapFormat::Legacy {
+            legacy_header + 5
         } else {
             4 + selection_precheck
         };
@@ -5887,7 +5889,19 @@ fn region_phase_evaluate_modes(
         let selection_map =
             encode_region_map_selection(&modes, cols, rows, selection_format);
         let selection_framing = match selection_format {
-            RegionSelectionMapFormat::Legacy => selection_precheck,
+            RegionSelectionMapFormat::Legacy => {
+                if legacy_phase_merged {
+                    selection_precheck
+                } else {
+                    let mut varint_len = 1u64;
+                    let mut v = (selection_map.len() as u32) >> 7;
+                    while v != 0 {
+                        varint_len += 1;
+                        v >>= 7;
+                    }
+                    legacy_header + varint_len
+                }
+            }
             _ => {
                 let mut varint_len = 1u64;
                 let mut v = (selection_map.len() as u32) >> 7;
@@ -11268,6 +11282,52 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x06);
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_legacy_selection_gate_boundary_adopts_and_roundtrips() {
+        let (w, h) = (144usize, 144usize);
+        let mut samples = vec![0u16; w * h * 3];
+        for y in 0..h {
+            let ty = y % 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let dst = (y * w + x) * 3;
+                for c in 0..3 {
+                    samples[dst + c] =
+                        ((tx * 37 + ty * 53 + c * 71 + tx * ty * 7) & 0xff)
+                            as u16;
+                }
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        // Phase-zero RGB Legacy maps remain standalone: a one-byte map
+        // length varint followed directly by the encoded map, with no phase
+        // tag byte.
+        let (cols, rows) = region_dims(w, h, 0, 0);
+        let modes = build_region_copy_map_full(&img, 0, 0);
+        let map = encode_region_map_with_format(
+            &modes,
+            cols,
+            rows,
+            RegionMapFormat::Legacy,
+        );
+        assert!(map.len() < 128);
+        assert_eq!(coded[HEADER_LEN] as usize, map.len());
+        assert_eq!(
+            &coded[HEADER_LEN + 1..HEADER_LEN + 1 + map.len()],
+            &map[..]
+        );
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
