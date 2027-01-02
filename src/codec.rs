@@ -2711,6 +2711,30 @@ fn is_blue_dominant_low_energy_small_rgb_graphics(
         && h[2] < 0.68
 }
 
+/// Low/moderate-mean small-profile RGB graphics/UI with balanced lane
+/// entropy and moderate occupancy that benefit from the reversible photo-model
+/// output prior even when their transformed work entropy is below the default
+/// photo-model threshold. Near-flat high-zero grayscale posters, sparse
+/// plasma-like noise, very flat balanced screens and dense natural photos keep
+/// their existing photo-model selection.
+#[cfg(feature = "encoder")]
+fn is_photo_model_small_rgb_graphics(
+    mean: f64,
+    h: &[f64; 3],
+    zero: f64,
+    occ: &[f64; 3],
+) -> bool {
+    let lo = h[0].min(h[1]).min(h[2]);
+    let hi = h[0].max(h[1]).max(h[2]);
+    let spread = hi - lo;
+    let total = occ[0] + occ[1] + occ[2];
+    mean < 2.0
+        && spread < 0.6
+        && total >= 0.05
+        && (zero < 0.85 || total < 1.4)
+        && !(zero >= 0.8 && total < 0.2 && spread < 0.05 && mean >= 1.0)
+}
+
 /// Medium-energy non-region graphics (red-dominant residual lanes with
 /// moderate zero fraction) form a distinct cost-gated class from low-energy
 /// screen/crop graphics and from photo/plasma streams.
@@ -2830,7 +2854,9 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// RGB graphics/UI and sparse mid-energy RGB graphics/UI select very-fast
 /// schedules; blue-dominant low-energy low-occupancy RGB graphics additionally
 /// accelerate the blue-lane refit cadence from default every-eight-row to
-/// every-four-row refits; blue
+/// every-four-row refits; low/moderate-mean balanced-entropy RGB graphics/UI
+/// enable the photo-model output prior even below the transformed-entropy
+/// threshold when occupancy and zero-fraction gates match; blue
 /// switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
@@ -2926,8 +2952,11 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
                     }
                 }
             }
-            if let Some((h, _zeros, _zero, occ)) = sampled_lane_entropies(img) {
+            if let Some((h, _zeros, zero, occ)) = sampled_lane_entropies(img) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
+                if is_photo_model_small_rgb_graphics(mean, &h, zero, &occ) {
+                    cfg.photo_model = true;
+                }
                 if is_small_low_energy_rgb_graphics(mean, &h)
                     || is_small_mid_energy_rgb_graphics(mean, &h, &occ)
                 {
@@ -9972,6 +10001,42 @@ mod tests {
             &[0.0, 0.0, 0.6875],
             &[0.03125, 0.03125, 0.03125]
         ));
+        assert!(is_photo_model_small_rgb_graphics(
+            1.2,
+            &[1.1, 1.2, 1.3],
+            0.7,
+            &[0.1, 0.1, 0.1]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            2.0,
+            &[1.1, 1.2, 1.3],
+            0.7,
+            &[0.1, 0.1, 0.1]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            1.2,
+            &[0.5, 1.2, 1.8],
+            0.7,
+            &[0.1, 0.1, 0.1]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            1.2,
+            &[1.1, 1.2, 1.3],
+            0.7,
+            &[0.01, 0.01, 0.01]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            1.2,
+            &[1.1, 1.2, 1.3],
+            0.9,
+            &[0.5, 0.5, 0.5]
+        ));
+        assert!(!is_photo_model_small_rgb_graphics(
+            1.2,
+            &[1.1, 1.1, 1.1],
+            0.82,
+            &[0.05, 0.05, 0.05]
+        ));
     }
 
     #[test]
@@ -10052,6 +10117,45 @@ mod tests {
         assert_eq!(header.flat_config, cfg);
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, rgba);
+        assert_eq!(decoded_header.flat_config, cfg);
+    }
+
+    #[test]
+    fn low_mean_rgb_graphics_enables_photo_model_prior() {
+        let (w, h) = (320u32, 320u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        let mut seed = 0x89ab_cdefu32;
+        for _ in 0..w * h {
+            let mut px = [0u16; 3];
+            for v in px.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let r = seed >> 8;
+                *v = if r < 335_544 {
+                    2
+                } else if r < 8_556_380 {
+                    1
+                } else {
+                    0
+                };
+            }
+            samples.extend_from_slice(&px);
+        }
+        let rgb = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let cfg = choose_flat_config(&rgb, &rgb, false);
+        assert!(cfg.wide_tables);
+        assert!(cfg.photo_model);
+        let coded = encode(&rgb, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.flat_config, cfg);
+        assert!(header.flat_config.photo_model);
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, rgb);
         assert_eq!(decoded_header.flat_config, cfg);
     }
 
