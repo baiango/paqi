@@ -12820,7 +12820,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             unsafe {
-                self.mixer_pred.as_mut().unwrap_unchecked().sel = sel2;
+                // Generic AArch64 decode bumps the whole large gate block once
+                // per byte and no longer reads mixer_pred.sel per bit.
+                #[cfg(target_arch = "aarch64")]
+                let skip_pred_sel = hoist_generic && !FUSE_MIX;
+                #[cfg(not(target_arch = "aarch64"))]
+                let skip_pred_sel = false;
+                if !skip_pred_sel {
+                    self.mixer_pred.as_mut().unwrap_unchecked().sel = sel2;
+                }
                 if !hoist_generic {
                     self.mixer_out.as_mut().unwrap_unchecked().sel = out_sel;
                 }
@@ -16063,6 +16071,21 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let mut bitpos = bitpos0;
         let mut byte = 0u8;
         let flat_act0 = self.flat_act;
+        // Large decode visits each of the eight gate rows once per byte, so a
+        // single block bump matches the per-bit counters and gives one
+        // byte-constant gate learning shift.
+        #[cfg(target_arch = "aarch64")]
+        let large_s2 = if !SMALL {
+            let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
+            let s2_base = m2.bump_use_count_lr_large_block(sel2_base);
+            if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                s2_base - 1
+            } else {
+                s2_base
+            }
+        } else {
+            0
+        };
         for _ in 0..8 {
             if !cache_rm {
                 rm_cache = self.load_flat_rm_r0_only();
@@ -16117,11 +16140,16 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             } else {
                 let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
-                let s2_base = m2.bump_use_count_lr_large();
-                let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
-                    s2_base - 1
-                } else {
-                    s2_base
+                #[cfg(target_arch = "aarch64")]
+                let s2 = large_s2;
+                #[cfg(not(target_arch = "aarch64"))]
+                let s2 = {
+                    let s2_base = m2.bump_use_count_lr_large();
+                    if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                        s2_base - 1
+                    } else {
+                        s2_base
+                    }
                 };
                 let pr_a = m1.pr;
                 let pr_b = m2.pr;
