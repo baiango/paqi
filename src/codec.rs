@@ -1980,6 +1980,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     };
     if img.channels == 4 {
         if !is_small {
+            let low_raw_range_gflip = raw_range <= 0.03;
             if base_sum < 2.0 {
                 if raw_sum + 0.02 < base_sum {
                     return ColorMode::RawBRG;
@@ -1994,6 +1995,8 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                         && base_spread < 0.015 * base_sum
                     {
                         ColorMode::RawBGR
+                    } else if low_raw_range_gflip {
+                        ColorMode::DiffGFlipB
                     } else {
                         ColorMode::Diff
                     };
@@ -2003,7 +2006,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 let df_l1_std = (sum_rg2 / nf - mean_rg * mean_rg).max(0.0).sqrt();
                 if df_l1_std > 15.0 {
                     let flip_threshold = if skip_transparent { 10.0 } else { 7.5 };
-                    return if red_abs_std >= flip_threshold {
+                    return if red_abs_std >= flip_threshold || low_raw_range_gflip {
                         ColorMode::DiffGFlipB
                     } else {
                         ColorMode::Diff
@@ -2011,7 +2014,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 }
                 let red_limit = if skip_transparent { 16.0 } else { 12.0 };
                 if base_sum > 1.5 && red_abs_std < red_limit {
-                    return ColorMode::Diff;
+                    return if low_raw_range_gflip {
+                        ColorMode::DiffGFlipB
+                    } else {
+                        ColorMode::Diff
+                    };
                 }
                 return ColorMode::DiffGFirst;
             }
@@ -2031,7 +2038,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 {
                     return ColorMode::RawBGR;
                 }
-                return ColorMode::Diff;
+                return if low_raw_range_gflip {
+                    ColorMode::DiffGFlipB
+                } else {
+                    ColorMode::Diff
+                };
             }
             let rgba_vn_like = !skip_transparent
                 && raw_sum <= 1.10 * base_sum
@@ -2067,6 +2078,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && dir_g_dy_mean > 0.5
             {
                 return ColorMode::DiffRHybrid;
+            }
+            if low_raw_range_gflip {
+                return ColorMode::DiffGFlipB;
             }
             return ColorMode::Diff;
         }
