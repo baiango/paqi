@@ -1881,6 +1881,48 @@ impl Mixer {
         self.pr
     }
 
+    /// Fused width-4 output-mixer prediction and floor-shift update for the
+    /// AArch64 generic encode path. Keeps the weight row and logit vector in
+    /// registers across the prediction and update. The callee does not write
+    /// the transient `pr` field because every fused large step overwrites it
+    /// before any other reader.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn predict_update_n4_raw(
+        wp: *mut i32,
+        l0: i32,
+        l1: i32,
+        l2: i32,
+        l3: i32,
+        bit: u32,
+        squash: &'static [i16; 4096],
+    ) -> i32 {
+        unsafe {
+            use std::arch::aarch64::*;
+            let w = vld1q_s32(wp);
+            let x: int32x4_t;
+            core::arch::asm!(
+                "mov {x:v}.s[0], {l0:w}",
+                "mov {x:v}.s[1], {l1:w}",
+                "mov {x:v}.s[2], {l2:w}",
+                "mov {x:v}.s[3], {l3:w}",
+                x = out(vreg) x,
+                l0 = in(reg) l0,
+                l1 = in(reg) l1,
+                l2 = in(reg) l2,
+                l3 = in(reg) l3,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            let a = dot4_n32_wide(w, x);
+            let dot = vaddvq_s64(a);
+            let pr = squash_at(squash, (dot >> 16) as i32);
+            let err = (bit as i32) * 4096 - pr;
+            let verr = vdupq_n_s32(err);
+            vst1q_s32(wp, vsraq_n_s32::<13>(w, vmulq_s32(verr, x)));
+            pr
+        }
+    }
+
     #[inline(always)]
     pub fn update_n4_shift_at(
         &mut self,

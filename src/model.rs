@@ -13615,12 +13615,31 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     // Select the bit-position clamp without branching on the
                     // outlined loop's runtime bit position.
                     let limit = if bitpos >= 4 { 448 } else { 640 };
+                    let l3_clamped = ((3 * l0 + l1 - l3) / 2).clamp(-limit, limit);
+                    #[cfg(target_arch = "aarch64")]
+                    if FUSE_MIX {
+                        Mixer::predict_update_n4_raw(
+                            mout_row, l0, l1, l3, l3_clamped, enc_bit, squash,
+                        )
+                    } else {
+                        unsafe {
+                            let lp = self.flat_logits.as_mut_ptr();
+                            *lp = l0;
+                            *lp.add(1) = l1;
+                            *lp.add(2) = l3;
+                            *lp.add(3) = l3_clamped;
+                            let logits = std::slice::from_raw_parts(lp, 4);
+                            self.mixer_out.as_mut().unwrap_unchecked()
+                                .predict_n4_squash_at(mout_row, logits, squash)
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
                     unsafe {
                         let lp = self.flat_logits.as_mut_ptr();
                         *lp = l0;
                         *lp.add(1) = l1;
                         *lp.add(2) = l3;
-                        *lp.add(3) = ((3 * l0 + l1 - l3) / 2).clamp(-limit, limit);
+                        *lp.add(3) = l3_clamped;
                         let logits = std::slice::from_raw_parts(lp, 4);
                         self.mixer_out.as_mut().unwrap_unchecked()
                             .predict_n4_squash_at(mout_row, logits, squash)
@@ -16400,16 +16419,13 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             }
             // Large main-mixer prediction and weight update are fused into
-            // predict_flat_top5 (FUSE_MIX=true) above.
-            let logits = self.flat_logits.as_ptr();
-            let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
-            let sh = if SMALL {
-                let uses = mout.bump_use_count_sel();
-                if uses <= 2048 { 12 } else { 13 }
-            } else {
-                13
-            };
+            // predict_flat_top5 (FUSE_MIX=true) above, and the large output
+            // mixer prediction/update is fused there as well.
             if SMALL {
+                let logits = self.flat_logits.as_ptr();
+                let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };
+                let uses = mout.bump_use_count_sel();
+                let sh = if uses <= 2048 { 12 } else { 13 };
                 let wp = self.mout_row;
                 if bitpos >= 4 {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
@@ -16419,10 +16435,6 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     let slice = unsafe { std::slice::from_raw_parts(logits, 2) };
                     mout.update_n5_lo2_shift_at(wp, bit, slice, sh);
                 }
-            } else {
-                let slice = unsafe { std::slice::from_raw_parts(logits, 4) };
-                let wp = unsafe { mix_cache.mout_base.add((prefix as usize) * 4) };
-                mout.update_n4_shift_at(wp, bit, slice, sh);
             }
             prefix = next_prefix;
             bitpos += 1;
