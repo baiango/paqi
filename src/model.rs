@@ -11625,9 +11625,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             // RGBA/RGB allow c <= 3, transfer_act <= 3 and bin <= 31, so
             // the disjoint bit fields always fit in 4096 slots.
             let idx = if CACHED
-                || (FUSED
-                    && (cfg!(target_arch = "aarch64")
-                        || (cfg!(target_arch = "x86_64") && AVX)))
+                || ((FUSED || FUSE_MIX) && cfg!(target_arch = "aarch64"))
+                || (FUSED && cfg!(target_arch = "x86_64") && AVX)
             {
                 ((bitpos as usize) << 7) | bin
             } else {
@@ -12161,7 +12160,9 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 let pbyte = res_pbyte as i32;
                                 let delta_idx = (res_mid + 255 - pbyte) as usize;
                                 let bin = *res_bin.get_unchecked(delta_idx) as usize;
-                                let idx = if CACHED || (FUSED && cfg!(target_arch = "aarch64")) {
+                                let idx = if CACHED
+                                    || ((FUSED || FUSE_MIX) && cfg!(target_arch = "aarch64"))
+                                {
                                     ((bitpos as usize) << 7) | bin
                                 } else {
                                     res_base | ((bitpos as usize) << 7) | bin
@@ -12196,7 +12197,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         let (f_right, f_raw) = if bitpos >= 4 {
                             let base = (bitpos as usize) << 9;
                             let feat_tbl = RESID_FEAT_TBL.as_ptr();
-                            let (right_pred, raw_pred) = if CACHED || (CACHE_RM && !FUSE_MIX) {
+                            let (right_pred, raw_pred) = if CACHED || CACHE_RM || FUSED {
                                 (feat_right_pred, feat_raw_pred)
                             } else {
                                 (
@@ -12534,7 +12535,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let (f_right, f_raw) = if bitpos >= 4 {
                         let base = (bitpos as usize) << 9;
                         let feat_tbl = RESID_FEAT_TBL.as_ptr();
-                        let (right_pred, raw_pred) = if CACHED || (CACHE_RM && !FUSE_MIX) {
+                        let (right_pred, raw_pred) = if CACHED || CACHE_RM || FUSED {
                             (feat_right_pred, feat_raw_pred)
                         } else {
                             (
@@ -12792,7 +12793,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.mout_row = mout_row;
             }
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX, CACHE_RM, PHOTO>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX, CACHE_RM, PHOTO, FUSE_MIX>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -12937,7 +12938,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     photo_all,
                 );
                 let nx = (prefix << 1) | bit;
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM, PHOTO>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM, PHOTO, FUSE_MIX>(
                     bit,
                     bitpos,
                     nx,
@@ -13130,7 +13131,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             if FUSED {
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX, CACHE_RM, PHOTO>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, FUSED, false, AVX, CACHE_RM, PHOTO, FUSE_MIX>(
                     enc_bit,
                     bitpos,
                     next_prefix,
@@ -13270,7 +13271,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         crate::tables::prefetch_l1_ptr_nomem(pon as *const u32);
                     }
                 }
-                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM, PHOTO>(
+                self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM, PHOTO, FUSE_MIX>(
                     bit,
                     bitpos,
                     nx,
@@ -13438,6 +13439,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         const AVX: bool,
         const CACHE_RM: bool,
         const PHOTO: bool,
+        const FUSE_MIX: bool,
     >(
         &mut self,
         bit: u32,
@@ -13462,9 +13464,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let pb = next_prefix & 255;
             let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
             let raw = if !SMALL
-                && FUSED
-                && (cfg!(target_arch = "aarch64")
-                    || (cfg!(target_arch = "x86_64") && AVX))
+                && (((FUSED || FUSE_MIX) && cfg!(target_arch = "aarch64"))
+                    || (FUSED && cfg!(target_arch = "x86_64") && AVX))
             {
                 pb << 8
             } else {
@@ -14142,7 +14143,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let ptrs = self.flat_table_ptrs::<SMALL>();
             let mut state = self.flat_bit_state();
             let mut rm_cache = FlatRmCache::zero();
-            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false, AVX, false, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, false, AVX, false, false, false>(
                 bit,
                 bitpos,
                 next_prefix,
@@ -14906,6 +14907,20 @@ fn encode_flat_full_byte_fast_impl<
             }
             state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
         }
+        let feat_right_pred = if !SMALL {
+            if (6 & (1 << self.ch)) != 0 {
+                self.adapt_pred as i32
+            } else {
+                self.flat_rm_preds8[8] as i32
+            }
+        } else {
+            0
+        };
+        let feat_raw_pred = if !SMALL {
+            self.flat_rm_preds8[10] as i32
+        } else {
+            0
+        };
         macro_rules! bit_step {
             ($k:expr, $photo:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -14916,7 +14931,7 @@ fn encode_flat_full_byte_fast_impl<
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
                         &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
-                        0, 0,
+                        feat_right_pred, feat_raw_pred,
                     ) as u16;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
@@ -15035,6 +15050,20 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             }
             state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
         }
+        let feat_right_pred = if !SMALL {
+            if (6 & (1 << self.ch)) != 0 {
+                self.adapt_pred as i32
+            } else {
+                self.flat_rm_preds8[8] as i32
+            }
+        } else {
+            0
+        };
+        let feat_raw_pred = if !SMALL {
+            self.flat_rm_preds8[10] as i32
+        } else {
+            0
+        };
         macro_rules! bit_step {
             ($k:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
@@ -15044,7 +15073,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
                     &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
-                    0, 0,
+                    feat_right_pred, feat_raw_pred,
                 ) as u32;
                 self.update_flat_top5::<SMALL, EXTRA, $k, EXT, true, AVX>(bit, sched);
                 prefix = next_prefix;
@@ -15785,7 +15814,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             ) as u32;
             let bit = dec.decode(p);
             let next_prefix = (prefix << 1) | bit;
-            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, AVX, true, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, AVX, true, false, false>(
                 bit,
                 bitpos,
                 next_prefix,
@@ -15984,20 +16013,31 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let res_pbyte = self.flat_res_pbyte;
         let res_bin = self.flat_bin_table;
         let res_base = self.flat_res_base;
-        let res_slots = self.res_slots_ptr;
+        let res_slots = if SMALL {
+            self.res_slots_ptr
+        } else {
+            unsafe { self.res_slots_ptr.add(res_base) }
+        };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
         let left_hi = self.sel3_base;
         let tile_q = self.flat_out_q as usize;
         let sel2_base = self.sel2_base;
-        let ptrs = if SMALL {
+        let mut ptrs = if SMALL {
             self.flat_table_ptrs::<true>()
         } else {
             self.flat_table_ptrs::<false>()
         };
         let sched = self.active_sched;
         let mut state = self.flat_bit_state();
+        #[cfg(target_arch = "aarch64")]
+        if !SMALL {
+            unsafe {
+                ptrs.ct[0] = ptrs.ct[0].add(ptrs.direct_base as usize);
+            }
+            state.idx[0] = state.idx[0].wrapping_sub(ptrs.direct_base);
+        }
         let mut mix_cache = FlatMixerCache::zero();
         if !SMALL {
             unsafe {
@@ -16035,6 +16075,20 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         } else {
             FlatRmCache::zero()
         };
+        let feat_right_pred = if !SMALL {
+            if (6 & (1 << self.ch)) != 0 {
+                self.adapt_pred as i32
+            } else {
+                self.flat_rm_preds8[8] as i32
+            }
+        } else {
+            0
+        };
+        let feat_raw_pred = if !SMALL {
+            self.flat_rm_preds8[10] as i32
+        } else {
+            0
+        };
         // The encoder already knows the whole byte, so eagerly prefetch the
         // dense-table salt group selected by its top three bits once per byte
         // instead of the decode path's predicted group plus bit-3 correction.
@@ -16057,11 +16111,11 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 res_pbyte, res_bin, res_base, res_slots, res_upd,
                 pd_base, ch_shift, left_hi, tile_q, sel2_base,
                 &mut state, &ptrs, &mut mix_cache, &mut rm_cache, sched, None,
-                0, 0,
+                feat_right_pred, feat_raw_pred,
             ) as u32;
             enc.encode(bit, p);
             let next_prefix = (prefix << 1) | bit;
-            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, false, true, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, false, true, false, true>(
                 bit,
                 bitpos,
                 next_prefix,
@@ -16133,6 +16187,10 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             }
         }
         self.prefix = prefix;
+        #[cfg(target_arch = "aarch64")]
+        if !SMALL {
+            state.idx[0] = state.idx[0].wrapping_add(ptrs.direct_base);
+        }
         self.store_flat_bit_state(&state);
         if cache_rm {
             unsafe {
@@ -16257,7 +16315,7 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             ) as u32;
             probs[k as usize] = p as u16;
             let next_prefix = (prefix << 1) | bit;
-            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false, false>(
+            self.update_flat_contexts::<SMALL, EXTRA, 8, EXT, false, false, true, false, false, false>(
                 bit,
                 bitpos,
                 next_prefix,
