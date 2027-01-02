@@ -1389,8 +1389,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// small RGB images with low level occupancy keep raw channel order. RGBA
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
-/// including dense low-mean-red and low-blue natural gates and low-energy
-/// bright-blue alpha graphics, keeping alpha untouched; their default is Diff.
+/// including dense low-mean-red and low-blue natural gates, low-energy
+/// bright-blue alpha graphics and raw-dominant residual images, keeping alpha
+/// untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
@@ -2240,6 +2241,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 && max_occupancy >= 0.90
             {
                 return ColorMode::DiffRBFlipR;
+            }
+            // Raw-dominant small RGBA images with correlated channels whose
+            // sampled raw MED residuals are clearly below the blue-base layout
+            // keep raw B/R/G order.
+            if corr_gb > 0.3 && raw_sum + 1.0 < base_sum {
+                return ColorMode::RawBRG;
             }
             return ColorMode::Diff;
         }
