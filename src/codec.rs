@@ -1967,8 +1967,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             ColorMode::RawBGR
         }
     };
-    let dense_rflip_gate =
-        max_occupancy >= 0.97 && (blue_madv > 40.0 || ra_cstd1 < 108.0);
+    // High red conditional residual spread combined with low red residual
+    // dispersion and lower green-base sampled cost marks natural camera
+    // photos where plain green-base Diff beats the flipped blue-base layout.
+    let dense_rflip_gate = max_occupancy >= 0.97
+        && (blue_madv > 40.0 || ra_cstd1 < 108.0)
+        && !(ra_cstd1 > 112.0 && red_abs_std < 6.0 && cur_sum < base_sum);
     // Tonal contrast stretching expands channel ranges and leaves histogram
     // gaps in every channel, while saturation clipping keeps dense level
     // coverage. The signed-difference layouts selected by the activity gates
@@ -2328,6 +2332,11 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         && blue_madv > 43.0
         && raw_sum > base_sum
     {
+        // Cost gate: when sampled green-base residuals are clearly lower
+        // than both blue-base and raw layouts, retain Diff.
+        if cur_sum + 0.2 < base_sum && cur_sum + 0.2 < raw_sum {
+            return ColorMode::Diff;
+        }
         return if blue_madv > 51.0 {
             ColorMode::RawBGR
         } else {
@@ -2359,6 +2368,13 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         && raw_sum > base_sum
         && cur_sum > raw_sum
     {
+        return ColorMode::RawBRG;
+    }
+    // Cost-gated raw channel order: when sampled raw MED residuals are
+    // materially cheaper than both green-base Diff and blue-base DiffRB,
+    // raw B/R/G preserves the detail better (e.g. high-activity natural
+    // photos with strong luminance/chroma structure).
+    if raw_sum + 0.5 < cur_sum && raw_sum + 0.5 < base_sum {
         return ColorMode::RawBRG;
     }
     // Dense high-occupancy natural images with strong blue activity or low
