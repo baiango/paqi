@@ -1761,6 +1761,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         ent(&hist_alt[1]) * inv_n,
         ent(&hist_alt[2]) * inv_n,
     ];
+    let alt_sum = alt_lane[0] + alt_lane[1] + alt_lane[2];
     let new_lane = [
         ent(&hist_new[0]) * inv_n,
         ent(&hist_new[1]) * inv_n,
@@ -1959,6 +1960,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             return ColorMode::Diff;
         }
         if score_alt < score_cur - 0.8 {
+            // Cost gate: the weighted score favors the red-centered
+            // alternative, but retain plain green-base Diff when its sampled
+            // residual is clearly below the blue-base layout.
+            if cur_sum + 0.2 < alt_sum {
+                return ColorMode::Diff;
+            }
             return ColorMode::DiffAlt;
         }
         if raw_sum > 12.8 && raw_range < 0.7 {
@@ -1975,11 +1982,13 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let dense_rflip_gate = max_occupancy >= 0.97
         && (blue_madv > 40.0 || ra_cstd1 < 108.0)
         && !(ra_cstd1 > 112.0 && red_abs_std < 6.0 && cur_sum < base_sum);
-    // Noisy/dark natural captures with low red/blue residual spread have
-    // sampled raw residuals below green-base Diff; keep the raw B/G/R
-    // channel order instead of falling through to Diff.
+    // Noisy/dark natural captures have sampled raw residuals below
+    // green-base Diff; keep the raw B/G/R channel order instead of falling
+    // through to Diff. High raw-range dark-clipped captures need not meet
+    // the low red/blue residual-spread guard.
     let raw_noise_gate = raw_sum < cur_sum
         && ((rb_std1 < 50.0 && (raw_range > 0.75 || dark_clip > 0.1))
+            || (raw_range > 0.75 && dark_clip > 0.1)
             || (mean_r < 40.0 && raw_range > 1.0));
     // Tonal contrast stretching expands channel ranges and leaves histogram
     // gaps in every channel, while saturation clipping keeps dense level
@@ -2374,6 +2383,15 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             ColorMode::RawBRG
         };
     }
+    // Cost-gated raw channel order: when sampled raw MED residuals are
+    // materially cheaper than both green-base Diff and blue-base DiffRB,
+    // raw B/R/G preserves the detail better (e.g. high-activity natural
+    // photos with strong luminance/chroma structure). Apply this before the
+    // portrait orientation fallback so decisive raw dominance also wins for
+    // tall captures.
+    if raw_sum + 0.5 < cur_sum && raw_sum + 0.5 < base_sum {
+        return ColorMode::RawBRG;
+    }
     if w < h {
         return weighted_large_fallback();
     }
@@ -2399,13 +2417,6 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         && raw_sum > base_sum
         && cur_sum > raw_sum
     {
-        return ColorMode::RawBRG;
-    }
-    // Cost-gated raw channel order: when sampled raw MED residuals are
-    // materially cheaper than both green-base Diff and blue-base DiffRB,
-    // raw B/R/G preserves the detail better (e.g. high-activity natural
-    // photos with strong luminance/chroma structure).
-    if raw_sum + 0.5 < cur_sum && raw_sum + 0.5 < base_sum {
         return ColorMode::RawBRG;
     }
     if raw_noise_gate {
