@@ -11624,7 +11624,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let bin = unsafe { *res_bin.get_unchecked(delta_idx) as usize };
             // RGBA/RGB allow c <= 3, transfer_act <= 3 and bin <= 31, so
             // the disjoint bit fields always fit in 4096 slots.
-            let idx = if CACHED || (FUSED && cfg!(target_arch = "aarch64")) {
+            let idx = if CACHED
+                || (FUSED
+                    && (cfg!(target_arch = "aarch64")
+                        || (cfg!(target_arch = "x86_64") && AVX)))
+            {
                 ((bitpos as usize) << 7) | bin
             } else {
                 res_base | ((bitpos as usize) << 7) | bin
@@ -12619,12 +12623,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // decode path keeps the masked form for its register
                 // allocation.
                 let idx_a = if FUSED {
-                    #[cfg(target_arch = "aarch64")]
+                    if cfg!(target_arch = "aarch64")
+                        || (cfg!(target_arch = "x86_64") && AVX)
                     {
                         (prefix as usize) << 8
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
+                    } else {
                         pd_base | ((prefix as usize) << 8)
                     }
                 } else {
@@ -13458,7 +13461,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         if bitpos < 7 {
             let pb = next_prefix & 255;
             let ps = unsafe { *self.salts.get_unchecked(pb as usize) } as u32;
-            let raw = if !SMALL && FUSED && cfg!(target_arch = "aarch64") {
+            let raw = if !SMALL
+                && FUSED
+                && (cfg!(target_arch = "aarch64")
+                    || (cfg!(target_arch = "x86_64") && AVX))
+            {
                 pb << 8
             } else {
                 ptrs.direct_base | (pb << 8)
@@ -14856,10 +14863,13 @@ fn encode_flat_full_byte_fast_impl<
         let res_pbyte = self.flat_res_pbyte;
         let res_bin = self.flat_bin_table;
         let res_base = self.flat_res_base;
-        #[cfg(target_arch = "aarch64")]
-        let res_slots = unsafe { self.res_slots_ptr.add(res_base) };
-        #[cfg(not(target_arch = "aarch64"))]
-        let res_slots = self.res_slots_ptr;
+        let res_slots = if cfg!(target_arch = "aarch64")
+            || (cfg!(target_arch = "x86_64") && AVX)
+        {
+            unsafe { self.res_slots_ptr.add(res_base) }
+        } else {
+            self.res_slots_ptr
+        };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
@@ -14884,8 +14894,10 @@ fn encode_flat_full_byte_fast_impl<
             self.active_sched
         };
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
-        #[cfg(target_arch = "aarch64")]
-        if !SMALL {
+        if !SMALL
+            && (cfg!(target_arch = "aarch64")
+                || (cfg!(target_arch = "x86_64") && AVX))
+        {
             unsafe {
                 ptrs.ct[0] = ptrs.ct[0].add(ptrs.direct_base as usize);
                 if EXT {
@@ -14984,10 +14996,13 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         let res_pbyte = self.flat_res_pbyte;
         let res_bin = self.flat_bin_table;
         let res_base = self.flat_res_base;
-        #[cfg(target_arch = "aarch64")]
-        let res_slots = unsafe { self.res_slots_ptr.add(res_base) };
-        #[cfg(not(target_arch = "aarch64"))]
-        let res_slots = self.res_slots_ptr;
+        let res_slots = if cfg!(target_arch = "aarch64")
+            || (cfg!(target_arch = "x86_64") && AVX)
+        {
+            unsafe { self.res_slots_ptr.add(res_base) }
+        } else {
+            self.res_slots_ptr
+        };
         let res_upd = self.res_update_row;
         let pd_base = (self.ch << 16) | self.pd_ctx_a as usize;
         let ch_shift = self.ch.min(2) << 15;
@@ -15008,8 +15023,10 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         };
         let sched = self.active_sched;
         self.prefetch_flat_byte::<SMALL, EXTRA, EXT>(byte, &ptrs);
-        #[cfg(target_arch = "aarch64")]
-        if !SMALL {
+        if !SMALL
+            && (cfg!(target_arch = "aarch64")
+                || (cfg!(target_arch = "x86_64") && AVX))
+        {
             unsafe {
                 ptrs.ct[0] = ptrs.ct[0].add(ptrs.direct_base as usize);
                 if EXT {
