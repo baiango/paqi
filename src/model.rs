@@ -12624,7 +12624,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 // existing arithmetic.
                 #[cfg(target_arch = "x86_64")]
                 {
-                    if AVX && !FUSED && !CACHED && !CACHE_RM {
+                    if AVX && !FUSED && !CACHED {
                         let _ = (left_hi, ch_shift, tile_q);
                         sel3 = self.flat_sel3_large_base + (prefix as usize);
                         out_sel = self.flat_out_base + (prefix as usize);
@@ -15548,6 +15548,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         } else {
             self.flat_table_ptrs::<false>()
         };
+        #[cfg(target_arch = "x86_64")]
+        if AVX && !SMALL {
+            self.flat_sel3_large_base =
+                (ch_shift >> 15) * (256 * 9) + left_hi * 256;
+            self.flat_out_base = ch_shift + tile_q * 256;
+        }
         let sched = self.active_sched;
         let mut state = self.flat_bit_state();
         let mut mix_cache = FlatMixerCache::zero();
