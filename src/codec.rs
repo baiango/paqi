@@ -1390,8 +1390,8 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
 /// including dense low-mean-red and low-blue natural gates, low-energy
-/// bright-blue alpha graphics and raw-dominant residual images, keeping alpha
-/// untouched; their default is Diff.
+/// bright-blue alpha graphics, raw-dominant residual images and sparse-tone
+/// low-occupancy streams, keeping alpha untouched; their default is Diff.
 /// Large RGBA streams sample only non-transparent pixels when fully
 /// transparent pixels contain zero RGB or uncorrelated neighbour noise, use
 /// the weighted raw/mixed fallback for low-contrast mid-spread inputs, choose
@@ -2195,6 +2195,7 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             }
             return ColorMode::Diff;
         }
+        let sparse_tone_gflip = max_occupancy <= 0.2 && base_sum >= 3.0;
         if base_sum < 0.5 {
             return ColorMode::Diff;
         }
@@ -2216,6 +2217,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 return ColorMode::DiffRCenter;
             }
             if blue_mean > 200.0 {
+                return ColorMode::DiffGFlipB;
+            }
+            if sparse_tone_gflip {
                 return ColorMode::DiffGFlipB;
             }
             return ColorMode::Diff;
@@ -2247,6 +2251,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             // keep raw B/R/G order.
             if corr_gb > 0.3 && raw_sum + 1.0 < base_sum {
                 return ColorMode::RawBRG;
+            }
+            if sparse_tone_gflip {
+                return ColorMode::DiffGFlipB;
             }
             return ColorMode::Diff;
         }
