@@ -14645,6 +14645,7 @@ fn decode_flat_full_byte_impl<
     const EXT: bool,
     const EXTRA: bool,
     const DEFAULT_SCHED: bool,
+    const PHOTO: bool,
     const AVX: bool,
 >(
         &mut self,
@@ -14715,7 +14716,7 @@ fn decode_flat_full_byte_impl<
         let mut prev_bit = 0u32;
         macro_rules! bit_step {
             ($k:expr) => {{
-                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, AVX, false, false, false>(
+                let bit = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, false, true, AVX, false, false, PHOTO>(
                     prev_bit, prefix, 0, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -14748,6 +14749,7 @@ pub fn decode_flat_full_byte<
     const EXT: bool,
     const EXTRA: bool,
     const DEFAULT_SCHED: bool,
+    const PHOTO: bool,
 >(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
@@ -14756,10 +14758,10 @@ pub fn decode_flat_full_byte<
         if self.avx2 {
             // SAFETY: runtime dispatch above confirmed AVX2 support.
             return unsafe {
-                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED, PHOTO>(dec)
             };
         }
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, false>(dec)
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, PHOTO, false>(dec)
     }
 
     #[inline(never)]
@@ -14769,6 +14771,7 @@ pub fn decode_flat_full_byte_outlined<
     const EXT: bool,
     const EXTRA: bool,
     const DEFAULT_SCHED: bool,
+    const PHOTO: bool,
 >(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
@@ -14777,10 +14780,10 @@ pub fn decode_flat_full_byte_outlined<
         if self.avx2 {
             // SAFETY: runtime dispatch above confirmed AVX2 support.
             return unsafe {
-                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED>(dec)
+                self.decode_flat_full_byte_avx2::<SMALL, EXT, EXTRA, DEFAULT_SCHED, PHOTO>(dec)
             };
         }
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, false>(dec)
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, PHOTO, false>(dec)
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "decoder"))]
@@ -14791,11 +14794,12 @@ pub fn decode_flat_full_byte_outlined<
         const EXT: bool,
         const EXTRA: bool,
         const DEFAULT_SCHED: bool,
+        const PHOTO: bool,
     >(
         &mut self,
         dec: &mut crate::arith::Decoder<'_>,
     ) -> u8 {
-        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, true>(dec)
+        self.decode_flat_full_byte_impl::<SMALL, EXT, EXTRA, DEFAULT_SCHED, PHOTO, true>(dec)
     }
 
     #[inline]
@@ -16444,6 +16448,11 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
     #[inline(always)]
     pub fn is_small28(&self) -> bool {
         self.small28
+    }
+
+    #[inline(always)]
+    pub fn photo_model_enabled(&self) -> bool {
+        self.photo_model
     }
 
     pub fn set_small_rb_prefix_out(&mut self, v: bool) {

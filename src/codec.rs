@@ -8738,6 +8738,36 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
         return Err("image sample buffer is too short".into());
     }
     let samples = img.samples.as_mut_ptr();
+    // The photo-model path uses all-bit ext contexts; select its
+    // const-specialized outlined byte kernel once per stream so the low-bit
+    // photo checks fold out of the cached small decode loop.
+    #[allow(unused)]
+    let decode_byte: Option<
+        fn(
+            &mut Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>,
+            &mut Decoder,
+        ) -> u8,
+    > = if SMALL {
+        Some(if model.photo_model_enabled() {
+            Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::decode_flat_full_byte_outlined::<
+                true,
+                EXT,
+                false,
+                DEFAULT_SCHED,
+                true,
+            >
+        } else {
+            Model::<N_MODELS_V11, N_PRED_EXPERTS_V14, N_INPUTS_V14>::decode_flat_full_byte_outlined::<
+                true,
+                EXT,
+                false,
+                DEFAULT_SCHED,
+                false,
+            >
+        })
+    } else {
+        None
+    };
     macro_rules! decode_px {
         ($y:expr, $x:expr, $px:expr, $interior:expr, $feat:expr) => {{
             let x = $x;
@@ -8746,7 +8776,11 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             model.start_byte_flat_full_c_flags::<0, SMALL, EXT, GFIRST, LGFX, S2>(
                 img, x, y, $interior, $feat,
             );
-            let byte = model.decode_flat_full_byte_outlined::<SMALL, EXT, false, DEFAULT_SCHED>(dec);
+            let byte = if SMALL {
+                unsafe { decode_byte.unwrap_unchecked()(model, dec) }
+            } else {
+                model.decode_flat_full_byte_outlined::<SMALL, EXT, false, DEFAULT_SCHED, false>(dec)
+            };
             model.end_byte_fast::<SMALL, EXT, 0>(byte, x);
             unsafe {
                 *samples.add(px) = byte as u16;
@@ -8756,9 +8790,9 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             );
             // Mirrors the encoder's small-profile lane layout.
             let byte = if SMALL {
-                model.decode_flat_full_byte_outlined::<true, EXT, false, DEFAULT_SCHED>(dec)
+                unsafe { decode_byte.unwrap_unchecked()(model, dec) }
             } else {
-                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED>(dec)
+                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED, false>(dec)
             };
             model.end_byte_fast::<SMALL, EXT, 1>(byte, x);
             unsafe {
@@ -8769,9 +8803,9 @@ fn decode_rgb_flat_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SCHE
             );
             // Mirrors the encoder's small-profile lane layout.
             let byte = if SMALL {
-                model.decode_flat_full_byte_outlined::<true, EXT, false, DEFAULT_SCHED>(dec)
+                unsafe { decode_byte.unwrap_unchecked()(model, dec) }
             } else {
-                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED>(dec)
+                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED, false>(dec)
             };
             model.end_byte_fast::<SMALL, EXT, 2>(byte, x);
             unsafe {
@@ -8858,11 +8892,11 @@ fn decode_rgb_region_stream<const SMALL: bool, const EXT: bool, const DEFAULT_SC
                 img, x, y, $interior, $feat,
             );
             let byte = if SMALL {
-                model.decode_flat_full_byte_outlined::<true, EXT, false, DEFAULT_SCHED>(dec)
+                model.decode_flat_full_byte_outlined::<true, EXT, false, DEFAULT_SCHED, false>(dec)
             } else if $c == 0 {
-                model.decode_flat_full_byte_outlined::<false, EXT, false, DEFAULT_SCHED>(dec)
+                model.decode_flat_full_byte_outlined::<false, EXT, false, DEFAULT_SCHED, false>(dec)
             } else {
-                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED>(dec)
+                model.decode_flat_full_byte_outlined::<false, EXT, true, DEFAULT_SCHED, false>(dec)
             };
             model.end_byte_fast::<SMALL, EXT, $c>(byte, x);
             unsafe {
