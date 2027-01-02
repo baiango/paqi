@@ -6394,8 +6394,9 @@ pub(crate) unsafe fn flat_rm_large_advance(
 /// neighbour-weight selections in bits 0..5 and a 2-bit large-profile
 /// solver-candidate selection in bits 6..7. Byte 5 bits 0..5 hold three
 /// 2-bit large-profile initial-weight menu selections (0 default,
-/// 1 zeroed, 2 halved, 3 negated); bits 6..7 and bytes 6..9 are reserved
-/// zero.
+/// 1 zeroed, 2 halved, 3 negated); bits 6..7 are reserved zero. Byte 6 bit
+/// 0 selects the photo-enhanced small-RGB model path; bits 1..7 and bytes
+/// 7..9 are reserved zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlatConfig {
     pub schedules: [u8; 3],
@@ -6405,6 +6406,7 @@ pub struct FlatConfig {
     pub neighbor_weight: [u8; 3],
     pub candidate: u8,
     pub solver_init: [u8; 3],
+    pub photo_model: bool,
 }
 
 impl FlatConfig {
@@ -6436,11 +6438,12 @@ impl FlatConfig {
             | ((self.neighbor_weight[2] & 3) << 4)
             | ((self.candidate & 3) << 6);
         out[5] = pack(self.solver_init);
+        out[6] = self.photo_model as u8;
         out
     }
 
     pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Result<Self, String> {
-        if bytes[6..].iter().any(|&v| v != 0) {
+        if bytes[6] & !0x01 != 0 || bytes[7..].iter().any(|&v| v != 0) {
             return Err("nonzero reserved bytes in flat config".into());
         }
         if bytes[0] & !(Self::BYTE_MASK | Self::WIDE_TABLES_BIT) != 0
@@ -6470,6 +6473,7 @@ impl FlatConfig {
             ],
             candidate: (bytes[4] >> 6) & 3,
             solver_init: unpack(bytes[5]),
+            photo_model: bytes[6] & 0x01 != 0,
         })
     }
 }
@@ -6673,6 +6677,7 @@ pub struct Model<
     // Large non-EXT RM wrap values (row[0] + row[256]) cached at byte start
     // on x86 for the generic AVX2 RM prediction path.
     flat_rm_wrap: [u32; 16],
+    photo_model: bool,
 }
 
 impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
@@ -6684,6 +6689,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         let original_total = total_bytes;
         let cap = ((usize::BITS - total_bytes.max(1).leading_zeros()) as i32).clamp(10, 24) as u32;
         let small28 = original_total < 2_000_000;
+        let photo_model = config.photo_model && small28;
         let solve_mask = if small28 {
             [
                 cadence_mask(config.cadence[0], 3),
@@ -6962,6 +6968,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             tile14_nz_rows: Vec::new(),
             tile14_track_nz: false,
             flat_rm_wrap: [0; 16],
+            photo_model,
             tile14_cur_t: 0,
             tile14_cur_slot: 0,
             tile14_cur_nf: 0,
@@ -11113,6 +11120,11 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 self.flat_act = (act == 0) as u8;
             }
         }
+        if SMALL && self.photo_model {
+            self.flat_ext_idx[0] = self.flat_ext_hashes[0];
+            self.flat_ext_idx[1] = self.flat_ext_hashes[1];
+            self.flat_ext_idx[2] = self.flat_ext_hashes[2];
+        }
         if !RGB3 {
             self.prefix = 1;
             self.bitpos = 0;
@@ -11282,7 +11294,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 pf_c!(4);
                 pf_c!(5);
             }
-            if SMALL && bitpos >= 4 {
+            if SMALL && (bitpos >= 4 || self.photo_model) {
                 macro_rules! pf_e {
                     ($e:expr) => {{
                         let idx = (*self.flat_ext_hashes.get_unchecked($e) ^ ps) as usize;
@@ -11523,7 +11535,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
         }
-        if SMALL && bitpos >= 4 {
+        if SMALL && (bitpos >= 4 || self.photo_model) {
             unsafe {
                 macro_rules! ext_lane_get {
                     ($e:expr) => {{
@@ -12711,7 +12723,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
             if FUSED && AVX {
-                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
+                let photo_all = self.photo_model;
+                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out || photo_all {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
@@ -12723,7 +12736,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     std::ptr::null_mut()
                 };
-                return if bitpos < 4 {
+                return if bitpos < 4 && !photo_all {
                     unsafe {
                         crate::x86simd::mixer_small_fused::<true>(
                             p1,
@@ -12757,7 +12770,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(feature = "decoder")]
                 {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
-                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
+                let photo_all = self.photo_model;
+                let p_pred = if bitpos >= 4 || self.small_rb_prefix_out || photo_all {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                     } else {
@@ -12771,7 +12785,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 };
                 #[cfg(target_arch = "x86_64")]
                 let bit = if AVX {
-                    if bitpos >= 4 {
+                    if bitpos >= 4 || photo_all {
                         unsafe {
                             crate::x86simd::mixer_small_decode_update::<true>(
                                 p1,
@@ -12815,6 +12829,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         dec_ref,
                         rm_cache,
                         self as *const Self as *const usize,
+                        photo_all,
                     )
                 };
                 #[cfg(not(target_arch = "x86_64"))]
@@ -12832,6 +12847,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     dec_ref,
                     rm_cache,
                     self as *const Self as *const usize,
+                    photo_all,
                 );
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM>(
@@ -12873,7 +12889,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 if FUSED {
                     let l0 = st!(pr_a);
                     let l1 = st!(pr_b);
-                    let p_pred = if bitpos >= 4 || self.small_rb_prefix_out {
+                    let p_pred = if bitpos >= 4 || self.small_rb_prefix_out || self.photo_model {
                         if cached_ptrs {
                             unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
                         } else {
@@ -12885,7 +12901,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         std::ptr::null_mut()
                     };
-                    if bitpos >= 4 {
+                    if bitpos >= 4 || self.photo_model {
                         Mixer::predict_update_n5_dual_raw(
                             mout_row, p_pred, l0, l1, ext_logits[0], ext_logits[1],
                             ext_logits[2], enc_bit, squash,
@@ -12899,7 +12915,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             mout_row, l0, l1, enc_bit, squash,
                         )
                     }
-                } else if bitpos >= 4 {
+                } else if bitpos >= 4 || self.photo_model {
                     unsafe {
                         let lp = self.flat_logits.as_mut_ptr();
                         *lp = st!(pr_a);
@@ -13383,7 +13399,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     let i4 = (ptrs.dense_h13 ^ ps) as usize;
                     next_state.idx[4] = i4 as u32;
                     pf_ptr!(*ptrs.ct.get_unchecked(4), i4);
-                    if next_bit >= 4 {
+                    if next_bit >= 4 || self.photo_model {
                         #[cfg(target_arch = "aarch64")]
                         {
                             use std::arch::aarch64::*;
@@ -13514,7 +13530,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let extra = ptrs.extra[0];
                 let ix = state.extra_idx[0] as usize;
                 unsafe {
-                    if bitpos >= 4 {
+                    if bitpos >= 4 || self.photo_model {
                         if extra_on {
                             #[cfg(target_arch = "x86_64")]
                             if AVX {
@@ -14121,7 +14137,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             };
             if SMALL {
                 let wp = self.mout_row;
-                if bitpos >= 4 {
+                if bitpos >= 4 || self.photo_model {
                     let slice = unsafe { std::slice::from_raw_parts(logits, 5) };
                     let wq = self.m2_row;
                     mout.update_n5_dual_shift_at(wp, wq, bit, slice, sh);
@@ -16473,6 +16489,7 @@ mod tests {
             neighbor_weight: [1, 2, 3],
             candidate: 2,
             solver_init: [1, 2, 3],
+            photo_model: false,
         };
         let bytes = cfg.to_bytes();
         assert_eq!(bytes[0], 0x40 | 1 | (2 << 2) | (3 << 4));
@@ -16493,8 +16510,12 @@ mod tests {
         bad[5] |= 0x40;
         assert!(FlatConfig::from_bytes(&bad).is_err());
         let mut bad = bytes;
-        bad[6] = 1;
+        bad[6] = 2;
         assert!(FlatConfig::from_bytes(&bad).is_err());
+        let mut photo = bytes;
+        photo[6] = 1;
+        assert!(FlatConfig::from_bytes(&photo).unwrap().photo_model);
+        assert!(!FlatConfig::from_bytes(&bytes).unwrap().photo_model);
         assert_eq!(
             FlatConfig::from_bytes(&[0u8; FlatConfig::BYTES]).unwrap(),
             FlatConfig::default()
@@ -16507,6 +16528,7 @@ mod tests {
             neighbor_weight: [0; 3],
             candidate: 0,
             solver_init: [0; 3],
+            photo_model: false,
         };
         assert_eq!(low.to_bytes()[3], 0);
         assert_eq!(low.to_bytes()[4], 0);

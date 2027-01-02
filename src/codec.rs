@@ -235,6 +235,9 @@ fn validate_current_header(
             if flat_config.wide_tables && total >= 2_000_000 {
                 return Err("wide flat tables require the small profile".into());
             }
+            if flat_config.photo_model && (channels != 3 || total >= 2_000_000) {
+                return Err("photo model requires small RGB stream".into());
+            }
             if total < 2_000_000
                 && (flat_config.neighbor_weight != [0; 3]
                     || flat_config.candidate != 0
@@ -2659,6 +2662,9 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
             cfg.wide_tables = true;
             if let Some((h, zeros, _zero, _occ)) = sampled_lane_entropies(work) {
                 let mean = (h[0] + h[1] + h[2]) / 3.0;
+                if mean >= 2.0 {
+                    cfg.photo_model = true;
+                }
                 if mean >= 1.0 {
                     if mean >= 2.5 {
                         cfg.cadence = [1, 1, 1];

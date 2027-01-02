@@ -823,6 +823,7 @@ impl Mixer {
         dec: &mut crate::arith::Decoder<'_>,
         rm_cache: &mut crate::model::FlatRmCache,
         rm_rows: *const usize,
+        ext_low: bool,
     ) -> u32 {
         debug_assert!(inputs.len() >= 8);
         #[cfg(target_arch = "aarch64")]
@@ -859,7 +860,7 @@ impl Mixer {
             let l0 = *gate_ctr.offset(xa as isize) as i32;
             let prb = *squash_ctr.offset(xb as isize) as i32;
             let l1 = *gate_ctr.offset(xb as isize) as i32;
-            let (p, bit, err) = if BP >= 4 {
+            let (p, bit, err) = if BP >= 4 || ext_low {
                 let mut xout = vdupq_n_s32(0);
                 xout = vsetq_lane_s32::<0>(l0, xout);
                 xout = vsetq_lane_s32::<1>(l1, xout);
@@ -946,7 +947,7 @@ impl Mixer {
             let prb = squash_at(squash, (dotb >> 16) as i32);
             let l0 = *stretch.get_unchecked(pra as usize) as i32;
             let l1 = *stretch.get_unchecked(prb as usize) as i32;
-            let (p, bit) = if BP >= 4 {
+            let (p, bit) = if BP >= 4 || ext_low {
                 let logits = [l0, l1, ext_logits[0], ext_logits[1], ext_logits[2]];
                 let mut dot = 0i64;
                 for i in 0..5usize {
