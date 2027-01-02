@@ -5694,7 +5694,8 @@ fn region_phase_evaluate_modes(
         };
         let header_bytes = match format {
             RegionMapFormat::Legacy => region_legacy_header_bytes(ox, oy),
-            RegionMapFormat::FixedPalette(_) => {
+            RegionMapFormat::FixedPalette(_)
+            | RegionMapFormat::FixedPaletteNoFull(_) => {
                 region_ext_header_bytes(ox, oy) + 1
             }
             _ => region_ext_header_bytes(ox, oy),
@@ -6345,10 +6346,16 @@ enum RegionMapFormat {
     FixedFull(u8),
     /// Two fixed partial masks mixed with legacy full-copy tiles.
     FixedPair(u8, u8),
+    /// Two fixed partial masks with no full-copy tiles.
+    FixedPairNoFull(u8, u8),
     /// Three safe suffix partial masks mixed with legacy full-copy tiles.
     FixedTriple(u8, u8, u8),
+    /// Three safe suffix partial masks with no full-copy tiles.
+    FixedTripleNoFull(u8, u8, u8),
     /// Arbitrary palette of safe partial masks selected by a 7-bit mask.
     FixedPalette(u8),
+    /// Arbitrary palette of safe partial masks with no full-copy tiles.
+    FixedPaletteNoFull(u8),
 }
 
 const REGION_SUFFIX_TRIPLE: (u8, u8, u8) = (0x08, 0x0c, 0x0e);
@@ -6415,6 +6422,22 @@ const REGION_PAIR_MASKS: [(u8, u8); 21] = [
     (0x0a, 0x0e),
 ];
 
+#[cfg(any(feature = "encoder", feature = "decoder"))]
+const REGION_NOFULL_PAIR_MASKS: [(u8, u8); 9] = [
+    (0x08, 0x0c),
+    (0x08, 0x0e),
+    (0x0c, 0x0e),
+    (0x08, 0x0a),
+    (0x0a, 0x0c),
+    (0x0a, 0x0e),
+    (0x04, 0x06),
+    (0x04, 0x07),
+    (0x06, 0x07),
+];
+
+#[cfg(any(feature = "encoder", feature = "decoder"))]
+const REGION_NOFULL_PAIR_CODES: [u8; 9] = [56, 57, 58, 59, 60, 61, 62, 15, 30];
+
 #[cfg(feature = "encoder")]
 fn region_pair_index(a: u8, b: u8) -> Option<u8> {
     let lo = a.min(b);
@@ -6423,6 +6446,23 @@ fn region_pair_index(a: u8, b: u8) -> Option<u8> {
         .iter()
         .position(|&(x, y)| x == lo && y == hi)
         .map(|i| i as u8)
+}
+
+#[cfg(feature = "encoder")]
+fn region_nofull_pair_index(a: u8, b: u8) -> Option<usize> {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    REGION_NOFULL_PAIR_MASKS
+        .iter()
+        .position(|&(x, y)| x == lo && y == hi)
+}
+
+#[cfg(feature = "decoder")]
+fn region_nofull_pair_from_code(code: u8) -> Option<(u8, u8)> {
+    REGION_NOFULL_PAIR_CODES
+        .iter()
+        .position(|&c| c == code)
+        .map(|i| REGION_NOFULL_PAIR_MASKS[i])
 }
 
 #[cfg(feature = "encoder")]
@@ -6465,6 +6505,9 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
     if nmasks == 2 {
         if let Some(idx) = region_pair_index(masks[0], masks[1]) {
             let (a, b) = REGION_PAIR_MASKS[idx as usize];
+            if !has_full && region_nofull_pair_index(a, b).is_some() {
+                return RegionMapFormat::FixedPairNoFull(a, b);
+            }
             return RegionMapFormat::FixedPair(a, b);
         }
     }
@@ -6478,6 +6521,13 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
                 REGION_SUFFIX_TRIPLE.2,
             ]
         {
+            if !has_full {
+                return RegionMapFormat::FixedTripleNoFull(
+                    REGION_SUFFIX_TRIPLE.0,
+                    REGION_SUFFIX_TRIPLE.1,
+                    REGION_SUFFIX_TRIPLE.2,
+                );
+            }
             return RegionMapFormat::FixedTriple(
                 REGION_SUFFIX_TRIPLE.0,
                 REGION_SUFFIX_TRIPLE.1,
@@ -6486,6 +6536,9 @@ fn region_map_format(modes: &[u8], channels: usize) -> RegionMapFormat {
         }
     }
     if palette_ok && palette_bits.count_ones() >= 2 {
+        if !has_full {
+            return RegionMapFormat::FixedPaletteNoFull(palette_bits);
+        }
         return RegionMapFormat::FixedPalette(palette_bits);
     }
     RegionMapFormat::General
@@ -6561,6 +6614,7 @@ fn encode_region_map_fixed_pair(
     rows: usize,
     mask_a: u8,
     mask_b: u8,
+    has_full: bool,
     enc: &mut Encoder,
 ) {
     let mut copy_ctrs = [BinCounter::new(); 144];
@@ -6583,10 +6637,15 @@ fn encode_region_map_fixed_pair(
                 let p = dir_ctrs[dctx].p();
                 enc.encode(dbit, p);
                 dir_ctrs[dctx].observe(dbit);
-                let partial = (mode >= 3) as u32;
-                let p = part_ctrs[pctx].p();
-                enc.encode(partial, p);
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = (mode >= 3) as u32;
+                    let p = part_ctrs[pctx].p();
+                    enc.encode(partial, p);
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 if partial != 0 {
                     let mask = region_copied_channels(mode, 4);
                     let choice = (mask == mask_b) as u32;
@@ -6621,6 +6680,7 @@ fn encode_region_map_fixed_triple(
     cols: usize,
     rows: usize,
     masks: (u8, u8, u8),
+    has_full: bool,
     enc: &mut Encoder,
 ) {
     let mut copy_ctrs = [BinCounter::new(); 144];
@@ -6644,10 +6704,15 @@ fn encode_region_map_fixed_triple(
                 let p = dir_ctrs[dctx].p();
                 enc.encode(dbit, p);
                 dir_ctrs[dctx].observe(dbit);
-                let partial = (mode >= 3) as u32;
-                let p = part_ctrs[pctx].p();
-                enc.encode(partial, p);
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = (mode >= 3) as u32;
+                    let p = part_ctrs[pctx].p();
+                    enc.encode(partial, p);
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 if partial != 0 {
                     let mask = region_copied_channels(mode, 4);
                     let qctx = region_palette_ctx(modes, cols, ty, tx, dir, masks);
@@ -6673,6 +6738,7 @@ fn encode_region_map_fixed_palette(
     cols: usize,
     rows: usize,
     bits: u8,
+    has_full: bool,
     enc: &mut Encoder,
 ) {
     let (palette, k) = region_palette_mask_list(bits);
@@ -6703,10 +6769,15 @@ fn encode_region_map_fixed_palette(
                 let p = dir_ctrs[dctx].p();
                 enc.encode(dbit, p);
                 dir_ctrs[dctx].observe(dbit);
-                let partial = (mode >= 3) as u32;
-                let p = part_ctrs[pctx].p();
-                enc.encode(partial, p);
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = (mode >= 3) as u32;
+                    let p = part_ctrs[pctx].p();
+                    enc.encode(partial, p);
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 if partial != 0 {
                     let mask = region_copied_channels(mode, 4);
                     let idx = palette[..k]
@@ -6999,6 +7070,7 @@ fn decode_region_map_fixed_pair(
     rows: usize,
     mask_a: u8,
     mask_b: u8,
+    has_full: bool,
 ) -> Result<Vec<u8>, String> {
     if mask_a == 0
         || mask_a >= 0x0f
@@ -7024,8 +7096,13 @@ fn decode_region_map_fixed_pair(
                 dir_ctrs[dctx].observe(dbit);
                 let (_, _, pctx) =
                     region_partial_ctxs(&modes, cols, ty, tx, dbit as usize);
-                let partial = dec.decode(part_ctrs[pctx].p());
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = dec.decode(part_ctrs[pctx].p());
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 let mode = if partial != 0 {
                     let lmask = if tx > 0 && modes[i - 1] >= 3 {
                         region_copied_channels(modes[i - 1], 4)
@@ -7153,13 +7230,26 @@ fn encode_region_map_into(
             encode_region_map_fixed_full(modes, cols, rows, mask, enc)
         }
         RegionMapFormat::FixedPair(a, b) => {
-            encode_region_map_fixed_pair(modes, cols, rows, a, b, enc)
+            encode_region_map_fixed_pair(modes, cols, rows, a, b, true, enc)
+        }
+        RegionMapFormat::FixedPairNoFull(a, b) => {
+            encode_region_map_fixed_pair(modes, cols, rows, a, b, false, enc)
         }
         RegionMapFormat::FixedTriple(a, b, c) => {
-            encode_region_map_fixed_triple(modes, cols, rows, (a, b, c), enc)
+            encode_region_map_fixed_triple(
+                modes, cols, rows, (a, b, c), true, enc,
+            )
+        }
+        RegionMapFormat::FixedTripleNoFull(a, b, c) => {
+            encode_region_map_fixed_triple(
+                modes, cols, rows, (a, b, c), false, enc,
+            )
         }
         RegionMapFormat::FixedPalette(bits) => {
-            encode_region_map_fixed_palette(modes, cols, rows, bits, enc)
+            encode_region_map_fixed_palette(modes, cols, rows, bits, true, enc)
+        }
+        RegionMapFormat::FixedPaletteNoFull(bits) => {
+            encode_region_map_fixed_palette(modes, cols, rows, bits, false, enc)
         }
     }
 }
@@ -7185,6 +7275,7 @@ fn decode_region_map_fixed_triple(
     cols: usize,
     rows: usize,
     masks: (u8, u8, u8),
+    has_full: bool,
 ) -> Result<Vec<u8>, String> {
     if masks.0 == 0
         || masks.1 == 0
@@ -7216,8 +7307,13 @@ fn decode_region_map_fixed_triple(
                 let dir = dbit as usize;
                 let (_, _, pctx) =
                     region_partial_ctxs(&modes, cols, ty, tx, dir);
-                let partial = dec.decode(part_ctrs[pctx].p());
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = dec.decode(part_ctrs[pctx].p());
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 let mode = if partial != 0 {
                     let qctx = region_palette_ctx(&modes, cols, ty, tx, dir, masks);
                     let is_a = dec.decode(is_a_ctrs[qctx].p());
@@ -7259,6 +7355,7 @@ fn decode_region_map_fixed_palette(
     cols: usize,
     rows: usize,
     bits: u8,
+    has_full: bool,
 ) -> Result<Vec<u8>, String> {
     let (palette, k) = region_palette_mask_list(bits);
     if k < 2 || bits & !0x7f != 0 {
@@ -7288,8 +7385,13 @@ fn decode_region_map_fixed_palette(
                 let dir = dbit as usize;
                 let (_, _, pctx) =
                     region_partial_ctxs(&modes, cols, ty, tx, dir);
-                let partial = dec.decode(part_ctrs[pctx].p());
-                part_ctrs[pctx].observe(partial);
+                let partial = if has_full {
+                    let partial = dec.decode(part_ctrs[pctx].p());
+                    part_ctrs[pctx].observe(partial);
+                    partial
+                } else {
+                    1
+                };
                 let mode = if partial != 0 {
                     let tctx =
                         region_palette_tree_ctx(&modes, cols, ty, tx, dir, &palette, k);
@@ -7431,13 +7533,22 @@ fn decode_region_map_with_dec(
             decode_region_map_fixed_full(dec, cols, rows, mask)
         }
         RegionMapFormat::FixedPair(a, b) => {
-            decode_region_map_fixed_pair(dec, cols, rows, a, b)
+            decode_region_map_fixed_pair(dec, cols, rows, a, b, true)
+        }
+        RegionMapFormat::FixedPairNoFull(a, b) => {
+            decode_region_map_fixed_pair(dec, cols, rows, a, b, false)
         }
         RegionMapFormat::FixedTriple(a, b, c) => {
-            decode_region_map_fixed_triple(dec, cols, rows, (a, b, c))
+            decode_region_map_fixed_triple(dec, cols, rows, (a, b, c), true)
+        }
+        RegionMapFormat::FixedTripleNoFull(a, b, c) => {
+            decode_region_map_fixed_triple(dec, cols, rows, (a, b, c), false)
         }
         RegionMapFormat::FixedPalette(bits) => {
-            decode_region_map_fixed_palette(dec, cols, rows, bits)
+            decode_region_map_fixed_palette(dec, cols, rows, bits, true)
+        }
+        RegionMapFormat::FixedPaletteNoFull(bits) => {
+            decode_region_map_fixed_palette(dec, cols, rows, bits, false)
         }
     }
 }
@@ -8236,9 +8347,18 @@ fn encode_stream(
                     Some(49 + (idx - 15))
                 }
             }
+            RegionMapFormat::FixedPairNoFull(a, b) => {
+                region_nofull_pair_index(a, b)
+                    .map(|i| REGION_NOFULL_PAIR_CODES[i])
+            }
             RegionMapFormat::FixedTriple(_, _, _) => Some(48),
+            RegionMapFormat::FixedTripleNoFull(_, _, _) => Some(47),
             RegionMapFormat::FixedPalette(bits) => {
                 palette_bits = Some(bits);
+                Some(55)
+            }
+            RegionMapFormat::FixedPaletteNoFull(bits) => {
+                palette_bits = Some(bits | 0x80);
                 Some(55)
             }
         };
@@ -8895,13 +9015,19 @@ fn decode_stream(
                     if pos >= payload.len() {
                         return Err("truncated fixed-palette region map submode".into());
                     }
-                    let bits = payload[pos];
+                    let raw_bits = payload[pos];
                     pos += 1;
+                    let no_full = raw_bits & 0x80 != 0;
+                    let bits = raw_bits & 0x7f;
                     if bits.count_ones() < 2 {
                         return Err("invalid fixed-palette region map submode".into());
                     }
                     extended = true;
-                    region_format = RegionMapFormat::FixedPalette(bits);
+                    region_format = if no_full {
+                        RegionMapFormat::FixedPaletteNoFull(bits)
+                    } else {
+                        RegionMapFormat::FixedPalette(bits)
+                    };
                 } else {
                     extended = true;
                     region_format = if code == 0 {
@@ -8923,6 +9049,16 @@ fn decode_stream(
                             REGION_SUFFIX_TRIPLE.1,
                             REGION_SUFFIX_TRIPLE.2,
                         )
+                    } else if code == 47 {
+                        RegionMapFormat::FixedTripleNoFull(
+                            REGION_SUFFIX_TRIPLE.0,
+                            REGION_SUFFIX_TRIPLE.1,
+                            REGION_SUFFIX_TRIPLE.2,
+                        )
+                    } else if let Some((a, b)) =
+                        region_nofull_pair_from_code(code as u8)
+                    {
+                        RegionMapFormat::FixedPairNoFull(a, b)
                     } else {
                         return Err("invalid extended region map submode".into());
                     };
@@ -10714,7 +10850,7 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x80 | 55);
-        assert_eq!(coded[HEADER_LEN + 2], 0x38);
+        assert_eq!(coded[HEADER_LEN + 2], 0x80 | 0x38);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
@@ -10884,7 +11020,7 @@ mod tests {
             }
         }
         let format = region_map_format(&reversed, 4);
-        assert_eq!(format, RegionMapFormat::FixedPair(0x0c, 0x0e));
+        assert_eq!(format, RegionMapFormat::FixedPairNoFull(0x0c, 0x0e));
         let map = encode_region_map_with_format(&reversed, cols, rows, format);
         assert_eq!(
             decode_region_map_with_format(&map, cols, rows, format).unwrap(),
@@ -10924,6 +11060,21 @@ mod tests {
         }
         let format = region_map_format(&triple, 4);
         assert_eq!(format, RegionMapFormat::FixedTriple(0x08, 0x0c, 0x0e));
+        let map = encode_region_map_with_format(&triple, cols, rows, format);
+        assert_eq!(
+            decode_region_map_with_format(&map, cols, rows, format).unwrap(),
+            triple
+        );
+        for m in triple.iter_mut() {
+            if *m > 0 && *m < 3 {
+                *m = region_partial_mode(0x08, 0);
+            }
+        }
+        let format = region_map_format(&triple, 4);
+        assert_eq!(
+            format,
+            RegionMapFormat::FixedTripleNoFull(0x08, 0x0c, 0x0e)
+        );
         let map = encode_region_map_with_format(&triple, cols, rows, format);
         assert_eq!(
             decode_region_map_with_format(&map, cols, rows, format).unwrap(),
@@ -11043,7 +11194,7 @@ mod tests {
             }
         };
         for (kind, expected_code) in
-            [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48), (3, 32), (4, 10)]
+            [(0u8, 32u8 + 14), (1, 15 + 14), (2, 48), (3, 62), (4, 10)]
         {
             let img = make(kind);
             let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
