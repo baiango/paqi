@@ -8432,6 +8432,16 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }};
             }
             #[cfg(target_arch = "aarch64")]
+            macro_rules! rm_pair_large {
+                ($a0:expr, $a1:expr, $xoff:expr, $woff:expr, $hoff:expr) => {{
+                    let (r0, m0, p0) = rm_calc!($a0, $a0);
+                    let (r1, m1, p1) = rm_calc!($a1, $a1);
+                    store_pair_x!(bases_p, $xoff, r0, r1);
+                    store_pair_w!(masses_p, $woff, m0, m1);
+                    store_pair_h!(preds8_p, $hoff, p0 as u32, p1 as u32);
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
             if SMALL {
                 let packed_head = std::ptr::read_unaligned(
                     pred_bytes as *const u32,
@@ -8442,14 +8452,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 rm_setup_a!(3, 3, false);
                 rm_pair_small!(4, 4, 5, 6, "288", "16");
             } else {
-                rm_setup_a!(0, 0, true);
-                rm_setup_a!(1, 1, true);
-                rm_setup_a!(2, 2, true);
-                rm_setup_a!(3, 3, true);
-                rm_setup_a!(4, 4, true);
-                rm_setup_a!(5, 5, true);
-                rm_setup_a!(6, 6, true);
-                rm_setup_a!(7, 7, true);
+                // Large non-EXT AArch64 read predicates only from the byte
+                // array (preds8), so skip the unused i32 predicate stores and
+                // pair the row, mass and predicate stores.
+                rm_pair_large!(0, 1, "256", "0", "0");
+                rm_pair_large!(2, 3, "272", "8", "2");
+                rm_pair_large!(4, 5, "288", "16", "4");
+                rm_pair_large!(6, 7, "304", "24", "6");
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
