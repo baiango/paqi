@@ -3325,6 +3325,7 @@ pub(crate) unsafe fn rm_begin_avg_large(
     ur4: *const u8,
     is_red: bool,
     gate_u2: bool,
+    gate_ur3: bool,
     prev_ch: *const u8,
     res_pbyte: u8,
     eavgs: *mut u8,
@@ -3354,7 +3355,17 @@ pub(crate) unsafe fn rm_begin_avg_large(
     let u2a = _mm256_and_si256(u2a_raw, u2_keep);
     let ur2a = abs16!(ur2);
     let left3a = abs16!(left3);
-    let ur3a = abs16!(ur3);
+    let ur3a_raw = abs16!(ur3);
+    let max_ur3 = _mm256_max_epu16(
+        _mm256_max_epu16(la, ua),
+        _mm256_max_epu16(ula, ura),
+    );
+    let ur3_keep = if gate_ur3 {
+        _mm256_cmpgt_epi16(_mm256_set1_epi16(32), max_ur3)
+    } else {
+        _mm256_set1_epi16(-1)
+    };
+    let ur3a = _mm256_and_si256(ur3a_raw, ur3_keep);
     let pv = _mm256_cvtepu8_epi16(_mm_abs_epi8(_mm_loadu_si128(
         prev_ch as *const __m128i,
     )));

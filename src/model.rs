@@ -8646,6 +8646,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 } else {
                     vdup_n_u8(0)
                 };
+                let ur3_keep = if c == 1 {
+                    vcgt_u8(
+                        vdup_n_u8(32),
+                        vmax_u8(vmax_u8(l_abs, u_abs), vmax_u8(ul_abs, ur_abs)),
+                    )
+                } else {
+                    vdup_n_u8(255)
+                };
+                let ur3_gated = vand_u8(ur3_abs, ur3_keep);
                 let feat_abs = if c == 0 {
                     vshr_n_u8::<1>(vabd_u8(ul_abs, ur_abs))
                 } else {
@@ -8690,7 +8699,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 );
                 let acc = vaddq_u16(acc, vmovl_u8(p_abs));
                 let acc = vaddq_u16(acc, vmovl_u8(left3_abs));
-                let acc = vaddq_u16(acc, vmovl_u8(ur3_abs));
+                let acc = vaddq_u16(acc, vmovl_u8(ur3_gated));
                 let acc = vaddq_u16(acc, vmovl_u8(feat_gated));
                 let acc = if c == 0 {
                     vaddq_u16(acc, ur4_lo)
@@ -8738,6 +8747,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         up_right4,
                         c == 0,
                         c == 1 || c == 2,
+                        c == 1,
                         prev_ch,
                         self.flat_res_pbyte,
                         eavgs.as_mut_ptr(),
@@ -8780,6 +8790,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         } else {
                             u2v.unsigned_abs()
                         };
+                        let ur3v_abs = if c == 1
+                            && lv
+                                .unsigned_abs()
+                                .max(uv.unsigned_abs())
+                                .max(ulv.unsigned_abs())
+                                .max(urv.unsigned_abs())
+                                >= 32
+                        {
+                            0
+                        } else {
+                            ur3v.unsigned_abs()
+                        };
                         let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                         eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                             + 2 * (ulv.unsigned_abs()
@@ -8789,7 +8811,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             + 3 * urv.unsigned_abs()
                             + p
                             + left3v.unsigned_abs()
-                            + ur3v.unsigned_abs()
+                            + ur3v_abs
                             + ur4v
                             + gradv)
                             >> 3)
@@ -8843,6 +8865,18 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     } else {
                         u2v.unsigned_abs()
                     };
+                    let ur3v_abs = if c == 1
+                        && lv
+                            .unsigned_abs()
+                            .max(uv.unsigned_abs())
+                            .max(ulv.unsigned_abs())
+                            .max(urv.unsigned_abs())
+                            >= 32
+                    {
+                        0
+                    } else {
+                        ur3v.unsigned_abs()
+                    };
                     let p = (*prev_ch.add(a) as i8).unsigned_abs() as u32;
                     eavgs[a] = ((4 * (lv.unsigned_abs() + uv.unsigned_abs())
                         + 2 * (ulv.unsigned_abs()
@@ -8852,7 +8886,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         + 3 * urv.unsigned_abs()
                         + p
                         + left3v.unsigned_abs()
-                        + ur3v.unsigned_abs()
+                        + ur3v_abs
                         + ur4v
                         + gradv)
                         >> 3)
