@@ -4003,12 +4003,23 @@ impl Mixer {
             let da = gate_dot5(x0, x1, x2, x3, x4, wa0, wa1, wa2, wa3, wa4);
             let db = gate_dot5(x0, x1, x2, x3, x4, wb0, wb1, wb2, wb3, wb4);
             let dc = gate_dot5(x0, x1, x2, x3, x4, wc0, wc1, wc2, wc3, wc4);
-            let dota = vgetq_lane_s64::<0>(da) + vgetq_lane_s64::<1>(da);
-            let dotb = vgetq_lane_s64::<0>(db) + vgetq_lane_s64::<1>(db);
-            let dotc = vgetq_lane_s64::<0>(dc) + vgetq_lane_s64::<1>(dc);
-            let pra = squash_at(squash, (dota >> 16) as i32);
-            let prb = squash_at(squash, (dotb >> 16) as i32);
-            let prc = squash_at(squash, (dotc >> 16) as i32);
+            // Pack all three gate dots, narrow them together, and clamp every
+            // index to signed 12 bits with one saturating shift pair. Keep the
+            // independent low/high gate accumulators above intact for latency.
+            let sums_ab = vpaddq_s64(da, db);
+            let sums_cc = pair_sum_dup_s64(dc);
+            let shifted = vcombine_s32(
+                vshrn_n_s64::<16>(sums_ab),
+                vshrn_n_s64::<16>(sums_cc),
+            );
+            let clamped = vshrq_n_s32::<20>(vqshlq_n_s32::<20>(shifted));
+            let xa = vgetq_lane_s32::<0>(clamped);
+            let xb = vgetq_lane_s32::<1>(clamped);
+            let xc = vgetq_lane_s32::<2>(clamped);
+            let sp = squash.as_ptr().add(2048);
+            let pra = *sp.offset(xa as isize) as i32;
+            let prb = *sp.offset(xb as isize) as i32;
+            let prc = *sp.offset(xc as isize) as i32;
             a.pr = pra;
             b.pr = prb;
             c.pr = prc;
