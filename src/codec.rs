@@ -6832,13 +6832,6 @@ fn encode_region_map_fixed_palette(
     enc: &mut Encoder,
 ) {
     let (palette, k) = region_palette_mask_list(bits);
-    let levels = if k <= 2 {
-        1usize
-    } else if k <= 4 {
-        2usize
-    } else {
-        3usize
-    };
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -6877,12 +6870,20 @@ fn encode_region_map_fixed_palette(
                     let tctx =
                         region_palette_tree_ctx(modes, cols, ty, tx, dir, &palette, k);
                     let base = tctx * 8;
+                    let mut lo = 0usize;
+                    let mut hi = k;
                     let mut node = 1usize;
-                    for shift in (0..levels).rev() {
-                        let b = ((idx >> shift) & 1) as u32;
+                    while hi - lo > 1 {
+                        let mid = lo + (hi - lo) / 2;
+                        let b = (idx >= mid) as u32;
                         let p = tree_ctrs[base + node].p();
                         enc.encode(b, p);
                         tree_ctrs[base + node].observe(b);
+                        if b == 0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
                         node = node * 2 + b as usize;
                     }
                 }
@@ -7451,13 +7452,6 @@ fn decode_region_map_fixed_palette(
     if k < 2 || bits & !0x7f != 0 {
         return Err("invalid fixed-palette region masks".into());
     }
-    let levels = if k <= 2 {
-        1usize
-    } else if k <= 4 {
-        2usize
-    } else {
-        3usize
-    };
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 36];
     let mut part_ctrs = [BinCounter::new(); 16];
@@ -7486,18 +7480,21 @@ fn decode_region_map_fixed_palette(
                     let tctx =
                         region_palette_tree_ctx(&modes, cols, ty, tx, dir, &palette, k);
                     let base = tctx * 8;
+                    let mut lo = 0usize;
+                    let mut hi = k;
                     let mut node = 1usize;
-                    let mut idx = 0usize;
-                    for _ in 0..levels {
+                    while hi - lo > 1 {
+                        let mid = lo + (hi - lo) / 2;
                         let b = dec.decode(tree_ctrs[base + node].p());
                         tree_ctrs[base + node].observe(b);
-                        idx = (idx << 1) | b as usize;
+                        if b == 0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
                         node = node * 2 + b as usize;
                     }
-                    if idx >= k {
-                        return Err("invalid region palette index".into());
-                    }
-                    region_partial_mode(palette[idx], dbit as u8)
+                    region_partial_mode(palette[lo], dbit as u8)
                 } else if dbit == 0 {
                     1
                 } else {
@@ -11265,6 +11262,27 @@ mod tests {
         assert_eq!(
             decode_region_map_with_format(&map, cols, rows, format).unwrap(),
             palette
+        );
+        let mut palette5 = vec![0u8; cols * rows];
+        for ty in 1..rows {
+            for tx in 1..cols {
+                let dir = ((tx + ty) & 1) as u8;
+                palette5[ty * cols + tx] = match (tx + ty) % 6 {
+                    0 => 1,
+                    1 => region_partial_mode(0x04, dir),
+                    2 => region_partial_mode(0x06, dir),
+                    3 => region_partial_mode(0x07, dir),
+                    4 => region_partial_mode(0x08, dir),
+                    _ => region_partial_mode(0x0a, dir),
+                };
+            }
+        }
+        let format = region_map_format(&palette5, 4);
+        assert_eq!(format, RegionMapFormat::FixedPalette(0x1f));
+        let map = encode_region_map_with_format(&palette5, cols, rows, format);
+        assert_eq!(
+            decode_region_map_with_format(&map, cols, rows, format).unwrap(),
+            palette5
         );
         let mut triple = vec![0u8; cols * rows];
         for ty in 1..rows {
