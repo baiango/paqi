@@ -5896,19 +5896,28 @@ fn region_phase_evaluate_modes(
             }
             _ => region_ext_header_bytes(ox, oy),
         };
+        let merged_legacy_alpha =
+            format == RegionMapFormat::Legacy && alpha_mask == 0x1e;
+        let max_header_bytes =
+            if merged_legacy_alpha && header_bytes == 0 {
+                2
+            } else {
+                header_bytes
+            };
         let uses_partial_rgb = format != RegionMapFormat::Legacy
             && modes.iter().any(|&m| {
                 m >= 3 && region_copied_channels(m, 4) == 0x0a
             });
-        let min_overhead_bytes = if format == RegionMapFormat::Legacy
+        let min_overhead_bytes = if (format == RegionMapFormat::Legacy
+            && !merged_legacy_alpha)
             || uses_partial_rgb
         {
             header_bytes + 9
         } else {
-            // Merged compact maps have no separate length varint and subtract
-            // two reserved bytes from the standalone four-byte flush. Maps
-            // using the partial-RGB mask path keep the larger precheck floor.
-            header_bytes + 2
+            // Merged maps have no separate length varint and subtract two
+            // reserved bytes from the standalone four-byte flush. Maps using
+            // the partial-RGB mask path keep the larger precheck floor.
+            max_header_bytes + 2
         };
         if guaranteed <= min_overhead_bytes * 65536 * 2 {
             return None;
@@ -5920,14 +5929,17 @@ fn region_phase_evaluate_modes(
             varint_len += 1;
             v >>= 7;
         }
-        let overhead = if format == RegionMapFormat::Legacy {
+        let overhead = if format == RegionMapFormat::Legacy
+            && !merged_legacy_alpha
+        {
             (map.len() as u64 + header_bytes + varint_len) * 65536 * 2
         } else {
-            // Compact maps share the payload arithmetic stream and flush, so
+            // Merged maps share the payload arithmetic stream and flush, so
             // the standalone map length overcounts its marginal stream bytes
             // by at least the four-byte flush; reserve two bytes for range
-            // coder boundary rounding.
-            ((map.len() as u64).saturating_sub(2) + header_bytes) * 65536 * 2
+            // coder boundary rounding and any phase-zero escape header.
+            ((map.len() as u64).saturating_sub(2) + max_header_bytes)
+                * 65536 * 2
         };
         if guaranteed > overhead {
             Some((guaranteed - overhead, modes, map))
@@ -7357,8 +7369,12 @@ fn decode_region_map_fixed_pair(
 }
 
 #[cfg(feature = "encoder")]
-fn encode_region_map_legacy(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
-    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+fn encode_region_map_legacy_into(
+    modes: &[u8],
+    cols: usize,
+    rows: usize,
+    enc: &mut Encoder,
+) {
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 27];
     for ty in 0..rows {
@@ -7377,6 +7393,12 @@ fn encode_region_map_legacy(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
             }
         }
     }
+}
+
+#[cfg(feature = "encoder")]
+fn encode_region_map_legacy(modes: &[u8], cols: usize, rows: usize) -> Vec<u8> {
+    let mut enc = Encoder::with_capacity(modes.len() / 4 + 16);
+    encode_region_map_legacy_into(modes, cols, rows, &mut enc);
     enc.finish()
 }
 
@@ -7432,7 +7454,9 @@ fn encode_region_map_into(
     enc: &mut Encoder,
 ) {
     match format {
-        RegionMapFormat::Legacy => {}
+        RegionMapFormat::Legacy => {
+            encode_region_map_legacy_into(modes, cols, rows, enc)
+        }
         RegionMapFormat::General => {
             encode_region_map_extended(modes, cols, rows, enc)
         }
@@ -7638,12 +7662,11 @@ fn decode_region_map_fixed_palette(
 }
 
 #[cfg(feature = "decoder")]
-fn decode_region_map_legacy(
-    data: &[u8],
+fn decode_region_map_legacy_dec(
+    dec: &mut Decoder<'_>,
     cols: usize,
     rows: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut dec = Decoder::new(data);
     let mut copy_ctrs = [BinCounter::new(); 144];
     let mut dir_ctrs = [BinCounter::new(); 27];
     let mut modes = vec![0u8; cols * rows];
@@ -7668,6 +7691,16 @@ fn decode_region_map_legacy(
         }
     }
     Ok(modes)
+}
+
+#[cfg(feature = "decoder")]
+fn decode_region_map_legacy(
+    data: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<u8>, String> {
+    let mut dec = Decoder::new(data);
+    decode_region_map_legacy_dec(&mut dec, cols, rows)
 }
 
 #[cfg(feature = "decoder")]
@@ -7732,9 +7765,7 @@ fn decode_region_map_with_dec(
     format: RegionMapFormat,
 ) -> Result<Vec<u8>, String> {
     match format {
-        RegionMapFormat::Legacy => {
-            Err("legacy region map requires a standalone map slice".into())
-        }
+        RegionMapFormat::Legacy => decode_region_map_legacy_dec(dec, cols, rows),
         RegionMapFormat::General => decode_region_map_extended(dec, cols, rows),
         RegionMapFormat::Fixed(mask) => {
             decode_region_map_fixed(dec, cols, rows, mask)
@@ -8401,9 +8432,10 @@ fn encode_stream(
         Some(modes) if ch == 4 => region_map_format(modes, ch),
         _ => RegionMapFormat::Legacy,
     };
+    let alpha_stream = feature_mask & ALPHA_FEATURES_IMPLEMENTED == 0x1e;
     let merged_map = modes.is_some()
         && ch == 4
-        && map_format != RegionMapFormat::Legacy;
+        && (map_format != RegionMapFormat::Legacy || alpha_stream);
     if merged_map {
         encode_region_map_into(
             modes.as_deref().unwrap(),
@@ -8592,6 +8624,14 @@ fn encode_stream(
                 out.push(0xC0 | 63);
                 out.push(phase_code);
             }
+        } else if merged_map
+            && format == RegionMapFormat::Legacy
+            && coded.first() == Some(&0)
+        {
+            // Escape the rare zero first byte so it is not mistaken for a
+            // region-phase header.
+            out.push(0);
+            out.push(0);
         }
         if !merged_map {
             let mut v = map.len() as u32;
@@ -9220,6 +9260,7 @@ fn decode_stream(
         _ => 3,
     });
     let region = feature_mask & REGION_COPY_FEATURE != 0;
+    let alpha_stream = feature_mask & ALPHA_FEATURES_IMPLEMENTED == 0x1e;
     let mut modes = None;
     let mut region_phase = (0usize, 0usize);
     let mut merged_map: Option<(RegionMapFormat, usize, usize)> = None;
@@ -9238,9 +9279,13 @@ fn decode_stream(
                 let ox = code & 15;
                 let oy = (code >> 4) & 15;
                 if ox == 0 && oy == 0 {
-                    return Err("invalid zero region grid phase".into());
+                    if !(ch == 4 && alpha_stream) {
+                        return Err("invalid zero region grid phase".into());
+                    }
+                    region_phase = (0, 0);
+                } else {
+                    region_phase = (ox, oy);
                 }
-                region_phase = (ox, oy);
                 pos = 2;
             } else {
                 let code = tag & 0x3f;
@@ -9315,8 +9360,8 @@ fn decode_stream(
                 }
             }
         }
-        if extended {
-            if ch != 4 {
+        if extended || (ch == 4 && alpha_stream) {
+            if extended && ch != 4 {
                 return Err("extended region map requires RGBA input".into());
             }
             let (cols, rows) =
