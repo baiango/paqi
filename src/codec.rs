@@ -5754,7 +5754,11 @@ fn region_phase_evaluate_modes(
         let overhead = if format == RegionMapFormat::Legacy {
             (map.len() as u64 + header_bytes + varint_len) * 65536 * 2
         } else {
-            (map.len() as u64 + header_bytes) * 65536 * 2
+            // Compact maps share the payload arithmetic stream and flush, so
+            // the standalone map length overcounts its marginal stream bytes
+            // by at least the four-byte flush; reserve two bytes for range
+            // coder boundary rounding.
+            ((map.len() as u64).saturating_sub(2) + header_bytes) * 65536 * 2
         };
         if guaranteed > overhead {
             Some((guaranteed - overhead, modes, map))
@@ -10792,6 +10796,41 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x04 | (0x07 << 4));
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_merged_map_gate_boundary_adopts_and_roundtrips() {
+        let (w, h) = (256usize, 256usize);
+        let mut samples = vec![0u16; w * h * 4];
+        for y in 0..h {
+            let ty = y % 16;
+            let tiley = y / 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let tilex = x / 16;
+                let dst = (y * w + x) * 4;
+                let b = (tx * 43 + ty * 29 + tx * ty * 7) & 0xff;
+                samples[dst] = ((b + tx * 13 + ty * 17 + 1) & 0xff) as u16;
+                samples[dst + 1] =
+                    ((tx * 17 + ty * 31 + tx * ty * 3 + tilex * 7 + tiley * 11)
+                        & 0xff) as u16;
+                samples[dst + 2] = b as u16;
+                samples[dst + 3] = 255;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x04);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
