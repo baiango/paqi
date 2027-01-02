@@ -6546,6 +6546,7 @@ pub struct Model<
     use_ext: bool,
     small28: bool,
     small_rb_prefix_out: bool,
+    small_rb_alt_blue: bool,
     flat_sched: [&'static [u8; 16]; 4],
     active_sched: &'static [u8; 16],
     sched_is_default: bool,
@@ -6952,6 +6953,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             use_ext: false,
             small28,
             small_rb_prefix_out: false,
+            small_rb_alt_blue: false,
             flat_sched,
             active_sched: flat_sched[0],
             sched_is_default,
@@ -10829,8 +10831,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     * 8;
                 // Partition fine output-mixer rows by the two high bits of
                 // the source-domain median predictor's third (blue) byte.
-                // Coarse warmup rows stay shared across all four partitions.
-                self.out_fine_base += ((md >> 22) & 3) * 10240;
+                // Small RB photo layouts in the alt-blue gate instead partition
+                // by the two middle bits of the first byte. Coarse warmup rows
+                // stay shared across all four partitions.
+                let blue_part = if self.small_rb_alt_blue {
+                    (md >> 4) & 3
+                } else {
+                    (md >> 22) & 3
+                };
+                self.out_fine_base += blue_part * 10240;
                 self.out_coarse_base = (ch * 4 + 1) * 512;
             } else {
                 let act_u = act as usize;
@@ -16314,6 +16323,10 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
 
     pub fn set_small_rb_prefix_out(&mut self, v: bool) {
         self.small_rb_prefix_out = v;
+    }
+
+    pub fn set_small_rb_alt_blue(&mut self, v: bool) {
+        self.small_rb_alt_blue = v;
     }
 
     #[inline(always)]

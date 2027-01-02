@@ -7912,6 +7912,11 @@ fn encode_stream(
                     | ColorMode::DiffGFlipB
             ),
     );
+    model.set_small_rb_alt_blue(
+        img.channels == 3
+            && model.is_small28()
+            && matches!(color, ColorMode::DiffRBFlipG | ColorMode::DiffAltFlipG),
+    );
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     model.set_tile14_fine_activity(match color {
         ColorMode::RawBGR => 2,
@@ -8717,6 +8722,11 @@ fn decode_stream(
                     | ColorMode::DiffRCenter
                     | ColorMode::DiffGFlipB
             ),
+    );
+    model.set_small_rb_alt_blue(
+        ch == 3
+            && model.is_small28()
+            && matches!(color, ColorMode::DiffRBFlipG | ColorMode::DiffAltFlipG),
     );
     model.set_tile14_region(feature_mask & REGION_COPY_FEATURE != 0);
     model.set_tile14_fine_activity(match color {
