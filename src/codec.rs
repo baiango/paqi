@@ -5866,16 +5866,22 @@ fn region_phase_evaluate_modes(
             || (alpha_mask == 1 && (!has_full_mode || has_partial_mode)));
     if !compact_gate_ok {
         let selection_format = region_selection_map_format(&modes, ch);
+        let legacy_header = region_legacy_header_bytes(ox, oy);
+        let legacy_phase_merged = selection_format == RegionSelectionMapFormat::Legacy
+            && (ox != 0 || oy != 0);
         let selection_precheck = match selection_format {
-            RegionSelectionMapFormat::Legacy => {
-                region_legacy_header_bytes(ox, oy) + 5
-            }
+            RegionSelectionMapFormat::Legacy => legacy_header + 5,
             RegionSelectionMapFormat::FixedFull(_) => {
                 region_ext_header_bytes(ox, oy) + 6
             }
             _ => region_ext_header_bytes(ox, oy) + 5,
         };
-        if guaranteed <= (4 + selection_precheck) * 65536 * 2 {
+        let min_precheck = if legacy_phase_merged {
+            legacy_header + 2
+        } else {
+            4 + selection_precheck
+        };
+        if guaranteed <= min_precheck * 65536 * 2 {
             return None;
         }
         let selection_map =
@@ -5894,7 +5900,12 @@ fn region_phase_evaluate_modes(
                 region_ext_header_bytes(ox, oy) + 1 + varint_len
             }
         };
-        let overhead = (selection_map.len() as u64 + selection_framing) * 65536 * 2;
+        let overhead = if legacy_phase_merged {
+            ((selection_map.len() as u64).saturating_sub(2) + legacy_header)
+                * 65536 * 2
+        } else {
+            (selection_map.len() as u64 + selection_framing) * 65536 * 2
+        };
         if guaranteed <= overhead {
             return None;
         }
@@ -8452,9 +8463,10 @@ fn encode_stream(
         _ => RegionMapFormat::Legacy,
     };
     let alpha_stream = feature_mask & ALPHA_FEATURES_IMPLEMENTED == 0x1e;
+    let phase_nonzero = rox != 0 || roy != 0;
     let merged_map = modes.is_some()
-        && ch == 4
-        && (map_format != RegionMapFormat::Legacy || alpha_stream);
+        && ((ch == 4 && (map_format != RegionMapFormat::Legacy || alpha_stream))
+            || (map_format == RegionMapFormat::Legacy && phase_nonzero));
     if merged_map {
         encode_region_map_into(
             modes.as_deref().unwrap(),
@@ -9379,7 +9391,9 @@ fn decode_stream(
                 }
             }
         }
-        if extended || (ch == 4 && alpha_stream) {
+        let legacy_phase_merged = region_format == RegionMapFormat::Legacy
+            && (region_phase.0 != 0 || region_phase.1 != 0);
+        if extended || (ch == 4 && alpha_stream) || legacy_phase_merged {
             if extended && ch != 4 {
                 return Err("extended region map requires RGBA input".into());
             }
