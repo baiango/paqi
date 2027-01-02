@@ -2576,6 +2576,24 @@ fn is_small_mid_energy_rgb_graphics(
         && h[2] <= h[1] + 0.08
 }
 
+/// Low-energy small-profile RGB graphics/UI with a clearly blue-dominant
+/// residual lane in a moderate blue-entropy band and low combined residual
+/// occupancy. Accelerating blue refits from the default every-eight-row
+/// cadence to every-four-row cadence improves blue-heavy smooth/postered
+/// graphics while low-dominance, high-blue-entropy and denser inputs keep
+/// the default cadence.
+#[cfg(feature = "encoder")]
+fn is_blue_dominant_low_energy_small_rgb_graphics(
+    mean: f64,
+    h: &[f64; 3],
+    occ: &[f64; 3],
+) -> bool {
+    mean < 0.3
+        && occ[0] + occ[1] + occ[2] < 0.15
+        && h[2] > h[0].max(h[1]) + 0.45
+        && h[2] < 0.68
+}
+
 /// Medium-energy non-region graphics (red-dominant residual lanes with
 /// moderate zero fraction) form a distinct cost-gated class from low-energy
 /// screen/crop graphics and from photo/plasma streams.
@@ -2691,8 +2709,10 @@ fn is_sparse_alpha_rgba_ui(mean: f64, zero: f64) -> bool {
 /// occupancy; low-energy low-occupancy RGBA images select very-fast schedules,
 /// and moderate-energy low-occupancy RGBA inputs with a dominant red or green
 /// residual lane also accelerate that lane's refit cadence; low-energy small
-/// RGB graphics/UI with unbalanced lane entropy and sparse mid-energy RGB
-/// graphics/UI also select very-fast schedules; blue
+/// RGB graphics/UI and sparse mid-energy RGB graphics/UI select very-fast
+/// schedules; blue-dominant low-energy low-occupancy RGB graphics additionally
+/// accelerate the blue-lane refit cadence from default every-eight-row to
+/// every-four-row refits; blue
 /// switches to every-row
 /// refits at the 4-iteration tier in the high-entropy/non-sparse-blue band.
 /// Lower-activity non-flat images keep the fallback cadence/iteration menu;
@@ -2792,6 +2812,11 @@ fn choose_flat_config(img: &ImageData, work: &ImageData, region_active: bool) ->
                     || is_small_mid_energy_rgb_graphics(mean, &h, &occ)
                 {
                     cfg.schedules = [2, 2, 2];
+                    if is_blue_dominant_low_energy_small_rgb_graphics(mean, &h, &occ)
+                        && cfg.cadence[2] == 0
+                    {
+                        cfg.cadence[2] = 3;
+                    }
                 }
             }
         }
@@ -9762,6 +9787,31 @@ mod tests {
             &[2.15, 1.62, 1.41],
             &[0.02, 0.02, 0.03]
         ));
+        assert!(is_blue_dominant_low_energy_small_rgb_graphics(
+            0.25,
+            &[0.0, 0.03125, 0.5],
+            &[0.03125, 0.03125, 0.03125]
+        ));
+        assert!(!is_blue_dominant_low_energy_small_rgb_graphics(
+            0.3125,
+            &[0.0, 0.03125, 0.5],
+            &[0.03125, 0.03125, 0.03125]
+        ));
+        assert!(!is_blue_dominant_low_energy_small_rgb_graphics(
+            0.25,
+            &[0.0, 0.03125, 0.5],
+            &[0.0625, 0.0625, 0.03125]
+        ));
+        assert!(!is_blue_dominant_low_energy_small_rgb_graphics(
+            0.25,
+            &[0.0625, 0.0625, 0.5],
+            &[0.03125, 0.03125, 0.03125]
+        ));
+        assert!(!is_blue_dominant_low_energy_small_rgb_graphics(
+            0.25,
+            &[0.0, 0.0, 0.6875],
+            &[0.03125, 0.03125, 0.03125]
+        ));
     }
 
     #[test]
@@ -9842,6 +9892,36 @@ mod tests {
         assert_eq!(header.flat_config, cfg);
         let (back, decoded_header) = decode(&coded).unwrap();
         assert_eq!(back, rgba);
+        assert_eq!(decoded_header.flat_config, cfg);
+    }
+
+    #[test]
+    fn blue_dominant_low_energy_rgb_accelerates_blue_cadence() {
+        let (w, h) = (320u32, 320u32);
+        let mut samples = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let blue = if ((x / 24 + y / 24) & 1) == 0 { 0 } else { 255 };
+                samples.extend_from_slice(&[5, 7, blue]);
+            }
+        }
+        let rgb = ImageData {
+            width: w,
+            height: h,
+            channels: 3,
+            bits: 8,
+            samples,
+        };
+        let cfg = choose_flat_config(&rgb, &rgb, false);
+        assert!(cfg.wide_tables);
+        assert_eq!(cfg.schedules, [2, 2, 2]);
+        assert_eq!(cfg.cadence, [0, 0, 3]);
+        assert_eq!(cfg.solver_iters, [0, 0, 0]);
+        let coded = encode(&rgb, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_eq!(header.flat_config, cfg);
+        let (back, decoded_header) = decode(&coded).unwrap();
+        assert_eq!(back, rgb);
         assert_eq!(decoded_header.flat_config, cfg);
     }
 
