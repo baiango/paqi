@@ -5860,8 +5860,21 @@ fn region_phase_evaluate_modes(
             }
             _ => region_ext_header_bytes(ox, oy),
         };
-        let framing = header_bytes + 5;
-        if guaranteed <= (4 + framing) * 65536 * 2 {
+        let uses_partial_rgb = format != RegionMapFormat::Legacy
+            && modes.iter().any(|&m| {
+                m >= 3 && region_copied_channels(m, 4) == 0x0a
+            });
+        let min_overhead_bytes = if format == RegionMapFormat::Legacy
+            || uses_partial_rgb
+        {
+            header_bytes + 9
+        } else {
+            // Merged compact maps have no separate length varint and subtract
+            // two reserved bytes from the standalone four-byte flush. Maps
+            // using the partial-RGB mask path keep the larger precheck floor.
+            header_bytes + 2
+        };
+        if guaranteed <= min_overhead_bytes * 65536 * 2 {
             return None;
         }
         let map = encode_region_map_with_format(&modes, cols, rows, format);
@@ -10973,6 +10986,46 @@ mod tests {
         assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
         assert_eq!(coded[HEADER_LEN], 0);
         assert_eq!(coded[HEADER_LEN + 1], 0x04 | (0x07 << 4));
+        assert_eq!(decode(&coded).unwrap().0, img);
+    }
+
+    #[test]
+    fn region_compact_precheck_boundary_adopts_and_roundtrips() {
+        let (w, h) = (176usize, 176usize);
+        let mut samples = vec![0u16; w * h * 4];
+        for y in 0..h {
+            let ty = y % 16;
+            let tiley = y / 16;
+            for x in 0..w {
+                let tx = x % 16;
+                let tilex = x / 16;
+                let dst = (y * w + x) * 4;
+                samples[dst] = ((tx * 13
+                    + ty * 17
+                    + tx * ty * 5
+                    + tilex * 11
+                    + tiley * 19
+                    + 3)
+                    & 0xff) as u16;
+                samples[dst + 1] = ((tx * 37 + ty * 53 + tx * ty * 7)
+                    & 0xff) as u16;
+                samples[dst + 2] = ((tx * 43 + ty * 29 + tx * ty * 11 + 9)
+                    & 0xff) as u16;
+                samples[dst + 3] = 255;
+            }
+        }
+        let img = ImageData {
+            width: w as u32,
+            height: h as u32,
+            channels: 4,
+            bits: 8,
+            samples,
+        };
+        let coded = encode(&img, EncodeOptions::default(), "png").unwrap();
+        let header = read_header(&coded).unwrap();
+        assert_ne!(header.feature_mask & REGION_COPY_FEATURE, 0);
+        assert_eq!(coded[HEADER_LEN], 0);
+        assert_eq!(coded[HEADER_LEN + 1], 0x80 | 0x06);
         assert_eq!(decode(&coded).unwrap().0, img);
     }
 
