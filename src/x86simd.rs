@@ -1125,6 +1125,8 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
     bit: u32,
     squash: *const i16,
     stretch: *const i16,
+    sh1: i32,
+    sh3: i32,
 ) -> i32 {
     let x = _mm256_loadu_si256(inputs as *const __m256i);
     let xs = _mm256_srli_epi64::<32>(x);
@@ -1176,8 +1178,8 @@ pub(crate) unsafe fn mixer_small_fused<const LO2: bool>(
     }
     let va = _mm256_set1_epi32(target - pra);
     let vb = _mm256_set1_epi32(target - prb);
-    update_vec8(pa as *mut i32, wa, x, va, _mm256_setzero_si256(), 11);
-    update_vec8(pb as *mut i32, wb, x, vb, _mm256_setzero_si256(), 11);
+    update_vec8(pa as *mut i32, wa, x, va, _mm256_setzero_si256(), sh1);
+    update_vec8(pb as *mut i32, wb, x, vb, _mm256_setzero_si256(), sh3);
     p
 }
 
@@ -1194,6 +1196,8 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
     squash: *const i16,
     stretch: *const i16,
     dec: *mut crate::arith::Decoder<'_>,
+    sh1: i32,
+    sh3: i32,
 ) -> u32 {
     (*dec).renorm();
     let x = _mm256_loadu_si256(inputs as *const __m256i);
@@ -1248,8 +1252,8 @@ pub(crate) unsafe fn mixer_small_decode_update<const HI: bool>(
     let target = bit as i32 * 4096;
     let va = _mm256_set1_epi32(target - pra);
     let vb = _mm256_set1_epi32(target - prb);
-    update_vec8(pa as *mut i32, wa, x, va, _mm256_setzero_si256(), 11);
-    update_vec8(pb as *mut i32, wb, x, vb, _mm256_setzero_si256(), 11);
+    update_vec8(pa as *mut i32, wa, x, va, _mm256_setzero_si256(), sh1);
+    update_vec8(pb as *mut i32, wb, x, vb, _mm256_setzero_si256(), sh3);
     bit
 }
 
@@ -1657,6 +1661,8 @@ mod mixer_tests {
                             bit,
                             squash.as_ptr(),
                             stretch.as_ptr(),
+                            11,
+                            11,
                         )
                     }
                 } else {
@@ -1671,6 +1677,8 @@ mod mixer_tests {
                             bit,
                             squash.as_ptr(),
                             stretch.as_ptr(),
+                            11,
+                            11,
                         )
                     }
                 };
@@ -1773,6 +1781,8 @@ mod mixer_tests {
                             squash.as_ptr(),
                             stretch.as_ptr(),
                             &mut db,
+                            11,
+                            11,
                         )
                     }
                 } else {
@@ -1787,6 +1797,8 @@ mod mixer_tests {
                             squash.as_ptr(),
                             stretch.as_ptr(),
                             &mut db,
+                            11,
+                            11,
                         )
                     }
                 };

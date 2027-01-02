@@ -57,6 +57,22 @@ fn small_main_row_base(mix_gate: usize, med: u32) -> usize {
     (route * 16 + gs * 4 + band as usize) * 8
 }
 
+/// Photo-only per-bit, per-channel gate learning-rate schedule. Returns the
+/// update shifts for the main small mixer and the prefix-conditioned third
+/// mixer. Non-photo streams keep the base shift 11 for both gates.
+#[inline(always)]
+fn photo_gate_shifts(ch: usize, bp: usize) -> (u32, u32) {
+    let sh1 = match bp {
+        3 | 4 | 5 => 12,
+        _ => 11,
+    };
+    let sh3 = match (ch.min(2), bp) {
+        (1, 3 | 5 | 7) | (2, 3 | 4 | 5 | 7) => 10,
+        _ => 11,
+    };
+    (sh1, sh3)
+}
+
 #[inline]
 const fn mix2(a: u32, b: u32) -> u32 {
     let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
@@ -10224,8 +10240,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
 
 
         let ch = c.min(3);
-        // Small-profile mixer bases are computed from `ch` here; only the
-        // large predictor reads `self.ch` after the start.
+        // Small-profile mixer bases are computed from `ch` here; save the
+        // channel in an otherwise unused pad byte for the photo-gated small
+        // mixer schedule. Only the large predictor reads `self.ch`.
+        if SMALL {
+            self._flat_pred_pad[5] = ch as u8;
+        }
         if !SMALL {
             self.ch = ch;
             self.active_sched = self.flat_sched[(ch as usize).min(3)];
@@ -12855,7 +12875,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             let view = unsafe { self.inputs.get_unchecked(..8usize) };
             #[cfg(target_arch = "x86_64")]
             if FUSED && AVX {
-                let photo_all = PHOTO || (!PHOTO_OFF && self.photo_model);
+                let photo = PHOTO || (!PHOTO_OFF && self.photo_model);
+                let photo_all = photo;
+                let (lsh1, lsh3) = if photo {
+                    photo_gate_shifts(self._flat_pred_pad[5] as usize, BP)
+                } else {
+                    (11, 11)
+                };
                 let p_pred = if bitpos >= 4 || self.small_rb_prefix_out || photo_all {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
@@ -12880,6 +12906,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             enc_bit,
                             squash_in.as_ptr(),
                             tbl.as_ptr(),
+                            lsh1 as i32,
+                            lsh3 as i32,
                         )
                     }
                 } else {
@@ -12894,6 +12922,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                             enc_bit,
                             squash_in.as_ptr(),
                             tbl.as_ptr(),
+                            lsh1 as i32,
+                            lsh3 as i32,
                         )
                     }
                 };
@@ -12902,7 +12932,15 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 #[cfg(feature = "decoder")]
                 {
                 let dec_ref = unsafe { dec.unwrap_unchecked() };
-                let photo_all = PHOTO || (!PHOTO_OFF && self.photo_model);
+                let photo = PHOTO || (!PHOTO_OFF && self.photo_model);
+                let photo_all = photo;
+                let sched_ch = self._flat_pred_pad[5] as usize;
+                #[cfg(target_arch = "x86_64")]
+                let (lsh1, lsh3) = if photo {
+                    photo_gate_shifts(sched_ch, BP)
+                } else {
+                    (11, 11)
+                };
                 let p_pred = if bitpos >= 4 || self.small_rb_prefix_out || photo_all {
                     if cached_ptrs {
                         unsafe { mix_cache.m2_row.add((prefix as usize) * 8) }
@@ -12929,6 +12967,8 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 squash_in.as_ptr(),
                                 tbl.as_ptr(),
                                 dec_ref as *mut crate::arith::Decoder<'_>,
+                                lsh1 as i32,
+                                lsh3 as i32,
                             )
                         }
                     } else {
@@ -12943,44 +12983,117 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                                 squash_in.as_ptr(),
                                 tbl.as_ptr(),
                                 dec_ref as *mut crate::arith::Decoder<'_>,
+                                lsh1 as i32,
+                                lsh3 as i32,
                             )
                         }
                     }
                 } else {
-                    Mixer::decode_update_two_n16_n5::<BP>(
-                        p1,
-                        p3,
-                        mout_row,
-                        p_pred,
-                        view,
-                        &ext_logits,
-                        tbl,
-                        squash,
-                        self.flat_squash_center,
-                        self.flat_gate_logit_center,
-                        dec_ref,
-                        rm_cache,
-                        self as *const Self as *const usize,
-                        photo_all,
-                    )
+                    macro_rules! mix_call {
+                        ($s1:literal, $s3:literal) => {
+                            Mixer::decode_update_two_n16_n5::<BP, $s1, $s3>(
+                                p1,
+                                p3,
+                                mout_row,
+                                p_pred,
+                                view,
+                                &ext_logits,
+                                tbl,
+                                squash,
+                                self.flat_squash_center,
+                                self.flat_gate_logit_center,
+                                dec_ref,
+                                rm_cache,
+                                self as *const Self as *const usize,
+                                photo_all,
+                            )
+                        };
+                    }
+                    macro_rules! decode_dispatch {
+                        () => {{
+                            if photo {
+                                match BP {
+                                    3 | 5 => {
+                                        if sched_ch != 0 {
+                                            mix_call!(12, 10)
+                                        } else {
+                                            mix_call!(12, 11)
+                                        }
+                                    }
+                                    4 => {
+                                        if sched_ch == 2 {
+                                            mix_call!(12, 10)
+                                        } else {
+                                            mix_call!(12, 11)
+                                        }
+                                    }
+                                    7 => {
+                                        if sched_ch != 0 {
+                                            mix_call!(11, 10)
+                                        } else {
+                                            mix_call!(11, 11)
+                                        }
+                                    }
+                                    _ => mix_call!(11, 11),
+                                }
+                            } else {
+                                mix_call!(11, 11)
+                            }
+                        }};
+                    }
+                    decode_dispatch!()
                 };
                 #[cfg(not(target_arch = "x86_64"))]
-                let bit = Mixer::decode_update_two_n16_n5::<BP>(
-                    p1,
-                    p3,
-                    mout_row,
-                    p_pred,
-                    view,
-                    &ext_logits,
-                    tbl,
-                    squash,
-                    self.flat_squash_center,
-                    self.flat_gate_logit_center,
-                    dec_ref,
-                    rm_cache,
-                    self as *const Self as *const usize,
-                    photo_all,
-                );
+                let bit = {
+                    macro_rules! mix_call {
+                        ($s1:literal, $s3:literal) => {
+                            Mixer::decode_update_two_n16_n5::<BP, $s1, $s3>(
+                                p1,
+                                p3,
+                                mout_row,
+                                p_pred,
+                                view,
+                                &ext_logits,
+                                tbl,
+                                squash,
+                                self.flat_squash_center,
+                                self.flat_gate_logit_center,
+                                dec_ref,
+                                rm_cache,
+                                self as *const Self as *const usize,
+                                photo_all,
+                            )
+                        };
+                    }
+                    if photo {
+                        match BP {
+                            3 | 5 => {
+                                if sched_ch != 0 {
+                                    mix_call!(12, 10)
+                                } else {
+                                    mix_call!(12, 11)
+                                }
+                            }
+                            4 => {
+                                if sched_ch == 2 {
+                                    mix_call!(12, 10)
+                                } else {
+                                    mix_call!(12, 11)
+                                }
+                            }
+                            7 => {
+                                if sched_ch != 0 {
+                                    mix_call!(11, 10)
+                                } else {
+                                    mix_call!(11, 11)
+                                }
+                            }
+                            _ => mix_call!(11, 11),
+                        }
+                    } else {
+                        mix_call!(11, 11)
+                    }
+                };
                 let nx = (prefix << 1) | bit;
                 self.update_flat_contexts::<SMALL, EXTRA, BP, EXT, false, true, AVX, CACHE_RM, PHOTO, FUSE_MIX, PHOTO_OFF>(
                     bit,
@@ -13004,9 +13117,51 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             } else {
                 let (pr_a, pr_b) = if FUSED {
-                    Mixer::predict_update_two_n16_raw(
-                        p1, p3, view, enc_bit, squash,
-                    )
+                    let ch = self._flat_pred_pad[5] as usize;
+                    if PHOTO {
+                        match BP {
+                            3 | 5 => {
+                                if ch != 0 {
+                                    Mixer::predict_update_two_n16_raw::<12, 10>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                } else {
+                                    Mixer::predict_update_two_n16_raw::<12, 11>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                }
+                            }
+                            4 => {
+                                if ch == 2 {
+                                    Mixer::predict_update_two_n16_raw::<12, 10>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                } else {
+                                    Mixer::predict_update_two_n16_raw::<12, 11>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                }
+                            }
+                            7 => {
+                                if ch != 0 {
+                                    Mixer::predict_update_two_n16_raw::<11, 10>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                } else {
+                                    Mixer::predict_update_two_n16_raw::<11, 11>(
+                                        p1, p3, view, enc_bit, squash,
+                                    )
+                                }
+                            }
+                            _ => Mixer::predict_update_two_n16_raw::<11, 11>(
+                                p1, p3, view, enc_bit, squash,
+                            ),
+                        }
+                    } else {
+                        Mixer::predict_update_two_n16_raw::<11, 11>(
+                            p1, p3, view, enc_bit, squash,
+                        )
+                    }
                 } else {
                     let mixer3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                     Mixer::predict_two_n16_raw(
@@ -14238,6 +14393,12 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 let s1 = m1.bump_use_count_lr_exp_small();
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
+                let (s1, s3) = if self.photo_model {
+                    let (sh1, sh3) = photo_gate_shifts(self._flat_pred_pad[5] as usize, bitpos as usize);
+                    (13 - sh1, 13 - sh3)
+                } else {
+                    (s1, s3)
+                };
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             }
         } else if FUSED {
@@ -15141,10 +15302,10 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
             0
         };
         macro_rules! bit_step {
-            ($k:expr) => {{
+            ($k:expr, $photo:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
-                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false, false, false>(
+                let p = self.predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false, $photo, false>(
                     bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                     res_pbyte, res_bin, res_base, res_slots, res_upd,
                     pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15156,14 +15317,23 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 enc.encode(bit, p);
             }};
         }
-        bit_step!(0);
-        bit_step!(1);
-        bit_step!(2);
-        bit_step!(3);
-        bit_step!(4);
-        bit_step!(5);
-        bit_step!(6);
-        bit_step!(7);
+        macro_rules! bit_steps {
+            ($photo:expr) => {{
+                bit_step!(0, $photo);
+                bit_step!(1, $photo);
+                bit_step!(2, $photo);
+                bit_step!(3, $photo);
+                bit_step!(4, $photo);
+                bit_step!(5, $photo);
+                bit_step!(6, $photo);
+                bit_step!(7, $photo);
+            }};
+        }
+        if SMALL && self.photo_model {
+            bit_steps!(true);
+        } else {
+            bit_steps!(false);
+        }
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
             #[cfg(target_arch = "aarch64")]
@@ -15915,6 +16085,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let s1 = m1.bump_use_count_lr_exp_small();
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
+                let (s1, s3) = if self.photo_model {
+                    let (sh1, sh3) = photo_gate_shifts(self._flat_pred_pad[5] as usize, bitpos as usize);
+                    (13 - sh1, 13 - sh3)
+                } else {
+                    (s1, s3)
+                };
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             } else {
                 let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
@@ -16215,6 +16391,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let s1 = m1.bump_use_count_lr_exp_small();
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
+                let (s1, s3) = if self.photo_model {
+                    let (sh1, sh3) = photo_gate_shifts(self._flat_pred_pad[5] as usize, bitpos as usize);
+                    (13 - sh1, 13 - sh3)
+                } else {
+                    (s1, s3)
+                };
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
             }
             // Large main-mixer prediction and weight update are fused into
@@ -16440,6 +16622,12 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                 let s1 = m1.bump_use_count_lr_exp_small();
                 let m3 = unsafe { self.mixer3.as_mut().unwrap_unchecked() };
                 let s3 = m3.bump_use_count_lr_exp_small();
+                let (s1, s3) = if self.photo_model {
+                    let (sh1, sh3) = photo_gate_shifts(self._flat_pred_pad[5] as usize, bitpos as usize);
+                    (13 - sh1, 13 - sh3)
+                } else {
+                    (s1, s3)
+                };
                 Mixer::update_two_n16_shift_raw(p1, p3, pr_a, pr_b, bit, view, s1, s3);
                 let logits = self.flat_logits.as_ptr();
                 let mout = unsafe { self.mixer_out.as_mut().unwrap_unchecked() };

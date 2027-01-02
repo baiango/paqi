@@ -809,7 +809,7 @@ impl Mixer {
     /// weight rows are updated in place without reloading them.
     #[inline(always)]
     #[cfg(feature = "decoder")]
-    pub fn decode_update_two_n16_n5<const BP: usize>(
+    pub fn decode_update_two_n16_n5<const BP: usize, const SH1: i32, const SH3: i32>(
         pa: *mut i32,
         pb: *mut i32,
         pout: *mut i32,
@@ -923,10 +923,10 @@ impl Mixer {
             let eb = target - prb;
             let va = vdupq_n_s32(ea);
             let vb = vdupq_n_s32(eb);
-            let nwa0 = vsraq_n_s32::<11>(wa0, vmulq_s32(va, x0));
-            let nwa1 = vsraq_n_s32::<11>(wa1, vmulq_s32(va, x1));
-            let nwb0 = vsraq_n_s32::<11>(wb0, vmulq_s32(vb, x0));
-            let nwb1 = vsraq_n_s32::<11>(wb1, vmulq_s32(vb, x1));
+            let nwa0 = vsraq_n_s32::<SH1>(wa0, vmulq_s32(va, x0));
+            let nwa1 = vsraq_n_s32::<SH1>(wa1, vmulq_s32(va, x1));
+            let nwb0 = vsraq_n_s32::<SH3>(wb0, vmulq_s32(vb, x0));
+            let nwb1 = vsraq_n_s32::<SH3>(wb1, vmulq_s32(vb, x1));
             std::ptr::write(pa as *mut [int32x4_t; 2], [nwa0, nwa1]);
             std::ptr::write(pb as *mut [int32x4_t; 2], [nwb0, nwb1]);
             dec.renorm();
@@ -1001,8 +1001,8 @@ impl Mixer {
             let eb = target - prb;
             for i in 0..8usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> 11;
-                *pb.add(i) += (eb * x) >> 11;
+                *pa.add(i) += (ea * x) >> SH1;
+                *pb.add(i) += (eb * x) >> SH3;
             }
             bit
         }
@@ -3398,7 +3398,7 @@ impl Mixer {
 
     /// Fused width-16 small-mixer prediction and weight update.
     #[inline(always)]
-    pub fn predict_update_two_n16_raw(
+    pub fn predict_update_two_n16_raw<const SH1: i32, const SH3: i32>(
         pa: *mut i32,
         pb: *mut i32,
         inputs: &[i32],
@@ -3434,14 +3434,10 @@ impl Mixer {
             let target = bit as i32 * 4096;
             let ca = vdupq_n_s32(target - pra);
             let cb = vdupq_n_s32(target - prb);
-            let na0 = vsraq_n_s32::<11>(wa0, vmulq_s32(ca, x0));
-            let na1 = vsraq_n_s32::<11>(wa1, vmulq_s32(ca, x1));
-            let nb0 = vsraq_n_s32::<11>(wb0, vmulq_s32(cb, x0));
-            let nb1 = vsraq_n_s32::<11>(wb1, vmulq_s32(cb, x1));
-            vst1q_s32(pa, na0);
-            vst1q_s32(pa.add(4), na1);
-            vst1q_s32(pb, nb0);
-            vst1q_s32(pb.add(4), nb1);
+            vst1q_s32(pa, vsraq_n_s32::<SH1>(wa0, vmulq_s32(ca, x0)));
+            vst1q_s32(pb, vsraq_n_s32::<SH3>(wb0, vmulq_s32(cb, x0)));
+            vst1q_s32(pa.add(4), vsraq_n_s32::<SH1>(wa1, vmulq_s32(ca, x1)));
+            vst1q_s32(pb.add(4), vsraq_n_s32::<SH3>(wb1, vmulq_s32(cb, x1)));
             (pra, prb)
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -3459,8 +3455,8 @@ impl Mixer {
             let eb = target - prb;
             for i in 0..8usize {
                 let x = inputs[i];
-                *pa.add(i) += (ea * x) >> 11;
-                *pb.add(i) += (eb * x) >> 11;
+                *pa.add(i) += (ea * x) >> SH1;
+                *pb.add(i) += (eb * x) >> SH3;
             }
             (pra, prb)
         }
