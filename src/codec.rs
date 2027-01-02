@@ -1974,6 +1974,12 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     let dense_rflip_gate = max_occupancy >= 0.97
         && (blue_madv > 40.0 || ra_cstd1 < 108.0)
         && !(ra_cstd1 > 112.0 && red_abs_std < 6.0 && cur_sum < base_sum);
+    // Noisy/dark natural captures with low red/blue residual spread have
+    // sampled raw residuals below green-base Diff; keep the raw B/G/R
+    // channel order instead of falling through to Diff.
+    let raw_noise_gate = raw_sum < cur_sum
+        && ((rb_std1 < 50.0 && (raw_range > 0.75 || dark_clip > 0.1))
+            || (mean_r < 40.0 && raw_range > 1.0));
     // Tonal contrast stretching expands channel ranges and leaves histogram
     // gaps in every channel, while saturation clipping keeps dense level
     // coverage. The signed-difference layouts selected by the activity gates
@@ -2298,12 +2304,23 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
         }
         if let Some(mode) = detailed_gate(true) {
             if tonal_clipped_diff(mode) {
+                if raw_noise_gate {
+                    return ColorMode::RawBGR;
+                }
                 return ColorMode::Diff;
             }
-            if mode == ColorMode::Diff && dense_rflip_gate {
-                return ColorMode::DiffRBFlipR;
+            if mode == ColorMode::Diff {
+                if raw_noise_gate {
+                    return ColorMode::RawBGR;
+                }
+                if dense_rflip_gate {
+                    return ColorMode::DiffRBFlipR;
+                }
             }
             return mode;
+        }
+        if raw_noise_gate {
+            return ColorMode::RawBGR;
         }
         if dense_rflip_gate {
             return ColorMode::DiffRBFlipR;
@@ -2386,6 +2403,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
     // photos with strong luminance/chroma structure).
     if raw_sum + 0.5 < cur_sum && raw_sum + 0.5 < base_sum {
         return ColorMode::RawBRG;
+    }
+    if raw_noise_gate {
+        return ColorMode::RawBGR;
     }
     // Dense high-occupancy natural images with strong blue activity or low
     // red conditional residual spread favor the flipped blue-base layout
