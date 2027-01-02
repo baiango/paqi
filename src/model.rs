@@ -11585,7 +11585,6 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         feat_raw_pred: i32,
     ) -> i32 {
         let bitpos = if BP < 8 { BP as u32 } else { self.bitpos };
-        let flat_act0 = self.flat_act;
         let ext = EXT;
         let tblp = tblp;
         let tbl = tbl;
@@ -12828,10 +12827,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                 }
             }
             unsafe {
-                // Generic AArch64 decode bumps the whole large gate block once
-                // per byte and no longer reads mixer_pred.sel per bit.
+                // Generic AArch64 encode/decode bump the whole large gate
+                // block once per byte and do not read mixer_pred.sel per bit.
                 #[cfg(target_arch = "aarch64")]
-                let skip_pred_sel = hoist_generic && !FUSE_MIX;
+                let skip_pred_sel = hoist_generic;
                 #[cfg(not(target_arch = "aarch64"))]
                 let skip_pred_sel = false;
                 if !skip_pred_sel {
@@ -13534,12 +13533,7 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                     #[cfg(target_arch = "aarch64")]
                     {
                         if FUSE_MIX {
-                            let s2_base = mixer_pred.bump_use_count_lr_large();
-                            let s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
-                                s2_base - 1
-                            } else {
-                                s2_base
-                            };
+                            let s2 = mix_cache.large_s2;
                             Mixer::predict_update_three_n24_floor_cached_a(
                                 &mut self.mixer,
                                 mixer_pred,
@@ -16379,6 +16373,17 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
                     .unwrap_unchecked()
                     .row_ptr_mut(sel2_base, 20);
             }
+            // Every byte visits all eight large mixer_pred gate rows once.
+            // A single block bump matches the per-bit counters and yields one
+            // byte-constant gate learning shift.
+            let flat_act0 = self.flat_act;
+            let m2 = unsafe { self.mixer_pred.as_mut().unwrap_unchecked() };
+            let s2_base = m2.bump_use_count_lr_large_block(sel2_base);
+            mix_cache.large_s2 = if !EXT && flat_act0 != 0 && s2_base >= 12 {
+                s2_base - 1
+            } else {
+                s2_base
+            };
         }
         // Large non-EXT (RGBA) streams keep the RM mass and upper vectors in
         // FlatRmCache across the eight bits, matching the generic decode path.
