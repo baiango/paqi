@@ -1385,8 +1385,9 @@ fn choose_orientation(img: &ImageData) -> u8 {
 /// low-mean-red small RGB natural images with moderate blue activity and low
 /// spread use the hybrid red-base layout, dense low-blue-activity small RGB
 /// natural images use the flipped blue-base layout, dense green-rich small RGB
-/// natural images with moderate spread use the hybrid layout, and sparse-tone
-/// small RGB images with low level occupancy keep raw channel order. RGBA
+/// natural images with moderate spread use the hybrid layout, sparse-tone
+/// small RGB images with low level occupancy keep raw channel order, and
+/// negatively correlated small RGB images use the centered blue-base layout. RGBA
 /// streams select colour layouts for their RGB lanes from sampled residual entropy,
 /// raw-channel entropy, raw-red residual spread and the small-profile gates,
 /// including dense low-mean-red and low-blue natural gates, low-energy
@@ -2349,6 +2350,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
                 if sparse_tone_raw {
                     return ColorMode::RawBGR;
                 }
+                if corr_gb < 0.0 {
+                    return ColorMode::DiffRBAlt;
+                }
                 return ColorMode::Diff;
             }
             // Dense low-mean-red small RGB natural images with moderate blue
@@ -2384,6 +2388,9 @@ fn choose_color_mode(img: &ImageData) -> ColorMode {
             }
             if mode == ColorMode::Diff && sparse_tone_raw {
                 return ColorMode::RawBGR;
+            }
+            if mode == ColorMode::Diff && corr_gb < 0.0 {
+                return ColorMode::DiffRBAlt;
             }
             return mode;
         }
