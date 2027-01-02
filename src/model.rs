@@ -12125,8 +12125,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
             #[cfg(target_arch = "aarch64")]
             if !FUSED && !CACHED {
                 if CACHE_RM && !SMALL && !EXT {
-                    rm_cache.upper_lo = upper_lo;
-                    rm_cache.upper_hi = upper_hi;
+                    if !FUSE_MIX {
+                        rm_cache.upper_lo = upper_lo;
+                        rm_cache.upper_hi = upper_hi;
+                    }
                 } else {
                     unsafe {
                         use std::arch::aarch64::*;
@@ -12320,7 +12322,13 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
                         }
                     }
                 }
-                if FUSED && BP < 7 {
+                if (FUSED && BP < 7)
+                    || (cfg!(target_arch = "aarch64")
+                        && FUSE_MIX
+                        && CACHE_RM
+                        && !SMALL
+                        && !EXT)
+                {
                     let n0b = vbslq_u32(mask, u0, vsubq_u32(m0, u0));
                     let n1b = vbslq_u32(mask, u1, vsubq_u32(m1, u1));
                     #[cfg(target_arch = "aarch64")]
@@ -14121,8 +14129,10 @@ impl<const NM: usize, const NP: usize, const NI: usize> Model<NM, NP, NI> {
         #[cfg(target_arch = "aarch64")]
         if !FUSED && !CACHED {
             if CACHE_RM && !SMALL && !EXT {
-                unsafe {
-                    flat_rm_large_mass_update::<false>(rm_cache, bit);
+                if !FUSE_MIX {
+                    unsafe {
+                        flat_rm_large_mass_update::<false>(rm_cache, bit);
+                    }
                 }
             } else {
                 unsafe {
@@ -16497,9 +16507,6 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
         if cache_rm {
             unsafe {
                 use std::arch::aarch64::*;
-                let up = self.flat_rm_upper.as_mut_ptr();
-                vst1q_u16(up, rm_cache.upper_lo);
-                vst1q_u16(up.add(8), rm_cache.upper_hi);
                 let mp = self.flat_rm_mass.as_mut_ptr();
                 vst1q_u32(mp, rm_cache.mass[0]);
                 vst1q_u32(mp.add(4), rm_cache.mass[1]);
