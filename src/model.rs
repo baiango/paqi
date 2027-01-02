@@ -6340,9 +6340,8 @@ pub(crate) unsafe fn flat_rm_small_advance(
     let idx1 = vgetq_lane_u8::<2>(sb) as usize;
     x = vld1q_lane_u16::<0>(p0.add(idx0), x);
     x = vld1q_lane_u16::<1>(p1.add(idx1), x);
-    let p2 = *rows.add(34) as *const u16;
+    let (p2, p3) = load_row_pair!(rows, "272");
     x = vld1q_lane_u16::<2>(p2.add(vgetq_lane_u8::<4>(sb) as usize), x);
-    let p3 = *rows.add(35) as *const u16;
     x = vld1q_lane_u16::<3>(p3.add(vgetq_lane_u8::<6>(sb) as usize), x);
     let (p4, p5) = load_row_pair!(rows, "288");
     let idx4 = vgetq_lane_u8::<8>(sb) as usize;
@@ -14997,11 +14996,11 @@ fn encode_flat_full_byte_fast_impl<
             0
         };
         macro_rules! bit_step {
-            ($k:expr, $photo:expr) => {{
+            ($k:expr, $photo:expr, $photo_off:expr) => {{
                 let bit = ((byte >> (7 - $k)) & 1) as u32;
                 let next_prefix = (prefix << 1) | bit;
                 probs[$k] = self
-                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false, $photo, false>(
+                    .predict_flat_top5::<SMALL, EXTRA, $k, EXT, true, false, AVX, false, false, $photo, $photo_off>(
                         bit, prefix, next_prefix, tblp, tbl, squash_tbl,
                         res_pbyte, res_bin, res_base, res_slots, res_upd,
                         pd_base, ch_shift, left_hi, tile_q, sel2_base,
@@ -15013,21 +15012,23 @@ fn encode_flat_full_byte_fast_impl<
             }};
         }
         macro_rules! bit_steps {
-            ($photo:expr) => {{
-                bit_step!(0, $photo);
-                bit_step!(1, $photo);
-                bit_step!(2, $photo);
-                bit_step!(3, $photo);
-                bit_step!(4, $photo);
-                bit_step!(5, $photo);
-                bit_step!(6, $photo);
-                bit_step!(7, $photo);
+            ($photo:expr, $photo_off:expr) => {{
+                bit_step!(0, $photo, $photo_off);
+                bit_step!(1, $photo, $photo_off);
+                bit_step!(2, $photo, $photo_off);
+                bit_step!(3, $photo, $photo_off);
+                bit_step!(4, $photo, $photo_off);
+                bit_step!(5, $photo, $photo_off);
+                bit_step!(6, $photo, $photo_off);
+                bit_step!(7, $photo, $photo_off);
             }};
         }
         if SMALL && self.photo_model {
-            bit_steps!(true);
+            bit_steps!(true, false);
+        } else if SMALL {
+            bit_steps!(false, true);
         } else {
-            bit_steps!(false);
+            bit_steps!(false, false);
         }
         if !SMALL {
             self.store_flat_mixer_cache(&mix_cache);
