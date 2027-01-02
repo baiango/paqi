@@ -1255,6 +1255,33 @@ impl Mixer {
         Self::with_lr_scaled(n, n, n_sets, lr_shift)
     }
 
+    /// Overwrite every mixer weight with a fixed initial prior.
+    pub fn set_all_weights(&mut self, val: i32) {
+        for x in self.w.iter_mut() {
+            *x = val;
+        }
+    }
+
+    /// Set initial weights for the extended output-mixer lanes (2..4).
+    pub fn set_extended_out_init(&mut self, val: i32) {
+        for row in self.w.chunks_exact_mut(5) {
+            row[2] = val;
+            row[3] = val;
+            row[4] = val;
+        }
+    }
+
+    /// Set initial companion-output weights for lanes 0..4, leaving lanes 5..7 zero.
+    pub fn set_companion_out_init(&mut self, val: i32) {
+        for row in self.w.chunks_exact_mut(8) {
+            row[0] = val;
+            row[1] = val;
+            row[2] = val;
+            row[3] = val;
+            row[4] = val;
+        }
+    }
+
     /// Mixer with `n` stored inputs whose initial weight uses denominator
     /// `init_div`. This allows structurally zero inputs to be omitted without
     /// changing the weights of the remaining inputs.

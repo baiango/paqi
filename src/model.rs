@@ -16390,6 +16390,17 @@ fn encode_flat_full_byte_impl<const SMALL: bool, const EXT: bool, const EXTRA: b
 
     pub fn set_small_rb_prefix_out(&mut self, v: bool) {
         self.small_rb_prefix_out = v;
+        if v {
+            // Photo-gated small-RB output priors: slower main-mixer init,
+            // nonzero extended output lanes, and a small companion prior.
+            self.mixer.set_all_weights(8192);
+            if let Some(m) = self.mixer_out.as_mut() {
+                m.set_extended_out_init(2048);
+            }
+            if let Some(m) = self.mixer_pred.as_mut() {
+                m.set_companion_out_init(4096);
+            }
+        }
     }
 
     pub fn set_small_rb_alt_blue(&mut self, v: bool) {
